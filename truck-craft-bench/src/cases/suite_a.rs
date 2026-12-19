@@ -222,7 +222,7 @@ fn small_hole(scale: f64) -> Result<(), String> {
         8,
     )?;
     let hole_volume = PI * radius * radius * thickness;
-    let expected = 80.0 * 50.0 * thickness - hole_volume;
+    let expected = 80.0 * 50.0 * 2.0 * scale.powi(3) - hole_volume;
     let relative_tolerance = 0.01 * hole_volume / expected;
     difference_checked(
         &format!("small hole at scale {scale}"),
