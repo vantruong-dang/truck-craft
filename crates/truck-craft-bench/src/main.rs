@@ -78,6 +78,19 @@ fn main() -> std::process::ExitCode {
             },
         }
     }
+    let has_explicit_oracle_steps =
+        !oracle_steps.is_empty() || std::env::var_os("TRUCK_CRAFT_ORACLE_STEP").is_some();
+    if oracle_requested && !has_explicit_oracle_steps {
+        // Stale round-trip exports must not be mistaken for fresh oracle inputs.
+        if let Ok(entries) = std::fs::read_dir("target") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("roundtrip_") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let records = run_suites_isolated(if suites.is_empty() {
         &[
@@ -88,6 +101,7 @@ fn main() -> std::process::ExitCode {
             Suite::E,
             Suite::F,
             Suite::G,
+            Suite::H,
         ]
     } else {
         &suites
@@ -108,7 +122,7 @@ fn main() -> std::process::ExitCode {
                     .map(str::to_owned)
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_else(discover_roundtrip_steps)
     } else {
         oracle_steps
     };
@@ -142,9 +156,10 @@ fn main() -> std::process::ExitCode {
         println!("\nExternal oracles:");
         oracles.iter().for_each(|record| {
             println!(
-                "- {} {}: {}",
+                "- {} {} [{}]: {}",
                 record.outcome.to_uppercase(),
                 record.oracle,
+                record.input.as_deref().unwrap_or("no input"),
                 record.detail
             );
         });
@@ -227,13 +242,37 @@ fn print_ssi_summary(records: &[SsiCaseRecord]) {
         });
 }
 
+fn discover_roundtrip_steps() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("target") else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("roundtrip_"))
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("step"))
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    paths.sort();
+    paths
+}
+
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]...\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]...\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\
          and `--oracle-step STEP` supplies a STEP file (repeatable).\n\
+         Without explicit STEP inputs `--oracles` checks every round-trip export written to\n\
+         `target/roundtrip_*.step` by the suites.\n\
          With no suite labels every suite runs. `--strict` exits non-zero when any case fails."
     );
 }

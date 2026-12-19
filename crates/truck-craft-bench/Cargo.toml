@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 monstertruck-io = { workspace = true, features = ["step"] }
 monstertruck-geometry = { workspace = true }
+monstertruck-healing = { workspace = true }
 monstertruck-meshing = { workspace = true }
 monstertruck-modeling = { workspace = true, features = ["fillet"] }
 monstertruck-solid = { workspace = true }

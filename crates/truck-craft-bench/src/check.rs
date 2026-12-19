@@ -64,13 +64,33 @@ pub fn assert_valid_solid(
     relative_volume_tolerance: f64,
     mesh_tolerance: f64,
 ) -> Result<(), String> {
+    let volume = verified_volume(label, solid, mesh_tolerance)?;
+    let allowed = relative_volume_tolerance * expected_volume.abs().max(1.0);
+    if (volume - expected_volume).abs() > allowed {
+        return Err(format!(
+            "{label}: tessellated volume {volume:.9}, expected {expected_volume:.9} (allowed delta {allowed:.3e})"
+        ));
+    }
+    Ok(())
+}
+
+/// Result of the topology, orientation and geometry checks on one solid.
+pub struct SolidAudit {
+    /// Tessellated mesh volume.
+    pub volume: f64,
+    /// Whether every edge's curve endpoints match its vertices.
+    pub geometrically_consistent: bool,
+}
+
+/// Runs the topology, orientation, geometry and non-emptiness checks and
+/// reports the tessellated volume plus the geometric consistency flag.
+pub fn audit_solid(label: &str, solid: &Solid, mesh_tolerance: f64) -> Result<SolidAudit, String> {
+    // Checked last in `verified_volume`, but cheap enough to sample here.
+    let geometrically_consistent = solid.is_geometric_consistent();
     if solid.boundaries().is_empty() {
         return Err(format!(
             "{label}: boolean returned a solid with no boundary shells"
         ));
-    }
-    if !solid.is_geometric_consistent() {
-        return Err(format!("{label}: geometric consistency check failed"));
     }
     let mesh = solid.triangulation(mesh_tolerance).to_polygon();
     let triangle_mesh = TriangleMesh {
@@ -105,13 +125,29 @@ pub fn assert_valid_solid(
             "{label}: tessellated volume is not finite ({volume})"
         ));
     }
-    let allowed = relative_volume_tolerance * expected_volume.abs().max(1.0);
-    if (volume - expected_volume).abs() > allowed {
-        return Err(format!(
-            "{label}: tessellated volume {volume:.9}, expected {expected_volume:.9} (allowed delta {allowed:.3e})"
-        ));
+    Ok(SolidAudit {
+        volume,
+        geometrically_consistent,
+    })
+}
+
+/// Runs the topology, orientation, geometry and non-emptiness checks and
+/// returns the tessellated mesh volume.
+pub fn verified_volume(label: &str, solid: &Solid, mesh_tolerance: f64) -> Result<f64, String> {
+    if !solid.is_geometric_consistent() {
+        return Err(format!("{label}: geometric consistency check failed"));
     }
-    Ok(())
+    Ok(audit_solid(label, solid, mesh_tolerance)?.volume)
+}
+
+/// Returns each edge of a shell once, in shell iteration order.
+pub fn unique_edges(shell: &Shell) -> Vec<Edge> {
+    shell.edge_iter().fold(Vec::new(), |mut edges, edge| {
+        if !edges.iter().any(|known| known.id() == edge.id()) {
+            edges.push(edge);
+        }
+        edges
+    })
 }
 
 /// Maps a boolean error into a short failure string.
