@@ -89,8 +89,9 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     if tol <= 0.0 {
         return None;
     }
-    let coplanar_tol = coplanar::imprint_tolerance(shell0, shell1);
-    let imprinted = coplanar::imprint(shell0, shell1, coplanar_tol);
+    let layers = coplanar::tolerance_layers(shell0, shell1, tol);
+    let tol = layers.marching_tol;
+    let imprinted = coplanar::imprint(shell0, shell1, layers.coplanar_eps);
     let (shell0, shell1) = match &imprinted {
         Some(found) => (&found.shell0, &found.shell1),
         None => (shell0, shell1),
@@ -111,7 +112,7 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         &poly_shell0,
         &altshell1,
         &poly_shell1,
-        flat.then_some(coplanar_tol),
+        flat.then_some(layers.coplanar_eps),
     )?;
     let mut cls0 = divide_face::divide_faces(&altshell0, &loops_store0, tol)?;
     let mut cls1 = divide_face::divide_faces(&altshell1, &loops_store1, tol)?;
@@ -242,8 +243,8 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let (and, or) = (altshell_to_shell(&and0)?, altshell_to_shell(&or0)?);
     match flat {
         true => Some([
-            coplanar::sew(&and, coplanar_tol)?,
-            coplanar::sew(&or, coplanar_tol)?,
+            coplanar::sew(&and, layers.local_tol)?,
+            coplanar::sew(&or, layers.local_tol)?,
         ]),
         false => Some([and, or]),
     }

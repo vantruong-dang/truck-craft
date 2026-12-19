@@ -23,23 +23,59 @@ use split::*;
 pub(super) struct PlaneOf {
     origin: Point3,
     normal: Vector3,
+    min: Point3,
+    max: Point3,
 }
 
-/// Strict geometric tolerance for deciding whether two faces are coplanar.
+impl PlaneOf {
+    fn corners(self) -> [Point3; 8] {
+        let xs = [self.min.x, self.max.x];
+        let ys = [self.min.y, self.max.y];
+        let zs = [self.min.z, self.max.z];
+        std::array::from_fn(|index| {
+            Point3::new(xs[index & 1], ys[(index >> 1) & 1], zs[(index >> 2) & 1])
+        })
+    }
+
+    fn max_distance_to(self, plane: PlaneOf) -> f64 {
+        self.corners()
+            .into_iter()
+            .chain([self.origin])
+            .map(|point| (point - plane.origin).dot(plane.normal).abs())
+            .fold(0.0, f64::max)
+    }
+}
+
+/// The three internal tolerance layers of the classic Boolean pipeline.
 ///
-/// This is deliberately much tighter than the Boolean marching tolerance `tol`:
-/// a `1e-4..1e-3` near-miss gap must not be merged as coplanar, while rounding
-/// noise (such as `2e-16` offsets) still fits inside the tolerance.
-pub(super) fn imprint_tolerance<C, S>(
+/// `coplanar_eps` is the strict, scale-aware geometric coplanarity threshold;
+/// `local_tol` is the scale-aware threshold for merging coincident topology
+/// produced by coplanar splitting; `marching_tol` is the caller's Boolean
+/// tolerance, used only for approximate marching and tessellation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ToleranceLayers {
+    pub(super) coplanar_eps: f64,
+    pub(super) local_tol: f64,
+    pub(super) marching_tol: f64,
+}
+
+pub(super) fn tolerance_layers<C, S>(
     shell0: &Shell<Point3, C, S>,
     shell1: &Shell<Point3, C, S>,
-) -> f64 {
+    marching_tol: f64,
+) -> ToleranceLayers {
     let bounds: BoundingBox<Point3> = shell0
         .vertex_iter()
         .chain(shell1.vertex_iter())
         .map(|vertex| vertex.point())
         .collect();
-    (TOLERANCE * 10.0).max(1.0e-10 * bounds.diameter())
+    let diameter = bounds.diameter();
+    let scale = if diameter > 0.0 { diameter } else { 1.0 };
+    ToleranceLayers {
+        coplanar_eps: (1.0e-9 * scale).max(TOLERANCE),
+        local_tol: (1.0e-8 * scale).max(TOLERANCE),
+        marching_tol,
+    }
 }
 
 pub(super) fn plane_of<C, S: TryIntoAnalyticSurfaceKind + Clone>(
@@ -48,9 +84,22 @@ pub(super) fn plane_of<C, S: TryIntoAnalyticSurfaceKind + Clone>(
     match face.surface().try_into_analytic_surface_kind()? {
         AnalyticSurfaceKind::Plane(plane) => {
             let normal = plane.normal();
+            let origin = plane.origin();
+            let bounds: BoundingBox<Point3> = face
+                .absolute_boundaries()
+                .iter()
+                .flat_map(|wire| wire.vertex_iter())
+                .map(|vertex| vertex.point())
+                .collect();
+            let (min, max) = match bounds.is_empty() {
+                true => (origin, origin),
+                false => (bounds.min(), bounds.max()),
+            };
             Some(PlaneOf {
-                origin: plane.origin(),
+                origin,
                 normal: if face.orientation() { normal } else { -normal },
+                min,
+                max,
             })
         }
         _ => None,
@@ -58,7 +107,11 @@ pub(super) fn plane_of<C, S: TryIntoAnalyticSurfaceKind + Clone>(
 }
 
 pub(super) fn coplanar(a: PlaneOf, b: PlaneOf, tol: f64) -> bool {
-    a.normal.cross(b.normal).magnitude() < 1.0e-7 && (b.origin - a.origin).dot(a.normal).abs() < tol
+    const NORMAL_ANGLE_EPS: f64 = 1.0e-9;
+    if a.normal.cross(b.normal).magnitude() > NORMAL_ANGLE_EPS {
+        return false;
+    }
+    a.max_distance_to(b) <= tol && b.max_distance_to(a) <= tol
 }
 
 pub(super) fn inner_point<C, S: ShapeOpsSurface>(
@@ -262,4 +315,61 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         overlap0,
         overlap1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plane(origin: Point3, normal: Vector3, min: Point3, max: Point3) -> PlaneOf {
+        PlaneOf {
+            origin,
+            normal: normal.normalize(),
+            min,
+            max,
+        }
+    }
+
+    #[test]
+    fn coplanar_checks_angle_and_full_face_extent() {
+        let base = plane(
+            Point3::origin(),
+            Vector3::unit_z(),
+            Point3::new(-10.0, -10.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+        );
+        assert!(coplanar(base, base, 1.0e-6));
+
+        let roundoff = plane(
+            Point3::new(0.0, 0.0, 2.0e-16),
+            Vector3::unit_z(),
+            Point3::new(-10.0, -10.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+        );
+        assert!(coplanar(base, roundoff, 1.0e-6));
+
+        let near_miss = plane(
+            Point3::new(0.0, 0.0, 1.0e-4),
+            Vector3::unit_z(),
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+        );
+        assert!(!coplanar(base, near_miss, 1.0e-6));
+
+        let tilted = plane(
+            Point3::origin(),
+            Vector3::new(1.0e-7, 0.0, 1.0),
+            Point3::new(-10.0, -10.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+        );
+        assert!(!coplanar(base, tilted, 1.0e-6));
+
+        let shallow_tilt = plane(
+            Point3::origin(),
+            Vector3::new(1.0e-10, 0.0, 1.0),
+            Point3::new(-1.0e5, -10.0, -1.0e-5),
+            Point3::new(1.0e5, 10.0, 1.0e-5),
+        );
+        assert!(!coplanar(base, shallow_tilt, 1.0e-6));
+    }
 }
