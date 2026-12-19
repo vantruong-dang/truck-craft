@@ -141,7 +141,6 @@ fn disjoint_bdbs(tri0: [Point3; 3], tri1: [Point3; 3]) -> bool {
     (0..3).any(|k| bdb0.max()[k] + gap < bdb1.min()[k] || bdb1.max()[k] + gap < bdb0.min()[k])
 }
 
-#[cfg(test)]
 fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3]) -> Option<Point3> {
     let ab = tri[1] - tri[0];
     let bc = tri[2] - tri[1];
@@ -236,7 +235,6 @@ fn triangles_meet(
     }
 }
 
-#[cfg(test)]
 fn collide_triangles(tri0: [Point3; 3], tri1: [Point3; 3]) -> Option<(Point3, Point3)> {
     triangles_meet(tri0, tri1, collide_seg_triangle)
 }
@@ -284,7 +282,7 @@ fn are_colliding(poly0: &PolygonMesh, poly1: &PolygonMesh) -> Option<(Point3, Po
         let tri1 = make_pos_tri(poly1, tris1[idx1]);
         match disjoint_bdbs(tri0, tri1) {
             true => None,
-            false => cross_triangles(tri0, tri1),
+            false => collide_triangles(tri0, tri1),
         }
     })
 }
