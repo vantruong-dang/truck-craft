@@ -14,8 +14,32 @@ monstertruck 0.4.0.
 
 ## Unreleased
 
+### Added
+
+- **`monstertruck-geometry` / `monstertruck-modeling`: leader-following
+  intersection-curve division.** Absorbs PR #29: `thin_division` drops points
+  within `tol / 2` of the chord, exact polyline leaders are followed, and rough
+  leaders keep the exact division fallback.
+- **`monstertruck-solid`: `and_normalized`, `or_normalized`,
+  `difference_normalized`.** Absorbs PR #31: scale both operands, retry across a
+  tolerance ladder, and accept only a plausible output volume.
+- **`monstertruck-solid`: coplanar boolean imprinting.** Absorbs PR #31: the
+  classic pipeline pre-splits coplanar faces, removes overlapping pieces from
+  classification, classifies degenerate loops by surface area, places holes by
+  an interior probe point, and uses 5-ray classification with orientation and
+  inverted-shell handling.
+- **`monstertruck-meshing`: collision culling gap and on-plane interference
+  tracing.** Absorbs PR #31: bounding boxes use a `1e-12 * max_diagonal` gap
+  and interference extraction traces rows lying within a few ulps of a plane.
+
 ### Fixed
 
+- **`monstertruck-geometry`: cutting just below a knot.** Absorbs PR #32: curve
+  and surface-U cuts within tolerance of the next knot snap to that knot,
+  keeping the maximum knot multiplicity valid.
+- **`monstertruck-fillet`: shared-topology chain blending.** Absorbs PR #30:
+  blended chains close across tangent, mitred and open ends, and chain corner
+  curves use chord-length interpolation.
 - **`monstertruck-modeling`: exact fillet end edges.** Converting a fillet
   intersection curve back to the modeling `Curve` now preserves the exact
   parameter-curve leader and both supporting NURBS surfaces instead of

@@ -47,3 +47,19 @@ tunnel, three near-miss gaps, and single-cube STEP round-trip. The main failure
 classes are non-closed output shells, empty output shells, geometric consistency
 failures, invalid-tolerance calls returning an output-shell error instead of
 `InvalidTolerance`, and all curved boolean cases.
+
+## After absorbing #32, #29, #31, #30 and fixing #34
+
+| Suite | Pass | Fail | Skip | Pass rate |
+| --- | ---: | ---: | ---: | ---: |
+| A -- Coplanar and small-hole regressions | 8 | 4 | 0 | 66.7% |
+| B -- Analytic and curved SSI | 1 | 2 | 2 | 33.3% |
+| C -- Stress and near-miss | 0 | 6 | 0 | 0.0% |
+| D -- STEP round-trip and fail-closed | 2 | 2 | 0 | 50.0% |
+| **Total** | **11** | **14** | **2** | **44.0%** |
+
+All six coplanar cases and both `2e-16` offset cases now pass, as does the
+cylinder-through-plate intersection and repeated-union determinism. Suite C's
+near-miss gap cases now fail the geometric-consistency check: with `tol = 0.05`
+the coplanar imprint treats the sub-tolerance gap as coincident, a known limit
+to investigate next instead of a hidden pass.
