@@ -67,6 +67,8 @@ pub mod analytic_ssi;
 mod analytic_surface;
 /// [`DeterministicContentHash`](monstertruck_core::DeterministicContentHash) impls for geometry types.
 mod content_hash_impls;
+/// Subdivision-based topology-guaranteed NURBS surface/surface intersection.
+pub mod nurbs_ssi;
 
 /// Trait for extracting an exact polynomial B-spline surface representation.
 mod bspline_conversion;
@@ -92,6 +94,12 @@ pub mod prelude {
     pub use decorators::*;
     pub use errors::*;
     pub use nurbs::*;
+    pub use nurbs_ssi::{
+        GeneralSurfacePatch, IntersectionBranchKind, NurbsIntersection, NurbsIntersectionBranch,
+        NurbsIntersectionPoint, SsiError, SsiSurfaceSource, SurfaceDomain,
+        intersect_bspline_surfaces, intersect_general_surfaces, intersect_nurbs_surfaces,
+        intersect_surface_patches,
+    };
     pub use parameter_boundary::BoundaryCurve2D;
     pub use specifieds::*;
     pub use t_spline::*;
