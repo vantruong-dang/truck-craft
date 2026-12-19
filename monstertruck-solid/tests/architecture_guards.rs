@@ -1,0 +1,851 @@
+//! Architecture and historic-regression guards for the solid kernel.
+//!
+//! The static guards lock invariants that are easy to undo by accident:
+//! tolerance layering, source hygiene, deterministic topology collection,
+//! the TCB/license boundary, and fail-closed public entry points. Each
+//! behavioral guard names the commit or issue that introduced the bug it
+//! prevents from returning.
+
+use monstertruck_meshing::prelude::*;
+use monstertruck_modeling::*;
+use monstertruck_solid::ShapeOpsError;
+use monstertruck_topology::shell::ShellCondition;
+use std::collections::HashSet;
+use std::f64::consts::PI;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const TOL: f64 = 0.05;
+
+const DEBUG_PRINT_ALLOWLIST: &[&str] = &[
+    // Public T-mesh diagnostic printer.
+    "monstertruck-geometry/src/t_spline/t_mesh/ops.rs",
+    // Deliberate `MT_*` debug lenses.
+    "monstertruck-modeling/src/geometry/curve.rs",
+    "monstertruck-modeling/src/geometry/domain_projection.rs",
+    "monstertruck-fillet/src/edge_select.rs",
+    "monstertruck-fillet/src/topology.rs",
+];
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("monstertruck-solid lives under the workspace root")
+        .to_path_buf()
+}
+
+fn read_workspace(relative: &str) -> String {
+    let path = workspace_root().join(relative);
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+fn relative_workspace_path(path: &Path) -> String {
+    path.strip_prefix(workspace_root())
+        .expect("source path is under the workspace root")
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn rust_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let entries = fs::read_dir(&directory)
+            .unwrap_or_else(|error| panic!("read directory {}: {error}", directory.display()));
+        for entry in entries {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    line.split_once("//").map_or(line, |(code, _comment)| code)
+}
+
+fn is_test_source(relative: &str) -> bool {
+    relative.ends_with("tests.rs")
+        || relative.ends_with("_tests.rs")
+        || relative.contains("/tests/")
+}
+
+fn has_ident_call(line: &str, ident: &str, suffix: &str) -> bool {
+    line.match_indices(ident).any(|(start, _)| {
+        let before = line[..start].chars().next_back();
+        let after = start + ident.len();
+        let boundary =
+            before.is_none_or(|character| !(character.is_alphanumeric() || character == '_'));
+        boundary && line[after..].starts_with(suffix)
+    })
+}
+
+fn iterates_in_for(line: &str, ident: &str) -> bool {
+    line.split_once(" in ").is_some_and(|(_, tail)| {
+        let tail = tail.trim_start();
+        let tail = tail.strip_prefix('&').unwrap_or(tail).trim_start();
+        tail.strip_prefix(ident).is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|character| !(character.is_alphanumeric() || character == '_'))
+        })
+    })
+}
+
+fn declared_collection_names(source: &str, type_name: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let needle = format!("{type_name}<");
+    for line in source.lines() {
+        let code = strip_line_comment(line);
+        for (index, _) in code.match_indices(&needle) {
+            let prefix = code[..index].trim_end();
+            let Some((binding, annotation)) = prefix.rsplit_once(':') else {
+                continue;
+            };
+            let annotation = annotation.trim();
+            let annotation = annotation
+                .strip_prefix('&')
+                .unwrap_or(annotation)
+                .trim_start();
+            let annotation = annotation
+                .strip_prefix("mut")
+                .and_then(|rest| {
+                    rest.chars()
+                        .next()
+                        .is_none_or(char::is_whitespace)
+                        .then_some(rest)
+                })
+                .unwrap_or(annotation)
+                .trim();
+            if !annotation.is_empty() {
+                continue;
+            }
+            let identifier: String = binding
+                .trim_end()
+                .chars()
+                .rev()
+                .take_while(|character| character.is_alphanumeric() || *character == '_')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if !identifier.is_empty() && !names.contains(&identifier) {
+                names.push(identifier);
+            }
+        }
+    }
+    names
+}
+
+fn crate_sources(crate_name: &str) -> Vec<(String, String)> {
+    let root = workspace_root().join(crate_name).join("src");
+    rust_files(&root)
+        .into_iter()
+        .map(|path| {
+            let relative = relative_workspace_path(&path);
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            (relative, source)
+        })
+        .collect()
+}
+
+/// Hygiene guard: no leftover debug prints or temporary `TCM_*` switches in
+/// core `src/`.
+#[test]
+fn core_sources_stay_free_of_debug_prints_and_tcm_switches() {
+    for crate_name in [
+        "monstertruck-geometry",
+        "monstertruck-modeling",
+        "monstertruck-solid",
+        "monstertruck-fillet",
+    ] {
+        for (relative, source) in crate_sources(crate_name) {
+            for (index, raw_line) in source.lines().enumerate() {
+                let line_number = index + 1;
+                assert!(
+                    !raw_line.contains("TCM_"),
+                    "{relative}:{line_number}: temporary `TCM_*` switch found"
+                );
+                let code = strip_line_comment(raw_line);
+                assert!(
+                    !code.contains("dbg!"),
+                    "{relative}:{line_number}: `dbg!` left in core source"
+                );
+                if code.contains("println!") || code.contains("eprintln!") {
+                    let test_source = is_test_source(&relative);
+                    let allowlisted = DEBUG_PRINT_ALLOWLIST.iter().any(|allowed| {
+                        relative == *allowed
+                            && (*allowed == "monstertruck-geometry/src/t_spline/t_mesh/ops.rs"
+                                || source.contains("MT_"))
+                    });
+                    assert!(
+                        test_source || allowlisted,
+                        "{relative}:{line_number}: unguarded print macro in core source"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Tolerance-isolation guard: the caller Boolean tolerance must stay in the
+/// marching layer; coplanar imprint and `coplanar()` receive `ToleranceLayers`.
+#[test]
+fn coplanar_stages_receive_tolerance_layers_not_caller_tolerance() {
+    let classic = read_workspace("monstertruck-solid/src/transversal/classic/mod.rs");
+    assert!(
+        classic.contains("let layers = coplanar::tolerance_layers(shell0, shell1, tol);"),
+        "classic pipeline must build `ToleranceLayers` from the caller tolerance"
+    );
+    assert!(
+        classic.contains("let tol = layers.marching_tol;"),
+        "marching stages must consume the marching layer around"
+    );
+    assert!(
+        classic.contains("coplanar::imprint(shell0, shell1, layers.coplanar_eps)"),
+        "`coplanar::imprint` must receive `layers.coplanar_eps`"
+    );
+    assert!(
+        classic.contains("flat.then_some(layers.coplanar_eps),"),
+        "coplanar `coplanar()` calls inside the loops store must receive `layers.coplanar_eps`"
+    );
+    assert!(
+        !classic.contains("coplanar::imprint(shell0, shell1, tol)"),
+        "raw caller `tol` must never reach `coplanar::imprint`"
+    );
+    assert!(
+        !classic.contains("coplanar::imprint(shell1, shell0, tol)"),
+        "raw caller `tol` must never reach `coplanar::imprint`"
+    );
+    let coplanar = read_workspace("monstertruck-solid/src/transversal/classic/coplanar/mod.rs");
+    assert!(
+        coplanar.contains("coplanar_eps: 1.0e-12 * scale,"),
+        "coplanar epsilon must remain scale-aware and separate from marching tolerance"
+    );
+    assert!(
+        coplanar.contains("local_tol: 1.0e-10 * scale,"),
+        "local sewing tolerance must remain a distinct layer"
+    );
+}
+
+/// Determinism guard: topology-producing paths avoid unordered collection
+/// iteration and only use ordered rayon collects.
+#[test]
+fn topology_paths_use_deterministic_collections_and_ordered_parallel_collects() {
+    let classic_root = "monstertruck-solid/src/transversal/classic/";
+    let topology_prefixes = [
+        classic_root,
+        "monstertruck-solid/src/transversal/polyline_construction/",
+        "monstertruck-modeling/src/geometry/",
+        "monstertruck-fillet/src/",
+    ];
+    for crate_name in [
+        "monstertruck-geometry",
+        "monstertruck-modeling",
+        "monstertruck-solid",
+        "monstertruck-fillet",
+    ] {
+        for (relative, source) in crate_sources(crate_name) {
+            if !topology_prefixes
+                .iter()
+                .any(|prefix| relative.starts_with(prefix))
+            {
+                continue;
+            }
+            if relative.starts_with(classic_root) {
+                assert!(
+                    !source.contains("std::collections::HashMap"),
+                    "{relative}: classic topology code must use `rustc_hash::FxHashMap` or `BTreeMap`, not `std::collections::HashMap`"
+                );
+                if source.contains("HashMap<") || source.contains("HashMap::") {
+                    assert!(
+                        source.contains("use rustc_hash::FxHashMap as HashMap;")
+                            || source.contains("use std::collections::BTreeMap as HashMap;"),
+                        "{relative}: `HashMap` must be a deterministic alias"
+                    );
+                }
+            }
+            let lines: Vec<&str> = source.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if line.contains("par_iter()") || line.contains("into_par_iter()") {
+                    let window = lines[index..(index + 16).min(lines.len())].join("\n");
+                    assert!(
+                        !window.contains("collect::<HashMap")
+                            && !window.contains("collect::<HashSet")
+                            && !window.contains("collect::<std::collections::HashMap")
+                            && !window.contains("collect::<std::collections::HashSet"),
+                        "{relative}:{}: parallel collect must target an ordered `Vec`, not a hash collection",
+                        index + 1
+                    );
+                }
+            }
+
+            let unordered_hash_map = source.contains("use std::collections::HashMap")
+                || source.contains("use std::collections::{")
+                    && source.contains("HashMap")
+                    && !source.contains("FxHashMap as HashMap")
+                || source.contains("use ahash::AHashMap")
+                || source.contains("std::collections::HashMap<");
+            let unordered_hash_set = source.contains("use std::collections::HashSet")
+                || source.contains("use std::collections::{")
+                    && source.contains("HashSet")
+                    && !source.contains("FxHashSet as HashSet")
+                || source.contains("use crate::HashSet")
+                || source.contains("use ahash::AHashSet")
+                || source.contains("std::collections::HashSet<");
+            let mut unordered_names = Vec::new();
+            if unordered_hash_map {
+                unordered_names.extend(
+                    declared_collection_names(&source, "HashMap")
+                        .into_iter()
+                        .map(|name| (name, "HashMap")),
+                );
+            }
+            if unordered_hash_set {
+                unordered_names.extend(
+                    declared_collection_names(&source, "HashSet")
+                        .into_iter()
+                        .map(|name| (name, "HashSet")),
+                );
+            }
+            for (name, type_name) in unordered_names {
+                if !source.contains(&format!("{type_name}<")) {
+                    continue;
+                }
+                let suffix = format!("{name}.values().any(");
+                let all_suffix = format!("{name}.values().all(");
+                for (index, line) in lines.iter().enumerate() {
+                    let code = strip_line_comment(line);
+                    if code.contains(&suffix) || code.contains(&all_suffix) {
+                        // Order-independent membership predicates are allowed.
+                        continue;
+                    }
+                    let iterated = has_ident_call(code, &name, ".iter()")
+                        || has_ident_call(code, &name, ".iter_mut()")
+                        || has_ident_call(code, &name, ".into_iter()")
+                        || has_ident_call(code, &name, ".keys()")
+                        || has_ident_call(code, &name, ".values()")
+                        || has_ident_call(code, &name, ".drain()")
+                        || iterates_in_for(code, &name);
+                    assert!(
+                        !iterated,
+                        "{relative}:{}: unordered `{type_name}` `{name}` is iterated on a topology path",
+                        index + 1
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// TCB and license boundary guard.
+#[test]
+fn tcb_verifier_and_license_boundary_stay_clean_room() {
+    for relative in ["LICENSE", "NOTICE", "ATTRIBUTION.md"] {
+        let path = workspace_root().join(relative);
+        let metadata = fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("required license file {}: {error}", path.display()));
+        assert!(
+            metadata.is_file() && metadata.len() > 0,
+            "required license file {relative} must be a non-empty file"
+        );
+    }
+    let candidates = [
+        workspace_root().join("truck-craft-verify/Cargo.toml"),
+        workspace_root()
+            .parent()
+            .expect("workspace parent")
+            .join("truck-craft-redteam/truck-craft-verify/Cargo.toml"),
+    ];
+    for path in candidates {
+        if path.exists() {
+            let manifest = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            assert!(
+                !manifest.contains("monstertruck-solid"),
+                "{}: verifier must not depend on `monstertruck-solid`",
+                path.display()
+            );
+            assert!(
+                !manifest.contains("monstertruck-fillet"),
+                "{}: verifier must not depend on `monstertruck-fillet`",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Fail-closed guard: public Boolean entry points validate tolerance, and
+/// neither Boolean nor fillet public entry files contain bare panic unwraps.
+#[test]
+fn public_boolean_and_fillet_entries_fail_closed_without_bare_unwraps() {
+    let integrate = read_workspace("monstertruck-solid/src/transversal/integrate/mod.rs");
+    for entry in [
+        "and",
+        "and_with_orientation_hints",
+        "clip_half_space_z",
+        "or",
+        "difference",
+        "symmetric_difference",
+    ] {
+        let marker = format!("pub fn {entry}");
+        let start = integrate
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing public entry `{entry}`"));
+        let tail = &integrate[start..];
+        let end = tail[marker.len()..]
+            .find("\npub fn ")
+            .map_or(tail.len(), |offset| marker.len() + offset);
+        let body = &tail[..end];
+        assert!(
+            body.contains("validate_tolerance(tol)?;"),
+            "public entry `{entry}` must validate `tol` before any backend work"
+        );
+        assert!(
+            !body.contains(".unwrap()") && !body.contains(".expect("),
+            "public entry `{entry}` must not panic with bare `unwrap`/`expect`"
+        );
+    }
+    let plane_cut = {
+        let marker = "pub fn plane_cut";
+        let start = integrate.find(marker).expect("plane_cut entry");
+        let tail = &integrate[start..];
+        let end = tail[marker.len()..]
+            .find("\npub fn ")
+            .map_or(tail.len(), |offset| marker.len() + offset);
+        &tail[..end]
+    };
+    assert!(
+        plane_cut.contains("clip_half_space_z("),
+        "`plane_cut` must delegate tolerance validation to `clip_half_space_z`"
+    );
+
+    for relative in [
+        "monstertruck-solid/src/transversal/integrate/mod.rs",
+        "monstertruck-fillet/src/ops.rs",
+        "monstertruck-fillet/src/edge_select.rs",
+    ] {
+        let source = read_workspace(relative);
+        assert!(
+            !source.contains(".unwrap()") && !source.contains(".expect("),
+            "{relative}: public entry files must not contain bare `unwrap`/`expect`"
+        );
+    }
+}
+
+fn cuboid(min: [f64; 3], max: [f64; 3]) -> Solid {
+    primitive::cuboid(BoundingBox::from_iter([
+        Point3::new(min[0], min[1], min[2]),
+        Point3::new(max[0], max[1], max[2]),
+    ]))
+}
+
+fn cylinder_z(cx: f64, cy: f64, z0: f64, radius: f64, height: f64, division: usize) -> Solid {
+    let origin = Point3::new(cx, cy, z0);
+    let rim: Wire = primitive::circle(
+        Point3::new(cx + radius, cy, z0),
+        origin,
+        Vector3::unit_z(),
+        division,
+    );
+    let base = builder::try_attach_plane(&[rim]).expect("planar cylinder cap");
+    builder::extrude(&base, Vector3::unit_z() * height)
+}
+
+fn cylinder_x(x0: f64, cy: f64, cz: f64, radius: f64, height: f64, division: usize) -> Solid {
+    let origin = Point3::new(x0, cy, cz);
+    let rim: Wire = primitive::circle(
+        Point3::new(x0, cy + radius, cz),
+        origin,
+        Vector3::unit_x(),
+        division,
+    );
+    let base = builder::try_attach_plane(&[rim]).expect("planar cylinder cap");
+    builder::extrude(&base, Vector3::unit_x() * height)
+}
+
+fn mesh_volume(solid: &Solid) -> f64 {
+    solid.triangulation(0.01).to_polygon().volume()
+}
+
+fn assert_closed_oriented(label: &str, solid: &Solid) {
+    assert!(
+        !solid.boundaries().is_empty(),
+        "{label}: no boundary shells"
+    );
+    for shell in solid.boundaries() {
+        assert_eq!(
+            shell.shell_condition(),
+            ShellCondition::Closed,
+            "{label}: shell is not closed and oriented"
+        );
+    }
+}
+
+fn euler(shell: &monstertruck_topology::Shell<Point3, Curve, Surface>) -> i128 {
+    let vertices: HashSet<_> = shell.vertex_iter().map(|vertex| vertex.id()).collect();
+    let edges: HashSet<_> = shell.edge_iter().map(|edge| edge.id()).collect();
+    let faces = shell.face_iter().count() as i128;
+    vertices.len() as i128 - edges.len() as i128 + faces
+}
+
+fn assert_closed_disk_complex(label: &str, solid: &Solid, expected_euler: Option<i128>) -> f64 {
+    assert_closed_oriented(label, solid);
+    for shell in solid.boundaries() {
+        let characteristic = euler(shell);
+        assert!(
+            characteristic <= 2 && characteristic.rem_euclid(2) == 0,
+            "{label}: non-surface Euler characteristic {characteristic}"
+        );
+        if let Some(expected) = expected_euler {
+            assert_eq!(
+                characteristic, expected,
+                "{label}: Euler characteristic {characteristic}, expected {expected}"
+            );
+        }
+    }
+    mesh_volume(solid)
+}
+
+fn assert_volume(label: &str, actual: f64, expected: f64, relative: f64) {
+    assert!(
+        (actual - expected).abs() <= expected.abs() * relative,
+        "{label}: volume {actual:.6}, expected {expected:.6} within {:.2}%",
+        relative * 100.0
+    );
+}
+
+/// Regression for `c4309439`: non-finite, zero, negative and sub-`TOLERANCE`
+/// booleans must fail closed with `InvalidTolerance` before backend work.
+#[test]
+fn invalid_tolerances_fail_closed_at_entry_c4309439() {
+    let a = cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let b = cuboid([0.5, 0.5, 0.5], [1.5, 1.5, 1.5]);
+    let invalid = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.0,
+        -0.05,
+        1.0e-7,
+    ];
+    for tol in invalid {
+        for (label, result) in [
+            ("and", monstertruck_solid::and(&a, &b, tol)),
+            ("or", monstertruck_solid::or(&a, &b, tol)),
+            ("difference", monstertruck_solid::difference(&a, &b, tol)),
+            (
+                "symmetric_difference",
+                monstertruck_solid::symmetric_difference(&a, &b, tol),
+            ),
+        ] {
+            match result {
+                Err(ShapeOpsError::InvalidTolerance) => {}
+                Err(other) => panic!("{label} with tol {tol:?}: wrong error {other}"),
+                Ok(solid) => panic!(
+                    "{label} with tol {tol:?}: returned Ok with {} shells",
+                    solid.boundaries().len()
+                ),
+            }
+        }
+    }
+}
+
+/// Regressions for `2557e35a`, `4772955b` and `06aa62ec`: scale-tolerant
+/// coplanar merging must not absorb separated blocks, and coplanarity checks
+/// all eight box corners plus the normal cross product.
+#[test]
+fn coplanar_near_misses_do_not_merge_blocks_2557e35a_4772955b_06aa62ec() {
+    let gaps = [1.0e-4, 5.0e-4, 1.0e-3, 1.0e-8, f64::EPSILON];
+    for gap in gaps {
+        let left = cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let start = 1.0 + gap;
+        let right = cuboid([start, 0.0, 0.0], [start + 1.0, 1.0, 1.0]);
+        let union = monstertruck_solid::or(&left, &right, TOL)
+            .unwrap_or_else(|error| panic!("gap {gap:e}: union failed: {error}"));
+        assert_closed_oriented(&format!("gap {gap:e}"), &union);
+        assert_eq!(
+            union.boundaries().len(),
+            2,
+            "gap {gap:e}: near-miss blocks must stay separate shells"
+        );
+        assert_volume(&format!("gap {gap:e}"), mesh_volume(&union), 2.0, 5.0e-4);
+    }
+
+    let coplanar = read_workspace("monstertruck-solid/src/transversal/classic/coplanar/mod.rs");
+    assert!(
+        coplanar.contains("fn corners(self) -> [Point3; 8]"),
+        "coplanarity must sample all eight bounding-box corners"
+    );
+    assert!(
+        coplanar.contains("fn max_distance_to(self, plane: PlaneOf) -> f64"),
+        "coplanarity must measure the full face extent, not just one point"
+    );
+    assert!(
+        coplanar.contains(".chain([self.origin])"),
+        "coplanarity must include the plane origin in the extent check"
+    );
+    assert!(
+        coplanar.contains("a.normal.cross(b.normal).magnitude() > NORMAL_ANGLE_EPS"),
+        "coplanarity must reject tilted planes through `|n_a x n_b|`"
+    );
+    assert!(
+        coplanar.contains(
+            "a.max_distance_to(b) <= effective_tol && b.max_distance_to(a) <= effective_tol"
+        ),
+        "coplanarity must check both faces against the other plane"
+    );
+}
+
+/// Regression for `8a5b32be`: planar faces with holes split into disk-like
+/// cells so the Euler characteristic stays surface-like for the verifier.
+#[test]
+fn planar_hole_faces_become_closed_oriented_disk_complexes_8a5b32be() {
+    let plate = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let stack = cuboid([2.5, 2.5, 10.0], [7.5, 7.5, 15.0]);
+    let union = monstertruck_solid::or(&plate, &stack, TOL).expect("centered stack union");
+    let volume = assert_closed_disk_complex("coplanar_stack_smaller_centered", &union, Some(2));
+    assert_volume("coplanar_stack_smaller_centered", volume, 1125.0, 1.0e-3);
+
+    let pocket = cuboid([3.0, 3.0, 8.0], [7.0, 7.0, 12.0]);
+    let pocketed = monstertruck_solid::difference(&plate, &pocket, TOL).expect("top-center pocket");
+    let volume = assert_closed_disk_complex("coplanar_pocket_top_center", &pocketed, Some(2));
+    assert_volume("coplanar_pocket_top_center", volume, 968.0, 1.0e-3);
+
+    let base = cuboid([-10.0, -10.0, 0.0], [10.0, 10.0, 2.0]);
+    let outer = cylinder_z(0.0, 0.0, 2.0, 5.0, 3.0, 8);
+    let inner = cylinder_z(0.0, 0.0, 1.9, 2.0, 3.2, 8);
+    let ring = monstertruck_solid::difference(&outer, &inner, TOL).expect("ring difference");
+    assert_closed_disk_complex("ring difference", &ring, None);
+    let boss = monstertruck_solid::or(&base, &ring, TOL).expect("annular boss union");
+    let volume = assert_closed_disk_complex("annular_boss_union", &boss, Some(2));
+    assert_volume(
+        "annular_boss_union",
+        volume,
+        800.0 + PI * 21.0 * 3.0,
+        5.0e-3,
+    );
+}
+
+/// Regression for `8a5b32be`: `finalize` never returns `Ok(empty)`, disjoint
+/// intersections fail closed, tangent near-misses fail closed, and unions keep
+/// both shells for near-misses and the 1e-6 sliver.
+#[test]
+fn empty_shells_fail_closed_and_near_miss_unions_keep_material_8a5b32be() {
+    let classic = read_workspace("monstertruck-solid/src/transversal/classic/mod.rs");
+    let finalize_start = classic
+        .find("fn finalize<")
+        .expect("finalize in classic/mod.rs");
+    let finalize_tail = &classic[finalize_start..];
+    let finalize_end = finalize_tail
+        .find("\n/// AND operation")
+        .unwrap_or(finalize_tail.len());
+    let finalize = &finalize_tail[..finalize_end];
+    assert!(
+        finalize.contains("if shell.face_iter().next().is_none()")
+            && finalize.contains("if boundaries.is_empty()")
+            && finalize.matches("ShapeOpsError::EmptyOutputShell").count() >= 3,
+        "`finalize` must reject empty shells at every boundary"
+    );
+
+    let left = cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let right = cuboid([2.0, 0.0, 0.0], [3.0, 1.0, 1.0]);
+    assert!(
+        monstertruck_solid::and(&left, &right, TOL).is_err(),
+        "disjoint intersection must fail closed"
+    );
+    let union = monstertruck_solid::or(&left, &right, TOL).expect("disjoint union");
+    assert_closed_oriented("disjoint union", &union);
+    assert_eq!(
+        union.boundaries().len(),
+        2,
+        "disjoint union keeps both shells"
+    );
+    assert!(
+        monstertruck_solid::difference(&left, &left, TOL).is_err(),
+        "empty self-difference must fail closed"
+    );
+
+    for offset in [1.0, 1.0001, 1.001, 1.01] {
+        let cylinder = cylinder_z(0.0, 0.0, 0.0, 1.0, 2.0, 64);
+        let half_space = cuboid([-2.0, offset, -0.1], [2.0, 1.2, 2.1]);
+        assert!(
+            monstertruck_solid::and(&cylinder, &half_space, TOL).is_err(),
+            "tangent/near-miss offset {offset} must return a typed error, never `Ok(empty)`"
+        );
+    }
+
+    let width = 1.0e-6;
+    let left = cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let right = cuboid([1.0 - width, 0.0, 0.0], [2.0 - width, 1.0, 1.0]);
+    let sliver = monstertruck_solid::or(&left, &right, TOL).expect("sliver union");
+    assert_closed_oriented("sliver union", &sliver);
+    assert_eq!(sliver.boundaries().len(), 1, "sliver union stays one shell");
+    assert_volume("sliver union", mesh_volume(&sliver), 2.0 - width, 1.0e-4);
+}
+
+/// Regression for `4341fa99`: at a Steinmetz crossing, `LoopsStore::add_edge`
+/// prefers the wire that already contains both endpoints, avoiding
+/// `NotSimpleWire` and dropped boundary shells.
+#[test]
+fn steinmetz_crossing_keeps_closed_boundaries_4341fa99() {
+    let loops_store = read_workspace("monstertruck-solid/src/transversal/classic/loops_store.rs");
+    let same_wire = loops_store
+        .find("let same_wire =")
+        .expect("`add_edge` same-wire search");
+    let fallback = loops_store
+        .find("None => (find(edge0.back()), find(edge0.front()))")
+        .expect("`add_edge` endpoint fallback");
+    assert!(
+        same_wire < fallback,
+        "`add_edge` must prefer a wire holding both endpoints before the arbitrary fallback"
+    );
+
+    let vertical = cylinder_z(0.0, 0.0, 0.0, 2.0, 10.0, 8);
+    let horizontal = cylinder_x(-5.0, 0.0, 5.0, 2.0, 10.0, 8);
+    let steinmetz = 16.0 * 2.0_f64.powi(3) / 3.0;
+
+    let intersection =
+        monstertruck_solid::and(&vertical, &horizontal, TOL).expect("tee intersection");
+    let volume = assert_closed_disk_complex("tee intersection", &intersection, Some(2));
+    assert_volume("tee intersection", volume, steinmetz, 5.0e-3);
+
+    let union = monstertruck_solid::or(&vertical, &horizontal, TOL).expect("tee union");
+    let volume = assert_closed_disk_complex("tee union", &union, Some(2));
+    assert_volume(
+        "tee union",
+        volume,
+        2.0 * PI * 4.0 * 10.0 - steinmetz,
+        5.0e-3,
+    );
+}
+
+/// Regressions for `8e508545` and `f1528a6d`: grazing cylinder-plane offsets
+/// keep closed oriented shells while exact tangency and near-misses fail.
+#[test]
+fn trimmed_analytic_grazing_stays_closed_and_oriented_8e508545_f1528a6d() {
+    for offset in [0.99, 0.999, 0.9999] {
+        let cylinder = cylinder_z(0.0, 0.0, 0.0, 1.0, 2.0, 64);
+        let half_space = cuboid([-2.0, offset, -0.1], [2.0, 1.2, 2.1]);
+        let result = monstertruck_solid::and(&cylinder, &half_space, TOL)
+            .unwrap_or_else(|error| panic!("grazing offset {offset}: {error}"));
+        let volume = assert_closed_disk_complex(&format!("grazing {offset}"), &result, None);
+        assert!(
+            volume > 0.0,
+            "grazing offset {offset} must keep positive material"
+        );
+    }
+}
+
+fn radial_deviation(shell: &Shell, z: f64, cx: f64, cy: f64, radius: f64) -> Option<f64> {
+    shell
+        .edge_iter()
+        .filter_map(|edge| {
+            let curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
+            let points: Vec<Point3> = (0..=200)
+                .map(|i| curve.evaluate(t0 + (t1 - t0) * i as f64 / 200.0))
+                .collect();
+            let radial_distance =
+                |point: Point3| ((point.x - cx).powi(2) + (point.y - cy).powi(2)).sqrt();
+            let is_end_edge = points.iter().all(|point| {
+                (point.z - z).abs() < 1.0e-9
+                    && (radial_distance(*point) - radius).abs() < radius * 0.25
+            });
+            is_end_edge.then(|| {
+                points
+                    .iter()
+                    .map(|point| (radial_distance(*point) - radius).abs())
+                    .fold(0.0, f64::max)
+            })
+        })
+        .reduce(f64::max)
+}
+
+/// Regression for Issue #34 / `e9c6ce97`: fillet end edges stay on the exact
+/// radius and never fall back to a faceted 16-segment polyline.
+#[test]
+fn fillet_end_edges_remain_exact_circles_issue_34_e9c6ce97() {
+    let v = builder::vertex(Point3::origin());
+    let e = builder::extrude(&v, Vector3::unit_x() * 10.0);
+    let f = builder::extrude(&e, Vector3::unit_y() * 10.0);
+    let cube: Solid = builder::extrude(&f, Vector3::unit_z() * 10.0);
+
+    let mut shell = cube.boundaries()[0].clone();
+    let edge = shell
+        .edge_iter()
+        .find(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            [a, b]
+                .iter()
+                .all(|p| (p.x - 10.0).abs() < 1.0e-9 && (p.y - 10.0).abs() < 1.0e-9)
+        })
+        .expect("vertical corner edge at x = y = 10");
+    fillet_edges(&mut shell, &[edge], Some(&FilletOptions::constant(2.0))).expect("fillet");
+
+    let bottom =
+        radial_deviation(&shell, 0.0, 8.0, 8.0, 2.0).expect("bottom end edge of the round");
+    let top = radial_deviation(&shell, 10.0, 8.0, 8.0, 2.0).expect("top end edge of the round");
+    assert!(
+        bottom <= 1.0e-6,
+        "bottom end edge deviates from exact radius by {bottom:.3e}"
+    );
+    assert!(
+        top <= 1.0e-6,
+        "top end edge deviates from exact radius by {top:.3e}"
+    );
+
+    let expected_volume = 1000.0 - (4.0 - PI) * 10.0;
+    let volume = shell.triangulation(0.0005).to_polygon().volume();
+    assert!(
+        (volume - expected_volume).abs() <= expected_volume * 5.0e-6,
+        "fillet volume {volume:.9} differs from exact {expected_volume:.9}"
+    );
+}
+
+/// Regression for PR #31 / `57170b8e`: `collide_with` keeps the transverse
+/// triangle test (`collide_triangles`), not the coplanar `cross_triangles` path.
+#[test]
+fn collide_with_keeps_collide_triangles_pr_31_57170b8e() {
+    let source = read_workspace("monstertruck-meshing/src/analyzers/collision.rs");
+    let impl_start = source
+        .find("impl Collision for PolygonMesh")
+        .expect("`Collision` implementation for `PolygonMesh`");
+    let collide_with_start = source[impl_start..].find("fn collide_with(").map_or_else(
+        || panic!("`collide_with` implementation"),
+        |offset| impl_start + offset,
+    );
+    let collide_with_tail = &source[collide_with_start..];
+    let collide_with_end = collide_with_tail
+        .find("fn extract_interference(")
+        .unwrap_or(collide_with_tail.len());
+    let collide_with = &collide_with_tail[..collide_with_end];
+    assert!(
+        collide_with.contains("are_colliding(self, other)"),
+        "`collide_with` must call `are_colliding`"
+    );
+
+    let are_colliding_start = source
+        .find("fn are_colliding(")
+        .expect("`are_colliding` helper");
+    let are_colliding_tail = &source[are_colliding_start..];
+    let are_colliding_end = are_colliding_tail
+        .find("\n#[test]")
+        .unwrap_or(are_colliding_tail.len());
+    let are_colliding = &are_colliding_tail[..are_colliding_end];
+    assert!(
+        are_colliding.contains("collide_triangles(tri0, tri1)"),
+        "`are_colliding` must use `collide_triangles` for `collide_with`"
+    );
+    assert!(
+        !are_colliding.contains("cross_triangles"),
+        "`are_colliding` must not use the coplanar `cross_triangles` path"
+    );
+}
