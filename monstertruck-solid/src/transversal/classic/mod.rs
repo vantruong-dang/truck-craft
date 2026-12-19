@@ -202,8 +202,10 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .flatten()
             .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
     };
+    // An inverted operand has negative signed volume even when not flat.
+    // Its winding count must be shifted for the inside test.
     let inverted = |poly: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>| -> isize {
-        isize::from(flat && poly.to_polygon().volume() < 0.0)
+        isize::from(poly.to_polygon().volume() < 0.0)
     };
     let (shift0, shift1) = (inverted(&poly_shell0), inverted(&poly_shell1));
     let [mut and0, mut or0, unknown0] = cls0.and_or_unknown();

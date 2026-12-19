@@ -24,11 +24,15 @@ const OPEN_LINE_SAMPLES: usize = 256;
 fn point_in_polygon(
     polygons: &[Vec<Point2>],
     bounds: &[(Point2, Point2)],
-    point: Point2,
+    parameter: Point2,
     tol: f64,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
 ) -> bool {
     let mut inside = false;
     for (polygon, (min, max)) in polygons.iter().zip(bounds.iter()) {
+        let center = Point2::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5);
+        let point = shift_to_near(parameter, center, period_u, period_v);
         if point.x < min.x - tol
             || point.x > max.x + tol
             || point.y < min.y - tol
@@ -69,7 +73,33 @@ pub(super) struct FaceTrim {
     loop_bounds: Vec<(Point2, Point2)>,
     bounds: BoundingBox<Point3>,
     param_tol: f64,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
     fast: Option<FastMap>,
+}
+
+// Periodic face trims are stored on one unwrapped parameter branch.
+// Queries shift to the nearest equivalent branch before polygon tests.
+fn periodic_periods<S: ParametricSurface3D<Point = Point3>>(
+    surface: &S,
+) -> (Option<f64>, Option<f64>) {
+    let valid = |period: Option<f64>| period.filter(|value| value.is_finite() && *value > 1.0e-12);
+    (valid(surface.period_u()), valid(surface.period_v()))
+}
+
+fn shift_to_near(
+    mut parameter: Point2,
+    reference: Point2,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+) -> Point2 {
+    if let Some(period) = period_u {
+        parameter.x += ((reference.x - parameter.x) / period).round() * period;
+    }
+    if let Some(period) = period_v {
+        parameter.y += ((reference.y - parameter.y) / period).round() * period;
+    }
+    parameter
 }
 
 fn homogeneous_point(point: Vector4) -> Option<Point3> {
@@ -246,11 +276,17 @@ where
         return (surface.evaluate(parameter.x, parameter.y).distance(point) <= surface_tol)
             .then_some(parameter);
     }
-    let parameter = surface
-        .search_parameter(point, hint, 100)
-        .or_else(|| surface.search_nearest_parameter(point, hint, 100))?;
-    let parameter: Point2 = parameter.into();
-    (surface.evaluate(parameter.x, parameter.y).distance(point) <= surface_tol).then_some(parameter)
+    // A hinted solve can fail or drift branches at a seam or collapsed pole.
+    // Retry without the hint and let presearch seed it.
+    let project = |hint: Option<(f64, f64)>| -> Option<Point2> {
+        let parameter: Point2 = surface
+            .search_parameter(point, hint, 100)
+            .or_else(|| surface.search_nearest_parameter(point, hint, 100))?
+            .into();
+        (surface.evaluate(parameter.x, parameter.y).distance(point) <= surface_tol)
+            .then_some(parameter)
+    };
+    project(hint).or_else(|| hint.and_then(|_| project(None)))
 }
 
 pub(super) fn face_trim<C, S>(face: &Face<Point3, C, S>, surface: &S) -> Option<FaceTrim>
@@ -265,6 +301,7 @@ where
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
     let fast = build_fast_map(surface);
+    let (period_u, period_v) = periodic_periods(surface);
     let mut loops = Vec::new();
     let mut loop_bounds = Vec::new();
     let mut bounds = BoundingBox::<Point3>::new();
@@ -284,6 +321,7 @@ where
     for wire in face.boundaries() {
         let mut polygon: Vec<Point2> = Vec::new();
         let mut hint: Option<(f64, f64)> = None;
+        let mut previous: Option<Point2> = None;
         for edge in wire.edge_iter() {
             let curve = edge.curve();
             let mut points = curve.parameter_division(curve.range_tuple(), chord_tol).1;
@@ -297,8 +335,12 @@ where
             let skip = usize::from(!polygon.is_empty());
             for point in points.into_iter().skip(skip) {
                 bounds.push(point);
-                let parameter =
+                let raw =
                     point_parameter_fast(surface, fast.as_ref(), point, hint, TOLERANCE * 10.0)?;
+                let parameter = previous.map_or(raw, |reference| {
+                    shift_to_near(raw, reference, period_u, period_v)
+                });
+                previous = Some(parameter);
                 hint = Some((parameter.x, parameter.y));
                 param_min.x = param_min.x.min(parameter.x);
                 param_min.y = param_min.y.min(parameter.y);
@@ -345,6 +387,8 @@ where
         loop_bounds,
         bounds,
         param_tol,
+        period_u,
+        period_v,
         fast,
     })
 }
@@ -375,7 +419,14 @@ where
         return false;
     };
     *hint = Some((parameter.x, parameter.y));
-    point_in_polygon(&trim.loops, &trim.loop_bounds, parameter, trim.param_tol)
+    point_in_polygon(
+        &trim.loops,
+        &trim.loop_bounds,
+        parameter,
+        trim.param_tol,
+        trim.period_u,
+        trim.period_v,
+    )
 }
 
 fn clip_segment_to_bounds(
@@ -811,6 +862,8 @@ where
         .iter()
         .zip(trim.loop_bounds.iter())
         .any(|(polygon, (min, max))| {
+            let center = Point2::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5);
+            let parameter = shift_to_near(parameter, center, trim.period_u, trim.period_v);
             if parameter.x < min.x - tol
                 || parameter.x > max.x + tol
                 || parameter.y < min.y - tol

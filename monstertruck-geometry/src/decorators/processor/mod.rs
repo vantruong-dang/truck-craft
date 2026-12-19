@@ -712,6 +712,18 @@ where
     }
 }
 
+// A reversed `Processor` swaps its `(u, v)` coordinates.
+// Hints crossing the adapter boundary must be swapped to the entity order.
+fn swap_surface_hint(hint: SearchParameterHint2D, orientation: bool) -> SearchParameterHint2D {
+    match (hint, orientation) {
+        (SearchParameterHint2D::Parameter(u, v), false) => SearchParameterHint2D::Parameter(v, u),
+        (SearchParameterHint2D::Range((u0, u1), (v0, v1)), false) => {
+            SearchParameterHint2D::Range((v0, v1), (u0, u1))
+        }
+        (hint, _) => hint,
+    }
+}
+
 impl<E, T> SearchParameter<SurfaceParameter> for Processor<E, T>
 where
     E: SearchParameter<SurfaceParameter>,
@@ -727,6 +739,7 @@ where
     ) -> Option<(f64, f64)> {
         // SAFETY: the transform is guaranteed invertible by the `Processor` contract.
         let inv = self.transform.inverse_transform().unwrap();
+        let hint = swap_surface_hint(hint.into(), self.orientation);
         let (u, v) = self
             .entity
             .search_parameter(inv.transform_point(point), hint, trials)?;
@@ -777,6 +790,7 @@ where
     ) -> Option<(f64, f64)> {
         // SAFETY: the transform is guaranteed invertible by the `Processor` contract.
         let inv = self.transform.inverse_transform().unwrap();
+        let hint = swap_surface_hint(hint.into(), self.orientation);
         let hint =
             self.entity
                 .search_nearest_parameter(inv.transform_point(point), hint, trials)?;

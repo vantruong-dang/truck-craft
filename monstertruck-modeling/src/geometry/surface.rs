@@ -386,6 +386,15 @@ fn revolution_surface_nearest_parameter(
     {
         let inv = surface.transform().inverse_transform()?;
         let point = inv.transform_point(point);
+        let hint = match (hint, surface.orientation()) {
+            (SearchParameterHint2D::Parameter(u, v), false) => {
+                SearchParameterHint2D::Parameter(v, u)
+            }
+            (SearchParameterHint2D::Range((u0, u1), (v0, v1)), false) => {
+                SearchParameterHint2D::Range((v0, v1), (u0, u1))
+            }
+            (hint, _) => hint,
+        };
         let uv = surface
             .entity()
             .search_nearest_parameter(point, hint, trials)?;
