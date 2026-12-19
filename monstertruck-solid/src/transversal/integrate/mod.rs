@@ -244,6 +244,14 @@ pub struct ShellOrientationHints {
     pub second_inverted: bool,
 }
 
+fn validate_tolerance(tol: f64) -> ShapeOpsResult<()> {
+    if !tol.is_finite() || tol < TOLERANCE {
+        Err(ShapeOpsError::InvalidTolerance)
+    } else {
+        Ok(())
+    }
+}
+
 /// AND operation between two solids.
 pub fn and<C: CuttableTrimAwareShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
@@ -261,13 +269,14 @@ where
         + ExactTrimBoundary2D
         + Parallelizable,
 {
+    validate_tolerance(tol)?;
     #[cfg(feature = "marching-ssi")]
     {
         classic::and(solid0, solid1, tol)
     }
     #[cfg(not(feature = "marching-ssi"))]
     {
-        let _ = (solid0, solid1, tol);
+        let _ = (solid0, solid1);
         Err(ShapeOpsError::NoBackend)
     }
 }
@@ -296,6 +305,7 @@ where
         + ExactTrimBoundary2D
         + Parallelizable,
 {
+    validate_tolerance(tol)?;
     #[cfg(feature = "marching-ssi")]
     {
         // The classic backend does not consume orientation hints; it derives
@@ -305,7 +315,7 @@ where
     }
     #[cfg(not(feature = "marching-ssi"))]
     {
-        let _ = (solid0, solid1, orientation_hints, tol);
+        let _ = (solid0, solid1, orientation_hints);
         Err(ShapeOpsError::NoBackend)
     }
 }
@@ -502,9 +512,7 @@ where
         + ExactTrimBoundary2D
         + Parallelizable,
 {
-    if tol < TOLERANCE {
-        return Err(ShapeOpsError::InvalidTolerance);
-    }
+    validate_tolerance(tol)?;
     let clip_to_world = world_to_clip
         .invert()
         .ok_or(ShapeOpsError::NonInvertibleClipTransform)?;
@@ -658,13 +666,14 @@ where
         + ExactTrimBoundary2D
         + Parallelizable,
 {
+    validate_tolerance(tol)?;
     #[cfg(feature = "marching-ssi")]
     {
         classic::or(solid0, solid1, tol)
     }
     #[cfg(not(feature = "marching-ssi"))]
     {
-        let _ = (solid0, solid1, tol);
+        let _ = (solid0, solid1);
         Err(ShapeOpsError::NoBackend)
     }
 }
@@ -686,13 +695,14 @@ where
         + ExactTrimBoundary2D
         + Parallelizable,
 {
+    validate_tolerance(tol)?;
     #[cfg(feature = "marching-ssi")]
     {
         classic::difference(solid0, solid1, tol)
     }
     #[cfg(not(feature = "marching-ssi"))]
     {
-        let _ = (solid0, solid1, tol);
+        let _ = (solid0, solid1);
         Err(ShapeOpsError::NoBackend)
     }
 }
@@ -884,13 +894,14 @@ where
         + ExactTrimBoundary2D
         + Parallelizable,
 {
+    validate_tolerance(tol)?;
     #[cfg(feature = "marching-ssi")]
     {
         classic::symmetric_difference(solid0, solid1, tol)
     }
     #[cfg(not(feature = "marching-ssi"))]
     {
-        let _ = (solid0, solid1, tol);
+        let _ = (solid0, solid1);
         Err(ShapeOpsError::NoBackend)
     }
 }
