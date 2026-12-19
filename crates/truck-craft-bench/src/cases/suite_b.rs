@@ -11,6 +11,17 @@ use std::result::Result;
 use truck_craft_modeling::*;
 use truck_craft_solid::{and, or};
 
+macro_rules! tangent_case {
+    ($name:literal, $description:literal, $offset:expr) => {
+        BenchCase {
+            id: concat!("b/", $name),
+            suite: Suite::B,
+            description: $description,
+            run: || cylinder_plane_grazing($offset),
+        }
+    };
+}
+
 /// Returns all Suite B cases.
 pub fn cases() -> Vec<BenchCase> {
     vec![
@@ -44,7 +55,79 @@ pub fn cases() -> Vec<BenchCase> {
             description: "curved chamfer and saddle fillet cases from brep-bench",
             run: || external_corpus_skip("brep-bench curved cases"),
         },
+        tangent_case!(
+            "tangent_cylinder_090",
+            "cylinder-plane grazing intersection at offset 0.90",
+            0.90
+        ),
+        tangent_case!(
+            "tangent_cylinder_099",
+            "cylinder-plane grazing intersection at offset 0.99",
+            0.99
+        ),
+        tangent_case!(
+            "tangent_cylinder_0999",
+            "cylinder-plane grazing intersection at offset 0.999",
+            0.999
+        ),
+        tangent_case!(
+            "tangent_cylinder_09999",
+            "cylinder-plane grazing intersection at offset 0.9999",
+            0.9999
+        ),
+        tangent_case!(
+            "tangent_cylinder_10000",
+            "exact cylinder-plane tangency at offset 1.0",
+            1.0
+        ),
+        tangent_case!(
+            "tangent_cylinder_10001",
+            "disjoint cylinder-plane near miss at offset 1.0001",
+            1.0001
+        ),
+        tangent_case!(
+            "tangent_cylinder_1001",
+            "disjoint cylinder-plane near miss at offset 1.001",
+            1.001
+        ),
+        tangent_case!(
+            "tangent_cylinder_101",
+            "disjoint cylinder-plane near miss at offset 1.01",
+            1.01
+        ),
     ]
+}
+
+fn cylinder_plane_grazing(offset: f64) -> Result<(), String> {
+    let cylinder = cylinder_z(0.0, 0.0, 0.0, 1.0, 2.0, 64)?;
+    let half_space = cuboid([-2.0, offset, -0.1], [2.0, 1.2, 2.1]);
+    let result = and(&cylinder, &half_space, PLANAR_TOL);
+    if offset >= 1.0 {
+        match result {
+            Ok(solid) if solid.boundaries().is_empty() => Err(format!(
+                "tangent offset {offset:.6} returned Ok with no boundary shells"
+            )),
+            Ok(_) => Err(format!(
+                "zero-volume tangent/near-miss at offset {offset:.6} returned a solid"
+            )),
+            Err(_) => Ok(()),
+        }
+    } else {
+        let solid = result.map_err(|error| {
+            format!(
+                "grazing intersection at offset {offset:.6} failed: {}",
+                describe_error(&error)
+            )
+        })?;
+        let cap_area = offset.acos() - offset * (1.0 - offset * offset).sqrt();
+        assert_valid_solid(
+            &format!("grazing cylinder-plane offset {offset:.6}"),
+            &solid,
+            cap_area * 2.0,
+            0.05,
+            0.002,
+        )
+    }
 }
 
 fn ssi_corpus_external() -> Result<(), String> {
@@ -54,7 +137,9 @@ fn ssi_corpus_external() -> Result<(), String> {
         .join("cases")
         .join("data");
     if corpus.is_dir() {
-        skip("SSI corpus fetched; compatible truck-craft SSI runner is not implemented")
+        skip(
+            "119 SSI ground-truth inputs are present, but truck-craft has no standalone SSI runner; no engine verdict was produced",
+        )
     } else {
         external_corpus_skip("jyviko/ssi-corpus")
     }
