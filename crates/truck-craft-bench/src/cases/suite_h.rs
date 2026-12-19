@@ -1,0 +1,436 @@
+//! Suite H: multi-edge fillet, shelling/thickening and scale stress.
+//!
+//! These cases exercise kernel capabilities that are intentionally honest about
+//! their current support: `VertexBlendUnsupported` is reported as a real `FAIL`
+//! (three edges meeting at one vertex needs a vertex blend, which the fillet
+//! backend does not implement), and shelling/thickening is reported as `SKIP`
+//! (`unimplemented`) because `monstertruck-solid` has no shell/thicken backend
+//! yet. Nothing here pretends to pass.
+use super::super::check::{
+    PLANAR_TOL, assert_valid_solid, audit_solid, cuboid, cylinder_z, describe_error, unique_edges,
+};
+use crate::{BenchCase, Suite};
+use monstertruck_geometry::prelude::{InnerSpace, Point3, Vector3};
+use monstertruck_meshing::prelude::*;
+use monstertruck_modeling::*;
+use monstertruck_solid::{difference, or};
+use std::f64::consts::PI;
+use std::panic::AssertUnwindSafe;
+use std::result::Result;
+use std::time::Instant;
+
+macro_rules! case {
+    ($name:literal, $description:literal, $run:expr) => {
+        BenchCase {
+            id: concat!("h/", $name),
+            suite: Suite::H,
+            description: $description,
+            run: $run,
+        }
+    };
+}
+
+/// Returns all Suite H cases.
+pub fn cases() -> Vec<BenchCase> {
+    vec![
+        case!(
+            "fillet_box_3edge_corner",
+            "three edges meeting at one cube corner: vertex blend unsupported",
+            fillet_box_3edge_corner
+        ),
+        case!(
+            "fillet_boolean_hole_edge",
+            "cylinder hole through a plate, then fillet the circular hole rim",
+            fillet_boolean_hole_edge
+        ),
+        case!(
+            "fillet_near_overflow",
+            "single top edge of a plate, radius swept to the overflow boundary",
+            fillet_near_overflow
+        ),
+        case!(
+            "fillet_steinmetz_tee",
+            "two perpendicular cylinders: union, then fillet a curved intersection edge",
+            fillet_steinmetz_tee
+        ),
+        case!(
+            "shelling_box_hollow",
+            "hollow out a closed box by removing one face (shelling unimplemented)",
+            shelling_box_hollow
+        ),
+        case!(
+            "shelling_curved_spline",
+            "hollow out a curved cylinder block (shelling unimplemented)",
+            shelling_curved_spline
+        ),
+        case!(
+            "plate_grid_holes_64",
+            "plate with 64 sequential holes: O(n^2) stress and timing mark",
+            plate_grid_holes_64
+        ),
+    ]
+}
+
+/// Fillets three cube edges that meet at one vertex. The fillet backend
+/// rejects this with `VertexBlendUnsupported` because vertex blends are not
+/// implemented -- this is an honest FAIL, not a skip.
+fn fillet_box_3edge_corner() -> Result<(), String> {
+    let cube = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let shell = cube.boundaries()[0].clone();
+    let corner = Point3::new(0.0, 0.0, 0.0);
+    let edges: Vec<Edge> = unique_edges(&shell)
+        .into_iter()
+        .filter(|e| {
+            let (a, b) = (e.front().point(), e.back().point());
+            (a - corner).magnitude() < 1.0e-9 || (b - corner).magnitude() < 1.0e-9
+        })
+        .collect();
+    if edges.len() != 3 {
+        return Err(format!(
+            "expected 3 edges at cube corner, found {}",
+            edges.len()
+        ));
+    }
+    let mut shell = shell;
+    match fillet_edges(&mut shell, &edges, Some(&FilletOptions::constant(1.0))) {
+        Ok(()) => {
+            let result =
+                Solid::try_new(vec![shell]).map_err(|error| format!("try_new: {error:?}"))?;
+            assert_valid_solid(
+                "3-edge corner fillet",
+                &result,
+                1000.0 - 3.0 * 10.0 * (1.0 - PI / 4.0),
+                5.0e-3,
+                0.01,
+            )
+        }
+        Err(error) => Err(format!(
+            "FAIL (vertex blend unsupported): 3-edge corner fillet refused: {error}"
+        )),
+    }
+}
+
+/// Drills a cylinder hole through a plate, then fillets the circular rim.
+fn fillet_boolean_hole_edge() -> Result<(), String> {
+    let plate = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    let drill = cylinder_z(10.0, 10.0, -1.0, 3.0, 12.0, 8)?;
+    let drilled = difference(&plate, &drill, PLANAR_TOL)
+        .map_err(|error| format!("hole drill failed: {}", describe_error(&error)))?;
+    let shell = drilled.boundaries()[0].clone();
+    let center = Point3::new(10.0, 10.0, 10.0);
+    let rim: Vec<Edge> = unique_edges(&shell)
+        .into_iter()
+        .filter(|e| {
+            let (a, b) = (e.front().point(), e.back().point());
+            (a.z - 10.0).abs() < 1e-6
+                && (b.z - 10.0).abs() < 1e-6
+                && (a - center).magnitude() < 4.0
+                && (b - center).magnitude() < 4.0
+        })
+        .collect();
+    if rim.is_empty() {
+        return Err("no rim edges found on the drilled hole".to_owned());
+    }
+    let fillet_radius = 0.5;
+    let rim_length = 2.0 * PI * 3.0;
+    let mut shell = shell;
+    fillet_edges(
+        &mut shell,
+        &rim,
+        Some(&FilletOptions::constant(fillet_radius)),
+    )
+    .map_err(|error| format!("hole rim fillet failed: {error:?}"))?;
+    let result = Solid::try_new(vec![shell]).map_err(|error| format!("try_new: {error:?}"))?;
+    let expected =
+        4000.0 - PI * 9.0 * 10.0 - rim_length * fillet_radius * fillet_radius * (1.0 - PI / 4.0);
+    assert_valid_solid(
+        "drilled plate with filleted hole rim",
+        &result,
+        expected,
+        2.0e-2,
+        0.01,
+    )
+}
+
+/// Sweeps a single top-edge fillet radius up to and past the overflow boundary.
+fn fillet_near_overflow() -> Result<(), String> {
+    let plate = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    let shell = plate.boundaries()[0].clone();
+    let top_edge: Vec<Edge> = unique_edges(&shell)
+        .into_iter()
+        .filter(|e| {
+            let (a, b) = (e.front().point(), e.back().point());
+            (a.y - 20.0).abs() < 1e-9
+                && (b.y - 20.0).abs() < 1e-9
+                && (a.z - 10.0).abs() < 1e-9
+                && (b.z - 10.0).abs() < 1e-9
+        })
+        .collect();
+    if top_edge.is_empty() {
+        return Err("no top edge found".to_owned());
+    }
+    let plate_volume = 4000.0;
+    let edge_length = 20.0;
+    // Radii below, at, and above the overflow limit (plate height = 10 mm).
+    // The sweep runs every radius and reports the whole record so a refusal,
+    // silent no-op or invariant failure is never hidden behind the first stop.
+    let mut findings = Vec::new();
+    let mut failed = false;
+    for radius in [9.5, 9.9, 9.99, 10.0, 10.01, 10.5] {
+        let mut shell = shell.clone();
+        match fillet_edges(
+            &mut shell,
+            &top_edge,
+            Some(&FilletOptions::constant(radius)),
+        ) {
+            Ok(()) => {
+                let result = match Solid::try_new(vec![shell]) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        findings.push(format!("r={radius}: try_new {error:?}"));
+                        failed = true;
+                        continue;
+                    }
+                };
+                let expected = plate_volume - edge_length * radius * radius * (1.0 - PI / 4.0);
+                let volume = mesh_volume(&result);
+                let faces = result.face_iter().count();
+                let audit = audit_solid(&format!("near overflow radius {radius}"), &result, 0.01);
+                if radius < 10.0 {
+                    match audit {
+                        Ok(report) => {
+                            if (report.volume - expected).abs() > 2.0e-2 * expected {
+                                findings.push(format!(
+                                    "r={radius}: volume {:.3} expected {expected:.3}",
+                                    report.volume
+                                ));
+                                failed = true;
+                            } else if !report.geometrically_consistent {
+                                findings.push(format!(
+                                    "r={radius}: Ok, closed, TCB-valid, volume {:.3} (expected {expected:.3}), faces={faces}, but fails is_geometric_consistent",
+                                    report.volume
+                                ));
+                                failed = true;
+                            } else {
+                                findings
+                                    .push(format!("r={radius}: OK volume {:.3}", report.volume));
+                            }
+                        }
+                        Err(error) => {
+                            findings.push(format!("r={radius}: {error}"));
+                            failed = true;
+                        }
+                    }
+                } else if (volume - plate_volume).abs() < 1.0e-6 {
+                    findings.push(format!(
+                        "r={radius}: SILENT NO-OP (Ok but volume unchanged at {volume:.3}, faces={faces})"
+                    ));
+                    failed = true;
+                } else {
+                    findings.push(format!(
+                        "r={radius}: Ok volume {volume:.3} faces={faces} consistent={}",
+                        result.is_geometric_consistent()
+                    ));
+                }
+            }
+            Err(error) => {
+                if radius < 10.0 {
+                    findings.push(format!("r={radius}: unexpected refusal ({error})"));
+                    failed = true;
+                } else {
+                    findings.push(format!("r={radius}: refused ({error})"));
+                }
+            }
+        }
+    }
+    if failed {
+        Err(format!("near-overflow sweep: {}", findings.join("; ")))
+    } else {
+        Ok(())
+    }
+}
+
+/// Unions two perpendicular cylinders (Steinmetz tee) then fillets one curved
+/// intersection edge. Curved intersection edges meet at vertices, so this
+/// exercises the open-chain path against non-planar junction geometry.
+fn fillet_steinmetz_tee() -> Result<(), String> {
+    let vertical = cylinder_z(0.0, 0.0, 0.0, 2.0, 10.0, 8)?;
+    let horizontal = cylinder_x(-5.0, 0.0, 5.0, 2.0, 10.0, 8)?;
+    let tee = or(&vertical, &horizontal, PLANAR_TOL)
+        .map_err(|error| format!("tee union failed: {}", describe_error(&error)))?;
+    let shell = tee.boundaries()[0].clone();
+    let near_vertical = |p: Point3| (p.x * p.x + p.y * p.y - 4.0).abs() < 1e-3;
+    let near_horizontal = |p: Point3| (p.y * p.y + (p.z - 5.0) * (p.z - 5.0) - 4.0).abs() < 1e-3;
+    let curved: Vec<Edge> = unique_edges(&shell)
+        .into_iter()
+        .filter(|e| {
+            let (t0, t1) = e.curve().range_tuple();
+            let samples: Vec<Point3> = (0..=8)
+                .map(|i| e.curve().subs(t0 + (t1 - t0) * i as f64 / 8.0))
+                .collect();
+            samples.len() >= 2
+                && samples
+                    .iter()
+                    .all(|&p| near_vertical(p) && near_horizontal(p))
+        })
+        .collect();
+    if curved.is_empty() {
+        return Err("tee: no curved intersection edges found".to_owned());
+    }
+    let expected = 2.0 * PI * 4.0 * 10.0 - 16.0 * 8.0 / 3.0;
+    let mut attempts = Vec::new();
+    // Single curved edge.
+    {
+        let mut shell = shell.clone();
+        match fillet_edges(
+            &mut shell,
+            std::slice::from_ref(&curved[0]),
+            Some(&FilletOptions::constant(0.4)),
+        ) {
+            Ok(()) => match Solid::try_new(vec![shell]) {
+                Ok(result) => {
+                    return assert_valid_solid(
+                        "steinmetz tee single-edge fillet",
+                        &result,
+                        expected,
+                        2.0e-2,
+                        0.01,
+                    );
+                }
+                Err(error) => attempts.push(format!("single edge: try_new {error:?}")),
+            },
+            Err(error) => attempts.push(format!("single edge: {error}")),
+        }
+    }
+    // Full curved loop (all curved intersection edges at once).
+    {
+        let mut shell = shell.clone();
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            fillet_edges(&mut shell, &curved, Some(&FilletOptions::constant(0.4)))
+        }));
+        match outcome {
+            Ok(Ok(())) => match Solid::try_new(vec![shell]) {
+                Ok(result) => {
+                    return assert_valid_solid(
+                        "steinmetz tee loop fillet",
+                        &result,
+                        expected,
+                        2.0e-2,
+                        0.01,
+                    );
+                }
+                Err(error) => attempts.push(format!(
+                    "full curved loop ({} edges): try_new {error:?}",
+                    curved.len()
+                )),
+            },
+            Ok(Err(error)) => attempts.push(format!(
+                "full curved loop ({} edges): {error}",
+                curved.len()
+            )),
+            Err(payload) => {
+                let detail = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| {
+                        payload
+                            .downcast_ref::<&str>()
+                            .map(|text| (*text).to_owned())
+                    })
+                    .unwrap_or_else(|| "non-string panic payload".to_owned());
+                attempts.push(format!(
+                    "full curved loop ({} edges) panicked: {}",
+                    curved.len(),
+                    detail.lines().next().unwrap_or("")
+                ));
+            }
+        }
+    }
+    Err(format!("tee fillet refused: {}", attempts.join("; ")))
+}
+
+/// Shelling a closed box by removing one face. `monstertruck-solid` has no
+/// shell/thicken backend yet, so this reports `SKIP (unimplemented)` honestly
+/// with the SolidCraft reference measurement.
+fn shelling_box_hollow() -> Result<(), String> {
+    let box_solid = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    let volume = mesh_volume(&box_solid);
+    Err(format!(
+        "SKIP: shelling/thickening is unimplemented in monstertruck-solid (no shell/thicken API); \
+         Builder box 20x20x10 volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 1.5 inside, \
+         top face removed -> closed=true volume=1543.5 mm^3, V=16 E=24 F=11, timeline Box 10.29 ms + Shell 103.71 ms"
+    ))
+}
+
+/// Shelling a curved cylinder block. Also unimplemented: honest `SKIP` with
+/// the SolidCraft reference measurement.
+fn shelling_curved_spline() -> Result<(), String> {
+    let block = cylinder_z(0.0, 0.0, 0.0, 8.0, 20.0, 8)?;
+    let volume = mesh_volume(&block);
+    Err(format!(
+        "SKIP: shelling/thickening is unimplemented in monstertruck-solid (no shell/thicken API); \
+         Builder cylinder r=8 h=20 volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 1.5 inside, \
+         top face removed -> closed=true volume=1565.691 mm^3, V=4 E=6 F=5, timeline Cylinder 32.33 ms + Shell 248.21 ms"
+    ))
+}
+
+/// 64 sequential holes through a plate: O(n^2) stress and timing mark.
+fn plate_grid_holes_64() -> Result<(), String> {
+    let mut solid = cuboid([0.0, 0.0, 0.0], [80.0, 50.0, 2.0]);
+    let radius = 0.3;
+    let division = 8usize;
+    let xs = [8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 64.0];
+    let ys = [6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 42.0, 48.0];
+    let budget = std::time::Duration::from_secs(40);
+    let started = Instant::now();
+    let mut drilled = 0usize;
+    for x in xs {
+        for y in ys {
+            let drill = cylinder_z(x, y, -0.1, radius, 2.2, division)?;
+            solid = difference(&solid, &drill, PLANAR_TOL).map_err(|error| {
+                format!(
+                    "hole {} at ({x}, {y}) failed after {:?}: {}",
+                    drilled + 1,
+                    started.elapsed(),
+                    describe_error(&error)
+                )
+            })?;
+            drilled += 1;
+            if started.elapsed() > budget && drilled < 64 {
+                let elapsed = started.elapsed();
+                return Err(format!(
+                    "64-hole plate: {drilled}/64 holes took {elapsed:?} (budget {} s, avg {:.1} ms/hole): quadratic Boolean slowdown",
+                    budget.as_secs(),
+                    elapsed.as_secs_f64() * 1000.0 / drilled as f64
+                ));
+            }
+        }
+    }
+    let polygon_area = 0.5 * division as f64 * radius * radius * (2.0 * PI / division as f64).sin();
+    let expected = 80.0 * 50.0 * 2.0 - 64.0 * polygon_area * 2.0;
+    assert_valid_solid("64-hole plate", &solid, expected, 5.0e-3, 0.001)
+}
+
+fn mesh_volume(solid: &Solid) -> f64 {
+    solid.triangulation(0.01).to_polygon().volume()
+}
+
+fn cylinder_x(
+    x0: f64,
+    cy: f64,
+    cz: f64,
+    radius: f64,
+    height: f64,
+    division: usize,
+) -> Result<Solid, String> {
+    let origin = Point3::new(x0, cy, cz);
+    let rim: Wire = primitive::circle(
+        Point3::new(x0, cy + radius, cz),
+        origin,
+        Vector3::unit_x(),
+        division,
+    );
+    let base = builder::try_attach_plane(&[rim])
+        .map_err(|error| format!("failed to attach planar cap to X cylinder: {error:?}"))?;
+    Ok(builder::extrude(&base, Vector3::unit_x() * height))
+}
