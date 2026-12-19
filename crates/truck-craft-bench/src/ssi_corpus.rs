@@ -289,8 +289,35 @@ fn canonical_surface(surface: &Value) -> Option<CanonicalSurface> {
             surface.get("R")?.as_f64()?,
             surface.get("r")?.as_f64()?,
         )?)),
+        "nurbs" => planar_nurbs_surface(surface).map(CanonicalSurface::Plane),
         _ => None,
     }
+}
+
+fn planar_nurbs_surface(surface: &Value) -> Option<Plane> {
+    let points = surface
+        .get("points")?
+        .as_array()?
+        .iter()
+        .filter_map(point)
+        .collect::<Vec<_>>();
+    let origin = *points.first()?;
+    let (one, another) = points.iter().enumerate().skip(1).find_map(|(index, one)| {
+        points
+            .iter()
+            .skip(index + 1)
+            .find(|another| (*one - origin).cross(**another - origin).magnitude2() > 1.0e-24)
+            .map(|another| (*one, another))
+    })?;
+    let normal = (one - origin).cross(another - origin).normalize();
+    let scale = points
+        .iter()
+        .map(|point| point.distance(origin))
+        .fold(1.0_f64, f64::max);
+    points
+        .iter()
+        .all(|point| (point - origin).dot(normal).abs() <= 1.0e-12 * scale)
+        .then(|| Plane::new(origin, one, *another))
 }
 
 fn number_pair(value: &Value) -> Option<(f64, f64)> {
@@ -423,7 +450,19 @@ fn family(case: &Value) -> &'static str {
                 .iter()
                 .any(|surface| surface.get("type").and_then(Value::as_str) == Some("nurbs"))
         });
-    if id.starts_with("y23_") || has_nurbs {
+    if id.starts_with("y23_") {
+        "nurbs_y23"
+    } else if case
+        .get("surfaces")
+        .and_then(Value::as_array)
+        .is_some_and(|surfaces| {
+            surfaces
+                .iter()
+                .all(|surface| canonical_surface(surface).is_some())
+        })
+    {
+        "analytic"
+    } else if has_nurbs {
         "nurbs_y23"
     } else if case
         .get("surfaces")

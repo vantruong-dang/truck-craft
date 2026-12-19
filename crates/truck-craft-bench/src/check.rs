@@ -1,7 +1,7 @@
 //! Shared invariant checks and solid constructors for benchmark cases.
 
 use std::result::Result;
-use truck_craft_verify::verify_shells;
+use truck_craft_verify::{TriangleMesh, verify_shells_with_geometry};
 
 /// Boolean tolerance used by planar cases.
 pub const PLANAR_TOL: f64 = 0.05;
@@ -72,8 +72,21 @@ pub fn assert_valid_solid(
     if !solid.is_geometric_consistent() {
         return Err(format!("{label}: geometric consistency check failed"));
     }
-    verify_shells(solid.boundaries(), mesh_tolerance)
-        .map_err(|error| format!("{label}: TCB topology verification failed: {error}"))?;
+    let mesh = solid.triangulation(mesh_tolerance).to_polygon();
+    let triangle_mesh = TriangleMesh {
+        vertices: mesh
+            .positions()
+            .iter()
+            .map(|point| [point.x, point.y, point.z])
+            .collect(),
+        triangles: mesh
+            .faces()
+            .triangle_iter()
+            .map(|triangle| triangle.map(|vertex| vertex.pos))
+            .collect(),
+    };
+    verify_shells_with_geometry(solid.boundaries(), &triangle_mesh, mesh_tolerance)
+        .map_err(|error| format!("{label}: TCB geometric verification failed: {error}"))?;
     for (index, shell) in solid.boundaries().iter().enumerate() {
         let condition = shell.shell_condition();
         if condition != ShellCondition::Closed {
@@ -82,7 +95,6 @@ pub fn assert_valid_solid(
             ));
         }
     }
-    let mesh = solid.triangulation(mesh_tolerance).to_polygon();
     let triangles = mesh.faces().triangle_iter().count();
     if triangles == 0 {
         return Err(format!("{label}: tessellation produced no triangles"));
