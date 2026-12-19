@@ -26,6 +26,11 @@ commit SHA.
 | [#31](https://github.com/virtualritz/monstertruck/pull/31) | `d52dd8818b619a15b71a791b80370158cbcfc1ce`, `f82dbe73a94ca39ce6e770d8903d3b061b91159a`, `79ef869bc221bbe5cc0b7aefe708e6c6c92f01d6` | `fix(meshing)`: collision culling gap and on-plane tracing; `feat(solid)`: normalized boolean entry points; `fix(solid)`: coplanar pre-split, 5-ray classification, degenerate loops and holes. |
 | [#30](https://github.com/virtualritz/monstertruck/pull/30) | `55d2a87fc29810cff9a80cd1b2d7290ee1f15bb9`, `1e203fb0b40317a03c16f5880b078169f96e08c2` | `fix(fillet)!`: shared-topology chain blending, `FilletError::VertexBlendUnsupported`, original curve/surface restoration, and chord-length corner interpolation; adds fillet regression and corner-accuracy tests. |
 
+Issue [#34](https://github.com/virtualritz/monstertruck/issues/34), reported by
+`gntech`, supplied the reproduction and expected exact-arc behavior for the
+constant-radius fillet end-edge fix; the regression test is original to
+`truck-craft`.
+
 ## Reference projects
 
 These projects are used as references for specifications, test cases and

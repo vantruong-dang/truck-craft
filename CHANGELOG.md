@@ -14,6 +14,15 @@ monstertruck 0.4.0.
 
 ## Unreleased
 
+### Fixed
+
+- **`monstertruck-modeling`: exact fillet end edges.** Converting a fillet
+  intersection curve back to the modeling `Curve` now preserves the exact
+  parameter-curve leader and both supporting NURBS surfaces instead of
+  resampling the edge into a degree-1 polyline. Constant-radius fillet end
+  edges stay on the exact circular arc (issue #34), and STEP export of the
+  filleted solid round-trips cleanly.
+
 ### Breaking
 
 - **`monstertruck-fillet`: `FilletError::VertexBlendUnsupported`.** Three or
