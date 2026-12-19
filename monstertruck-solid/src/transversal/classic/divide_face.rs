@@ -14,36 +14,77 @@ use monstertruck_topology::*;
 use rustc_hash::FxHashMap as HashMap;
 use std::ops::Deref;
 
-fn create_parameter_boundary<P, C, S>(
-    face: &Face<P, C, S>,
-    wire: &Wire<P, C>,
-    polys: &mut HashMap<EdgeId<C>, PolylineCurve<P>>,
+enum BoundaryPolyline<P> {
+    Exact(Vec<Point2>),
+    Projected(PolylineCurve<P>),
+}
+
+fn shift_parameter_near(
+    mut parameter: Point2,
+    reference: Point2,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+) -> Point2 {
+    if let Some(period) = period_u {
+        parameter.x += ((reference.x - parameter.x) / period).round() * period;
+    }
+    if let Some(period) = period_v {
+        parameter.y += ((reference.y - parameter.y) / period).round() * period;
+    }
+    parameter
+}
+
+fn create_parameter_boundary<C, S>(
+    surface: &S,
+    wire: &Wire<Point3, C>,
+    polys: &mut HashMap<EdgeId<C>, BoundaryPolyline<Point3>>,
     tol: f64,
 ) -> Option<PolylineCurve<Point2>>
 where
-    P: Copy,
-    C: BoundedCurve<Point = P> + ParameterDivision1D<Point = P>,
-    S: Clone + SearchParameter<SurfaceParameter, Point = P>,
+    C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3> + ParameterBoundary2D<S>,
+    S: Clone + ParametricSurface3D + SearchParameter<SurfaceParameter, Point = Point3>,
 {
-    let surface = face.surface();
     let pt = wire.front_vertex().unwrap().point();
-    let p: Point2 = surface.search_parameter(pt, None, 100)?.into();
-    let vec = wire.edge_iter().try_fold(vec![p], |mut vec, edge| {
-        let poly = polys.entry(edge.id()).or_insert_with(|| {
-            let curve = edge.curve();
-            let div = curve.parameter_division(curve.range_tuple(), tol).1;
-            PolylineCurve(div)
+    let first: Point2 = surface.search_parameter(pt, None, 100)?.into();
+    let period_u = surface.period_u();
+    let period_v = surface.period_v();
+    let vec = wire.edge_iter().try_fold(vec![first], |mut vec, edge| {
+        let boundary = polys.entry(edge.id()).or_insert_with(|| {
+            match edge.with_curve(|curve| curve.parameter_boundary_2d(surface, tol)) {
+                Some(points) => BoundaryPolyline::Exact(points),
+                None => {
+                    let div = edge
+                        .with_curve(|curve| curve.parameter_division(curve.range_tuple(), tol).1);
+                    BoundaryPolyline::Projected(PolylineCurve(div))
+                }
+            }
         });
-        let mut p = *vec.last().unwrap();
-        let closure = |q: &P| -> Option<Point2> {
-            p = surface.search_parameter(*q, Some(p.into()), 100)?.into();
-            Some(p)
-        };
-        let add: Option<Vec<Point2>> = match edge.orientation() {
-            true => poly.iter().skip(1).map(closure).collect(),
-            false => poly.iter().rev().skip(1).map(closure).collect(),
-        };
-        vec.append(&mut add?);
+        match boundary {
+            BoundaryPolyline::Exact(points) => {
+                let mut previous = *vec.last().unwrap();
+                let oriented: Vec<Point2> = match edge.orientation() {
+                    true => points.iter().skip(1).copied().collect(),
+                    false => points.iter().rev().skip(1).copied().collect(),
+                };
+                for point in oriented {
+                    let parameter = shift_parameter_near(point, previous, period_u, period_v);
+                    previous = parameter;
+                    vec.push(parameter);
+                }
+            }
+            BoundaryPolyline::Projected(poly) => {
+                let mut p = *vec.last().unwrap();
+                let closure = |q: &Point3| -> Option<Point2> {
+                    p = surface.search_parameter(*q, Some(p.into()), 100)?.into();
+                    Some(p)
+                };
+                let add: Option<Vec<Point2>> = match edge.orientation() {
+                    true => poly.iter().skip(1).map(closure).collect(),
+                    false => poly.iter().rev().skip(1).map(closure).collect(),
+                };
+                vec.append(&mut add?);
+            }
+        }
         Some(vec)
     })?;
     Some(PolylineCurve(vec))
@@ -72,12 +113,13 @@ fn divide_one_face<C, S>(
     tol: f64,
 ) -> Option<Vec<FaceWithShapesOpStatus<C, S>>>
 where
-    C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3>,
+    C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3> + ParameterBoundary2D<S>,
     S: Clone + SearchParameter<SurfaceParameter, Point = Point3> + ParametricSurface3D,
 {
     let (mut pre_faces, mut negative_wires) = (Vec::new(), Vec::new());
     let mut map = HashMap::default();
     let surface = face.surface();
+    let surface_ref = &surface;
     let scale = |at: Point2| {
         surface
             .uder(at.x, at.y)
@@ -87,7 +129,7 @@ where
     let area_tolerance = (tol * 1.0e-3).max(TOLERANCE).powi(2);
     let negligible = |area: f64, at: Point2| (area * scale(at)).abs() < area_tolerance;
     loops.iter().try_for_each(|wire| {
-        let poly = create_parameter_boundary(face, wire, &mut map, tol)?;
+        let poly = create_parameter_boundary(surface_ref, wire, &mut map, tol)?;
         let area = poly.area();
         if negligible(area, poly.front()) {
             return Some(());
@@ -128,7 +170,6 @@ where
         .into_iter()
         .filter(|pre_face| !pre_face.is_empty())
         .map(|pre_face| {
-            let surface = face.surface();
             let op = pre_face
                 .iter()
                 .find(|chunk| chunk.wire.status() != ShapesOpStatus::Unknown);
@@ -140,7 +181,7 @@ where
                 .into_iter()
                 .map(|chunk| chunk.wire.deref().clone())
                 .collect();
-            let mut new_face = Face::debug_new(wires, surface).ok()?;
+            let mut new_face = Face::debug_new(wires, surface_ref.clone()).ok()?;
             if !face.orientation() {
                 new_face.invert();
             }
@@ -156,7 +197,11 @@ pub(super) fn divide_faces<C, S>(
     tol: f64,
 ) -> Option<FacesClassification<Point3, C, S>>
 where
-    C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3> + Send + Sync,
+    C: BoundedCurve<Point = Point3>
+        + ParameterDivision1D<Point = Point3>
+        + ParameterBoundary2D<S>
+        + Send
+        + Sync,
     S: Clone
         + SearchParameter<SurfaceParameter, Point = Point3>
         + ParametricSurface3D

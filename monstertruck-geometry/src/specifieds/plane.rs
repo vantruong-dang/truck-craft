@@ -81,10 +81,12 @@ impl Plane {
         let a = self.axis_u();
         let b = self.axis_v();
         let c = self.normal();
-        // SAFETY: `u_axis`, `v_axis`, and `normal` are linearly independent by
-        // the `Plane` construction invariant.
-        let mat = Matrix3::from_cols(a, b, c).invert().unwrap();
-        mat * (pt - self.o)
+        let r = pt - self.o;
+        let ab = a.cross(b);
+        let det = ab.dot(c);
+        let u = r.cross(b).dot(c) / det;
+        let v = a.cross(r).dot(c) / det;
+        Vector3::new(u, v, r.dot(c))
     }
     /// xy-plane
     #[inline(always)]

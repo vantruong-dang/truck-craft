@@ -13,6 +13,7 @@ use super::super::integrate::{ShapeOpsCurve, ShapeOpsError, ShapeOpsSurface};
 use monstertruck_geometry::prelude::*;
 use monstertruck_topology::shell::ShellCondition;
 use monstertruck_topology::*;
+use rustc_hash::FxHashSet as HashSet;
 
 type ClassicResult<T> = std::result::Result<T, ShapeOpsError>;
 
@@ -360,33 +361,32 @@ fn region_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 /// The split keeps the exact boundary curves and shared edge identities so
 /// topology verification sees ordinary disk cells without geometric drift.
 pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
-    shell: &Shell<Point3, C, S>,
+    shell: Shell<Point3, C, S>,
 ) -> ClassicResult<Shell<Point3, C, S>> {
     let condition = shell.shell_condition();
     if condition != ShellCondition::Closed {
-        return Ok(shell.clone());
+        return Ok(shell);
     }
-    let vertices: std::collections::HashSet<_> =
-        shell.vertex_iter().map(|vertex| vertex.id()).collect();
-    let edges: std::collections::HashSet<_> = shell.edge_iter().map(|edge| edge.id()).collect();
+    let vertices: HashSet<_> = shell.vertex_iter().map(|vertex| vertex.id()).collect();
+    let edges: HashSet<_> = shell.edge_iter().map(|edge| edge.id()).collect();
     let faces = shell.face_iter().count();
     let euler = vertices.len() as i128 - edges.len() as i128 + faces as i128;
     // A closed oriented shell has even `V - E + F <= 2`; a larger count means
     // planar faces with holes still need to be split into disk-like cells.
     if euler <= 2 && euler.rem_euclid(2) == 0 {
-        return Ok(shell.clone());
+        return Ok(shell);
     }
     let mut out = Shell::with_capacity(shell.len());
-    for face in shell.face_iter() {
+    for face in shell {
         let wires = face.absolute_boundaries().clone();
         if wires.len() <= 1 {
-            out.push(face.clone());
+            out.push(face);
             continue;
         }
         let Some(AnalyticSurfaceKind::Plane(plane)) =
-            face.surface().try_into_analytic_surface_kind()
+            face.with_surface(|surface| surface.try_into_analytic_surface_kind())
         else {
-            out.push(face.clone());
+            out.push(face);
             continue;
         };
         let surface = face.surface();
@@ -406,7 +406,7 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .map(|wire| wire.iter().cloned().collect())
             .collect();
         if cycles.iter().any(|cycle| !valid_cycle(cycle)) {
-            out.push(face.clone());
+            out.push(face);
             continue;
         }
         let mut outer_index = 0;
@@ -435,7 +435,7 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             Some(regions) => regions.into_iter().for_each(|region| {
                 out.push(region_face(region, surface.clone(), face.orientation()))
             }),
-            None => out.push(face.clone()),
+            None => out.push(face),
         }
     }
     Ok(out)

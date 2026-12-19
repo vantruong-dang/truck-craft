@@ -90,7 +90,7 @@ pub(super) fn tolerance_layers<C, S>(
 pub(super) fn plane_and_canonical<C, S: TryIntoAnalyticSurfaceKind + Clone>(
     face: &Face<Point3, C, S>,
 ) -> (Option<PlaneOf>, Option<CanonicalSurface>) {
-    let Some(kind) = face.surface().try_into_analytic_surface_kind() else {
+    let Some(kind) = face.with_surface(|surface| surface.try_into_analytic_surface_kind()) else {
         return (None, None);
     };
     let canonical = CanonicalSurface::from_analytic_kind(kind.clone());

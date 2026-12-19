@@ -180,6 +180,61 @@ impl ParameterKind {
     }
 }
 
+impl<C: Clone> Loops<Point3, C> {
+    fn search_parameter_bounded(&self, pt: Point3) -> Option<(usize, usize, ParameterKind)>
+    where
+        C: BoundedCurve<Point = Point3>
+            + TryIntoHomogeneousBsplineCurve
+            + SearchParameter<CurveParameter, Point = Point3>
+            + SearchNearestParameter<CurveParameter, Point = Point3>,
+    {
+        self.iter()
+            .enumerate()
+            .flat_map(move |(wire_index, wire)| {
+                wire.iter()
+                    .enumerate()
+                    .map(move |(edge_index, edge)| (wire_index, edge_index, edge))
+            })
+            .find_map(|(wire_index, edge_index, edge)| {
+                edge.with_curve(|curve| {
+                    if let Some(homogeneous) = curve.try_into_homogeneous_bspline_curve() {
+                        let mut min = [f64::INFINITY; 3];
+                        let mut max = [f64::NEG_INFINITY; 3];
+                        let mut valid = true;
+                        for point in homogeneous.control_points() {
+                            if point.w <= 1.0e-15 {
+                                valid = false;
+                                break;
+                            }
+                            let coordinates =
+                                [point.x / point.w, point.y / point.w, point.z / point.w];
+                            for axis in 0..3 {
+                                min[axis] = min[axis].min(coordinates[axis]);
+                                max[axis] = max[axis].max(coordinates[axis]);
+                            }
+                        }
+                        if valid {
+                            let margin = TOLERANCE * 4.0;
+                            let coordinates = [pt.x, pt.y, pt.z];
+                            if (0..3).any(|axis| {
+                                coordinates[axis] < min[axis] - margin
+                                    || coordinates[axis] > max[axis] + margin
+                            }) {
+                                return None;
+                            }
+                        }
+                    }
+                    let t = curve.search_parameter(pt, None, 1).or_else(|| {
+                        let t = curve.search_nearest_parameter(pt, None, 20)?;
+                        curve.subs(t).near(&pt).then_some(t)
+                    })?;
+                    let kind = ParameterKind::try_new(t, curve.range_tuple())?;
+                    Some((wire_index, edge_index, kind))
+                })
+            })
+    }
+}
+
 impl<P: Copy, C: Clone> Loops<P, C> {
     fn search_parameter(&self, pt: P) -> Option<(usize, usize, ParameterKind)>
     where
@@ -190,15 +245,20 @@ impl<P: Copy, C: Clone> Loops<P, C> {
     {
         self.iter()
             .enumerate()
-            .flat_map(move |(i, wire)| wire.iter().enumerate().map(move |(j, edge)| (i, j, edge)))
-            .find_map(|(i, j, edge)| {
-                let curve = edge.curve();
-                let t = curve.search_parameter(pt, None, 1).or_else(|| {
-                    let t = curve.search_nearest_parameter(pt, None, 20)?;
-                    curve.subs(t).near(&pt).then_some(t)
-                })?;
-                let kind = ParameterKind::try_new(t, curve.range_tuple())?;
-                Some((i, j, kind))
+            .flat_map(move |(wire_index, wire)| {
+                wire.iter()
+                    .enumerate()
+                    .map(move |(edge_index, edge)| (wire_index, edge_index, edge))
+            })
+            .find_map(|(wire_index, edge_index, edge)| {
+                edge.with_curve(|curve| {
+                    let t = curve.search_parameter(pt, None, 1).or_else(|| {
+                        let t = curve.search_nearest_parameter(pt, None, 20)?;
+                        curve.subs(t).near(&pt).then_some(t)
+                    })?;
+                    let kind = ParameterKind::try_new(t, curve.range_tuple())?;
+                    Some((wire_index, edge_index, kind))
+                })
             })
     }
 
@@ -395,13 +455,15 @@ impl<C: Clone> LoopsStore<Point3, C> {
     where
         C: Clone
             + BoundedCurve<Point = Point3>
+            + TryIntoHomogeneousBsplineCurve
             + ParameterDivision1D<Point = Point3>
             + Cut<Point = Point3, Vector = Vector3>
             + SearchParameter<CurveParameter, Point = Point3>
             + SearchNearestParameter<CurveParameter, Point = Point3>,
         S: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
     {
-        let (wire_index, edge_index, kind) = self[loops_index].search_parameter(v.point())?;
+        let (wire_index, edge_index, kind) =
+            self[loops_index].search_parameter_bounded(v.point())?;
         self.add_geom_vertex(
             (loops_index, wire_index, edge_index),
             v,
@@ -508,10 +570,16 @@ impl<C: Clone> LoopsStore<Point3, C> {
                 v.set_point(old_vertex.point());
                 Some(old_vertex)
             }
-            ParameterKind::Inner(_) => {
+            ParameterKind::Inner(t_hint) => {
                 let curve = self[loops_index][wire_index][edge_index].curve();
-                let (pt, t, _) =
-                    curve_surface_projection(&curve, None, another_surface, None, v.point(), 100)?;
+                let (pt, t, _) = curve_surface_projection(
+                    &curve,
+                    Some(t_hint),
+                    another_surface,
+                    None,
+                    v.point(),
+                    100,
+                )?;
                 let edge = self[loops_index][wire_index][edge_index].absolute_clone();
                 let front = edge.absolute_front().point();
                 let back = edge.absolute_back().point();
@@ -644,11 +712,197 @@ fn apply_boundary_vertex<C: Clone>(
     }
 }
 
+fn geometric_face_bounds<C, S>(face: &Face<Point3, C, S>, tol: f64) -> Option<BoundingBox<Point3>>
+where
+    C: ParametricCurve<Point = Point3, Vector = Vector3>
+        + ParameterDivision1D<Point = Point3>
+        + BoundedCurve<Point = Point3>,
+    S: Clone + TryIntoAnalyticSurfaceKind + TryIntoHomogeneousBsplineSurface,
+{
+    let surface = face.surface();
+    let kind = surface.try_into_analytic_surface_kind()?;
+    match kind {
+        AnalyticSurfaceKind::Plane(plane) => {
+            let wires = face.absolute_boundaries();
+            let mut best_index = None;
+            let mut best_span = 0.0_f64;
+            for (index, wire) in wires.iter().enumerate() {
+                let wire_bounds: BoundingBox<Point3> =
+                    wire.vertex_iter().map(|vertex| vertex.point()).collect();
+                if wire_bounds.is_empty() {
+                    continue;
+                }
+                let span = wire_bounds.diameter();
+                if best_index.is_none() || span > best_span {
+                    best_index = Some(index);
+                    best_span = span;
+                }
+            }
+            let wire = &wires[best_index?];
+            let mut samples = BoundingBox::<Point3>::new();
+            for edge in wire.edge_iter() {
+                edge.with_curve(|curve| {
+                    let (t0, t1) = curve.range_tuple();
+                    let (_, points) = curve.parameter_division((t0, t1), tol.max(TOLERANCE));
+                    if points.is_empty() {
+                        samples.push(curve.evaluate(t0));
+                        samples.push(curve.evaluate(t1));
+                    } else {
+                        points.into_iter().for_each(|point| samples.push(point));
+                    }
+                });
+            }
+            if samples.is_empty() {
+                return None;
+            }
+            let (min, max) = (samples.min(), samples.max());
+            let margin = 2.0 * tol.max(TOLERANCE);
+            let normal = plane.normal();
+            let normal_length = normal.magnitude().max(1.0e-30);
+            let margin_at = |axis: usize| {
+                let cosine = normal[axis] / normal_length;
+                margin * (1.0 - cosine * cosine).max(0.0).sqrt()
+            };
+            let (mx, my, mz) = (margin_at(0), margin_at(1), margin_at(2));
+            let mut bounds = BoundingBox::<Point3>::new();
+            for index in 0..8 {
+                bounds.push(Point3::new(
+                    if index & 1 == 0 {
+                        min.x - mx
+                    } else {
+                        max.x + mx
+                    },
+                    if index & 2 == 0 {
+                        min.y - my
+                    } else {
+                        max.y + my
+                    },
+                    if index & 4 == 0 {
+                        min.z - mz
+                    } else {
+                        max.z + mz
+                    },
+                ));
+            }
+            Some(bounds)
+        }
+        _ => {
+            let homogeneous = surface.try_into_homogeneous_bspline_surface()?;
+            let mut samples = BoundingBox::<Point3>::new();
+            for row in homogeneous.control_points() {
+                for point in row {
+                    if point.w <= 1.0e-15 {
+                        return None;
+                    }
+                    samples.push(Point3::new(
+                        point.x / point.w,
+                        point.y / point.w,
+                        point.z / point.w,
+                    ));
+                }
+            }
+            if samples.is_empty() {
+                return None;
+            }
+            let margin = 1.0e-9 * (1.0 + samples.diameter());
+            let (min, max) = (samples.min(), samples.max());
+            let mut bounds = BoundingBox::<Point3>::new();
+            for index in 0..8 {
+                bounds.push(Point3::new(
+                    if index & 1 == 0 {
+                        min.x - margin
+                    } else {
+                        max.x + margin
+                    },
+                    if index & 2 == 0 {
+                        min.y - margin
+                    } else {
+                        max.y + margin
+                    },
+                    if index & 4 == 0 {
+                        min.z - margin
+                    } else {
+                        max.z + margin
+                    },
+                ));
+            }
+            Some(bounds)
+        }
+    }
+}
+
+fn bounds_touch(a: &BoundingBox<Point3>, b: &BoundingBox<Point3>) -> bool {
+    let margin = (a.diameter() + b.diameter()) * 1.0e-6 + TOLERANCE;
+    let (a0, a1, b0, b1) = (a.min(), a.max(), b.min(), b.max());
+    (0..3).all(|k| a0[k] <= b1[k] + margin && b0[k] <= a1[k] + margin)
+}
+
+/// Returns whether the pair can be resolved entirely by the analytic table
+/// without polygon meshes; only plane/cylinder faces whose bounding boxes avoid
+/// all plane-plane contacts qualify.
+pub(super) fn can_skip_polygon_shells<C, S>(
+    shell0: &Shell<Point3, C, S>,
+    shell1: &Shell<Point3, C, S>,
+    tol: f64,
+) -> bool
+where
+    C: ParametricCurve<Point = Point3, Vector = Vector3>
+        + ParameterDivision1D<Point = Point3>
+        + BoundedCurve<Point = Point3>,
+    S: Clone
+        + TryIntoAnalyticSurfaceKind
+        + TryIntoHomogeneousBsplineSurface
+        + ParametricSurface3D
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let classify = |shell: &Shell<Point3, C, S>| {
+        shell
+            .face_iter()
+            .map(|face| {
+                let surface = face.surface();
+                let kind = surface.try_into_analytic_surface_kind()?;
+                let canonical = CanonicalSurface::from_analytic_kind(kind)?;
+                match canonical {
+                    CanonicalSurface::Plane(_) => {
+                        Some((Some(geometric_face_bounds(face, tol)?), canonical))
+                    }
+                    CanonicalSurface::Cylinder(_) => Some((None, canonical)),
+                    _ => None,
+                }
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(faces0), Some(faces1)) = (classify(shell0), classify(shell1)) else {
+        return false;
+    };
+    for (bounds0, canonical0) in &faces0 {
+        if !matches!(canonical0, CanonicalSurface::Plane(_)) {
+            continue;
+        }
+        let Some(bounds0) = bounds0 else {
+            continue;
+        };
+        for (bounds1, canonical1) in &faces1 {
+            if !matches!(canonical1, CanonicalSurface::Plane(_)) {
+                continue;
+            }
+            if bounds1
+                .as_ref()
+                .is_some_and(|bounds1| bounds_touch(bounds0, bounds1))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(super) fn create_loops_stores<C, S>(
     geom_shell0: &Shell<Point3, C, S>,
-    poly_shell0: &Shell<Point3, PolylineCurve, Option<PolygonMesh>>,
+    poly_shell0: Option<&Shell<Point3, PolylineCurve, Option<PolygonMesh>>>,
     geom_shell1: &Shell<Point3, C, S>,
-    poly_shell1: &Shell<Point3, PolylineCurve, Option<PolygonMesh>>,
+    poly_shell1: Option<&Shell<Point3, PolylineCurve, Option<PolygonMesh>>>,
     flat: Option<f64>,
     boundary_tol: f64,
 ) -> Option<LoopsStoreQuadruple<C>>
@@ -656,10 +910,19 @@ where
     C: SearchNearestParameter<CurveParameter, Point = Point3>
         + SearchParameter<CurveParameter, Point = Point3>
         + Cut<Point = Point3, Vector = Vector3>
-        + From<IntersectionCurve<PolylineCurve, S, S>>
-        + Clone
+        + From<
+            SurfaceCurve<
+                BsplineCurve<Point3>,
+                S,
+                S,
+                ParameterCurve<BoundaryCurve2D, S>,
+                ParameterCurve<BoundaryCurve2D, S>,
+            >,
+        > + Clone
         + BoundedCurve<Point = Point3>
         + ParameterDivision1D<Point = Point3>
+        + ParameterBoundary2D<S>
+        + TryIntoHomogeneousBsplineCurve
         + ParametricCurve<Point = Point3, Vector = Vector3>
         + Send
         + Sync,
@@ -673,18 +936,36 @@ where
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
     let mut geom_loops_store0: LoopsStore<_, _> = geom_shell0.face_iter().collect();
-    let mut poly_loops_store0: LoopsStore<_, _> = poly_shell0.face_iter().collect();
-    let mut geom_loops_store1: LoopsStore<_, _> = geom_shell1.face_iter().collect();
-    let mut poly_loops_store1: LoopsStore<_, _> = poly_shell1.face_iter().collect();
     let store0_len = geom_loops_store0.len();
+    let mut poly_loops_store0: LoopsStore<_, _> = match poly_shell0 {
+        Some(poly) => poly.face_iter().collect(),
+        None => LoopsStore((0..store0_len).map(|_| Loops(Vec::new())).collect()),
+    };
+    let mut geom_loops_store1: LoopsStore<_, _> = geom_shell1.face_iter().collect();
     let store1_len = geom_loops_store1.len();
+    let mut poly_loops_store1: LoopsStore<_, _> = match poly_shell1 {
+        Some(poly) => poly.face_iter().collect(),
+        None => LoopsStore((0..store1_len).map(|_| Loops(Vec::new())).collect()),
+    };
     let bounds = |shell: &Shell<Point3, PolylineCurve, Option<PolygonMesh>>| -> Vec<Option<BoundingBox<Point3>>> {
         shell
             .face_iter()
             .map(|face| face.surface().map(|mesh| mesh.positions().iter().collect()))
             .collect()
     };
-    let (bounds0, bounds1) = (bounds(poly_shell0), bounds(poly_shell1));
+    let (bounds0, bounds1) = match (poly_shell0, poly_shell1) {
+        (Some(poly0), Some(poly1)) => (bounds(poly0), bounds(poly1)),
+        _ => (
+            geom_shell0
+                .face_iter()
+                .map(|face| geometric_face_bounds(face, boundary_tol))
+                .collect(),
+            geom_shell1
+                .face_iter()
+                .map(|face| geometric_face_bounds(face, boundary_tol))
+                .collect(),
+        ),
+    };
     let touching = |a: &BoundingBox<Point3>, b: &BoundingBox<Point3>| {
         let margin = (a.diameter() + b.diameter()) * 1.0e-6 + TOLERANCE;
         let (a0, a1, b0, b1) = (a.min(), a.max(), b.min(), b.max());
@@ -712,14 +993,14 @@ where
         .iter()
         .zip(geom_shell0.face_iter())
         .map(|(canonical, face)| {
-            canonical.is_some() || super::analytic_curves::has_nurbs_patch(&face.surface())
+            canonical.is_some() || face.with_surface(super::analytic_curves::has_nurbs_patch)
         })
         .collect();
     let nurbs_capable1: Vec<bool> = canonical1
         .iter()
         .zip(geom_shell1.face_iter())
         .map(|(canonical, face)| {
-            canonical.is_some() || super::analytic_curves::has_nurbs_patch(&face.surface())
+            canonical.is_some() || face.with_surface(super::analytic_curves::has_nurbs_patch)
         })
         .collect();
     let pairs: Vec<(usize, usize)> = (0..store0_len)
@@ -769,7 +1050,7 @@ where
         .map(|i| {
             needed0.contains(&i).then(|| {
                 let face = &geom_shell0[i];
-                super::analytic_curves::face_trim(face, &face.surface())
+                face.with_surface(|surface| super::analytic_curves::face_trim(face, surface))
             })?
         })
         .collect();
@@ -777,7 +1058,7 @@ where
         .map(|j| {
             needed1.contains(&j).then(|| {
                 let face = &geom_shell1[j];
-                super::analytic_curves::face_trim(face, &face.surface())
+                face.with_surface(|surface| super::analytic_curves::face_trim(face, surface))
             })?
         })
         .collect();
@@ -793,8 +1074,6 @@ where
             })
         };
     let curves_of = |&(face_index0, face_index1): &(usize, usize)| {
-        let polygon0 = poly_shell0[face_index0].surface()?;
-        let polygon1 = poly_shell1[face_index1].surface()?;
         let plane_plane = plane_plane_pair(&(face_index0, face_index1));
         let surface0 = geom_shell0[face_index0].surface();
         let surface1 = geom_shell1[face_index1].surface();
@@ -847,27 +1126,37 @@ where
             };
             match nurbs {
                 Some(curves) => (true, curves),
-                None => (
-                    false,
-                    intersection_curve::intersection_curves(
-                        surface0, &polygon0, surface1, &polygon1,
-                    )?,
-                ),
+                None => {
+                    let poly0 = poly_shell0?;
+                    let poly1 = poly_shell1?;
+                    let polygon0 = poly0[face_index0].surface()?;
+                    let polygon1 = poly1[face_index1].surface()?;
+                    (
+                        false,
+                        intersection_curve::intersection_curves(
+                            surface0, &polygon0, surface1, &polygon1,
+                        )?,
+                    )
+                }
             }
         };
         let curves = match flat {
-            Some(tol) => curves
-                .into_iter()
-                .filter(|(polyline, _)| {
-                    !polyline.windows(2).all(|pair| {
-                        (0..=4).all(|k| {
-                            let p = pair[0] + (pair[1] - pair[0]) * (k as f64 / 4.0);
-                            along_boundary(&poly_shell0[face_index0], p, tol * 10.0)
-                                && along_boundary(&poly_shell1[face_index1], p, tol * 10.0)
+            Some(tol) => {
+                let poly0 = poly_shell0?;
+                let poly1 = poly_shell1?;
+                curves
+                    .into_iter()
+                    .filter(|(polyline, _)| {
+                        !polyline.windows(2).all(|pair| {
+                            (0..=4).all(|k| {
+                                let p = pair[0] + (pair[1] - pair[0]) * (k as f64 / 4.0);
+                                along_boundary(&poly0[face_index0], p, tol * 10.0)
+                                    && along_boundary(&poly1[face_index1], p, tol * 10.0)
+                            })
                         })
                     })
-                })
-                .collect(),
+                    .collect()
+            }
             None => curves,
         };
         Some((is_analytic, curves))
@@ -890,7 +1179,27 @@ where
         let surface0 = geom_shell0[face_index0].surface();
         let surface1 = geom_shell1[face_index1].surface();
         for (polyline, mut intersection_curve) in curves {
-            let status = ShapesOpStatus::from_is_curve(&intersection_curve)?;
+            let status = if is_analytic {
+                let (t0, t1) = intersection_curve.range_tuple();
+                let t = (t0 + t1) * 0.5;
+                let point = intersection_curve.leader().evaluate(t);
+                let derivative = intersection_curve.leader().derivative(t);
+                let positive = super::analytic_curves::curve_normal_side(
+                    point,
+                    derivative,
+                    trims0[face_index0].as_ref(),
+                    &surface0,
+                    trims1[face_index1].as_ref(),
+                    &surface1,
+                )?;
+                if positive {
+                    ShapesOpStatus::Or
+                } else {
+                    ShapesOpStatus::And
+                }
+            } else {
+                ShapesOpStatus::from_is_curve(&intersection_curve)?
+            };
             let (status0, status1) = match (ori0, ori1) {
                 (true, true) => (status, status.not()),
                 (true, false) => (status.not(), status.not()),
@@ -903,7 +1212,9 @@ where
                     .add_independent_loop(BoundaryWire::new(poly_wire.clone(), status0));
                 poly_loops_store1[face_index1]
                     .add_independent_loop(BoundaryWire::new(poly_wire, status1));
-                let geom_wire = create_independent_loop(intersection_curve);
+                let geom_curve =
+                    super::analytic_curves::curve_from_intersection(intersection_curve)?;
+                let geom_wire = create_independent_loop(geom_curve);
                 geom_loops_store0[face_index0]
                     .add_independent_loop(BoundaryWire::new(geom_wire.clone(), status0));
                 geom_loops_store1[face_index1]
@@ -1098,7 +1409,8 @@ where
                 *leader.first_mut().unwrap() = gv0.point();
                 *leader.last_mut().unwrap() = gv1.point();
             }
-            let gedge = Edge::new(&gv0, &gv1, intersection_curve.into());
+            let geom_curve = super::analytic_curves::curve_from_intersection(intersection_curve)?;
+            let gedge = Edge::new(&gv0, &gv1, geom_curve);
             if is_analytic {
                 geom_loops_store0[face_index0].add_edge(gedge.clone(), status0);
                 geom_loops_store1[face_index1].add_edge(gedge, status1);

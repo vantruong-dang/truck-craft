@@ -47,4 +47,3 @@ pub use transversal::{
     SnapCurveEndpoints, and, and_normalized, and_with_orientation_hints, clip_half_space_z,
     difference, difference_normalized, or, or_normalized, plane_cut, symmetric_difference,
 };
-mod alternative;

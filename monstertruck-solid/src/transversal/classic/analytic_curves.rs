@@ -71,6 +71,7 @@ enum FastMap {
 pub(super) struct FaceTrim {
     loops: Vec<Vec<Point2>>,
     loop_bounds: Vec<(Point2, Point2)>,
+    edge_bounds: Vec<(Point3, Point3)>,
     bounds: BoundingBox<Point3>,
     param_tol: f64,
     period_u: Option<f64>,
@@ -294,22 +295,31 @@ where
     C: Clone
         + BoundedCurve<Point = Point3>
         + ParametricCurve<Point = Point3, Vector = Vector3>
-        + ParameterDivision1D<Point = Point3>,
+        + ParameterDivision1D<Point = Point3>
+        + ParameterBoundary2D<S>,
     S: ParametricSurface3D<Point = Point3>
         + TryIntoAnalyticSurfaceKind
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
     let fast = build_fast_map(surface);
+    let allow_exact_boundaries = matches!(
+        surface.try_into_analytic_surface_kind(),
+        Some(AnalyticSurfaceKind::Plane(_) | AnalyticSurfaceKind::HomogeneousExtrusion(_))
+    );
     let (period_u, period_v) = periodic_periods(surface);
     let mut loops = Vec::new();
     let mut loop_bounds = Vec::new();
+    let mut edge_bounds = Vec::new();
     let mut bounds = BoundingBox::<Point3>::new();
     let mut edge_endpoints = BoundingBox::<Point3>::new();
     for edge in face.edge_iter() {
-        let (t0, t1) = edge.curve().range_tuple();
-        edge_endpoints.push(edge.curve().evaluate(t0));
-        edge_endpoints.push(edge.curve().evaluate(t1));
+        let (start, end) = edge.with_curve(|curve| {
+            let (t0, t1) = curve.range_tuple();
+            (curve.evaluate(t0), curve.evaluate(t1))
+        });
+        edge_endpoints.push(start);
+        edge_endpoints.push(end);
     }
     let chord_tol = if edge_endpoints.is_empty() {
         BOUNDARY_CHORD_TOLERANCE
@@ -323,11 +333,74 @@ where
         let mut hint: Option<(f64, f64)> = None;
         let mut previous: Option<Point2> = None;
         for edge in wire.edge_iter() {
-            let curve = edge.curve();
-            let mut points = curve.parameter_division(curve.range_tuple(), chord_tol).1;
-            if points.len() < 2 {
-                let (t0, t1) = curve.range_tuple();
-                points = vec![curve.evaluate(t0), curve.evaluate(t1)];
+            if let Some(mut exact) = allow_exact_boundaries
+                .then(|| edge.with_curve(|curve| curve.parameter_boundary_2d(surface, chord_tol)))
+                .flatten()
+                .filter(|points| points.len() >= 2)
+            {
+                let mut edge_min = None;
+                let mut edge_max = None;
+                for &parameter in &exact {
+                    let point = surface.evaluate(parameter.x, parameter.y);
+                    bounds.push(point);
+                    match &mut edge_min {
+                        None => edge_min = Some(point),
+                        Some(min) => {
+                            min.x = min.x.min(point.x);
+                            min.y = min.y.min(point.y);
+                            min.z = min.z.min(point.z);
+                        }
+                    }
+                    match &mut edge_max {
+                        None => edge_max = Some(point),
+                        Some(max) => {
+                            max.x = max.x.max(point.x);
+                            max.y = max.y.max(point.y);
+                            max.z = max.z.max(point.z);
+                        }
+                    }
+                }
+                if let (Some(min), Some(max)) = (edge_min, edge_max) {
+                    edge_bounds.push((min, max));
+                }
+                if !edge.orientation() {
+                    exact.reverse();
+                }
+                let skip = usize::from(!polygon.is_empty());
+                for raw in exact.into_iter().skip(skip) {
+                    let parameter = previous.map_or(raw, |reference| {
+                        shift_to_near(raw, reference, period_u, period_v)
+                    });
+                    previous = Some(parameter);
+                    hint = Some((parameter.x, parameter.y));
+                    param_min.x = param_min.x.min(parameter.x);
+                    param_min.y = param_min.y.min(parameter.y);
+                    param_max.x = param_max.x.max(parameter.x);
+                    param_max.y = param_max.y.max(parameter.y);
+                    polygon.push(parameter);
+                }
+                continue;
+            }
+            let mut points = edge.with_curve(|curve| {
+                let mut points = curve.parameter_division(curve.range_tuple(), chord_tol).1;
+                if points.len() < 2 {
+                    let (t0, t1) = curve.range_tuple();
+                    points = vec![curve.evaluate(t0), curve.evaluate(t1)];
+                }
+                points
+            });
+            if let Some(&first) = points.first() {
+                let mut min = first;
+                let mut max = first;
+                for &point in &points[1..] {
+                    min.x = min.x.min(point.x);
+                    min.y = min.y.min(point.y);
+                    min.z = min.z.min(point.z);
+                    max.x = max.x.max(point.x);
+                    max.y = max.y.max(point.y);
+                    max.z = max.z.max(point.z);
+                }
+                edge_bounds.push((min, max));
             }
             if !edge.orientation() {
                 points.reverse();
@@ -385,6 +458,7 @@ where
     Some(FaceTrim {
         loops,
         loop_bounds,
+        edge_bounds,
         bounds,
         param_tol,
         period_u,
@@ -731,6 +805,7 @@ fn simplify_polyline(points: Vec<Point3>) -> Vec<Point3> {
 fn refine_on_face_boundary<C, S>(
     point: Point3,
     face: &Face<Point3, C, S>,
+    face_trim: &FaceTrim,
     other_surface: &S,
     other_fast: Option<&FastMap>,
 ) -> Option<Point3>
@@ -745,7 +820,17 @@ where
     let mut best: Option<(f64, Point3)> = None;
     let gate_tolerance = 1.0e-3 * (1.0 + point.to_vec().magnitude());
     let near_tolerance = 2.0e-2 * (1.0 + point.to_vec().magnitude());
-    for edge in face.edge_iter() {
+    for (edge_index, edge) in face.edge_iter().enumerate() {
+        if let Some((min, max)) = face_trim.edge_bounds.get(edge_index)
+            && (point.x < min.x - near_tolerance
+                || point.x > max.x + near_tolerance
+                || point.y < min.y - near_tolerance
+                || point.y > max.y + near_tolerance
+                || point.z < min.z - near_tolerance
+                || point.z > max.z + near_tolerance)
+        {
+            continue;
+        }
         let curve = edge.curve();
         let (t0, t1) = curve.range_tuple();
         let front = curve.evaluate(t0);
@@ -844,8 +929,8 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
-    let a = refine_on_face_boundary(point, face0, surface1, trim1.fast.as_ref());
-    let b = refine_on_face_boundary(point, face1, surface0, trim0.fast.as_ref());
+    let a = refine_on_face_boundary(point, face0, trim0, surface1, trim1.fast.as_ref());
+    let b = refine_on_face_boundary(point, face1, trim1, surface0, trim0.fast.as_ref());
     match (a, b) {
         (Some(a), Some(b)) => {
             if a.distance(point) <= b.distance(point) {
@@ -917,6 +1002,124 @@ where
                 (a + ab * t).distance(parameter) <= tol
             })
         })
+}
+
+/// Evaluates the orientation sign used by the loop status classifier directly
+/// from the curve midpoint and the face trim parameter maps.
+pub(super) fn curve_normal_side<S>(
+    point: Point3,
+    derivative: Vector3,
+    trim0: Option<&FaceTrim>,
+    surface0: &S,
+    trim1: Option<&FaceTrim>,
+    surface1: &S,
+) -> Option<bool>
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let trim0 = trim0?;
+    let trim1 = trim1?;
+    let parameter0 = point_parameter_fast(
+        surface0,
+        trim0.fast.as_ref(),
+        point,
+        None,
+        TOLERANCE * 100.0,
+    )?;
+    let parameter1 = point_parameter_fast(
+        surface1,
+        trim1.fast.as_ref(),
+        point,
+        None,
+        TOLERANCE * 100.0,
+    )?;
+    let normal0 = surface0.normal(parameter0.x, parameter0.y);
+    let normal1 = surface1.normal(parameter1.x, parameter1.y);
+    Some(normal0.cross(derivative).dot(normal1) > 0.0)
+}
+
+/// Converts a classic intersection-curve seed into the pipeline curve carrier,
+/// preserving exact face-local parameter trims when available.
+pub(super) fn curve_from_intersection<C, S>(
+    intersection_curve: IntersectionCurve<Polyline, S, S>,
+) -> Option<C>
+where
+    C: From<
+        SurfaceCurve<
+            BsplineCurve<Point3>,
+            S,
+            S,
+            ParameterCurve<BoundaryCurve2D, S>,
+            ParameterCurve<BoundaryCurve2D, S>,
+        >,
+    >,
+    S: Clone
+        + ParametricSurface3D<Point = Point3>
+        + TryIntoAnalyticSurfaceKind
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let (surface0, surface1, leader) = intersection_curve.destruct();
+    let mut points = leader.0;
+    points.dedup_by(|lhs, rhs| (*lhs).near(&*rhs));
+    if points.len() < 2 {
+        return None;
+    }
+    let simplify_uv = |points: Vec<Point2>| -> Vec<Point2> {
+        if points.len() <= 2 {
+            return points;
+        }
+        let first = points[0];
+        let last = points[points.len() - 1];
+        let chord = last - first;
+        let length = chord.magnitude();
+        if length <= 1.0e-12 {
+            return vec![first, last];
+        }
+        let tolerance = 1.0e-8 * (1.0 + length);
+        let collinear = points.iter().all(|point| {
+            ((*point - first).x * chord.y - (*point - first).y * chord.x).abs() / length
+                <= tolerance
+        });
+        if collinear { vec![first, last] } else { points }
+    };
+    let uv0 = polyline_parameters(&surface0, &points).map(simplify_uv);
+    let uv1 = polyline_parameters(&surface1, &points).map(simplify_uv);
+    let denominator = (points.len() - 1) as f64;
+    let knot_vec = KnotVector::from(
+        std::iter::once(0.0)
+            .chain((0..points.len()).map(|index| index as f64 / denominator))
+            .chain(std::iter::once(1.0))
+            .collect::<Vec<_>>(),
+    );
+    let bspline = BsplineCurve::new(knot_vec, points);
+    let make_boundary = |surface: &S, uv: Vec<Point2>| {
+        if uv.len() < 2 {
+            return None;
+        }
+        if uv.len() == 2 {
+            return Some(ParameterCurve::new(
+                BoundaryCurve2D::Line(Line(uv[0], uv[1])),
+                surface.clone(),
+            ));
+        }
+        let denominator = (uv.len() - 1) as f64;
+        let knots = KnotVector::from(
+            std::iter::once(0.0)
+                .chain((0..uv.len()).map(|index| index as f64 / denominator))
+                .chain(std::iter::once(1.0))
+                .collect::<Vec<_>>(),
+        );
+        Some(ParameterCurve::new(
+            BoundaryCurve2D::BsplineCurve(BsplineCurve::new(knots, uv)),
+            surface.clone(),
+        ))
+    };
+    let boundary0 = uv0.and_then(|uv| make_boundary(&surface0, uv));
+    let boundary1 = uv1.and_then(|uv| make_boundary(&surface1, uv));
+    Some(SurfaceCurve::with_boundaries(surface0, surface1, bspline, boundary0, boundary1).into())
 }
 
 fn clipped_branches_to_curves<C, S>(
@@ -1142,6 +1345,17 @@ where
 /// Projects a polyline of surface points back to the carrier's own parameter
 /// frame, reusing the previous parameter as the next search hint so extended
 /// intersections do not pay a fresh global presearch for every vertex.
+fn unchecked_fast_map<S>(surface: &S) -> Option<FastMap>
+where
+    S: TryIntoAnalyticSurfaceKind,
+{
+    match surface.try_into_analytic_surface_kind()? {
+        AnalyticSurfaceKind::Plane(plane) => Some(FastMap::Plane(plane)),
+        AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => Some(FastMap::Extrusion(extrusion)),
+        AnalyticSurfaceKind::SphericalRevolution(_) => None,
+    }
+}
+
 pub(super) fn polyline_parameters<S>(surface: &S, points: &[Point3]) -> Option<Vec<Point2>>
 where
     S: ParametricSurface3D<Point = Point3>
@@ -1149,7 +1363,7 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
-    let fast = build_fast_map(surface);
+    let fast = unchecked_fast_map(surface);
     let mut hint: Option<(f64, f64)> = None;
     let mut result = Vec::with_capacity(points.len());
     for &point in points {

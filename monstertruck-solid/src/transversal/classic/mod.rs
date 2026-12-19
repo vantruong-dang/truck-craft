@@ -27,76 +27,12 @@ mod loops_store;
 mod planar_faces;
 
 use super::integrate::{ShapeOpsCurve, ShapeOpsError, ShapeOpsSurface};
-use crate::alternative::Alternative;
 use monstertruck_geometry::prelude::*;
 use monstertruck_meshing::prelude::*;
 use monstertruck_topology::*;
 use rustc_hash::FxHashMap as HashMap;
-use std::iter;
 
 type ClassicResult<T> = std::result::Result<T, ShapeOpsError>;
-
-type AltCurve<C, S> = Alternative<C, IntersectionCurve<PolylineCurve<Point3>, S, S>>;
-type AltCurveShell<C, S> = Shell<Point3, AltCurve<C, S>, S>;
-
-/// Convert an Alternative-curve shell back to a target-curve shell, approximating
-/// each intersection-curve arm with a polyline B-spline wrapped in a
-/// `SurfaceCurve` (uses the `From<SurfaceCurve<BsplineCurve<Point3>, ..>>`
-/// conversion the current `ShapeOpsCurve` bound guarantees).
-fn altshell_to_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
-    altshell: &AltCurveShell<C, S>,
-) -> Option<Shell<Point3, C, S>> {
-    altshell.try_mapped(
-        |p| Some(*p),
-        |c| match c {
-            Alternative::FirstType(c) => Some(c.clone()),
-            Alternative::SecondType(ic) => {
-                let surface0 = ic.surface0().clone();
-                let surface1 = ic.surface1().clone();
-                let mut points = ic.leader().as_slice().to_vec();
-                points.dedup_by(|lhs, rhs| (*lhs).near(&*rhs));
-                if points.len() < 2 {
-                    return None;
-                }
-                let denominator = (points.len() - 1) as f64;
-                let knot_vec = KnotVector::from(
-                    iter::once(0.0)
-                        .chain((0..points.len()).map(|index| index as f64 / denominator))
-                        .chain(iter::once(1.0))
-                        .collect::<Vec<_>>(),
-                );
-                let uv0 = analytic_curves::polyline_parameters(&surface0, &points);
-                let uv1 = analytic_curves::polyline_parameters(&surface1, &points);
-                let bspline = BsplineCurve::new(knot_vec, points);
-                let make_boundary = |surface: &S, uv: Vec<Point2>| {
-                    if uv.len() < 2 {
-                        return None;
-                    }
-                    let denominator = (uv.len() - 1) as f64;
-                    let knots = KnotVector::from(
-                        iter::once(0.0)
-                            .chain((0..uv.len()).map(|index| index as f64 / denominator))
-                            .chain(iter::once(1.0))
-                            .collect::<Vec<_>>(),
-                    );
-                    Some(ParameterCurve::new(
-                        BoundaryCurve2D::BsplineCurve(BsplineCurve::new(knots, uv)),
-                        surface.clone(),
-                    ))
-                };
-                let boundary0 = uv0.and_then(|uv| make_boundary(&surface0, uv));
-                let boundary1 = uv1.and_then(|uv| make_boundary(&surface1, uv));
-                Some(
-                    SurfaceCurve::with_boundaries(
-                        surface0, surface1, bspline, boundary0, boundary1,
-                    )
-                    .into(),
-                )
-            }
-        },
-        |s| Some(s.clone()),
-    )
-}
 
 fn shell_mesh_bounds(
     shell: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
@@ -110,10 +46,11 @@ fn shell_mesh_bounds(
 }
 
 fn face_mesh_bounds<C, S>(
-    alt: &AltCurveShell<C, S>,
+    shell: &Shell<Point3, C, S>,
     poly: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
 ) -> HashMap<FaceId<S>, BoundingBox<Point3>> {
-    alt.face_iter()
+    shell
+        .face_iter()
         .zip(poly.face_iter())
         .filter_map(|(face, poly)| {
             let mesh = poly.surface()?;
@@ -136,7 +73,8 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell0: &Shell<Point3, C, S>,
     shell1: &Shell<Point3, C, S>,
     tol: f64,
-) -> Option<[Shell<Point3, C, S>; 2]> {
+    keep_and: bool,
+) -> Option<Shell<Point3, C, S>> {
     if tol <= 0.0 {
         return None;
     }
@@ -150,171 +88,166 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         None => (shell0, shell1),
     };
     let flat = imprinted.is_some();
-    let poly_shell0 = shell0.triangulation(tol);
-    let poly_shell1 = shell1.triangulation(tol);
-    let altshell0: AltCurveShell<C, S> =
-        shell0.mapped(|x| *x, |c| Alternative::FirstType(c.clone()), Clone::clone);
-    let altshell1: AltCurveShell<C, S> =
-        shell1.mapped(|x| *x, |c| Alternative::FirstType(c.clone()), Clone::clone);
+    let skip_polygon_shells = !flat && loops_store::can_skip_polygon_shells(shell0, shell1, tol);
+    let mut poly_shell0 = (!skip_polygon_shells).then(|| shell0.triangulation(tol));
+    let mut poly_shell1 = (!skip_polygon_shells).then(|| shell1.triangulation(tol));
     let loops_store::LoopsStoreQuadruple {
         geom_loops_store0: loops_store0,
         geom_loops_store1: loops_store1,
         ..
     } = loops_store::create_loops_stores(
-        &altshell0,
-        &poly_shell0,
-        &altshell1,
-        &poly_shell1,
+        shell0,
+        poly_shell0.as_ref(),
+        shell1,
+        poly_shell1.as_ref(),
         flat.then_some(layers.coplanar_eps),
         tol,
     )?;
-    let cls0 = divide_face::divide_faces(&altshell0, &loops_store0, tol);
+    let cls0 = divide_face::divide_faces(shell0, &loops_store0, tol);
     let mut cls0 = cls0?;
-    let cls1 = divide_face::divide_faces(&altshell1, &loops_store1, tol);
+    let cls1 = divide_face::divide_faces(shell1, &loops_store1, tol);
     let mut cls1 = cls1?;
-    let alt_ids = |shell: &Shell<Point3, C, S>,
-                   alt: &AltCurveShell<C, S>,
-                   marks: &HashMap<FaceId<S>, coplanar::Overlap>| {
-        shell
-            .face_iter()
-            .zip(alt.face_iter())
-            .filter_map(|(face, mapped)| marks.get(&face.id()).map(|m| (mapped.id(), *m)))
-            .collect::<HashMap<_, _>>()
-    };
     let (taken0, taken1) = match &imprinted {
-        Some(found) => (
-            cls0.take(&alt_ids(shell0, &altshell0, &found.overlap0)),
-            cls1.take(&alt_ids(shell1, &altshell1, &found.overlap1)),
-        ),
+        Some(found) => (cls0.take(&found.overlap0), cls1.take(&found.overlap1)),
         None => (Vec::new(), Vec::new()),
     };
     cls0.integrate_by_component();
     cls1.integrate_by_component();
-    let meshes: HashMap<FaceId<S>, PolygonMesh> = match flat {
-        true => altshell0
-            .face_iter()
-            .zip(poly_shell0.face_iter())
-            .chain(altshell1.face_iter().zip(poly_shell1.face_iter()))
-            .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
-            .collect(),
-        false => Default::default(),
-    };
-    let bounds0 = shell_mesh_bounds(&poly_shell0);
-    let bounds1 = shell_mesh_bounds(&poly_shell1);
-    let face_bounds0 = face_mesh_bounds(&altshell0, &poly_shell0);
-    let face_bounds1 = face_mesh_bounds(&altshell1, &poly_shell1);
-    let probe = |face: &Face<Point3, AltCurve<C, S>, S>| -> Point3 {
-        let from_mesh = || {
-            let mesh = meshes.get(&face.id())?;
-            let positions = mesh.positions();
-            mesh.faces()
-                .triangle_iter()
-                .map(|t| t.map(|v| positions[v.pos]))
-                .max_by(|a, b| {
-                    let area = |t: &[Point3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).magnitude();
-                    area(a).total_cmp(&area(b))
-                })
-                .map(|[a, b, c]| Point3::from_vec((a.to_vec() + b.to_vec() + c.to_vec()) / 3.0))
-        };
-        flat.then(|| coplanar::inner_point(face, tol).or_else(from_mesh))
-            .flatten()
-            .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
-    };
-    // An inverted operand has negative signed volume even when not flat.
-    // Its winding count must be shifted for the inside test.
-    let inverted = |poly: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>| -> isize {
-        isize::from(poly.to_polygon().volume() < 0.0)
-    };
-    let (shift0, shift1) = (inverted(&poly_shell0), inverted(&poly_shell1));
     let [mut and0, mut or0, unknown0] = cls0.and_or_unknown();
-    unknown0.into_iter().try_for_each(|face| {
-        // Far-feature fast path: an untouched face whose mesh bounds are
-        // disjoint from the other operand cannot lie inside it, so it has the
-        // same winding count (zero) as a ray test without paying for the scan.
-        if let (Some(face_bounds), Some(other_bounds)) =
-            (face_bounds0.get(&face.id()), bounds1.as_ref())
-            && bounds_disjoint(face_bounds, other_bounds, tol)
-        {
-            if shift1 >= 1 {
+    let [mut and1, mut or1, unknown1] = cls1.and_or_unknown();
+    if !unknown0.is_empty() || !unknown1.is_empty() {
+        if poly_shell0.is_none() || poly_shell1.is_none() {
+            poly_shell0.get_or_insert_with(|| shell0.triangulation(tol));
+            poly_shell1.get_or_insert_with(|| shell1.triangulation(tol));
+        }
+        // SAFETY: the block above fills both polygon shells when either is missing.
+        let poly_shell0 = poly_shell0.as_ref().unwrap();
+        // SAFETY: as above.
+        let poly_shell1 = poly_shell1.as_ref().unwrap();
+        let meshes: HashMap<FaceId<S>, PolygonMesh> = match flat {
+            true => shell0
+                .face_iter()
+                .zip(poly_shell0.face_iter())
+                .chain(shell1.face_iter().zip(poly_shell1.face_iter()))
+                .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
+                .collect(),
+            false => Default::default(),
+        };
+        let bounds0 = shell_mesh_bounds(poly_shell0);
+        let bounds1 = shell_mesh_bounds(poly_shell1);
+        let face_bounds0 = face_mesh_bounds(shell0, poly_shell0);
+        let face_bounds1 = face_mesh_bounds(shell1, poly_shell1);
+        let probe = |face: &Face<Point3, C, S>| -> Point3 {
+            let from_mesh = || {
+                let mesh = meshes.get(&face.id())?;
+                let positions = mesh.positions();
+                mesh.faces()
+                    .triangle_iter()
+                    .map(|t| t.map(|v| positions[v.pos]))
+                    .max_by(|a, b| {
+                        let area = |t: &[Point3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).magnitude();
+                        area(a).total_cmp(&area(b))
+                    })
+                    .map(|[a, b, c]| Point3::from_vec((a.to_vec() + b.to_vec() + c.to_vec()) / 3.0))
+            };
+            flat.then(|| coplanar::inner_point(face, tol).or_else(from_mesh))
+                .flatten()
+                .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
+        };
+        // An inverted operand has negative signed volume even when not flat.
+        // Its winding count must be shifted for the inside test.
+        let inverted = |poly: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>| -> isize {
+            isize::from(poly.to_polygon().volume() < 0.0)
+        };
+        let (shift0, shift1) = (inverted(poly_shell0), inverted(poly_shell1));
+        unknown0.into_iter().try_for_each(|face| {
+            // Far-feature fast path: an untouched face whose mesh bounds are
+            // disjoint from the other operand cannot lie inside it, so it has the
+            // same winding count (zero) as a ray test without paying for the scan.
+            if let (Some(face_bounds), Some(other_bounds)) =
+                (face_bounds0.get(&face.id()), bounds1.as_ref())
+                && bounds_disjoint(face_bounds, other_bounds, tol)
+            {
+                if shift1 >= 1 {
+                    and0.push(face);
+                } else {
+                    or0.push(face);
+                }
+                return Some(());
+            }
+            let pt = probe(&face);
+            let rays = if flat { 5 } else { 1 };
+            let mut inside = 0;
+            for k in 0..rays {
+                let dir = hash::take_one_unit(
+                    pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
+                );
+                let count = poly_shell1.iter().try_fold(0, |count, face| {
+                    let poly = face.surface()?;
+                    let crossed = poly.signed_crossing_faces(pt, dir);
+                    Some(
+                        count
+                            + if face.orientation() {
+                                crossed
+                            } else {
+                                -crossed
+                            },
+                    )
+                })?;
+                if count + shift1 >= 1 {
+                    inside += 1;
+                }
+            }
+            if inside * 2 > rays {
                 and0.push(face);
             } else {
                 or0.push(face);
             }
-            return Some(());
-        }
-        let pt = probe(&face);
-        let rays = if flat { 5 } else { 1 };
-        let mut inside = 0;
-        for k in 0..rays {
-            let dir = hash::take_one_unit(
-                pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
-            );
-            let count = poly_shell1.iter().try_fold(0, |count, face| {
-                let poly = face.surface()?;
-                let crossed = poly.signed_crossing_faces(pt, dir);
-                Some(
-                    count
-                        + if face.orientation() {
-                            crossed
-                        } else {
-                            -crossed
-                        },
-                )
-            })?;
-            if count + shift1 >= 1 {
-                inside += 1;
+            Some(())
+        })?;
+        unknown1.into_iter().try_for_each(|face| {
+            if let (Some(face_bounds), Some(other_bounds)) =
+                (face_bounds1.get(&face.id()), bounds0.as_ref())
+                && bounds_disjoint(face_bounds, other_bounds, tol)
+            {
+                if shift0 >= 1 {
+                    and1.push(face);
+                } else {
+                    or1.push(face);
+                }
+                return Some(());
             }
-        }
-        if inside * 2 > rays {
-            and0.push(face);
-        } else {
-            or0.push(face);
-        }
-        Some(())
-    })?;
-    let [mut and1, mut or1, unknown1] = cls1.and_or_unknown();
-    unknown1.into_iter().try_for_each(|face| {
-        if let (Some(face_bounds), Some(other_bounds)) =
-            (face_bounds1.get(&face.id()), bounds0.as_ref())
-            && bounds_disjoint(face_bounds, other_bounds, tol)
-        {
-            if shift0 >= 1 {
+            let pt = probe(&face);
+            let rays = if flat { 5 } else { 1 };
+            let mut inside = 0;
+            for k in 0..rays {
+                let dir = hash::take_one_unit(
+                    pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
+                );
+                let count = poly_shell0.iter().try_fold(0, |count, face| {
+                    let poly = face.surface()?;
+                    let crossed = poly.signed_crossing_faces(pt, dir);
+                    Some(
+                        count
+                            + if face.orientation() {
+                                crossed
+                            } else {
+                                -crossed
+                            },
+                    )
+                })?;
+                if count + shift0 >= 1 {
+                    inside += 1;
+                }
+            }
+            if inside * 2 > rays {
                 and1.push(face);
             } else {
                 or1.push(face);
             }
-            return Some(());
-        }
-        let pt = probe(&face);
-        let rays = if flat { 5 } else { 1 };
-        let mut inside = 0;
-        for k in 0..rays {
-            let dir = hash::take_one_unit(
-                pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
-            );
-            let count = poly_shell0.iter().try_fold(0, |count, face| {
-                let poly = face.surface()?;
-                let crossed = poly.signed_crossing_faces(pt, dir);
-                Some(
-                    count
-                        + if face.orientation() {
-                            crossed
-                        } else {
-                            -crossed
-                        },
-                )
-            })?;
-            if count + shift0 >= 1 {
-                inside += 1;
-            }
-        }
-        if inside * 2 > rays {
-            and1.push(face);
-        } else {
-            or1.push(face);
-        }
-        Some(())
-    })?;
+            Some(())
+        })?;
+    }
     for (face, mark) in taken0 {
         if mark == coplanar::Overlap::Same {
             or0.push(face);
@@ -327,14 +260,18 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }
     and0.append(&mut and1);
     or0.append(&mut or1);
-    let and = altshell_to_shell(&and0)?;
-    let or = altshell_to_shell(&or0)?;
+    let shell = if keep_and {
+        let mut shell = Shell::with_capacity(and0.len());
+        shell.append(&mut and0);
+        shell
+    } else {
+        let mut shell = Shell::with_capacity(or0.len());
+        shell.append(&mut or0);
+        shell
+    };
     match flat {
-        true => Some([
-            coplanar::sew(&and, layers.local_tol)?,
-            coplanar::sew(&or, layers.local_tol)?,
-        ]),
-        false => Some([and, or]),
+        true => Some(coplanar::sew(&shell, layers.local_tol)?),
+        false => Some(shell),
     }
 }
 
@@ -347,9 +284,12 @@ fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     if shell.face_iter().next().is_none() {
         return Err(ShapeOpsError::EmptyOutputShell { operation });
     }
-    let shell = planar_faces::split_faces_with_holes(&shell)?;
+    let shell = planar_faces::split_faces_with_holes(shell)?;
     if shell.face_iter().next().is_none() {
         return Err(ShapeOpsError::EmptyOutputShell { operation });
+    }
+    if shell.check_solid_boundary().is_ok() {
+        return Ok(Solid::new_unchecked(vec![shell]));
     }
     let boundaries = shell.connected_components();
     if boundaries.is_empty() {
@@ -367,7 +307,8 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 ) -> ClassicResult<Solid<Point3, C, S>> {
     let operation = "and";
     let pair = |a: &Shell<Point3, C, S>, b: &Shell<Point3, C, S>| {
-        process_one_pair_of_shells(a, b, tol).ok_or(ShapeOpsError::EmptyOutputShell { operation })
+        process_one_pair_of_shells(a, b, tol, true)
+            .ok_or(ShapeOpsError::EmptyOutputShell { operation })
     };
     let mut iter0 = solid0.boundaries().iter();
     let mut iter1 = solid1.boundaries().iter();
@@ -375,14 +316,12 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let shell0 = iter0.next().unwrap();
     // SAFETY: `Solid::try_new` rejects solids with no boundary shells.
     let shell1 = iter1.next().unwrap();
-    let [mut and_shell, _] = pair(shell0, shell1)?;
+    let mut and_shell = pair(shell0, shell1)?;
     for shell in iter0 {
-        let [res, _] = pair(&and_shell, shell)?;
-        and_shell = res;
+        and_shell = pair(&and_shell, shell)?;
     }
     for shell in iter1 {
-        let [res, _] = pair(&and_shell, shell)?;
-        and_shell = res;
+        and_shell = pair(&and_shell, shell)?;
     }
     finalize(operation, and_shell)
 }
@@ -395,7 +334,8 @@ pub(crate) fn or<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 ) -> ClassicResult<Solid<Point3, C, S>> {
     let operation = "or";
     let pair = |a: &Shell<Point3, C, S>, b: &Shell<Point3, C, S>| {
-        process_one_pair_of_shells(a, b, tol).ok_or(ShapeOpsError::EmptyOutputShell { operation })
+        process_one_pair_of_shells(a, b, tol, false)
+            .ok_or(ShapeOpsError::EmptyOutputShell { operation })
     };
     let mut iter0 = solid0.boundaries().iter();
     let mut iter1 = solid1.boundaries().iter();
@@ -403,14 +343,12 @@ pub(crate) fn or<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let shell0 = iter0.next().unwrap();
     // SAFETY: `Solid::try_new` rejects solids with no boundary shells.
     let shell1 = iter1.next().unwrap();
-    let [_, mut or_shell] = pair(shell0, shell1)?;
+    let mut or_shell = pair(shell0, shell1)?;
     for shell in iter0 {
-        let [_, res] = pair(&or_shell, shell)?;
-        or_shell = res;
+        or_shell = pair(&or_shell, shell)?;
     }
     for shell in iter1 {
-        let [_, res] = pair(&or_shell, shell)?;
-        or_shell = res;
+        or_shell = pair(&or_shell, shell)?;
     }
     finalize(operation, or_shell)
 }

@@ -521,6 +521,8 @@ where
 {
 }
 
+impl<C, S0, S1, S> ParameterBoundary2D<S> for IntersectionCurve<C, S0, S1> {}
+
 impl<C, S0, S1> ParameterDivision1D for IntersectionCurve<C, S0, S1>
 where
     C: ParametricCurve3D + BoundedCurve + ParameterDivision1D<Point = Point3>,
