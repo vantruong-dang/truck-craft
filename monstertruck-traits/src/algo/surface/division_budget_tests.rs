@@ -152,7 +152,17 @@ fn the_work_meter_charges_what_the_division_spends() {
     let work = take_division_work();
     assert_eq!(work.cells, budgeted.cells);
     assert!(work.truncated);
+    // The process-wide counters can be charged concurrently by other tests in
+    // the same test binary, so only the thread-local meter is exact here. The
+    // global counters must still include at least this division's work.
     let (total, truncations) = take_division_totals();
-    assert_eq!(total, budgeted.cells);
-    assert_eq!(truncations, 1);
+    let expected = budgeted.cells;
+    assert!(
+        total >= expected,
+        "global cells {total} did not include the {expected} cells spent on this thread"
+    );
+    assert!(
+        truncations >= 1,
+        "global truncations {truncations} did not include this truncated division"
+    );
 }
