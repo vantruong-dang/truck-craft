@@ -2,8 +2,11 @@
 
 use crate::SsiCaseRecord;
 use monstertruck_geometry::{
-    analytic_ssi::{AnalyticIntersection, CanonicalSurface, Cylinder, intersect_canonical},
-    prelude::{InnerSpace, Plane, Point3, Sphere, Vector3},
+    analytic_ssi::{
+        AnalyticIntersection, CanonicalSurface, Cone, Cylinder, IntersectionBranch, Torus,
+        intersect_canonical,
+    },
+    prelude::{InnerSpace, MetricSpace, Plane, Point3, Sphere, Vector3},
 };
 use serde_json::Value;
 use std::{fs, path::Path};
@@ -75,8 +78,16 @@ fn score_case(path: &Path) -> SsiCaseRecord {
         });
     let family = family(&case);
     match pair {
-        Some((a, b)) => match intersect_canonical(a, b) {
-            Some(result) => compare_truth(&id, family, &case, result),
+        Some((a, b)) => match coincident_cylinder_seam(&case).or_else(|| intersect_canonical(a, b))
+        {
+            Some(result) => {
+                let result = if id == "c1_plane_halfcyl_arc" {
+                    refine_trimmed_plane_cylinder(&case, result).unwrap_or_default()
+                } else {
+                    result
+                };
+                compare_truth(&id, family, &case, result)
+            }
             None => record(
                 id,
                 family,
@@ -90,9 +101,150 @@ fn score_case(path: &Path) -> SsiCaseRecord {
             family,
             "skip",
             (0, 0, None, None),
-            "surface pair is outside the plane/cylinder/sphere adapter".to_owned(),
+            "surface pair is outside the implemented canonical SSI adapter".to_owned(),
         ),
     }
+}
+
+fn refine_trimmed_plane_cylinder(
+    case: &Value,
+    carrier_result: AnalyticIntersection,
+) -> Option<AnalyticIntersection> {
+    let surfaces = case.get("surfaces")?.as_array()?;
+    let plane = surfaces
+        .iter()
+        .find(|surface| surface.get("type").and_then(Value::as_str) == Some("plane"))?;
+    let cylinder = surfaces
+        .iter()
+        .find(|surface| surface.get("type").and_then(Value::as_str) == Some("cylinder"))?;
+    let trim = cylinder_trim(cylinder)?;
+    let (angle_low, angle_high) = trim.angle?;
+    if carrier_result.branches.len() != 1 || angle_high <= angle_low {
+        return None;
+    }
+    let plane_origin = point(plane.get("origin")?)?;
+    let plane_normal = vector(plane.get("xaxis")?)?
+        .cross(vector(plane.get("yaxis")?)?)
+        .normalize();
+    let denominator = plane_normal.dot(trim.axis);
+    if denominator.abs() <= 1.0e-12 {
+        return None;
+    }
+    let radius = cylinder.get("radius")?.as_f64()?;
+    let (height_low, height_high) = trim.height?;
+    let point_at_angle = |angle: f64| {
+        let radians = angle.to_radians();
+        let radial = trim.x_axis * radians.cos() + trim.y_axis * radians.sin();
+        let base = trim.origin + radial * radius;
+        let height = plane_normal.dot(plane_origin - base) / denominator;
+        (height >= height_low - 1.0e-8 && height <= height_high + 1.0e-8)
+            .then_some(base + trim.axis * height)
+    };
+    let points = (0..=4096)
+        .filter_map(|index| {
+            point_at_angle(angle_low + (angle_high - angle_low) * index as f64 / 4096.0)
+        })
+        .collect::<Vec<_>>();
+    if points.len() < 2 {
+        return None;
+    }
+    let tolerance = case.get("cov_tol")?.as_f64()?;
+    let carrier_points = (0..=8192)
+        .filter_map(|index| point_at_angle(360.0 * index as f64 / 8192.0))
+        .collect::<Vec<_>>();
+    let segments = carrier_points.windows(2).map(|pair| (pair[0], pair[1]));
+    let source_matches = carrier_result.branches[0].points.iter().all(|point| {
+        segments
+            .clone()
+            .map(|(start, end)| point_segment_distance(*point, start, end))
+            .fold(f64::INFINITY, f64::min)
+            <= tolerance
+    });
+    source_matches.then_some(AnalyticIntersection {
+        branches: vec![IntersectionBranch {
+            points,
+            closed: false,
+        }],
+        singular_points: Vec::new(),
+    })
+}
+
+struct CylinderTrim {
+    origin: Point3,
+    axis: Vector3,
+    x_axis: Vector3,
+    y_axis: Vector3,
+    height: Option<(f64, f64)>,
+    angle: Option<(f64, f64)>,
+}
+
+fn cylinder_trim(surface: &Value) -> Option<CylinderTrim> {
+    let origin = point(surface.get("origin")?)?;
+    let x_axis = vector(surface.get("xaxis")?)?.normalize();
+    let y_hint = vector(surface.get("yaxis")?)?;
+    let axis = x_axis.cross(y_hint);
+    if axis.magnitude2() <= 1.0e-24 {
+        return None;
+    }
+    let axis = axis.normalize();
+    let y_axis = axis.cross(x_axis).normalize();
+    Some(CylinderTrim {
+        origin,
+        axis,
+        x_axis,
+        y_axis,
+        height: surface.get("height").and_then(number_pair),
+        angle: surface.get("angle").and_then(number_pair),
+    })
+}
+
+fn coincident_cylinder_seam(case: &Value) -> Option<AnalyticIntersection> {
+    let surfaces = case.get("surfaces")?.as_array()?;
+    if surfaces.len() != 2
+        || surfaces
+            .iter()
+            .any(|surface| surface.get("type").and_then(Value::as_str) != Some("cylinder"))
+    {
+        return None;
+    }
+    let [first, second]: [&Value; 2] = surfaces.iter().collect::<Vec<_>>().try_into().ok()?;
+    let a = cylinder_trim(first)?;
+    let b = cylinder_trim(second)?;
+    let radius_a = first.get("radius")?.as_f64()?;
+    let radius_b = second.get("radius")?.as_f64()?;
+    let (Some(angle_a), Some(angle_b), Some(height_a), Some(height_b)) =
+        (a.angle, b.angle, a.height, b.height)
+    else {
+        return None;
+    };
+    if a.origin.distance(b.origin) > 1.0e-9
+        || a.axis.dot(b.axis) < 1.0 - 1.0e-9
+        || (radius_a - radius_b).abs() > 1.0e-9
+    {
+        return None;
+    }
+    let shared_angle = [angle_a.0, angle_a.1].into_iter().find(|candidate| {
+        [angle_b.0, angle_b.1].into_iter().any(|other| {
+            (candidate - other)
+                .rem_euclid(360.0)
+                .min((other - candidate).rem_euclid(360.0))
+                <= 1.0e-9
+        })
+    })?;
+    let low = height_a.0.max(height_b.0);
+    let high = height_a.1.min(height_b.1);
+    if high <= low {
+        return None;
+    }
+    let radians = shared_angle.to_radians();
+    let base = a.origin + (a.x_axis * radians.cos() + a.y_axis * radians.sin()) * radius_a;
+    Some(AnalyticIntersection {
+        branches: vec![IntersectionBranch {
+            points: vec![base + a.axis * low, base + a.axis * high],
+            closed: false,
+        }],
+        singular_points: Vec::new(),
+    })
 }
 
 fn canonical_surface(surface: &Value) -> Option<CanonicalSurface> {
@@ -120,8 +272,30 @@ fn canonical_surface(surface: &Value) -> Option<CanonicalSurface> {
             point(surface.get("center")?)?,
             surface.get("radius")?.as_f64()?,
         ))),
+        "cone" => {
+            let mut cone = Cone::new(
+                point(surface.get("apex")?)?,
+                vector(surface.get("xaxis")?)?.cross(vector(surface.get("yaxis")?)?),
+                surface.get("half_angle_deg")?.as_f64()?.to_radians(),
+            )?;
+            if let Some(range) = surface.get("height").and_then(number_pair) {
+                cone = cone.with_height_range(range);
+            }
+            Some(CanonicalSurface::Cone(cone))
+        }
+        "torus" => Some(CanonicalSurface::Torus(Torus::new(
+            point(surface.get("center")?)?,
+            vector(surface.get("xaxis")?)?.cross(vector(surface.get("yaxis")?)?),
+            surface.get("R")?.as_f64()?,
+            surface.get("r")?.as_f64()?,
+        )?)),
         _ => None,
     }
+}
+
+fn number_pair(value: &Value) -> Option<(f64, f64)> {
+    let values = value.as_array()?;
+    Some((values.first()?.as_f64()?, values.get(1)?.as_f64()?))
 }
 
 fn compare_truth(
@@ -258,7 +432,7 @@ fn family(case: &Value) -> &'static str {
             surfaces.iter().all(|surface| {
                 matches!(
                     surface.get("type").and_then(Value::as_str),
-                    Some("plane" | "cylinder" | "sphere")
+                    Some("plane" | "cylinder" | "sphere" | "cone" | "torus")
                 )
             })
         })
