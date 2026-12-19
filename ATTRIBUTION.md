@@ -24,6 +24,7 @@ commit SHA.
 | [#32](https://github.com/virtualritz/monstertruck/pull/32) | `1b6f1de61e929ecd636cf7dadf8b64174f9b4986` | `fix(geometry): cut onto a knot just above the cut parameter`; adapted to the 0.4.3 tree with the new `cut_near_knot` regression test. |
 | [#29](https://github.com/virtualritz/monstertruck/pull/29) | `882d6cfb25b6a38c7caade2e5ebd7cbf357616b3` | `perf: divide intersection curves along their leader, thinned to the tolerance`; includes `thin_division`, leader-following division, and the geometry/modeling division tests. |
 | [#31](https://github.com/virtualritz/monstertruck/pull/31) | `d52dd8818b619a15b71a791b80370158cbcfc1ce`, `f82dbe73a94ca39ce6e770d8903d3b061b91159a`, `79ef869bc221bbe5cc0b7aefe708e6c6c92f01d6` | `fix(meshing)`: collision culling gap and on-plane tracing; `feat(solid)`: normalized boolean entry points; `fix(solid)`: coplanar pre-split, 5-ray classification, degenerate loops and holes. |
+| [#30](https://github.com/virtualritz/monstertruck/pull/30) | `55d2a87fc29810cff9a80cd1b2d7290ee1f15bb9`, `1e203fb0b40317a03c16f5880b078169f96e08c2` | `fix(fillet)!`: shared-topology chain blending, `FilletError::VertexBlendUnsupported`, original curve/surface restoration, and chord-length corner interpolation; adds fillet regression and corner-accuracy tests. |
 
 ## Reference projects
 

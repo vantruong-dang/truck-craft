@@ -14,6 +14,13 @@ monstertruck 0.4.0.
 
 ## Unreleased
 
+### Breaking
+
+- **`monstertruck-fillet`: `FilletError::VertexBlendUnsupported`.** Three or
+  more selected fillet edges meeting at one vertex now return this variant
+  instead of building a shell that cannot close. `FilletError` is not
+  `#[non_exhaustive]`, so exhaustive matches need the new arm.
+
 ### Changed
 
 - **Workspace pinned to stable Rust `1.100.1`.** `rust-toolchain.toml` no
