@@ -16,6 +16,7 @@
 
 pub mod cases;
 pub mod check;
+mod ssi_corpus;
 
 use serde::Serialize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -154,6 +155,29 @@ pub struct JsonReport<'a> {
     pub cases: &'a [CaseRecord],
     /// Optional external oracle results.
     pub oracles: &'a [OracleRecord],
+    /// Direct analytic SSI comparisons against the fetched corpus, when requested.
+    pub ssi_corpus: &'a [SsiCaseRecord],
+}
+
+/// One direct analytic SSI comparison against an upstream corpus case.
+#[derive(Clone, Debug, Serialize)]
+pub struct SsiCaseRecord {
+    /// Corpus case identifier.
+    pub id: String,
+    /// Surface family used for grouping.
+    pub family: String,
+    /// `pass`, `fail`, or `skip`.
+    pub outcome: String,
+    /// Expected closed/open branch count.
+    pub expected_branches: usize,
+    /// Branch count returned by the analytic API.
+    pub actual_branches: usize,
+    /// Maximum nearest-sample distance from corpus truth to analytic samples.
+    pub max_truth_deviation: Option<f64>,
+    /// Corpus coverage tolerance.
+    pub coverage_tolerance: Option<f64>,
+    /// Explanation or unsupported geometry reason.
+    pub detail: String,
 }
 
 /// All registered cases in deterministic order.
@@ -357,8 +381,18 @@ pub fn run_oracles(step_files: &[String]) -> Vec<OracleRecord> {
 pub fn json_report(
     cases: &[CaseRecord],
     oracles: &[OracleRecord],
+    ssi_corpus: &[SsiCaseRecord],
 ) -> Result<String, serde_json::Error> {
-    serde_json::to_string_pretty(&JsonReport { cases, oracles })
+    serde_json::to_string_pretty(&JsonReport {
+        cases,
+        oracles,
+        ssi_corpus,
+    })
+}
+
+/// Runs direct canonical analytic SSI cases found in the local fetched corpus.
+pub fn run_ssi_corpus() -> Vec<SsiCaseRecord> {
+    ssi_corpus::run()
 }
 
 /// Runs every registered case.

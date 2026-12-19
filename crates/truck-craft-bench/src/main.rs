@@ -4,8 +4,8 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use truck_craft_bench::run_suites_isolated;
 use truck_craft_bench::{
-    Outcome, Suite, WorkerCaseResult, json_report, markdown_report, run_case_by_id, run_oracles,
-    summary_report,
+    Outcome, SsiCaseRecord, Suite, WorkerCaseResult, json_report, markdown_report, run_case_by_id,
+    run_oracles, run_ssi_corpus, summary_report,
 };
 #[cfg(target_arch = "wasm32")]
 use truck_craft_bench::{run_all, run_suites};
@@ -40,6 +40,7 @@ fn main() -> std::process::ExitCode {
     let mut json_path = None;
     let mut oracle_steps = Vec::new();
     let mut oracle_requested = false;
+    let mut ssi_requested = false;
     let mut arguments = raw_arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -52,6 +53,7 @@ fn main() -> std::process::ExitCode {
                 }
             },
             "--oracles" => oracle_requested = true,
+            "--ssi-corpus" => ssi_requested = true,
             "--oracle-step" => match arguments.next() {
                 Some(path) => {
                     oracle_steps.push(path);
@@ -128,6 +130,11 @@ fn main() -> std::process::ExitCode {
     } else {
         Vec::new()
     };
+    let ssi_corpus = if ssi_requested {
+        run_ssi_corpus()
+    } else {
+        Vec::new()
+    };
     println!("{}", summary_report(&records));
     println!();
     println!("{}", markdown_report(&records));
@@ -142,8 +149,11 @@ fn main() -> std::process::ExitCode {
             );
         });
     }
+    if !ssi_corpus.is_empty() {
+        print_ssi_summary(&ssi_corpus);
+    }
     if let Some(path) = json_path {
-        match json_report(&records, &oracles)
+        match json_report(&records, &oracles, &ssi_corpus)
             .and_then(|json| std::fs::write(&path, json).map_err(serde_json::Error::io))
         {
             Ok(()) => println!("\nJSON report: {}", path.display()),
@@ -161,7 +171,11 @@ fn main() -> std::process::ExitCode {
         .iter()
         .filter(|record| record.outcome == "fail")
         .count();
-    let failures = case_failures + oracle_failures;
+    let ssi_failures = ssi_corpus
+        .iter()
+        .filter(|record| record.outcome == "fail")
+        .count();
+    let failures = case_failures + oracle_failures + ssi_failures;
     if strict && failures > 0 {
         std::process::ExitCode::FAILURE
     } else {
@@ -169,11 +183,54 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+fn print_ssi_summary(records: &[SsiCaseRecord]) {
+    println!("\nSSI corpus analytic comparison (carrier surfaces; face trims are not clipped):");
+    ["analytic", "other_analytic", "nurbs_y23"]
+        .iter()
+        .for_each(|family| {
+            let grouped: Vec<_> = records
+                .iter()
+                .filter(|record| record.family == *family)
+                .collect();
+            if grouped.is_empty() {
+                return;
+            }
+            let pass = grouped
+                .iter()
+                .filter(|record| record.outcome == "pass")
+                .count();
+            let fail = grouped
+                .iter()
+                .filter(|record| record.outcome == "fail")
+                .count();
+            let skip = grouped
+                .iter()
+                .filter(|record| record.outcome == "skip")
+                .count();
+            println!(
+                "- {family}: {pass} pass, {fail} fail, {skip} skip / {}",
+                grouped.len()
+            );
+            grouped
+                .iter()
+                .filter(|record| record.outcome != "pass")
+                .for_each(|record| {
+                    println!(
+                        "  - {} {}: {}",
+                        record.outcome.to_uppercase(),
+                        record.id,
+                        record.detail
+                    )
+                });
+        });
+}
+
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D ...] [--strict] [--json PATH] [--oracles] [--oracle-step STEP]...\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]...\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
+         and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\
          and `--oracle-step STEP` supplies a STEP file (repeatable).\n\
          With no suite labels every suite runs. `--strict` exits non-zero when any case fails."
     );

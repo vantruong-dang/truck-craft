@@ -2,18 +2,17 @@ use crate::OracleRecord;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn run(step_files: &[String]) -> Vec<OracleRecord> {
     step_files
         .iter()
         .flat_map(|step| {
             let mut solidcraft_record = solidcraft(step);
-            let mut gmsh_record = gmsh(step);
-            compare_volumes(&mut solidcraft_record, &mut gmsh_record);
-            [solidcraft_record, gmsh_record]
+            let mut gmsh_linear_record = gmsh(step, 1);
+            let mut gmsh_order2_record = gmsh(step, 2);
+            compare_volumes(&mut solidcraft_record, &mut gmsh_linear_record);
+            compare_volumes(&mut solidcraft_record, &mut gmsh_order2_record);
+            [solidcraft_record, gmsh_linear_record, gmsh_order2_record]
         })
         .collect()
 }
@@ -26,14 +25,24 @@ fn solidcraft(step: &str) -> OracleRecord {
     let Some(executable) = find_program("solidcraft-cli") else {
         return skipped("solidcraft-cli", step, "solidcraft-cli is not on PATH");
     };
-    let report = temp_path("solidcraft", "json");
+    let temporary_directory = match tempfile::tempdir() {
+        Ok(directory) => directory,
+        Err(error) => {
+            return failed(
+                "solidcraft-cli",
+                step,
+                &format!("could not create temporary directory: {error}"),
+            );
+        }
+    };
+    let report = temporary_directory.path().join("solidcraft-report.json");
     let output = Command::new(executable)
         .args(["eval", "--in"])
         .arg(input)
         .arg("--json-out")
         .arg(&report)
         .output();
-    let record = match output {
+    match output {
         Ok(output) if output.status.success() => match fs::read_to_string(&report)
             .map_err(|error| format!("could not read measurement report: {error}"))
             .and_then(|text| parse_solidcraft_report(&text))
@@ -72,12 +81,10 @@ fn solidcraft(step: &str) -> OracleRecord {
             step,
             &format!("could not launch: {error}"),
         ),
-    };
-    let _ = fs::remove_file(report);
-    record
+    }
 }
 
-fn gmsh(step: &str) -> OracleRecord {
+fn gmsh(step: &str, order: u8) -> OracleRecord {
     let input = Path::new(step);
     if !input.is_file() {
         return skipped("wsl-gmsh", step, "STEP input file does not exist");
@@ -89,38 +96,49 @@ fn gmsh(step: &str) -> OracleRecord {
         Ok(path) => path,
         Err(reason) => return skipped("wsl-gmsh", step, &reason),
     };
-    let mesh_windows = temp_path("truck-craft-gmsh", "msh");
+    let temporary_directory = match tempfile::tempdir() {
+        Ok(directory) => directory,
+        Err(error) => {
+            return failed(
+                "wsl-gmsh",
+                step,
+                &format!("could not create temporary directory: {error}"),
+            );
+        }
+    };
+    let mesh_windows = temporary_directory.path().join("mesh.msh");
     let mesh_linux = match wsl_path(&wsl, &mesh_windows) {
         Ok(path) => path,
         Err(reason) => return skipped("wsl-gmsh", step, &reason),
     };
-    let output = Command::new(wsl)
-        .args([
-            "gmsh",
-            &input,
-            "-3",
-            "-format",
-            "msh2",
-            "-o",
-            &mesh_linux,
-            "-v",
-            "0",
-        ])
-        .output();
-    let record = match output {
+    let oracle_name = if order == 2 {
+        "wsl-gmsh-order2"
+    } else {
+        "wsl-gmsh-linear"
+    };
+    let order_flag = if order == 2 { " -order 2" } else { "" };
+    let command = format!(
+        "OMP_NUM_THREADS=4 gmsh {} -3 -format msh2 -o {} -v 0{}",
+        bash_quote(&input),
+        bash_quote(&mesh_linux),
+        order_flag
+    );
+    let output = Command::new(wsl).args(["bash", "-lc", &command]).output();
+    match output {
         Ok(output) if output.status.success() => match fs::read_to_string(&mesh_windows) {
             Ok(mesh) => match tetra_volume(&mesh) {
                 Ok(volume) => OracleRecord {
-                    oracle: "wsl-gmsh".to_owned(),
+                    oracle: oracle_name.to_owned(),
                     input: Some(step.to_owned()),
                     outcome: "pass".to_owned(),
-                    detail: "STEP meshed successfully; volume is the sum of linear tetrahedra"
-                        .to_owned(),
+                    detail: format!(
+                        "STEP meshed successfully with order {order}; tetrahedral volume approximation"
+                    ),
                     volume: Some(volume),
                     watertight: None,
                 },
                 Err(error) => OracleRecord {
-                    oracle: "wsl-gmsh".to_owned(),
+                    oracle: oracle_name.to_owned(),
                     input: Some(step.to_owned()),
                     outcome: "fail".to_owned(),
                     detail: error,
@@ -129,7 +147,7 @@ fn gmsh(step: &str) -> OracleRecord {
                 },
             },
             Err(error) => OracleRecord {
-                oracle: "wsl-gmsh".to_owned(),
+                oracle: oracle_name.to_owned(),
                 input: Some(step.to_owned()),
                 outcome: "fail".to_owned(),
                 detail: format!("meshing succeeded but output could not be read: {error}"),
@@ -138,7 +156,7 @@ fn gmsh(step: &str) -> OracleRecord {
             },
         },
         Ok(output) => OracleRecord {
-            oracle: "wsl-gmsh".to_owned(),
+            oracle: oracle_name.to_owned(),
             input: Some(step.to_owned()),
             outcome: "fail".to_owned(),
             detail: format!(
@@ -149,10 +167,8 @@ fn gmsh(step: &str) -> OracleRecord {
             volume: None,
             watertight: None,
         },
-        Err(error) => skipped("wsl-gmsh", step, &format!("could not launch: {error}")),
-    };
-    let _ = fs::remove_file(mesh_windows);
-    record
+        Err(error) => skipped(oracle_name, step, &format!("could not launch: {error}")),
+    }
 }
 
 fn wsl_path(wsl: &Path, path: &Path) -> Result<String, String> {
@@ -186,9 +202,19 @@ fn find_program(name: &str) -> Option<PathBuf> {
         })
 }
 
-fn temp_path(prefix: &str, extension: &str) -> PathBuf {
-    let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{prefix}-{}-{id}.{extension}", std::process::id()))
+fn bash_quote(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', "'\\''"))
+}
+
+fn failed(oracle: &str, input: &str, detail: &str) -> OracleRecord {
+    OracleRecord {
+        oracle: oracle.to_owned(),
+        input: Some(input.to_owned()),
+        outcome: "fail".to_owned(),
+        detail: detail.to_owned(),
+        volume: None,
+        watertight: None,
+    }
 }
 
 fn skipped(oracle: &str, input: &str, detail: &str) -> OracleRecord {
@@ -255,48 +281,92 @@ fn tetra_volume(mesh: &str) -> Result<f64, String> {
         .take(element_count)
         .filter_map(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
-            (fields.get(1)?.parse::<usize>().ok()? == 4).then_some(fields)
+            matches!(fields.get(1)?.parse::<usize>().ok()?, 4 | 11).then_some(fields)
         })
         .try_fold(0.0, |sum, fields| {
+            let element_type: usize = fields
+                .get(1)
+                .ok_or("MSH element type is missing")?
+                .parse()
+                .map_err(|_| "MSH element type is invalid")?;
             let tag_count: usize = fields
                 .get(2)
                 .ok_or("MSH tetrahedron tags are missing")?
                 .parse()
                 .map_err(|_| "MSH tetrahedron tag count is invalid")?;
             let first_node = 3 + tag_count;
-            let ids: [usize; 4] = fields
-                .get(first_node..first_node + 4)
+            let node_count = if element_type == 11 { 10 } else { 4 };
+            let ids: Vec<usize> = fields
+                .get(first_node..first_node + node_count)
                 .ok_or("MSH tetrahedron connectivity is incomplete")?
                 .iter()
                 .map(|id| id.parse().map_err(|_| "MSH tetrahedron node ID is invalid"))
-                .collect::<Result<Vec<_>, _>>()?
-                .try_into()
-                .map_err(|_| "MSH tetrahedron needs four corner nodes")?;
+                .collect::<Result<_, _>>()?;
             let coordinates: Vec<_> = ids
+                .iter()
                 .map(|id| {
                     nodes
-                        .get(&id)
+                        .get(id)
                         .copied()
                         .ok_or("MSH tetrahedron references an unknown node")
                 })
-                .into_iter()
                 .collect::<Result<_, _>>()?;
-            let [a, b, c, d]: [[f64; 3]; 4] = coordinates
-                .try_into()
-                .map_err(|_| "MSH tetrahedron needs four node coordinates")?;
-            let ab = subtract(b, a);
-            let ac = subtract(c, a);
-            let ad = subtract(d, a);
-            let determinant = ab[0] * (ac[1] * ad[2] - ac[2] * ad[1])
-                - ab[1] * (ac[0] * ad[2] - ac[2] * ad[0])
-                + ab[2] * (ac[0] * ad[1] - ac[1] * ad[0]);
-            Ok::<_, String>(sum + determinant.abs() / 6.0)
+            let volume = if element_type == 4 {
+                tetra_linear_volume(
+                    *coordinates
+                        .first()
+                        .ok_or("MSH tetrahedron is missing node 1")?,
+                    *coordinates
+                        .get(1)
+                        .ok_or("MSH tetrahedron is missing node 2")?,
+                    *coordinates
+                        .get(2)
+                        .ok_or("MSH tetrahedron is missing node 3")?,
+                    *coordinates
+                        .get(3)
+                        .ok_or("MSH tetrahedron is missing node 4")?,
+                )
+            } else {
+                tetra_quadratic_volume(&coordinates)?
+            };
+            Ok::<_, String>(sum + volume)
         })?;
     if volume.is_finite() && volume > 0.0 {
         Ok(volume)
     } else {
         Err("MSH output contains no positive tetrahedral volume".to_owned())
     }
+}
+
+fn tetra_linear_volume(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
+    let ab = subtract(b, a);
+    let ac = subtract(c, a);
+    let ad = subtract(d, a);
+    let determinant = ab[0] * (ac[1] * ad[2] - ac[2] * ad[1])
+        - ab[1] * (ac[0] * ad[2] - ac[2] * ad[0])
+        + ab[2] * (ac[0] * ad[1] - ac[1] * ad[0]);
+    determinant.abs() / 6.0
+}
+
+fn tetra_quadratic_volume(nodes: &[[f64; 3]]) -> Result<f64, String> {
+    let [a, b, c, d, ab, bc, ca, ad, bd, cd]: [[f64; 3]; 10] = nodes
+        .to_vec()
+        .try_into()
+        .map_err(|_| "second-order tetrahedron needs 10 nodes")?;
+    let corner_tetrahedra = [
+        [a, ab, ca, ad],
+        [ab, b, bc, bd],
+        [ca, bc, c, cd],
+        [ad, bd, cd, d],
+        [ab, ca, ad, cd],
+        [ab, ca, bc, cd],
+        [ab, ad, bd, cd],
+        [ab, bc, bd, cd],
+    ];
+    Ok(corner_tetrahedra
+        .into_iter()
+        .map(|[a, b, c, d]| tetra_linear_volume(a, b, c, d))
+        .sum())
 }
 
 fn subtract(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
