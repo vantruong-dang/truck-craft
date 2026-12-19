@@ -17,7 +17,7 @@ pub mod check;
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "external-oracles", not(target_arch = "wasm32")))]
 mod oracle;
 
 /// The four benchmark tiers.
@@ -122,6 +122,8 @@ pub struct OracleRecord {
     pub detail: String,
     /// Measured mesh volume, when available.
     pub volume: Option<f64>,
+    /// Watertightness reported by a B-Rep oracle, when available.
+    pub watertight: Option<bool>,
 }
 
 /// Full machine-readable benchmark output.
@@ -191,6 +193,7 @@ pub fn run_oracles(step_files: &[String]) -> Vec<OracleRecord> {
                     outcome: "skip".to_owned(),
                     detail: "external oracle support is disabled for this build".to_owned(),
                     volume: None,
+                    watertight: None,
                 })
         })
         .collect();

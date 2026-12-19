@@ -99,9 +99,9 @@ fn main() -> std::process::ExitCode {
         });
     }
     if let Some(path) = json_path {
-        match json_report(&records, &oracles).and_then(|json| {
-            std::fs::write(&path, json).map_err(|error| serde_json::Error::io(error))
-        }) {
+        match json_report(&records, &oracles)
+            .and_then(|json| std::fs::write(&path, json).map_err(serde_json::Error::io))
+        {
             Ok(()) => println!("\nJSON report: {}", path.display()),
             Err(error) => {
                 eprintln!("could not write JSON report {}: {error}", path.display());
@@ -109,10 +109,15 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
-    let failures = records
+    let case_failures = records
         .iter()
         .filter(|record| record.outcome == Outcome::Fail)
         .count();
+    let oracle_failures = oracles
+        .iter()
+        .filter(|record| record.outcome == "fail")
+        .count();
+    let failures = case_failures + oracle_failures;
     if strict && failures > 0 {
         std::process::ExitCode::FAILURE
     } else {

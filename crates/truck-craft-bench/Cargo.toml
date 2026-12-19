@@ -10,12 +10,12 @@ publish = false
 [dependencies]
 monstertruck-io = { workspace = true, features = ["step"] }
 monstertruck-meshing = { workspace = true }
-monstertruck-modeling = { workspace = true }
+monstertruck-modeling = { workspace = true, features = ["fillet"] }
 monstertruck-solid = { workspace = true }
 monstertruck-topology = { workspace = true }
-rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+truck-craft-verify = { workspace = true }
 
 [features]
 default = []
@@ -28,5 +28,5 @@ criterion = { workspace = true }
 name = "kernel"
 harness = false
 
-[lints]
-workspace = true
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true }

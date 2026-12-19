@@ -10,6 +10,8 @@ cargo run -p truck-craft-bench
 cargo run -p truck-craft-bench -- A C --strict
 cargo run -p truck-craft-bench -- C --json target/bench.json
 cargo run -p truck-craft-bench --features external-oracles -- A --oracle-step resources/step/sample.step --json target/oracles.json
+cargo run -p truck-craft-bench --example export-cube-step -- target/oracle-cube.step
+cargo run -p truck-craft-bench --features external-oracles -- --oracle-step target/oracle-cube.step
 ```
 
 With no suite labels every suite runs. `--strict` exits non-zero when any case
@@ -26,13 +28,19 @@ paths on Windows). `solidcraft-cli eval` checks STEP import and measurement;
 Missing tools or inputs are reported as `skip`, and the oracle measurements are
 not silently treated as agreement with Builder expectations.
 
+Fetch the optional SSI corpus with `scripts/fetch-ssi-corpus.ps1`. It is stored
+under the already gitignored `truck-craft-bench/corpus/ssi-corpus` directory;
+the upstream license files and per-case source notes are retained, including
+the CC-BY attribution on the `y23_*` cases. The bench marks those cases skipped
+until a compatible SSI runner is provided.
+
 ## Suites
 
 | Suite | Focus |
 | --- | --- |
 | A | Coplanar stacks, flush pockets and notches, small holes at scales `0.01`, `1`, `100`, annular boss, `2e-16` coplanar offsets. |
 | B | Analytic cylinder-cylinder and cylinder-plate intersections; external `ssi-corpus` and `brep-bench` slots. |
-| C | 16-hole plate, near-miss gaps `1e-4..1e-3`, near-miss overlap, cylinder seam cut. |
+| C | 16-hole plate, near-miss gaps `1e-4..1e-3`, explicit `0..1e-2` gap sweep at `tol=0.05`, constant-radius fillet circularity, near-miss overlap and cylinder seam cut. |
 | D | STEP save/parse/reload, punched-cube STEP round-trip, invalid-tolerance fail-closed gate, repeated-union determinism. |
 
 Every `Ok` solid is checked for non-empty closed oriented shells, geometric
