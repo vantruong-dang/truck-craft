@@ -1,13 +1,38 @@
 //! Command-line entry point for the `truck-craft` benchmark harness.
 
-use truck_craft_bench::{Outcome, Suite, markdown_report, run_all, run_suites, summary_report};
+use std::path::PathBuf;
+use truck_craft_bench::{
+    Outcome, Suite, json_report, markdown_report, run_all, run_oracles, run_suites, summary_report,
+};
 
 fn main() -> std::process::ExitCode {
     let mut suites = Vec::new();
     let mut strict = false;
-    for argument in std::env::args().skip(1) {
+    let mut json_path = None;
+    let mut oracle_steps = Vec::new();
+    let mut oracle_requested = false;
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--strict" => strict = true,
+            "--json" => match arguments.next() {
+                Some(path) => json_path = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("--json requires an output path");
+                    return std::process::ExitCode::from(2);
+                }
+            },
+            "--oracles" => oracle_requested = true,
+            "--oracle-step" => match arguments.next() {
+                Some(path) => {
+                    oracle_steps.push(path);
+                    oracle_requested = true;
+                }
+                None => {
+                    eprintln!("--oracle-step requires a STEP path");
+                    return std::process::ExitCode::from(2);
+                }
+            },
             "--help" | "-h" => {
                 print_help();
                 return std::process::ExitCode::SUCCESS;
@@ -27,9 +52,63 @@ fn main() -> std::process::ExitCode {
     } else {
         run_suites(&suites)
     };
+    let oracle_steps = if oracle_steps.is_empty() && oracle_requested {
+        std::env::var("TRUCK_CRAFT_ORACLE_STEP")
+            .ok()
+            .map(|paths| {
+                paths
+                    .split(';')
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        oracle_steps
+    };
+    let oracles = if oracle_requested {
+        if oracle_steps.is_empty() {
+            run_oracles(&[String::new()])
+                .into_iter()
+                .map(|mut record| {
+                    record.input = None;
+                    record.detail =
+                        "no STEP files supplied; pass --oracle-step or set TRUCK_CRAFT_ORACLE_STEP"
+                            .to_owned();
+                    record
+                })
+                .collect()
+        } else {
+            run_oracles(&oracle_steps)
+        }
+    } else {
+        Vec::new()
+    };
     println!("{}", summary_report(&records));
     println!();
     println!("{}", markdown_report(&records));
+    if !oracles.is_empty() {
+        println!("\nExternal oracles:");
+        oracles.iter().for_each(|record| {
+            println!(
+                "- {} {}: {}",
+                record.outcome.to_uppercase(),
+                record.oracle,
+                record.detail
+            );
+        });
+    }
+    if let Some(path) = json_path {
+        match json_report(&records, &oracles).and_then(|json| {
+            std::fs::write(&path, json).map_err(|error| serde_json::Error::io(error))
+        }) {
+            Ok(()) => println!("\nJSON report: {}", path.display()),
+            Err(error) => {
+                eprintln!("could not write JSON report {}: {error}", path.display());
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
     let failures = records
         .iter()
         .filter(|record| record.outcome == Outcome::Fail)
@@ -43,8 +122,10 @@ fn main() -> std::process::ExitCode {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D ...] [--strict]\n\n\
+        "truck-craft-bench [A|B|C|D ...] [--strict] [--json PATH] [--oracles] [--oracle-step STEP]...\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
+         `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
+         and `--oracle-step STEP` supplies a STEP file (repeatable).\n\
          With no suite labels every suite runs. `--strict` exits non-zero when any case fails."
     );
 }
