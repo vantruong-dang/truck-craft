@@ -88,15 +88,6 @@ fn cycle_polygon<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         .collect()
 }
 
-fn boundary_segments<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
-    edge: &Edge<Point3, C>,
-    frame: &Frame2,
-    tol: f64,
-) -> Vec<(Point2, Point2)> {
-    let points = edge_points(edge, frame, tol);
-    points.windows(2).map(|pair| (pair[0], pair[1])).collect()
-}
-
 fn cross2(a: Vector2, b: Vector2) -> f64 {
     a.x * b.y - a.y * b.x
 }
@@ -200,23 +191,19 @@ fn choose_seams<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         .iter()
         .map(|v| frame.flat(v.point()))
         .collect();
-    let mut boundary_segments_list: Vec<(Point2, Point2)> = Vec::new();
-    for edge in region.outer.iter().chain(hole.iter()).chain(
-        region
-            .holes
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| *j != hole_index)
-            .flat_map(|(_, other)| other.iter()),
-    ) {
-        boundary_segments_list.extend(boundary_segments(edge, frame, tol));
-    }
     let outer_polygon = cycle_polygon(&region.outer, frame, tol);
     let hole_polygons: Vec<Vec<Point2>> = region
         .holes
         .iter()
         .map(|cycle| cycle_polygon(cycle, frame, tol))
         .collect();
+    let mut boundary_segments_list: Vec<(Point2, Point2)> = Vec::new();
+    for polygon in std::iter::once(&outer_polygon).chain(hole_polygons.iter()) {
+        polygon.iter().enumerate().for_each(|(i, &a)| {
+            let b = polygon[(i + 1) % polygon.len()];
+            boundary_segments_list.push((a, b));
+        });
+    }
     let in_material = |p: Point2| -> bool {
         point_in_polygon(&outer_polygon, p)
             && !hole_polygons.iter().any(|hole| point_in_polygon(hole, p))
@@ -389,7 +376,6 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     if euler <= 2 && euler.rem_euclid(2) == 0 {
         return Ok(shell.clone());
     }
-    let tol = PLANAR_SPLIT_TOLERANCE;
     let mut out = Shell::with_capacity(shell.len());
     for face in shell.face_iter() {
         let wires = face.absolute_boundaries().clone();
@@ -404,6 +390,16 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             continue;
         };
         let surface = face.surface();
+        let face_bounds: BoundingBox<Point3> =
+            face.vertex_iter().map(|vertex| vertex.point()).collect();
+        let face_scale = if face_bounds.is_empty() {
+            1.0
+        } else {
+            face_bounds.diameter()
+        };
+        // Scale the collision sampling tolerance with the face size.
+        // Large planar holes would otherwise emit thousands of segments.
+        let tol = (PLANAR_SPLIT_TOLERANCE * face_scale).max(PLANAR_SPLIT_TOLERANCE);
         let frame = Frame2::from_normal(plane.origin(), plane.normal());
         let cycles: Vec<Vec<Edge<Point3, C>>> = wires
             .iter()
