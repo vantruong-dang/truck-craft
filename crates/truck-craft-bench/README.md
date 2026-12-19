@@ -8,11 +8,23 @@ member and is never published (`publish = false`).
 ```bash
 cargo run -p truck-craft-bench
 cargo run -p truck-craft-bench -- A C --strict
+cargo run -p truck-craft-bench -- C --json target/bench.json
+cargo run -p truck-craft-bench --features external-oracles -- A --oracle-step resources/step/sample.step --json target/oracles.json
 ```
 
 With no suite labels every suite runs. `--strict` exits non-zero when any case
 fails; without it the command prints the scoreboard and exits zero so baseline
 failures remain visible without breaking local runs.
+
+Native cases run in parallel and are returned in canonical case-ID order.
+`wasm32` uses the same cases sequentially. `--json PATH` writes the cases and
+oracle results as JSON. External checks are optional: build with the
+`external-oracles` feature and pass one or more Builder-produced STEP files via
+`--oracle-step PATH` (or `TRUCK_CRAFT_ORACLE_STEP`, using semicolons between
+paths on Windows). `solidcraft-cli eval` checks STEP import and measurement;
+`wsl gmsh` meshes the STEP and reports volume summed from its linear tetrahedra.
+Missing tools or inputs are reported as `skip`, and the oracle measurements are
+not silently treated as agreement with Builder expectations.
 
 ## Suites
 
