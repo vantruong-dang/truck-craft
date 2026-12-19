@@ -9,6 +9,7 @@
 
 use super::intersection_curve;
 use monstertruck_core::cgmath64::*;
+use monstertruck_geometry::analytic_ssi::{CanonicalSurface, intersect_canonical};
 use monstertruck_geometry::prelude::*;
 use monstertruck_meshing::prelude::*;
 use monstertruck_topology::{Vertex, *};
@@ -252,24 +253,35 @@ impl<P: Copy, C: Clone> Loops<P, C> {
         edge0: Edge<P, C>,
         status: ShapesOpStatus,
     ) -> [Option<(usize, usize)>; 2] {
-        let a = self.iter().enumerate().find_map(|(i, wire)| {
-            wire.iter().enumerate().find_map(|(j, edge)| {
-                if edge.front() == edge0.back() {
-                    Some((i, j))
-                } else {
-                    None
-                }
+        let find = |target: &Vertex<P>| {
+            self.iter().enumerate().find_map(|(i, wire)| {
+                wire.iter().enumerate().find_map(|(j, edge)| {
+                    if edge.front() == target {
+                        Some((i, j))
+                    } else {
+                        None
+                    }
+                })
             })
+        };
+        // When a vertex is shared by several wires after an earlier split,
+        // prefer the one wire that already contains both endpoints. This
+        // splits that region instead of stitching unrelated loops together.
+        let same_wire = self.iter().enumerate().find_map(|(i, wire)| {
+            let a = wire
+                .iter()
+                .enumerate()
+                .find_map(|(j, edge)| (edge.front() == edge0.back()).then_some(j));
+            let b = wire
+                .iter()
+                .enumerate()
+                .find_map(|(j, edge)| (edge.front() == edge0.front()).then_some(j));
+            a.zip(b).map(|(a, b)| (i, a, b))
         });
-        let b = self.iter().enumerate().find_map(|(i, wire)| {
-            wire.iter().enumerate().find_map(|(j, edge)| {
-                if edge.front() == edge0.front() {
-                    Some((i, j))
-                } else {
-                    None
-                }
-            })
-        });
+        let (a, b) = match same_wire {
+            Some((i, a, b)) => (Some((i, a)), Some((i, b))),
+            None => (find(edge0.back()), find(edge0.front())),
+        };
         if let Some((wire_index0, edge_index0)) = a {
             self[wire_index0].rotate_left(edge_index0);
             self[wire_index0].push_front(edge0.clone());
@@ -505,14 +517,20 @@ where
         let (a0, a1, b0, b1) = (a.min(), a.max(), b.min(), b.max());
         (0..3).all(|k| a0[k] <= b1[k] + margin && b0[k] <= a1[k] + margin)
     };
-    let planes0: Vec<_> = geom_shell0
+    let (planes0, canonical0): (
+        Vec<Option<super::coplanar::PlaneOf>>,
+        Vec<Option<CanonicalSurface>>,
+    ) = geom_shell0
         .face_iter()
-        .map(super::coplanar::plane_of)
-        .collect();
-    let planes1: Vec<_> = geom_shell1
+        .map(|face| super::coplanar::plane_and_canonical(&face))
+        .unzip();
+    let (planes1, canonical1): (
+        Vec<Option<super::coplanar::PlaneOf>>,
+        Vec<Option<CanonicalSurface>>,
+    ) = geom_shell1
         .face_iter()
-        .map(super::coplanar::plane_of)
-        .collect();
+        .map(|face| super::coplanar::plane_and_canonical(&face))
+        .unzip();
     let pairs: Vec<(usize, usize)> = (0..store0_len)
         .flat_map(|i| (0..store1_len).map(move |j| (i, j)))
         .filter(|&(i, j)| match (&bounds0[i], &bounds1[j]) {
@@ -538,6 +556,17 @@ where
     let curves_of = |&(face_index0, face_index1): &(usize, usize)| {
         let polygon0 = poly_shell0[face_index0].surface()?;
         let polygon1 = poly_shell1[face_index1].surface()?;
+        // Analytic SSI dispatch first: a proven-disjoint canonical pair skips
+        // marching entirely. Non-empty branches fall through to trimmed
+        // marching because face-domain clipping is not part of the canonical
+        // intersection result yet.
+        if let (Some(surface0), Some(surface1)) = (canonical0[face_index0], canonical1[face_index1])
+            && intersect_canonical(surface0, surface1).is_some_and(|result| {
+                result.branches.is_empty() && result.singular_points.is_empty()
+            })
+        {
+            return Some(Vec::new());
+        }
         let curves = intersection_curve::intersection_curves(
             geom_shell0[face_index0].surface(),
             &polygon0,

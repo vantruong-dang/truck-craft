@@ -78,10 +78,16 @@ pub(super) fn tolerance_layers<C, S>(
     }
 }
 
-pub(super) fn plane_of<C, S: TryIntoAnalyticSurfaceKind + Clone>(
+/// Classifies a face once, returning both its coplanar plane data and its
+/// canonical analytic carrier when recognized.
+pub(super) fn plane_and_canonical<C, S: TryIntoAnalyticSurfaceKind + Clone>(
     face: &Face<Point3, C, S>,
-) -> Option<PlaneOf> {
-    match face.surface().try_into_analytic_surface_kind()? {
+) -> (Option<PlaneOf>, Option<CanonicalSurface>) {
+    let Some(kind) = face.surface().try_into_analytic_surface_kind() else {
+        return (None, None);
+    };
+    let canonical = CanonicalSurface::from_analytic_kind(kind.clone());
+    let plane = match kind {
         AnalyticSurfaceKind::Plane(plane) => {
             let normal = plane.normal();
             let origin = plane.origin();
@@ -103,7 +109,14 @@ pub(super) fn plane_of<C, S: TryIntoAnalyticSurfaceKind + Clone>(
             })
         }
         _ => None,
-    }
+    };
+    (plane, canonical)
+}
+
+pub(super) fn plane_of<C, S: TryIntoAnalyticSurfaceKind + Clone>(
+    face: &Face<Point3, C, S>,
+) -> Option<PlaneOf> {
+    plane_and_canonical(face).0
 }
 
 pub(super) fn coplanar(a: PlaneOf, b: PlaneOf, tol: f64) -> bool {
