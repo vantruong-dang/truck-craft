@@ -2,7 +2,7 @@
 
 use super::super::check::{
     PLANAR_TOL, assert_valid_solid, cuboid, cylinder_x, cylinder_z, describe_error,
-    external_corpus_skip,
+    external_corpus_skip, skip,
 };
 use crate::BenchCase;
 use crate::Suite;
@@ -35,8 +35,8 @@ pub fn cases() -> Vec<BenchCase> {
         BenchCase {
             id: "b/ssi_corpus_external",
             suite: Suite::B,
-            description: "119-case jyviko/ssi-corpus with ground truth",
-            run: || external_corpus_skip("jyviko/ssi-corpus"),
+            description: "jyviko/ssi-corpus ground truth requiring a compatible SSI runner",
+            run: ssi_corpus_external,
         },
         BenchCase {
             id: "b/brep_bench_curved_chamfer_external",
@@ -45,6 +45,19 @@ pub fn cases() -> Vec<BenchCase> {
             run: || external_corpus_skip("brep-bench curved cases"),
         },
     ]
+}
+
+fn ssi_corpus_external() -> Result<(), String> {
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("corpus")
+        .join("ssi-corpus")
+        .join("cases")
+        .join("data");
+    if corpus.is_dir() {
+        skip("SSI corpus fetched; compatible truck-craft SSI runner is not implemented")
+    } else {
+        external_corpus_skip("jyviko/ssi-corpus")
+    }
 }
 
 fn tee_volume(radius: f64, height: f64) -> f64 {

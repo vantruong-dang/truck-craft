@@ -1,10 +1,7 @@
 //! Shared invariant checks and solid constructors for benchmark cases.
 
 use std::result::Result;
-use truck_craft_meshing::prelude::*;
-use truck_craft_modeling::*;
-use truck_craft_solid::ShapeOpsError;
-use truck_craft_topology::shell::ShellCondition;
+use truck_craft_verify::verify_shells;
 
 /// Boolean tolerance used by planar cases.
 pub const PLANAR_TOL: f64 = 0.05;
@@ -75,6 +72,8 @@ pub fn assert_valid_solid(
     if !solid.is_geometric_consistent() {
         return Err(format!("{label}: geometric consistency check failed"));
     }
+    verify_shells(solid.boundaries(), mesh_tolerance)
+        .map_err(|error| format!("{label}: TCB topology verification failed: {error}"))?;
     for (index, shell) in solid.boundaries().iter().enumerate() {
         let condition = shell.shell_condition();
         if condition != ShellCondition::Closed {

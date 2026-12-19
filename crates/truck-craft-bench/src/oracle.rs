@@ -9,7 +9,12 @@ static TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 pub(super) fn run(step_files: &[String]) -> Vec<OracleRecord> {
     step_files
         .iter()
-        .flat_map(|step| [solidcraft(step), gmsh(step)])
+        .flat_map(|step| {
+            let mut solidcraft_record = solidcraft(step);
+            let mut gmsh_record = gmsh(step);
+            compare_volumes(&mut solidcraft_record, &mut gmsh_record);
+            [solidcraft_record, gmsh_record]
+        })
         .collect()
 }
 
@@ -29,18 +34,27 @@ fn solidcraft(step: &str) -> OracleRecord {
         .arg(&report)
         .output();
     let record = match output {
-        Ok(output) if output.status.success() => {
-            let summary = fs::read_to_string(&report)
-                .map(|text| truncate(text.trim(), 240))
-                .unwrap_or_else(|error| format!("eval succeeded; report unreadable: {error}"));
-            OracleRecord {
+        Ok(output) if output.status.success() => match fs::read_to_string(&report)
+            .map_err(|error| format!("could not read measurement report: {error}"))
+            .and_then(|text| parse_solidcraft_report(&text))
+        {
+            Ok((volume, watertight, detail)) => OracleRecord {
                 oracle: "solidcraft-cli".to_owned(),
                 input: Some(step.to_owned()),
-                outcome: "pass".to_owned(),
-                detail: format!("STEP import/eval succeeded; {summary}"),
+                outcome: if watertight { "pass" } else { "fail" }.to_owned(),
+                detail: format!("STEP import/eval; closed={watertight}; {detail}"),
+                volume: Some(volume),
+                watertight: Some(watertight),
+            },
+            Err(error) => OracleRecord {
+                oracle: "solidcraft-cli".to_owned(),
+                input: Some(step.to_owned()),
+                outcome: "fail".to_owned(),
+                detail: error,
                 volume: None,
-            }
-        }
+                watertight: None,
+            },
+        },
         Ok(output) => OracleRecord {
             oracle: "solidcraft-cli".to_owned(),
             input: Some(step.to_owned()),
@@ -51,6 +65,7 @@ fn solidcraft(step: &str) -> OracleRecord {
                 truncate(&String::from_utf8_lossy(&output.stderr), 400)
             ),
             volume: None,
+            watertight: None,
         },
         Err(error) => skipped(
             "solidcraft-cli",
@@ -102,6 +117,7 @@ fn gmsh(step: &str) -> OracleRecord {
                     detail: "STEP meshed successfully; volume is the sum of linear tetrahedra"
                         .to_owned(),
                     volume: Some(volume),
+                    watertight: None,
                 },
                 Err(error) => OracleRecord {
                     oracle: "wsl-gmsh".to_owned(),
@@ -109,6 +125,7 @@ fn gmsh(step: &str) -> OracleRecord {
                     outcome: "fail".to_owned(),
                     detail: error,
                     volume: None,
+                    watertight: None,
                 },
             },
             Err(error) => OracleRecord {
@@ -117,6 +134,7 @@ fn gmsh(step: &str) -> OracleRecord {
                 outcome: "fail".to_owned(),
                 detail: format!("meshing succeeded but output could not be read: {error}"),
                 volume: None,
+                watertight: None,
             },
         },
         Ok(output) => OracleRecord {
@@ -129,6 +147,7 @@ fn gmsh(step: &str) -> OracleRecord {
                 truncate(&String::from_utf8_lossy(&output.stderr), 400)
             ),
             volume: None,
+            watertight: None,
         },
         Err(error) => skipped("wsl-gmsh", step, &format!("could not launch: {error}")),
     };
@@ -137,6 +156,7 @@ fn gmsh(step: &str) -> OracleRecord {
 }
 
 fn wsl_path(wsl: &Path, path: &Path) -> Result<String, String> {
+    let path = path.to_string_lossy().replace('\\', "/");
     let output = Command::new(wsl)
         .arg("wslpath")
         .arg("-a")
@@ -178,6 +198,7 @@ fn skipped(oracle: &str, input: &str, detail: &str) -> OracleRecord {
         outcome: "skip".to_owned(),
         detail: detail.to_owned(),
         volume: None,
+        watertight: None,
     }
 }
 
@@ -280,4 +301,60 @@ fn tetra_volume(mesh: &str) -> Result<f64, String> {
 
 fn subtract(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
     [left[0] - right[0], left[1] - right[1], left[2] - right[2]]
+}
+
+fn parse_solidcraft_report(report: &str) -> Result<(f64, bool, String), String> {
+    let json: serde_json::Value = serde_json::from_str(report)
+        .map_err(|error| format!("SolidCraft measurement JSON is invalid: {error}"))?;
+    let bodies = json["bodies"]
+        .as_array()
+        .filter(|bodies| !bodies.is_empty())
+        .ok_or_else(|| "SolidCraft report has no measured bodies".to_owned())?;
+    let watertight = bodies
+        .iter()
+        .all(|body| body["closed"].as_bool() == Some(true));
+    let volume = json["total"]["volume_mm3"]
+        .as_f64()
+        .filter(|volume| volume.is_finite() && *volume > 0.0)
+        .ok_or_else(|| "SolidCraft report has no positive finite total volume_mm3".to_owned())?;
+    let topology = bodies
+        .iter()
+        .map(|body| {
+            format!(
+                "V={} E={} F={}",
+                body["vertices"].as_u64().unwrap_or_default(),
+                body["edges"].as_u64().unwrap_or_default(),
+                body["faces"].as_u64().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok((
+        volume,
+        watertight,
+        format!("volume={volume:.9} mm^3; {topology}"),
+    ))
+}
+
+fn compare_volumes(solidcraft: &mut OracleRecord, gmsh: &mut OracleRecord) {
+    if let (Some(solidcraft_volume), Some(gmsh_volume)) = (solidcraft.volume, gmsh.volume) {
+        let relative_delta = (solidcraft_volume - gmsh_volume).abs()
+            / solidcraft_volume
+                .abs()
+                .max(gmsh_volume.abs())
+                .max(f64::MIN_POSITIVE);
+        let agrees = relative_delta <= 1.0e-3;
+        let result = if agrees { "agree" } else { "DISAGREE" };
+        let note = format!(
+            "volume comparison: SolidCraft={solidcraft_volume:.9} mm^3, Gmsh={gmsh_volume:.9} mm^3, relative_delta={relative_delta:.3e} ({result}; limit 1.000e-3)"
+        );
+        solidcraft.detail.push_str("; ");
+        solidcraft.detail.push_str(&note);
+        gmsh.detail.push_str("; ");
+        gmsh.detail.push_str(&note);
+        if !agrees {
+            solidcraft.outcome = "fail".to_owned();
+            gmsh.outcome = "fail".to_owned();
+        }
+    }
 }

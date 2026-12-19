@@ -2,7 +2,7 @@
 
 use monstertruck_topology::{Shell as TopologyShell, shell::ShellCondition};
 use serde::Serialize;
-use std::fmt::Debug;
+use std::{collections::HashSet, fmt::Debug};
 
 /// One measured verification check.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -17,15 +17,12 @@ pub struct CheckRecord {
     pub passed: bool,
 }
 
-/// Counts of topology elements encountered in the shell boundary walks.
-///
-/// Counts are incidences (edge uses and their endpoint uses), not globally
-/// deduplicated entity counts.
+/// Counts of unique topology elements encountered across the supplied shells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct TopologyCounts {
-    /// Number of vertex endpoint incidences.
+    /// Number of unique vertices.
     pub vertices: usize,
-    /// Number of edge incidences.
+    /// Number of unique edges.
     pub edges: usize,
     /// Number of faces.
     pub faces: usize,
@@ -50,9 +47,9 @@ pub struct VerificationReceipt {
     pub unchecked_limits: Vec<String>,
 }
 
-/// Reasons a topology receipt could not be produced.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum VerifyError {
+/// Failure category recorded with a rejected receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyFailure {
     /// The caller supplied a non-positive or non-finite tolerance.
     InvalidTolerance,
     /// No shells were provided.
@@ -63,13 +60,24 @@ pub enum VerifyError {
     InvalidTopology,
 }
 
+/// Rejected verification and its measurements.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifyError {
+    /// Primary reason verification was rejected.
+    pub reason: VerifyFailure,
+    /// Failed and passed checks observed before rejection.
+    pub receipt: VerificationReceipt,
+}
+
 impl std::fmt::Display for VerifyError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidTolerance => formatter.write_str("tolerance must be finite and positive"),
-            Self::EmptyShellSet => formatter.write_str("no shells were supplied"),
-            Self::EmptyShell => formatter.write_str("an empty shell was supplied"),
-            Self::InvalidTopology => {
+        match self.reason {
+            VerifyFailure::InvalidTolerance => {
+                formatter.write_str("tolerance must be finite and positive")
+            }
+            VerifyFailure::EmptyShellSet => formatter.write_str("no shells were supplied"),
+            VerifyFailure::EmptyShell => formatter.write_str("an empty shell was supplied"),
+            VerifyFailure::InvalidTopology => {
                 formatter.write_str("shell topology is not closed and oriented")
             }
         }
@@ -86,62 +94,75 @@ pub fn verify_shells<P: Debug, C: Debug, S: Debug>(
     shells: &[TopologyShell<P, C, S>],
     tolerance: f64,
 ) -> Result<VerificationReceipt, VerifyError> {
-    if !tolerance.is_finite() || tolerance <= 0.0 {
-        return Err(VerifyError::InvalidTolerance);
-    }
-    if shells.is_empty() {
-        return Err(VerifyError::EmptyShellSet);
-    }
-    if shells
+    let edge_uses: Vec<_> = shells.iter().flat_map(TopologyShell::edge_iter).collect();
+    let edges: HashSet<_> = edge_uses.iter().map(|edge| edge.id()).collect();
+    let vertices: HashSet<_> = edge_uses
         .iter()
-        .any(|shell| shell.face_iter().next().is_none())
-    {
-        return Err(VerifyError::EmptyShell);
-    }
-
-    let counts = shells
-        .iter()
-        .fold(TopologyCounts::default(), |mut counts, shell| {
-            counts.shells += 1;
-            counts.faces += shell.face_iter().count();
-            shell.edge_iter().for_each(|_| {
-                counts.edges += 1;
-                counts.vertices += 2;
-            });
-            counts
-        });
+        .flat_map(|edge| [edge.front().id(), edge.back().id()])
+        .collect();
+    let counts = TopologyCounts {
+        vertices: vertices.len(),
+        edges: edges.len(),
+        faces: shells.iter().map(|shell| shell.face_iter().count()).sum(),
+        shells: shells.len(),
+    };
     let conditions: Vec<_> = shells.iter().map(TopologyShell::shell_condition).collect();
-    let closed = conditions
+    let non_empty_shell_count = shells
         .iter()
-        .all(|condition| *condition == ShellCondition::Closed);
-    let oriented = conditions
+        .filter(|shell| shell.face_iter().next().is_some())
+        .count();
+    let closed_count = conditions
         .iter()
-        .all(|condition| matches!(condition, ShellCondition::Oriented | ShellCondition::Closed));
-    let passed = closed && oriented;
-    if !passed {
-        return Err(VerifyError::InvalidTopology);
-    }
+        .filter(|condition| **condition == ShellCondition::Closed)
+        .count();
+    let oriented_count = conditions
+        .iter()
+        .filter(|condition| matches!(condition, ShellCondition::Oriented | ShellCondition::Closed))
+        .count();
+    let tolerance_valid = tolerance.is_finite() && tolerance > 0.0;
+    let non_empty_set = !shells.is_empty();
+    let non_empty_shells = non_empty_shell_count == counts.shells;
+    let closed = non_empty_set && closed_count == counts.shells;
+    let oriented = non_empty_set && oriented_count == counts.shells;
+    let passed = tolerance_valid && non_empty_set && non_empty_shells && closed && oriented;
 
-    Ok(VerificationReceipt {
-        status: "TopologyChecked".to_owned(),
+    let receipt = VerificationReceipt {
+        status: if passed {
+            "TopologyChecked"
+        } else {
+            "Rejected"
+        }
+        .to_owned(),
         checks_run: vec![
             CheckRecord {
                 name: "positive_finite_tolerance".to_owned(),
-                tolerance: Some(tolerance),
-                measured_value: Some(tolerance),
-                passed: true,
+                tolerance: tolerance.is_finite().then_some(tolerance),
+                measured_value: tolerance.is_finite().then_some(tolerance),
+                passed: tolerance_valid,
+            },
+            CheckRecord {
+                name: "non_empty_shell_set".to_owned(),
+                tolerance: None,
+                measured_value: Some(counts.shells as f64),
+                passed: non_empty_set,
             },
             CheckRecord {
                 name: "non_empty_shells".to_owned(),
                 tolerance: None,
-                measured_value: Some(counts.shells as f64),
-                passed: true,
+                measured_value: Some(non_empty_shell_count as f64),
+                passed: non_empty_shells,
             },
             CheckRecord {
-                name: "closed_and_oriented".to_owned(),
+                name: "closed_shells".to_owned(),
                 tolerance: None,
-                measured_value: Some(1.0),
-                passed: true,
+                measured_value: Some(closed_count as f64),
+                passed: closed,
+            },
+            CheckRecord {
+                name: "oriented_shells".to_owned(),
+                tolerance: None,
+                measured_value: Some(oriented_count as f64),
+                passed: oriented,
             },
         ],
         topology: counts,
@@ -153,7 +174,21 @@ pub fn verify_shells<P: Debug, C: Debug, S: Debug>(
             "volume_bounds".to_owned(),
             "geometric_consistency".to_owned(),
         ],
-    })
+    };
+    if passed {
+        Ok(receipt)
+    } else {
+        let reason = if !tolerance_valid {
+            VerifyFailure::InvalidTolerance
+        } else if !non_empty_set {
+            VerifyFailure::EmptyShellSet
+        } else if !non_empty_shells {
+            VerifyFailure::EmptyShell
+        } else {
+            VerifyFailure::InvalidTopology
+        };
+        Err(VerifyError { reason, receipt })
+    }
 }
 
 #[cfg(test)]
@@ -162,7 +197,7 @@ mod tests {
     use monstertruck_topology::{Edge, Face, Vertex, wire};
 
     fn tetrahedron() -> TopologyShell<(), (), ()> {
-        let vertices = Vertex::from_points(&[(); 4]);
+        let vertices = Vertex::from_points([(); 4]);
         let edges = [
             Edge::new(&vertices[0], &vertices[1], ()),
             Edge::new(&vertices[0], &vertices[2], ()),
@@ -197,11 +232,15 @@ mod tests {
         );
         assert_eq!(receipt.topology.shells, 1);
         assert_eq!(receipt.topology.faces, 4);
+        let json = serde_json::to_string_pretty(&receipt).expect("receipt serializes");
+        println!("{json}");
+        assert!(json.contains("TopologyChecked"));
+        assert!(json.contains("edge_face_deviation"));
     }
 
     #[test]
     fn open_and_empty_shells_fail_closed() {
-        let vertices = Vertex::from_points(&[(); 3]);
+        let vertices = Vertex::from_points([(); 3]);
         let edges = [
             Edge::new(&vertices[0], &vertices[1], ()),
             Edge::new(&vertices[1], &vertices[2], ()),
@@ -209,18 +248,44 @@ mod tests {
         ];
         let open: TopologyShell<(), (), ()> =
             vec![Face::new(vec![wire![&edges[0], &edges[1], &edges[2]]], ())].into();
-        assert_eq!(
-            verify_shells(&[open], 1.0e-6),
-            Err(VerifyError::InvalidTopology)
+        let open_error = verify_shells(&[open], 1.0e-6).expect_err("open shell rejected");
+        assert_eq!(open_error.reason, VerifyFailure::InvalidTopology);
+        assert!(
+            open_error
+                .receipt
+                .checks_run
+                .iter()
+                .any(|check| !check.passed)
         );
-        assert_eq!(
-            verify_shells(&[TopologyShell::<(), (), ()>::new()], 1.0e-6),
-            Err(VerifyError::EmptyShell)
-        );
-        assert_eq!(
-            verify_shells::<(), (), ()>(&[], 1.0e-6),
-            Err(VerifyError::EmptyShellSet)
-        );
+        let empty_error = verify_shells(&[TopologyShell::<(), (), ()>::new()], 1.0e-6)
+            .expect_err("empty shell rejected");
+        assert_eq!(empty_error.reason, VerifyFailure::EmptyShell);
+        let no_shell_error =
+            verify_shells::<(), (), ()>(&[], 1.0e-6).expect_err("empty shell set rejected");
+        assert_eq!(no_shell_error.reason, VerifyFailure::EmptyShellSet);
+    }
+
+    #[test]
+    fn non_manifold_broken_shell_fails_closed() {
+        let vertices = Vertex::from_points([(); 5]);
+        let shared = Edge::new(&vertices[0], &vertices[1], ());
+        let edges = [
+            Edge::new(&vertices[1], &vertices[2], ()),
+            Edge::new(&vertices[2], &vertices[0], ()),
+            Edge::new(&vertices[1], &vertices[3], ()),
+            Edge::new(&vertices[3], &vertices[0], ()),
+            Edge::new(&vertices[1], &vertices[4], ()),
+            Edge::new(&vertices[4], &vertices[0], ()),
+        ];
+        let broken: TopologyShell<(), (), ()> = vec![
+            Face::new(vec![wire![&shared, &edges[0], &edges[1]]], ()),
+            Face::new(vec![wire![&shared, &edges[2], &edges[3]]], ()),
+            Face::new(vec![wire![&shared, &edges[4], &edges[5]]], ()),
+        ]
+        .into();
+        let error = verify_shells(&[broken], 1.0e-6).expect_err("non-manifold shell rejected");
+        assert_eq!(error.reason, VerifyFailure::InvalidTopology);
+        assert!(error.receipt.checks_run.iter().any(|check| !check.passed));
     }
 
     #[test]
@@ -229,10 +294,11 @@ mod tests {
         [-1.0, 0.0, f64::NAN, f64::INFINITY]
             .into_iter()
             .for_each(|tolerance| {
-                assert_eq!(
-                    verify_shells(std::slice::from_ref(&shell), tolerance),
-                    Err(VerifyError::InvalidTolerance)
-                );
+                let error = verify_shells(std::slice::from_ref(&shell), tolerance)
+                    .expect_err("invalid tolerance rejected");
+                assert_eq!(error.reason, VerifyFailure::InvalidTolerance);
+                assert!(!error.receipt.checks_run[0].passed);
+                assert!(serde_json::to_string(&error.receipt).is_ok());
             });
     }
 }
