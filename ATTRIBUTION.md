@@ -13,6 +13,16 @@ and attribution history are kept in this repository. Changes made by
 | [`virtualritz/monstertruck`](https://github.com/virtualritz/monstertruck) | Apache-2.0 | Direct fork basis (`0.4.3`). Copyright and attribution are retained. |
 | [`ricosjp/truck`](https://github.com/ricosjp/truck) | Apache-2.0 | Upstream of `monstertruck`. Copyright and attribution are retained through the fork lineage. |
 
+## Absorbed upstream changes
+
+Changes ported from open pull requests by `v0l` against
+`virtualritz/monstertruck` are recorded here with the original author, PR and
+commit SHA.
+
+| PR | Original commit | Files / change |
+| --- | --- | --- |
+| [#32](https://github.com/virtualritz/monstertruck/pull/32) | `1b6f1de61e929ecd636cf7dadf8b64174f9b4986` | `fix(geometry): cut onto a knot just above the cut parameter`; adapted to the 0.4.3 tree with the new `cut_near_knot` regression test. |
+
 ## Reference projects
 
 These projects are used as references for specifications, test cases and
