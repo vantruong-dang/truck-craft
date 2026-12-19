@@ -62,6 +62,8 @@ pub mod decorators;
 /// T-Spline and T-NURCC surface types.
 pub mod t_spline;
 
+/// Canonical analytic surface recognition and closed-form SSI dispatch.
+pub mod analytic_ssi;
 mod analytic_surface;
 /// [`DeterministicContentHash`](monstertruck_core::DeterministicContentHash) impls for geometry types.
 mod content_hash_impls;
@@ -73,6 +75,10 @@ mod parameter_boundary;
 /// re-export all modules.
 pub mod prelude {
     use crate::*;
+    pub use analytic_ssi::{
+        AnalyticIntersection, CanonicalSurface, Cylinder, IntersectionBranch, intersect_canonical,
+        intersect_surfaces, provably_disjoint,
+    };
     pub use analytic_surface::{
         AnalyticSurfaceKind, HomogeneousExtrusionSurface, SphericalRevolutionSurface,
         SurfaceParameterAxis, TryIntoAnalyticSurfaceKind,
