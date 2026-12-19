@@ -72,8 +72,12 @@ pub(super) fn tolerance_layers<C, S>(
     let diameter = bounds.diameter();
     let scale = if diameter > 0.0 { diameter } else { 1.0 };
     ToleranceLayers {
-        coplanar_eps: (1.0e-9 * scale).max(TOLERANCE),
-        local_tol: (1.0e-8 * scale).max(TOLERANCE),
+        // Scale-aware coplanarity tolerance; absorbs the rounding drift of
+        // computed coincident planes. Opposite-facing planes use a much
+        // stricter check in `coplanar` so a real one-ULP near-miss is kept
+        // apart.
+        coplanar_eps: 1.0e-12 * scale,
+        local_tol: 1.0e-10 * scale,
         marching_tol,
     }
 }
@@ -124,7 +128,16 @@ pub(super) fn coplanar(a: PlaneOf, b: PlaneOf, tol: f64) -> bool {
     if a.normal.cross(b.normal).magnitude() > NORMAL_ANGLE_EPS {
         return false;
     }
-    a.max_distance_to(b) <= tol && b.max_distance_to(a) <= tol
+    // Opposite-facing faces on a shared interface must be truly coincident up
+    // to ~machine epsilon; a larger scale tolerance belongs only to faces that
+    // face the same way and can accumulate arithmetic drift from earlier
+    // operations.
+    let effective_tol = if a.normal.dot(b.normal) > 0.0 {
+        tol
+    } else {
+        tol * 8.0e-5
+    };
+    a.max_distance_to(b) <= effective_tol && b.max_distance_to(a) <= effective_tol
 }
 
 pub(super) fn inner_point<C, S: ShapeOpsSurface>(
@@ -132,7 +145,10 @@ pub(super) fn inner_point<C, S: ShapeOpsSurface>(
     tol: f64,
 ) -> Option<Point3>
 where
-    C: Clone + BoundedCurve + ParameterDivision1D<Point = Point3>,
+    C: Clone
+        + BoundedCurve
+        + ParameterDivision1D<Point = Point3>
+        + ParametricCurve<Point = Point3, Vector = Vector3>,
 {
     let frame = Frame::new(plane_of(face)?);
     interior_point(&outline(face, &frame, tol), tol).map(|p| frame.lift(p))

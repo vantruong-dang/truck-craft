@@ -39,9 +39,17 @@ impl Frame {
 
 pub(super) fn samples<C>(curve: &C, tol: f64) -> Vec<(f64, Point3)>
 where
-    C: BoundedCurve + ParameterDivision1D<Point = Point3>,
+    C: BoundedCurve
+        + ParameterDivision1D<Point = Point3>
+        + ParametricCurve<Point = Point3, Vector = Vector3>,
 {
-    let (params, points) = curve.parameter_division(curve.range_tuple(), tol);
+    let (t0, t1) = curve.range_tuple();
+    let p0 = curve.evaluate(t0);
+    let p1 = curve.evaluate(t1);
+    let pm = curve.evaluate((t0 + t1) * 0.5);
+    let scale = p0.distance(p1).max(p0.distance(pm)).max(TOLERANCE);
+    let division_tol = tol.max(5.0e-5 * scale).max(TOLERANCE);
+    let (params, points) = curve.parameter_division(curve.range_tuple(), division_tol);
     params.into_iter().zip(points).collect()
 }
 
@@ -101,7 +109,10 @@ pub(super) fn on_outline(polygons: &[Vec<Point2>], p: Point2, tol: f64) -> bool 
 
 pub(super) fn oriented_points<C>(edge: &Edge<Point3, C>, tol: f64) -> Vec<Point3>
 where
-    C: Clone + BoundedCurve + ParameterDivision1D<Point = Point3>,
+    C: Clone
+        + BoundedCurve
+        + ParameterDivision1D<Point = Point3>
+        + ParametricCurve<Point = Point3, Vector = Vector3>,
 {
     let mut points: Vec<Point3> = samples(&edge.curve(), tol)
         .into_iter()
@@ -115,7 +126,10 @@ where
 
 pub(super) fn outline<C, S>(face: &Face<Point3, C, S>, frame: &Frame, tol: f64) -> Vec<Vec<Point2>>
 where
-    C: Clone + BoundedCurve + ParameterDivision1D<Point = Point3>,
+    C: Clone
+        + BoundedCurve
+        + ParameterDivision1D<Point = Point3>
+        + ParametricCurve<Point = Point3, Vector = Vector3>,
 {
     face.boundaries()
         .iter()

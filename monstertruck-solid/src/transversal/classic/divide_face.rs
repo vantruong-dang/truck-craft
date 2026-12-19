@@ -84,7 +84,8 @@ where
             .cross(surface.vder(at.x, at.y))
             .magnitude()
     };
-    let negligible = |area: f64, at: Point2| (area * scale(at)).abs() < tol * tol;
+    let area_tolerance = (tol * 1.0e-3).max(TOLERANCE).powi(2);
+    let negligible = |area: f64, at: Point2| (area * scale(at)).abs() < area_tolerance;
     loops.iter().try_for_each(|wire| {
         let poly = create_parameter_boundary(face, wire, &mut map, tol)?;
         let area = poly.area();
