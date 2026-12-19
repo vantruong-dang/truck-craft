@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 monstertruck-io = { workspace = true, features = ["step"] }
+monstertruck-geometry = { workspace = true }
 monstertruck-meshing = { workspace = true }
 monstertruck-modeling = { workspace = true, features = ["fillet"] }
 monstertruck-solid = { workspace = true }
@@ -19,7 +20,7 @@ truck-craft-verify = { workspace = true }
 
 [features]
 default = []
-external-oracles = []
+external-oracles = ["dep:tempfile"]
 
 [dev-dependencies]
 criterion = { workspace = true }
@@ -30,3 +31,4 @@ harness = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = { workspace = true }
+tempfile = { version = "3", optional = true }

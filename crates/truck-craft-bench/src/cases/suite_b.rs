@@ -47,7 +47,11 @@ pub fn cases() -> Vec<BenchCase> {
             id: "b/ssi_corpus_external",
             suite: Suite::B,
             description: "jyviko/ssi-corpus ground truth requiring a compatible SSI runner",
-            run: ssi_corpus_external,
+            run: || {
+                skip(
+                    "invoke `--ssi-corpus` for direct analytic API results; unsupported trimmed/NURBS cases are reported separately",
+                )
+            },
         },
         BenchCase {
             id: "b/brep_bench_curved_chamfer_external",
@@ -127,21 +131,6 @@ fn cylinder_plane_grazing(offset: f64) -> Result<(), String> {
             0.05,
             0.002,
         )
-    }
-}
-
-fn ssi_corpus_external() -> Result<(), String> {
-    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("corpus")
-        .join("ssi-corpus")
-        .join("cases")
-        .join("data");
-    if corpus.is_dir() {
-        skip(
-            "119 SSI ground-truth inputs are present, but truck-craft has no standalone SSI runner; no engine verdict was produced",
-        )
-    } else {
-        external_corpus_skip("jyviko/ssi-corpus")
     }
 }
 

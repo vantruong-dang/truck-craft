@@ -12,6 +12,7 @@ cargo run -p truck-craft-bench -- C --json target/bench.json
 cargo run -p truck-craft-bench --features external-oracles -- A --oracle-step resources/step/sample.step --json target/oracles.json
 cargo run -p truck-craft-bench --example export-cube-step -- target/oracle-cube.step
 cargo run -p truck-craft-bench --features external-oracles -- --oracle-step target/oracle-cube.step
+cargo run -p truck-craft-bench -- B --ssi-corpus --json target/ssi-corpus.json
 ```
 
 With no suite labels every suite runs. `--strict` exits non-zero when any case
@@ -20,22 +21,30 @@ failures remain visible without breaking local runs.
 
 Native cases run in isolated child processes with a 120-second per-case timeout,
 then return in canonical case-ID order. Panics and timeouts become failures.
-`wasm32` uses the same cases sequentially. `--json PATH` writes the cases and
-oracle results as JSON. External checks are optional: build with the
+`wasm32` uses the same cases sequentially. `--json PATH` writes cases, oracle
+results, and SSI corpus results as JSON. `--ssi-corpus` calls
+`analytic_ssi::intersect_canonical` for recognized plane, cylinder, and sphere
+pairs and compares branch topology plus sampled truth. The API returns
+intersections of infinite carriers, so finite face trims are not clipped; treat
+this as an analytic SSI comparison, not full trimmed-face certification. Cones,
+tori, NURBS, and `y23_*` remain explicit skips when the canonical adapter does
+not support them. External checks are optional: build with the
 `external-oracles` feature and pass one or more Builder-produced STEP files via
 `--oracle-step PATH` (or `TRUCK_CRAFT_ORACLE_STEP`, using semicolons between
 paths on Windows). `solidcraft-cli eval` checks STEP import and measurement;
-`wsl gmsh` meshes the STEP and reports volume summed from its linear tetrahedra.
+`wsl gmsh` runs with `OMP_NUM_THREADS=4` in a private temporary directory at
+both first and second order. The second-order volume uses eight linear
+subtetrahedra per quadratic tetrahedron as an approximation.
 Missing tools or inputs are reported as `skip`, and the oracle measurements are
 not silently treated as agreement with Builder expectations.
 
 Fetch the optional SSI corpus with `scripts/fetch-ssi-corpus.ps1`. It is stored
 under the already gitignored `truck-craft-bench/corpus/ssi-corpus` directory;
 the upstream license files and per-case source notes are retained, including
-the CC-BY attribution on the `y23_*` cases. The bench marks those cases skipped
-until a compatible SSI runner is provided. This repo has no public standalone
-surface-intersection API, so fetching the corpus does not claim it ran through
-truck's private Boolean SSI.
+the CC-BY attribution on the `y23_*` cases. `--ssi-corpus` runs all corpus cases
+through the direct analytic SSI API where the pair is supported and reports
+unsupported families separately. It does not route NURBS or trimmed-face cases
+through the private Boolean SSI backend.
 
 Set `TRUCK_CRAFT_STEP_CORPUS` to a directory containing `abc-0000.step`,
 `abc-0006.step`, `abc-0008.step`, and `abc-0035.step` to run Suite G ingestion.
