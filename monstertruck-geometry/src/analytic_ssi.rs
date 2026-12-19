@@ -8,10 +8,13 @@
 //! back to marching for branches that still need face-domain clipping.
 
 use crate::prelude::*;
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 const SAMPLE_COUNT: usize = 256;
+const CONIC_SAMPLE_COUNT: usize = 1024;
 const FIT_TOLERANCE: f64 = 1.0e-8;
+const ANGLE_TOLERANCE: f64 = 1.0e-10;
+const OPEN_BRANCH_HALF_LENGTH: f64 = 1.0e6;
 
 /// Canonical right circular cylinder.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +60,114 @@ impl Cylinder {
     }
 }
 
+/// Canonical right circular cone (one nappe in the positive axis direction).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cone {
+    apex: Point3,
+    axis: Vector3,
+    half_angle: f64,
+    height_range: Option<(f64, f64)>,
+}
+
+impl Cone {
+    /// Creates an infinite one-nappe right circular cone.
+    pub fn new(apex: Point3, axis: Vector3, half_angle: f64) -> Option<Self> {
+        if !half_angle.is_finite()
+            || half_angle <= 0.0
+            || half_angle >= std::f64::consts::FRAC_PI_2
+            || axis.magnitude2() <= f64::EPSILON
+        {
+            return None;
+        }
+        Some(Self {
+            apex,
+            axis: axis.normalize(),
+            half_angle,
+            height_range: None,
+        })
+    }
+
+    /// Restricts the cone to an axial height interval measured from its apex.
+    pub fn with_height_range(mut self, range: (f64, f64)) -> Self {
+        self.height_range = Some(range);
+        self
+    }
+
+    /// Returns the cone apex.
+    pub const fn apex(&self) -> Point3 {
+        self.apex
+    }
+
+    /// Returns the normalized cone axis.
+    pub const fn axis(&self) -> Vector3 {
+        self.axis
+    }
+
+    /// Returns the half-angle in radians.
+    pub const fn half_angle(&self) -> f64 {
+        self.half_angle
+    }
+
+    /// Returns the optional axial height range from the apex.
+    pub const fn height_range(&self) -> Option<(f64, f64)> {
+        self.height_range
+    }
+}
+
+/// Canonical torus of revolution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Torus {
+    center: Point3,
+    axis: Vector3,
+    major_radius: f64,
+    minor_radius: f64,
+}
+
+impl Torus {
+    /// Creates a torus from its center, unit axis direction and radii.
+    pub fn new(
+        center: Point3,
+        axis: Vector3,
+        major_radius: f64,
+        minor_radius: f64,
+    ) -> Option<Self> {
+        if !major_radius.is_finite()
+            || !minor_radius.is_finite()
+            || major_radius <= 0.0
+            || minor_radius <= 0.0
+            || axis.magnitude2() <= f64::EPSILON
+        {
+            return None;
+        }
+        Some(Self {
+            center,
+            axis: axis.normalize(),
+            major_radius,
+            minor_radius,
+        })
+    }
+
+    /// Returns the torus center.
+    pub const fn center(&self) -> Point3 {
+        self.center
+    }
+
+    /// Returns the normalized torus axis.
+    pub const fn axis(&self) -> Vector3 {
+        self.axis
+    }
+
+    /// Returns the major radius.
+    pub const fn major_radius(&self) -> f64 {
+        self.major_radius
+    }
+
+    /// Returns the minor radius.
+    pub const fn minor_radius(&self) -> f64 {
+        self.minor_radius
+    }
+}
+
 /// A recognized canonical surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CanonicalSurface {
@@ -66,6 +177,10 @@ pub enum CanonicalSurface {
     Cylinder(Cylinder),
     /// Sphere.
     Sphere(Sphere),
+    /// Right circular cone.
+    Cone(Cone),
+    /// Torus.
+    Torus(Torus),
 }
 
 impl CanonicalSurface {
@@ -188,6 +303,17 @@ fn circle_points(center: Point3, u: Vector3, v: Vector3, radius: f64) -> Interse
     }
 }
 
+/// Long representative finite segment for an unbounded straight intersection
+/// branch. The segment covers finite trimmed ranges used by corpus oracles.
+fn unbounded_line(origin: Point3, direction: Vector3) -> IntersectionBranch {
+    let direction = direction.normalize();
+    let half = OPEN_BRANCH_HALF_LENGTH * (1.0 + origin.to_vec().magnitude());
+    IntersectionBranch {
+        points: vec![origin - direction * half, origin + direction * half],
+        closed: false,
+    }
+}
+
 fn plane_plane(a: Plane, b: Plane) -> AnalyticIntersection {
     let (na, nb) = (a.normal(), b.normal());
     let direction = na.cross(nb);
@@ -198,12 +324,8 @@ fn plane_plane(a: Plane, b: Plane) -> AnalyticIntersection {
     let origin = Point3::from_vec(
         (nb.cross(direction) * ba + direction.cross(na) * bb) / direction.magnitude2(),
     );
-    let direction = direction.normalize();
     AnalyticIntersection {
-        branches: vec![IntersectionBranch {
-            points: vec![origin, origin + direction],
-            closed: false,
-        }],
+        branches: vec![unbounded_line(origin, direction)],
         singular_points: Vec::new(),
     }
 }
@@ -269,17 +391,17 @@ fn plane_cylinder(plane: Plane, cylinder: Cylinder) -> AnalyticIntersection {
     if value.abs() > 1.0 + tolerance {
         return AnalyticIntersection::default();
     }
+    let value = value.clamp(-1.0, 1.0);
     let phase = cb.atan2(ca);
-    let delta = value.clamp(-1.0, 1.0).acos();
-    let angles: Vec<f64> = if delta.abs() <= 1.0e-12 {
-        vec![phase]
+    let delta = value.acos();
+    let angles: Vec<f64> = if delta <= ANGLE_TOLERANCE || PI - delta <= ANGLE_TOLERANCE {
+        vec![if PI - delta <= ANGLE_TOLERANCE {
+            phase + PI
+        } else {
+            phase
+        }]
     } else {
         vec![phase + delta, phase - delta]
-    };
-    let singular = if angles.len() == 1 {
-        vec![origin + (u * angles[0].cos() + v * angles[0].sin()) * radius]
-    } else {
-        Vec::new()
     };
     let branches = angles
         .iter()
@@ -287,15 +409,12 @@ fn plane_cylinder(plane: Plane, cylinder: Cylinder) -> AnalyticIntersection {
         .map(|angle| {
             let w = u * angle.cos() + v * angle.sin();
             let center = origin + w * radius;
-            IntersectionBranch {
-                points: vec![center - axis * radius, center + axis * radius],
-                closed: false,
-            }
+            unbounded_line(center, axis)
         })
         .collect();
     AnalyticIntersection {
         branches,
-        singular_points: singular,
+        singular_points: Vec::new(),
     }
 }
 
@@ -344,29 +463,18 @@ fn parallel_cylinders(a: Cylinder, b: Cylinder) -> AnalyticIntersection {
     let along = (r1 * r1 - r2 * r2 + distance * distance) / (2.0 * distance);
     let base = a.origin() + direction * along;
     let height2 = r1 * r1 - along * along;
-    let perpendicular = axis.cross(direction);
-    let half_span = axis * r1;
     if height2 <= tolerance * tolerance {
         return AnalyticIntersection {
-            branches: vec![IntersectionBranch {
-                points: vec![base - half_span, base + half_span],
-                closed: false,
-            }],
-            singular_points: vec![base],
+            branches: vec![unbounded_line(base, axis)],
+            singular_points: Vec::new(),
         };
     }
+    let perpendicular = axis.cross(direction);
     let offset = perpendicular * height2.sqrt();
-    let points = |center: Point3| vec![center - half_span, center + half_span];
     AnalyticIntersection {
         branches: vec![
-            IntersectionBranch {
-                points: points(base + offset),
-                closed: false,
-            },
-            IntersectionBranch {
-                points: points(base - offset),
-                closed: false,
-            },
+            unbounded_line(base + offset, axis),
+            unbounded_line(base - offset, axis),
         ],
         singular_points: Vec::new(),
     }
@@ -451,6 +559,39 @@ fn cylinder_cylinder(a: Cylinder, b: Cylinder) -> AnalyticIntersection {
     }
 }
 
+fn sample_runs(samples: &[Option<Point3>]) -> Vec<Vec<Point3>> {
+    let n = samples.len();
+    if n == 0 || samples.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    if samples.iter().all(Option::is_some) {
+        return vec![samples.iter().map(|p| p.unwrap()).collect()];
+    }
+    // Start just after a gap so a run that wraps around index 0 stays whole.
+    let gap = (0..n)
+        .find(|&index| samples[index].is_none())
+        .expect("mixed sample set has a gap");
+    let mut runs = Vec::new();
+    let mut current = Vec::new();
+    for step in 0..n {
+        let index = (gap + 1 + step) % n;
+        match samples[index] {
+            Some(point) => current.push(point),
+            None => {
+                if current.len() >= 2 {
+                    runs.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            }
+        }
+    }
+    if current.len() >= 2 {
+        runs.push(current);
+    }
+    runs
+}
+
 fn cylinder_sphere(cylinder: Cylinder, sphere: Sphere) -> AnalyticIntersection {
     let axis = cylinder.axis();
     let (u, v) = orthonormal_basis(axis);
@@ -461,46 +602,408 @@ fn cylinder_sphere(cylinder: Cylinder, sphere: Sphere) -> AnalyticIntersection {
     let offset = origin - center;
     let mut plus = Vec::with_capacity(SAMPLE_COUNT);
     let mut minus = Vec::with_capacity(SAMPLE_COUNT);
+    let mut tangent_indices = Vec::new();
+    let mut tangent_points = Vec::new();
     for index in 0..SAMPLE_COUNT {
         let angle = TAU * index as f64 / SAMPLE_COUNT as f64;
         let w = u * angle.cos() + v * angle.sin();
-        let c = offset + w * cylinder.radius();
-        let quadratic_b = 2.0 * c.dot(axis);
-        let quadratic_c = c.magnitude2() - sphere.radius() * sphere.radius();
-        let discriminant = quadratic_b * quadratic_b - 4.0 * quadratic_c;
-        let disc_scale = quadratic_b.abs() + (4.0 * quadratic_c).abs() + 1.0;
-        if discriminant < -tolerance * disc_scale {
+        let radial = offset + w * cylinder.radius();
+        let linear = radial.dot(axis);
+        let constant = radial.magnitude2() - sphere.radius() * sphere.radius();
+        let discriminant = linear * linear - constant;
+        let disc_tolerance = tolerance * (linear.abs() + constant.abs() + 1.0);
+        if discriminant < -disc_tolerance {
             plus.push(None);
             minus.push(None);
             continue;
         }
-        let root = discriminant.max(0.0).sqrt();
-        let z_plus = (-quadratic_b + root) / 2.0;
-        let z_minus = (-quadratic_b - root) / 2.0;
-        plus.push(Some(origin + axis * z_plus + w * cylinder.radius()));
-        minus.push(Some(origin + axis * z_minus + w * cylinder.radius()));
+        if discriminant <= disc_tolerance {
+            let root = -linear;
+            let point = origin + axis * root + w * cylinder.radius();
+            plus.push(Some(point));
+            minus.push(Some(point));
+            tangent_indices.push(index);
+            tangent_points.push(point);
+        } else {
+            let root = discriminant.sqrt();
+            plus.push(Some(
+                origin + axis * (-linear + root) + w * cylinder.radius(),
+            ));
+            minus.push(Some(
+                origin + axis * (-linear - root) + w * cylinder.radius(),
+            ));
+        }
     }
-    let branches = [plus, minus]
-        .into_iter()
-        .filter_map(|samples| {
-            if samples.iter().all(Option::is_some) {
-                Some(IntersectionBranch {
-                    points: samples.into_iter().flatten().collect(),
-                    closed: true,
-                })
+    let all_some = plus.iter().all(Option::is_some) && minus.iter().all(Option::is_some);
+    if plus.iter().all(Option::is_none) {
+        return AnalyticIntersection::default();
+    }
+    if tangent_indices.len() == SAMPLE_COUNT
+        || (all_some
+            && plus.iter().zip(&minus).all(|(a, b)| {
+                a.as_ref()
+                    .zip(b.as_ref())
+                    .is_some_and(|(a, b)| a.distance(*b) <= tolerance)
+            }))
+    {
+        let points = plus.into_iter().flatten().collect();
+        return AnalyticIntersection {
+            branches: vec![IntersectionBranch {
+                points,
+                closed: true,
+            }],
+            singular_points: Vec::new(),
+        };
+    }
+    if tangent_indices.len() == 1 && all_some {
+        let start = tangent_indices[0];
+        let mut points = Vec::with_capacity(2 * SAMPLE_COUNT);
+        for step in 0..SAMPLE_COUNT {
+            let index = (start + step) % SAMPLE_COUNT;
+            points.push(plus[index].unwrap());
+        }
+        for step in 0..SAMPLE_COUNT {
+            let index = (start + step) % SAMPLE_COUNT;
+            points.push(minus[index].unwrap());
+        }
+        return AnalyticIntersection {
+            branches: vec![IntersectionBranch {
+                points,
+                closed: true,
+            }],
+            singular_points: vec![tangent_points[0]],
+        };
+    }
+    let mut branches = Vec::new();
+    for samples in [plus, minus] {
+        if samples.iter().all(Option::is_some) {
+            branches.push(IntersectionBranch {
+                points: samples.into_iter().flatten().collect(),
+                closed: true,
+            });
+        } else {
+            branches.extend(
+                sample_runs(&samples)
+                    .into_iter()
+                    .map(|points| IntersectionBranch {
+                        points,
+                        closed: false,
+                    }),
+            );
+        }
+    }
+    let singular_points = if tangent_indices.len() == 1 {
+        tangent_points
+    } else {
+        Vec::new()
+    };
+    AnalyticIntersection {
+        branches,
+        singular_points,
+    }
+}
+
+fn plane_cone(plane: Plane, cone: Cone) -> AnalyticIntersection {
+    let normal = plane.normal();
+    let apex = cone.apex();
+    let axis = cone.axis();
+    let tan_alpha = cone.half_angle().tan();
+    let (u, v) = orthonormal_basis(axis);
+    let n_axis = normal.dot(axis);
+    let n_u = normal.dot(u);
+    let n_v = normal.dot(v);
+    let signed = normal.dot(apex - plane.origin());
+    let scale = 1.0
+        + apex.to_vec().magnitude()
+        + plane.origin().to_vec().magnitude()
+        + 1.0 / tan_alpha.max(1.0e-12);
+    let tolerance = FIT_TOLERANCE * scale;
+    if signed.abs() <= tolerance {
+        // Plane through the apex: intersection consists of zero, one or two
+        // generator rays.
+        let amplitude = (n_u * n_u + n_v * n_v).sqrt();
+        if amplitude <= 1.0e-14 {
+            return AnalyticIntersection::default();
+        }
+        let phase = n_v.atan2(n_u);
+        let ratio = -n_axis / (tan_alpha * amplitude);
+        if ratio.abs() > 1.0 + 1.0e-9 {
+            return AnalyticIntersection::default();
+        }
+        let delta = ratio.clamp(-1.0, 1.0).acos();
+        let angles: Vec<f64> = if delta <= ANGLE_TOLERANCE || PI - delta <= ANGLE_TOLERANCE {
+            vec![if PI - delta <= ANGLE_TOLERANCE {
+                phase + PI
             } else {
-                let points: Vec<Point3> = samples.into_iter().flatten().collect();
-                (points.len() >= 2).then_some(IntersectionBranch {
-                    points,
-                    closed: false,
-                })
+                phase
+            }]
+        } else {
+            vec![phase + delta, phase - delta]
+        };
+        let (mut s0, s1) = match cone.height_range() {
+            Some((low, high)) => (low.max(0.0), high),
+            None => (
+                0.0,
+                OPEN_BRANCH_HALF_LENGTH * (1.0 + apex.to_vec().magnitude()),
+            ),
+        };
+        if s1 <= s0 + tolerance {
+            return AnalyticIntersection::default();
+        }
+        if s0 < 0.0 {
+            s0 = 0.0;
+        }
+        let mut branches = Vec::new();
+        let mut includes_apex = false;
+        for angle in angles {
+            let w = u * angle.cos() + v * angle.sin();
+            let direction = axis + w * tan_alpha;
+            branches.push(IntersectionBranch {
+                points: vec![apex + direction * s0, apex + direction * s1],
+                closed: false,
+            });
+            if s0 <= tolerance {
+                includes_apex = true;
             }
+        }
+        let singular_points = if includes_apex {
+            vec![apex]
+        } else {
+            Vec::new()
+        };
+        return AnalyticIntersection {
+            branches,
+            singular_points,
+        };
+    }
+    let (height_low, height_high) = cone.height_range().unwrap_or((0.0, f64::INFINITY));
+    let mut samples = Vec::with_capacity(CONIC_SAMPLE_COUNT);
+    for index in 0..CONIC_SAMPLE_COUNT {
+        let angle = TAU * index as f64 / CONIC_SAMPLE_COUNT as f64;
+        let (cos, sin) = (angle.cos(), angle.sin());
+        let denominator = n_axis + tan_alpha * (n_u * cos + n_v * sin);
+        let z = if denominator.abs() <= 1.0e-14 {
+            f64::NAN
+        } else {
+            -signed / denominator
+        };
+        let valid = z.is_finite()
+            && z >= 0.0
+            && z >= height_low - tolerance
+            && z <= height_high + tolerance;
+        samples.push(valid.then(|| {
+            let w = u * cos + v * sin;
+            apex + axis * z + w * (tan_alpha * z)
+        }));
+    }
+    if samples.iter().all(Option::is_some) {
+        let points = samples.into_iter().flatten().collect();
+        return AnalyticIntersection {
+            branches: vec![IntersectionBranch {
+                points,
+                closed: true,
+            }],
+            singular_points: Vec::new(),
+        };
+    }
+    let branches = sample_runs(&samples)
+        .into_iter()
+        .map(|points| IntersectionBranch {
+            points,
+            closed: false,
         })
         .collect();
     AnalyticIntersection {
         branches,
         singular_points: Vec::new(),
     }
+}
+
+fn plane_torus(plane: Plane, torus: Torus) -> AnalyticIntersection {
+    let normal = plane.normal();
+    let axis = torus.axis();
+    let center = torus.center();
+    let major = torus.major_radius();
+    let minor = torus.minor_radius();
+    let tolerance = FIT_TOLERANCE
+        * (1.0 + major + minor + center.to_vec().magnitude() + plane.origin().to_vec().magnitude());
+    let axial_alignment = normal.dot(axis);
+    if axial_alignment.abs() >= 1.0 - 1.0e-9 {
+        let axial = axis.dot(plane.origin() - center);
+        let offset2 = minor * minor - axial * axial;
+        let tolerance2 = tolerance * (minor + axial.abs() + 1.0);
+        if offset2 < -tolerance2 {
+            return AnalyticIntersection::default();
+        }
+        let base = center + axis * axial;
+        let (u, v) = orthonormal_basis(axis);
+        if offset2 <= tolerance2 {
+            return AnalyticIntersection {
+                branches: vec![circle_points(base, u, v, major)],
+                singular_points: Vec::new(),
+            };
+        }
+        let offset = offset2.sqrt();
+        let radii = [major + offset, major - offset]
+            .into_iter()
+            .filter(|radius| *radius > tolerance);
+        let branches = radii
+            .map(|radius| circle_points(base, u, v, radius))
+            .collect();
+        return AnalyticIntersection {
+            branches,
+            singular_points: Vec::new(),
+        };
+    }
+    if axial_alignment.abs() <= 1.0e-9 {
+        let horizontal = axis.cross(normal);
+        let offset = normal.dot(plane.origin() - center);
+        if offset.abs() <= tolerance && horizontal.magnitude() > 1.0e-12 {
+            let horizontal = horizontal.normalize();
+            let positive = center + horizontal * major;
+            let negative = center - horizontal * major;
+            return AnalyticIntersection {
+                branches: vec![
+                    circle_points(positive, horizontal, axis, minor),
+                    circle_points(negative, horizontal, axis, minor),
+                ],
+                singular_points: Vec::new(),
+            };
+        }
+        return AnalyticIntersection::default();
+    }
+    AnalyticIntersection::default()
+}
+
+fn cone_cone(a: Cone, b: Cone) -> AnalyticIntersection {
+    let tolerance = FIT_TOLERANCE
+        * (1.0
+            + a.apex().to_vec().magnitude()
+            + b.apex().to_vec().magnitude()
+            + a.half_angle().tan().max(b.half_angle().tan()));
+    if a.apex().distance(b.apex()) > tolerance {
+        return AnalyticIntersection::default();
+    }
+    let axis_product = a.axis().dot(b.axis()).clamp(-1.0, 1.0);
+    let axis_angle = axis_product.acos();
+    let (alpha_a, alpha_b) = (a.half_angle(), b.half_angle());
+    let planar = b.axis() - a.axis() * axis_product;
+    let planar_magnitude = planar.magnitude();
+    if planar_magnitude <= 1.0e-12 {
+        return AnalyticIntersection::default();
+    }
+    let toward_b = planar / planar_magnitude;
+    let candidates = [
+        (alpha_a + alpha_b, 1.0_f64, 1.0_f64),
+        ((alpha_a - alpha_b).abs(), 1.0, -1.0),
+    ];
+    for (target, sin_sign, _) in candidates {
+        if (axis_angle - target).abs() > 1.0e-8 {
+            continue;
+        }
+        for crossing in [1.0_f64, -1.0] {
+            let direction =
+                a.axis() * alpha_a.cos() + toward_b * (sin_sign * crossing * alpha_a.sin());
+            let cosine_b = direction.dot(b.axis());
+            if cosine_b > 0.0 && (cosine_b - alpha_b.cos()).abs() <= 1.0e-8 {
+                let half_length = OPEN_BRANCH_HALF_LENGTH * (1.0 + a.apex().to_vec().magnitude());
+                let mut low = 0.0_f64;
+                let mut high = half_length;
+                let mut apply_height = |cosine: f64, range: Option<(f64, f64)>| {
+                    if let Some((range_low, range_high)) = range {
+                        let (mut first, mut second) = (range_low / cosine, range_high / cosine);
+                        if first > second {
+                            std::mem::swap(&mut first, &mut second);
+                        }
+                        low = low.max(first);
+                        high = high.min(second);
+                    }
+                };
+                apply_height(alpha_a.cos(), a.height_range());
+                apply_height(cosine_b, b.height_range());
+                if high <= low + tolerance {
+                    continue;
+                }
+                return AnalyticIntersection {
+                    branches: vec![IntersectionBranch {
+                        points: vec![a.apex() + direction * low, a.apex() + direction * high],
+                        closed: false,
+                    }],
+                    singular_points: Vec::new(),
+                };
+            }
+        }
+    }
+    AnalyticIntersection::default()
+}
+
+fn sphere_torus(sphere: Sphere, torus: Torus) -> AnalyticIntersection {
+    let center = torus.center();
+    let axis = torus.axis();
+    let major = torus.major_radius();
+    let minor = torus.minor_radius();
+    let sphere_center = sphere.center();
+    let sphere_radius = sphere.radius();
+    let delta = sphere_center - center;
+    let axial = delta.dot(axis);
+    let radial = delta - axis * axial;
+    let radial_offset = radial.magnitude();
+    let tolerance = FIT_TOLERANCE
+        * (1.0
+            + major
+            + minor
+            + sphere_radius
+            + delta.magnitude()
+            + center.to_vec().magnitude()
+            + sphere_center.to_vec().magnitude());
+    let (u, v) = orthonormal_basis(axis);
+    if radial_offset <= tolerance && axial.abs() <= tolerance {
+        let ring_radius =
+            (major * major - minor * minor + sphere_radius * sphere_radius) / (2.0 * major);
+        let z2 = sphere_radius * sphere_radius - ring_radius * ring_radius;
+        let z_tolerance = FIT_TOLERANCE
+            * (1.0 + ring_radius + sphere_radius + major + minor)
+            * (1.0 + ring_radius + sphere_radius);
+        if ring_radius < -tolerance || z2 < -z_tolerance {
+            return AnalyticIntersection::default();
+        }
+        if z2 <= z_tolerance {
+            return AnalyticIntersection {
+                branches: vec![circle_points(center, u, v, ring_radius)],
+                singular_points: Vec::new(),
+            };
+        }
+        let height = z2.sqrt();
+        return AnalyticIntersection {
+            branches: vec![
+                circle_points(center + axis * height, u, v, ring_radius),
+                circle_points(center - axis * height, u, v, ring_radius),
+            ],
+            singular_points: Vec::new(),
+        };
+    }
+    if axial.abs() <= tolerance && radial_offset > tolerance {
+        let direction = radial / radial_offset;
+        let outer_tangent =
+            (radial_offset - ((major + minor) + sphere_radius)).abs() <= 100.0 * tolerance;
+        if outer_tangent {
+            return AnalyticIntersection {
+                branches: Vec::new(),
+                singular_points: vec![center + direction * (major + minor)],
+            };
+        }
+        if major > minor {
+            let inner_tangent =
+                ((radial_offset + sphere_radius) - (major - minor)).abs() <= 100.0 * tolerance;
+            if inner_tangent {
+                return AnalyticIntersection {
+                    branches: Vec::new(),
+                    singular_points: vec![center + direction * (major - minor)],
+                };
+            }
+        }
+    }
+    AnalyticIntersection::default()
 }
 
 /// Intersects two canonical surfaces by closed-form algebra.
@@ -528,6 +1031,18 @@ pub fn intersect_canonical(
             cylinder_sphere(cylinder, sphere)
         }
         (CanonicalSurface::Sphere(a), CanonicalSurface::Sphere(b)) => sphere_sphere(a, b),
+        (CanonicalSurface::Plane(plane), CanonicalSurface::Cone(cone))
+        | (CanonicalSurface::Cone(cone), CanonicalSurface::Plane(plane)) => plane_cone(plane, cone),
+        (CanonicalSurface::Plane(plane), CanonicalSurface::Torus(torus))
+        | (CanonicalSurface::Torus(torus), CanonicalSurface::Plane(plane)) => {
+            plane_torus(plane, torus)
+        }
+        (CanonicalSurface::Cone(a), CanonicalSurface::Cone(b)) => cone_cone(a, b),
+        (CanonicalSurface::Sphere(sphere), CanonicalSurface::Torus(torus))
+        | (CanonicalSurface::Torus(torus), CanonicalSurface::Sphere(sphere)) => {
+            sphere_torus(sphere, torus)
+        }
+        _ => return None,
     };
     Some(result)
 }
