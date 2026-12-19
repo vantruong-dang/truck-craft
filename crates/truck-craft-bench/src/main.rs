@@ -184,7 +184,7 @@ fn main() -> std::process::ExitCode {
 }
 
 fn print_ssi_summary(records: &[SsiCaseRecord]) {
-    println!("\nSSI corpus analytic comparison (carrier surfaces; face trims are not clipped):");
+    println!("\nSSI corpus analytic comparison (canonical carriers; selected trims applied):");
     ["analytic", "other_analytic", "nurbs_y23"]
         .iter()
         .for_each(|family| {
