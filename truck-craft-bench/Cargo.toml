@@ -1,0 +1,14 @@
+[package]
+name = "truck-craft-bench"
+version = "0.1.0"
+edition = "2024"
+description = "Baseline and regression benchmark harness for truck-craft"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+monstertruck-io = { workspace = true, features = ["step"] }
+monstertruck-meshing = { workspace = true }
+monstertruck-modeling = { workspace = true }
+monstertruck-solid = { workspace = true }
+monstertruck-topology = { workspace = true }
