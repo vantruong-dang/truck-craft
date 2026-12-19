@@ -1,11 +1,14 @@
 //! Baseline and regression benchmark harness for `truck-craft`.
 //!
-//! The harness groups cases into four suites:
+//! The harness groups cases into seven suites:
 //!
 //! - `A` -- coplanar and small-hole regressions.
 //! - `B` -- analytic and curved SSI cases.
 //! - `C` -- stress and near-miss cases.
 //! - `D` -- STEP round-trip, determinism and fail-closed gates.
+//! - `E` -- chained Boolean stability.
+//! - `F` -- deterministic perturbation fuzzing.
+//! - `G` -- real-world STEP ingestion.
 //!
 //! Every case returns `Ok(())` only after the `Ok` result has passed the
 //! invariant checks in [`check::assert_valid_solid`] and the expected volume
@@ -15,12 +18,15 @@ pub mod cases;
 pub mod check;
 
 use serde::Serialize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(not(target_arch = "wasm32"))]
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(all(feature = "external-oracles", not(target_arch = "wasm32")))]
 mod oracle;
 
-/// The four benchmark tiers.
+/// The seven benchmark tiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Suite {
@@ -32,6 +38,12 @@ pub enum Suite {
     C,
     /// STEP round-trip, determinism and fail-closed gates.
     D,
+    /// Chained Boolean operations and sliver sensitivity.
+    E,
+    /// Seeded geometry perturbation cases.
+    F,
+    /// Real-world STEP ingestion cases.
+    G,
 }
 
 impl Suite {
@@ -42,6 +54,9 @@ impl Suite {
             Self::B => "B",
             Self::C => "C",
             Self::D => "D",
+            Self::E => "E",
+            Self::F => "F",
+            Self::G => "G",
         }
     }
 
@@ -52,6 +67,9 @@ impl Suite {
             Self::B => "Analytic and curved SSI",
             Self::C => "Stress and near-miss",
             Self::D => "STEP round-trip and fail-closed",
+            Self::E => "Chained Boolean stability",
+            Self::F => "Deterministic perturbation fuzzing",
+            Self::G => "Real-world STEP ingestion",
         }
     }
 
@@ -62,6 +80,9 @@ impl Suite {
             "B" => Some(Self::B),
             "C" => Some(Self::C),
             "D" => Some(Self::D),
+            "E" => Some(Self::E),
+            "F" => Some(Self::F),
+            "G" => Some(Self::G),
             _ => None,
         }
     }
@@ -81,7 +102,7 @@ pub struct BenchCase {
 }
 
 /// Result of running one case.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// The case passed all checks.
@@ -142,6 +163,9 @@ pub fn all_cases() -> Vec<BenchCase> {
     cases.extend(cases::suite_b::cases());
     cases.extend(cases::suite_c::cases());
     cases.extend(cases::suite_d::cases());
+    cases.extend(cases::suite_e::cases());
+    cases.extend(cases::suite_f::cases());
+    cases.extend(cases::suite_g::cases());
     cases
 }
 
@@ -162,9 +186,37 @@ pub fn run_suites(suites: &[Suite]) -> Vec<CaseRecord> {
     records
 }
 
+/// Runs native cases in child processes so panics and hung operations are isolated.
+pub fn run_suites_isolated(suites: &[Suite]) -> Vec<CaseRecord> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut records: Vec<_> = {
+        use rayon::prelude::*;
+        all_cases()
+            .into_iter()
+            .filter(|case| suites.contains(&case.suite))
+            .collect::<Vec<_>>()
+            .par_iter()
+            .map(run_case_isolated)
+            .collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut records = run_suites(suites);
+    records.sort_by_key(|record| record.id);
+    records
+}
+
+/// Runs one case by stable identifier for the subprocess worker entry point.
+pub fn run_case_by_id(id: &str) -> Option<CaseRecord> {
+    all_cases()
+        .into_iter()
+        .find(|case| case.id == id)
+        .map(|case| run_case(&case))
+}
+
 fn run_case(case: &BenchCase) -> CaseRecord {
     let started = Instant::now();
-    let result = (case.run)();
+    let result = catch_unwind(AssertUnwindSafe(case.run))
+        .unwrap_or_else(|payload| Err(format!("case panicked: {}", panic_detail(payload))));
     let duration = started.elapsed();
     let (outcome, detail) = classify(result);
     CaseRecord {
@@ -175,6 +227,107 @@ fn run_case(case: &BenchCase) -> CaseRecord {
         detail,
         duration,
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_case_isolated(case: &BenchCase) -> CaseRecord {
+    let started = Instant::now();
+    let child = Command::new(std::env::current_exe().unwrap_or_default())
+        .arg("--case-worker")
+        .arg(case.id)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    match child {
+        Ok(mut child) => {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let exit_status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Ok(None) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err("case exceeded 120 second timeout".to_owned());
+                    }
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!("failed while waiting for case worker: {error}"));
+                    }
+                }
+            };
+            let duration = started.elapsed();
+            if let Err(error) = exit_status {
+                failed_record(case, duration, error)
+            } else {
+                match child.wait_with_output() {
+                    Ok(output) => {
+                        match serde_json::from_slice::<WorkerCaseResult>(&output.stdout) {
+                            Ok(result) => CaseRecord {
+                                id: case.id,
+                                suite: case.suite,
+                                description: case.description,
+                                outcome: result.outcome,
+                                detail: result.detail,
+                                duration: result.duration,
+                            },
+                            Err(error) => failed_record(
+                                case,
+                                duration,
+                                format!("case worker exited without a valid result: {error}"),
+                            ),
+                        }
+                    }
+                    Err(error) => failed_record(
+                        case,
+                        duration,
+                        format!("could not collect case worker: {error}"),
+                    ),
+                }
+            }
+        }
+        Err(error) => failed_record(
+            case,
+            started.elapsed(),
+            format!("could not start case worker: {error}"),
+        ),
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct WorkerCaseResult {
+    /// Worker outcome.
+    pub outcome: Outcome,
+    /// Worker detail text.
+    pub detail: String,
+    /// Time spent executing the case body, excluding process startup.
+    pub duration: Duration,
+}
+
+fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRecord {
+    CaseRecord {
+        id: case.id,
+        suite: case.suite,
+        description: case.description,
+        outcome: Outcome::Fail,
+        detail,
+        duration,
+    }
+}
+
+fn panic_detail(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|message| (*message).to_owned())
+        })
+        .unwrap_or_else(|| "non-string panic payload".to_owned())
 }
 
 /// Runs optional STEP oracles, producing explicit skips when unavailable.
@@ -210,7 +363,15 @@ pub fn json_report(
 
 /// Runs every registered case.
 pub fn run_all() -> Vec<CaseRecord> {
-    run_suites(&[Suite::A, Suite::B, Suite::C, Suite::D])
+    run_suites(&[
+        Suite::A,
+        Suite::B,
+        Suite::C,
+        Suite::D,
+        Suite::E,
+        Suite::F,
+        Suite::G,
+    ])
 }
 
 const SKIP_PREFIX: &str = "SKIP: ";
@@ -295,7 +456,15 @@ pub fn summary_report(records: &[CaseRecord]) -> String {
         "| Suite | Pass | Fail | Skip | Pass rate |\n| --- | ---: | ---: | ---: | ---: |\n",
     );
     let mut overall = Tally::default();
-    for suite in [Suite::A, Suite::B, Suite::C, Suite::D] {
+    for suite in [
+        Suite::A,
+        Suite::B,
+        Suite::C,
+        Suite::D,
+        Suite::E,
+        Suite::F,
+        Suite::G,
+    ] {
         if !records.iter().any(|record| record.suite == suite) {
             continue;
         }

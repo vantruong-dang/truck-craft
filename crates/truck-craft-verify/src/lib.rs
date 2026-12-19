@@ -28,6 +28,8 @@ pub struct TopologyCounts {
     pub faces: usize,
     /// Number of supplied shells.
     pub shells: usize,
+    /// Aggregate Euler characteristic `V - E + F` across supplied shells.
+    pub euler_characteristic: i128,
 }
 
 /// Honest report from the currently implemented topology checks.
@@ -66,7 +68,7 @@ pub struct VerifyError {
     /// Primary reason verification was rejected.
     pub reason: VerifyFailure,
     /// Failed and passed checks observed before rejection.
-    pub receipt: VerificationReceipt,
+    pub receipt: Box<VerificationReceipt>,
 }
 
 impl std::fmt::Display for VerifyError {
@@ -105,6 +107,11 @@ pub fn verify_shells<P: Debug, C: Debug, S: Debug>(
         edges: edges.len(),
         faces: shells.iter().map(|shell| shell.face_iter().count()).sum(),
         shells: shells.len(),
+        euler_characteristic: vertices.len() as i128 - edges.len() as i128
+            + shells
+                .iter()
+                .map(|shell| shell.face_iter().count() as i128)
+                .sum::<i128>(),
     };
     let conditions: Vec<_> = shells.iter().map(TopologyShell::shell_condition).collect();
     let non_empty_shell_count = shells
@@ -124,7 +131,15 @@ pub fn verify_shells<P: Debug, C: Debug, S: Debug>(
     let non_empty_shells = non_empty_shell_count == counts.shells;
     let closed = non_empty_set && closed_count == counts.shells;
     let oriented = non_empty_set && oriented_count == counts.shells;
-    let passed = tolerance_valid && non_empty_set && non_empty_shells && closed && oriented;
+    let euler_characteristic_is_surface_like = counts.euler_characteristic
+        <= 2 * counts.shells as i128
+        && counts.euler_characteristic.rem_euclid(2) == 0;
+    let passed = tolerance_valid
+        && non_empty_set
+        && non_empty_shells
+        && closed
+        && oriented
+        && euler_characteristic_is_surface_like;
 
     let receipt = VerificationReceipt {
         status: if passed {
@@ -164,6 +179,12 @@ pub fn verify_shells<P: Debug, C: Debug, S: Debug>(
                 measured_value: Some(oriented_count as f64),
                 passed: oriented,
             },
+            CheckRecord {
+                name: "euler_characteristic_surface_constraint".to_owned(),
+                tolerance: None,
+                measured_value: Some(counts.euler_characteristic as f64),
+                passed: euler_characteristic_is_surface_like,
+            },
         ],
         topology: counts,
         closed,
@@ -187,7 +208,10 @@ pub fn verify_shells<P: Debug, C: Debug, S: Debug>(
         } else {
             VerifyFailure::InvalidTopology
         };
-        Err(VerifyError { reason, receipt })
+        Err(VerifyError {
+            reason,
+            receipt: Box::new(receipt),
+        })
     }
 }
 
@@ -232,6 +256,7 @@ mod tests {
         );
         assert_eq!(receipt.topology.shells, 1);
         assert_eq!(receipt.topology.faces, 4);
+        assert_eq!(receipt.topology.euler_characteristic, 2);
         let json = serde_json::to_string_pretty(&receipt).expect("receipt serializes");
         println!("{json}");
         assert!(json.contains("TopologyChecked"));

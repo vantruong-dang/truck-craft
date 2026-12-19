@@ -1,17 +1,46 @@
 //! Command-line entry point for the `truck-craft` benchmark harness.
 
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use truck_craft_bench::run_suites_isolated;
 use truck_craft_bench::{
-    Outcome, Suite, json_report, markdown_report, run_all, run_oracles, run_suites, summary_report,
+    Outcome, Suite, WorkerCaseResult, json_report, markdown_report, run_case_by_id, run_oracles,
+    summary_report,
 };
+#[cfg(target_arch = "wasm32")]
+use truck_craft_bench::{run_all, run_suites};
 
 fn main() -> std::process::ExitCode {
+    let raw_arguments: Vec<_> = std::env::args().skip(1).collect();
+    if raw_arguments
+        .first()
+        .is_some_and(|argument| argument == "--case-worker")
+    {
+        let Some(id) = raw_arguments.get(1) else {
+            return std::process::ExitCode::from(2);
+        };
+        let Some(record) = run_case_by_id(id) else {
+            return std::process::ExitCode::from(2);
+        };
+        let response = WorkerCaseResult {
+            outcome: record.outcome,
+            detail: record.detail,
+            duration: record.duration,
+        };
+        return match serde_json::to_string(&response) {
+            Ok(json) => {
+                println!("{json}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
     let mut suites = Vec::new();
     let mut strict = false;
     let mut json_path = None;
     let mut oracle_steps = Vec::new();
     let mut oracle_requested = false;
-    let mut arguments = std::env::args().skip(1);
+    let mut arguments = raw_arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--strict" => strict = true,
@@ -47,6 +76,21 @@ fn main() -> std::process::ExitCode {
             },
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let records = run_suites_isolated(if suites.is_empty() {
+        &[
+            Suite::A,
+            Suite::B,
+            Suite::C,
+            Suite::D,
+            Suite::E,
+            Suite::F,
+            Suite::G,
+        ]
+    } else {
+        &suites
+    });
+    #[cfg(target_arch = "wasm32")]
     let records = if suites.is_empty() {
         run_all()
     } else {

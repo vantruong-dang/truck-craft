@@ -18,7 +18,8 @@ With no suite labels every suite runs. `--strict` exits non-zero when any case
 fails; without it the command prints the scoreboard and exits zero so baseline
 failures remain visible without breaking local runs.
 
-Native cases run in parallel and are returned in canonical case-ID order.
+Native cases run in isolated child processes with a 120-second per-case timeout,
+then return in canonical case-ID order. Panics and timeouts become failures.
 `wasm32` uses the same cases sequentially. `--json PATH` writes the cases and
 oracle results as JSON. External checks are optional: build with the
 `external-oracles` feature and pass one or more Builder-produced STEP files via
@@ -32,16 +33,25 @@ Fetch the optional SSI corpus with `scripts/fetch-ssi-corpus.ps1`. It is stored
 under the already gitignored `truck-craft-bench/corpus/ssi-corpus` directory;
 the upstream license files and per-case source notes are retained, including
 the CC-BY attribution on the `y23_*` cases. The bench marks those cases skipped
-until a compatible SSI runner is provided.
+until a compatible SSI runner is provided. This repo has no public standalone
+surface-intersection API, so fetching the corpus does not claim it ran through
+truck's private Boolean SSI.
+
+Set `TRUCK_CRAFT_STEP_CORPUS` to a directory containing `abc-0000.step`,
+`abc-0006.step`, `abc-0008.step`, and `abc-0035.step` to run Suite G ingestion.
+Pass those file paths with `--oracle-step` to run the external tools too.
 
 ## Suites
 
 | Suite | Focus |
 | --- | --- |
 | A | Coplanar stacks, flush pockets and notches, small holes at scales `0.01`, `1`, `100`, annular boss, `2e-16` coplanar offsets. |
-| B | Analytic cylinder-cylinder and cylinder-plate intersections; external `ssi-corpus` and `brep-bench` slots. |
+| B | Analytic cylinder-cylinder and cylinder-plate intersections; eight cylinder-plane tangent and grazing offsets; external `ssi-corpus` and `brep-bench` slots. |
 | C | 16-hole plate, near-miss gaps `1e-4..1e-3`, explicit `0..1e-2` gap sweep at `tol=0.05`, constant-radius fillet circularity, near-miss overlap and cylinder seam cut. |
 | D | STEP save/parse/reload, punched-cube STEP round-trip, invalid-tolerance fail-closed gate, repeated-union determinism. |
+| E | 3--10 sequential overlapping box unions and overlap slivers from `1e-2` to `1e-6` mm at `tol=0.05`. |
+| F | 12 deterministic three-axis box perturbations from fixed `0x5eed0001..0x5eed000c` LCG seeds. |
+| G | Four ABC Dataset STEP files (`abc-0000`, `0006`, `0008`, `0035`) parsed from the configured local corpus. |
 
 Every `Ok` solid is checked for non-empty closed oriented shells, geometric
 consistency, non-empty triangulation, finite volume and a volume bound. The
