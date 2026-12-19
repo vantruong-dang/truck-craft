@@ -126,6 +126,8 @@ impl<'a> Tracer<'a> {
         }
     }
 
+    // WHAT/WHY: Probe tangent directions to reject isolated tangential contacts;
+    // coincident patches wider than the probe remain a heuristic approximation.
     pub(crate) fn is_coincident_state(&self, state: [f64; 4], tolerance: f64) -> bool {
         let state = self.normalize_state(state);
         let (a, b) = self.eval_pair_full(state);
@@ -143,12 +145,17 @@ impl<'a> Tracer<'a> {
         };
         let e1 = normal.cross(helper).normalize();
         let e2 = normal.cross(e1);
-        let probe = (self.scale * 1.0e-3).max(1.0e-5);
-        for direction in [e1, e2] {
+        let diagonal_a = (e1 + e2).normalize();
+        let diagonal_b = (e1 - e2).normalize();
+        let probe = (self.scale * 1.0e-2).max(1.0e-4);
+        let mut validated_directions = 0_usize;
+        for direction in [e1, e2, diagonal_a, diagonal_b] {
             let Some(da) = surface_tangent_parameters(&a, direction) else {
-                return false;
+                continue;
             };
+            let mut tested = false;
             let mut lies_on_b = false;
+            let mut rejected_interior = false;
             for sign in [1.0, -1.0] {
                 let target_parameter = Point2::new(
                     state[0] + sign * da[0] * probe,
@@ -163,20 +170,32 @@ impl<'a> Tracer<'a> {
                 if !in_domain {
                     continue;
                 }
+                tested = true;
                 let target = self.surface_a.point_at(target_parameter);
-                if let Some((_, distance)) =
-                    self.closest_parameter_on_b(target, Point2::new(state[2], state[3]))
-                    && distance <= tolerance
-                {
+                let (closest, distance) = self
+                    .closest_parameter_on_b(target, Point2::new(state[2], state[3]))
+                    .unwrap_or((Point2::new(state[2], state[3]), f64::INFINITY));
+                if distance <= tolerance {
                     lies_on_b = true;
                     break;
                 }
+                let boundary_epsilon = 1.0e-9
+                    * ((self.surface_b.domain.u.1 - self.surface_b.domain.u.0)
+                        + (self.surface_b.domain.v.1 - self.surface_b.domain.v.0))
+                        .max(1.0);
+                if !self.surface_b.on_boundary(closest, boundary_epsilon) {
+                    rejected_interior = true;
+                }
             }
-            if !lies_on_b {
-                return false;
+            if tested {
+                if lies_on_b {
+                    validated_directions += 1;
+                } else if rejected_interior {
+                    return false;
+                }
             }
         }
-        true
+        validated_directions >= 2
     }
 
     pub(crate) fn refine_state(&self, state: [f64; 4]) -> Option<[f64; 4]> {

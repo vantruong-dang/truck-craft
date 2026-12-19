@@ -740,8 +740,8 @@ where
         + PartialEq<S>,
     T0: ParameterBoundary2D<S>,
     T1: ParameterBoundary2D<S>,
-    T0: Clone,
-    T1: Clone,
+    T0: Clone + SurfaceBoundaryParameter,
+    T1: Clone + SurfaceBoundaryParameter,
 {
     fn parameter_boundary_2d(&self, surface: &S, tolerance: f64) -> Option<Vec<Point2>> {
         if self.surface0() == surface {

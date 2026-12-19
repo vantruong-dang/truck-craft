@@ -298,6 +298,18 @@ pub struct SurfaceCurve<C, S0, S1, T0, T1> {
     boundary1: Option<T1>,
 }
 
+/// Supplies the face-local `(u, v)` parameter at a curve parameter, when a
+/// surface curve carries exact trim boundaries.
+pub trait SurfaceBoundaryParameter {
+    /// Returns the boundary parameter on the surface at `t`, if this boundary
+    /// can supply one.
+    fn boundary_parameter(&self, _t: f64) -> Option<Point2> {
+        None
+    }
+}
+
+impl SurfaceBoundaryParameter for () {}
+
 /// trimmed curve for parametric curve
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, SelfSameGeometry)]
 pub struct TrimmedCurve<C> {

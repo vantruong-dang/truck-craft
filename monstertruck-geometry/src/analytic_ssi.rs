@@ -783,24 +783,26 @@ fn plane_cone(plane: Plane, cone: Cone) -> AnalyticIntersection {
         };
     }
     let (height_low, height_high) = cone.height_range().unwrap_or((0.0, f64::INFINITY));
-    let mut samples = Vec::with_capacity(CONIC_SAMPLE_COUNT);
-    for index in 0..CONIC_SAMPLE_COUNT {
-        let angle = TAU * index as f64 / CONIC_SAMPLE_COUNT as f64;
+    let evaluate = |angle: f64| -> Option<Point3> {
         let (cos, sin) = (angle.cos(), angle.sin());
         let denominator = n_axis + tan_alpha * (n_u * cos + n_v * sin);
-        let z = if denominator.abs() <= 1.0e-14 {
-            f64::NAN
-        } else {
-            -signed / denominator
-        };
+        if denominator.abs() <= 1.0e-14 {
+            return None;
+        }
+        let z = -signed / denominator;
         let valid = z.is_finite()
             && z >= 0.0
             && z >= height_low - tolerance
             && z <= height_high + tolerance;
-        samples.push(valid.then(|| {
+        valid.then(|| {
             let w = u * cos + v * sin;
             apex + axis * z + w * (tan_alpha * z)
-        }));
+        })
+    };
+    let mut samples = Vec::with_capacity(CONIC_SAMPLE_COUNT);
+    for index in 0..CONIC_SAMPLE_COUNT {
+        let angle = TAU * index as f64 / CONIC_SAMPLE_COUNT as f64;
+        samples.push(evaluate(angle));
     }
     if samples.iter().all(Option::is_some) {
         let points = samples.into_iter().flatten().collect();
@@ -812,19 +814,144 @@ fn plane_cone(plane: Plane, cone: Cone) -> AnalyticIntersection {
             singular_points: Vec::new(),
         };
     }
-    let branches = sample_runs(&samples)
-        .into_iter()
-        .map(|points| IntersectionBranch {
-            points,
-            closed: false,
-        })
-        .collect();
+    // WHAT: Refine every open angular conic run adaptively to a sagitta bound.
+    // WHY: Uniform angular steps can miss the height-cap endpoints and overshoot
+    // the chord error on hyperbola branches.
+    let sag_tolerance = (1.0e-6 * scale).max(1.0e-12);
+    let step = TAU / CONIC_SAMPLE_COUNT as f64;
+    let mut branches = Vec::new();
+    let Some(gap) = samples.iter().position(Option::is_none) else {
+        return AnalyticIntersection::default();
+    };
+    let mut run_indices: Vec<usize> = Vec::new();
+    let flush_run = |run_indices: &mut Vec<usize>, branches: &mut Vec<IntersectionBranch>| {
+        if run_indices.len() < 2 {
+            run_indices.clear();
+            return;
+        }
+        let first_index = run_indices[0];
+        let last_index = *run_indices.last().unwrap_or(&first_index);
+        let first_angle = TAU * first_index as f64 / CONIC_SAMPLE_COUNT as f64;
+        let last_angle = TAU * last_index as f64 / CONIC_SAMPLE_COUNT as f64;
+        let previous_angle = first_angle - step;
+        let next_angle = last_angle + step;
+        let mut knots: Vec<(f64, Point3)> = Vec::with_capacity(run_indices.len() + 2);
+        if let Some(start) = bisect_valid_angle(&evaluate, previous_angle, first_angle) {
+            knots.push((start, evaluate(start).unwrap_or(Point3::origin())));
+        } else if let Some(point) = samples[first_index] {
+            knots.push((first_angle, point));
+        }
+        for &index in run_indices.iter() {
+            let angle = TAU * index as f64 / CONIC_SAMPLE_COUNT as f64;
+            let Some(point) = samples[index] else {
+                continue;
+            };
+            if knots
+                .last()
+                .is_some_and(|(last_angle, _)| angle - *last_angle <= 1.0e-15)
+            {
+                continue;
+            }
+            knots.push((angle, point));
+        }
+        if let Some(end) = bisect_valid_angle(&evaluate, next_angle, last_angle)
+            && knots
+                .last()
+                .is_none_or(|(last_angle, _)| end - *last_angle > 1.0e-15)
+        {
+            knots.push((end, evaluate(end).unwrap_or(Point3::origin())));
+        }
+        let mut points = Vec::new();
+        if let Some((_, first)) = knots.first().copied() {
+            points.push(first);
+            for pair in knots.windows(2) {
+                let (a, pa) = pair[0];
+                let (b, pb) = pair[1];
+                refine_sagitta_interval(&evaluate, a, pa, b, pb, sag_tolerance, 0, &mut points);
+                points.push(pb);
+            }
+        }
+        if points.len() >= 2 {
+            branches.push(IntersectionBranch {
+                points,
+                closed: false,
+            });
+        }
+        run_indices.clear();
+    };
+    for step_index in 0..CONIC_SAMPLE_COUNT {
+        let index = (gap + 1 + step_index) % CONIC_SAMPLE_COUNT;
+        if samples[index].is_some() {
+            run_indices.push(index);
+        } else {
+            flush_run(&mut run_indices, &mut branches);
+        }
+    }
+    flush_run(&mut run_indices, &mut branches);
     AnalyticIntersection {
         branches,
         singular_points: Vec::new(),
     }
 }
 
+fn bisect_valid_angle(
+    evaluate: &impl Fn(f64) -> Option<Point3>,
+    invalid: f64,
+    valid: f64,
+) -> Option<f64> {
+    let mut valid_angle = valid;
+    let mut invalid_angle = invalid;
+    for _ in 0..60 {
+        let middle = 0.5 * (valid_angle + invalid_angle);
+        if evaluate(middle).is_some() {
+            valid_angle = middle;
+        } else {
+            invalid_angle = middle;
+        }
+    }
+    evaluate(valid_angle).map(|_| valid_angle)
+}
+
+// WHAT: Recursively bisect a parameter interval until chord sagitta is bounded.
+// WHY: Shared adaptive sampling helper for sampled analytic intersection runs.
+#[allow(clippy::too_many_arguments)]
+fn refine_sagitta_interval(
+    evaluate: &impl Fn(f64) -> Option<Point3>,
+    a: f64,
+    pa: Point3,
+    b: f64,
+    pb: Point3,
+    tolerance: f64,
+    depth: usize,
+    out: &mut Vec<Point3>,
+) {
+    const MAX_DEPTH: usize = 20;
+    if depth >= MAX_DEPTH || b - a <= 1.0e-14 {
+        return;
+    }
+    let middle = 0.5 * (a + b);
+    let Some(pm) = evaluate(middle) else {
+        return;
+    };
+    let ab = pb - pa;
+    let length2 = ab.magnitude2();
+    let t = if length2 > 0.0 {
+        ((pm - pa).dot(ab) / length2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if (pm - (pa + ab * t)).magnitude() <= tolerance {
+        return;
+    }
+    refine_sagitta_interval(evaluate, a, pa, middle, pm, tolerance, depth + 1, out);
+    out.push(pm);
+    refine_sagitta_interval(evaluate, middle, pm, b, pb, tolerance, depth + 1, out);
+}
+
+// WHAT: Closed-form plane/torus branches when the plane is parallel or
+// perpendicular to the torus axis.
+// WHY: General oblique or offset plane/torus quartics are not solved by this
+// analytic table and return empty.
 fn plane_torus(plane: Plane, torus: Torus) -> AnalyticIntersection {
     let normal = plane.normal();
     let axis = torus.axis();
@@ -881,6 +1008,8 @@ fn plane_torus(plane: Plane, torus: Torus) -> AnalyticIntersection {
     AnalyticIntersection::default()
 }
 
+// WHAT: Coincident-apex cone pairs intersect in shared generator lines.
+// WHY: Offset-apex cone/cone quartics are not solved by this analytic table.
 fn cone_cone(a: Cone, b: Cone) -> AnalyticIntersection {
     let tolerance = FIT_TOLERANCE
         * (1.0

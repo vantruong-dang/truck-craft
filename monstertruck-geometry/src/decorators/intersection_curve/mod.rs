@@ -217,6 +217,26 @@ where
     S0: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
     S1: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
+    fn search_triple_with_hints(
+        &self,
+        t: f64,
+        trials: usize,
+        hint0: Option<(f64, f64)>,
+        hint1: Option<(f64, f64)>,
+    ) -> Option<(Point3, Point2, Point2)> {
+        let point = self.leader.evaluate(t);
+        double_projection(
+            self.surface0(),
+            hint0,
+            self.surface1(),
+            hint1,
+            point,
+            self.leader.derivative(t),
+            trials,
+        )
+        .or_else(|| self.search_nearest_point(point, hint0, hint1, trials))
+    }
+
     /// Search triple value of the point corresponding to the parameter `t`.
     /// - the coordinate on 3D space
     /// - the uv coordinate on `self.surface0()`
@@ -694,18 +714,45 @@ where
     C: ParametricCurve3D,
     S0: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
     S1: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
-    T0: Clone,
-    T1: Clone,
+    T0: Clone + SurfaceBoundaryParameter,
+    T1: Clone + SurfaceBoundaryParameter,
 {
     type Point = Point3;
     type Vector = Vector3;
     fn evaluate(&self, t: f64) -> Point3 {
-        IntersectionCurve::new(
-            self.surface0.clone(),
-            self.surface1.clone(),
-            self.leader.clone(),
-        )
-        .evaluate(t)
+        if let (Bound::Included(t0), Bound::Included(_)) = self.leader.parameter_range()
+            && t.near(&t0)
+        {
+            self.leader.evaluate(t0)
+        } else if let (Bound::Included(_), Bound::Included(t1)) = self.leader.parameter_range()
+            && t.near(&t1)
+        {
+            self.leader.evaluate(t1)
+        } else {
+            let hint0 = self
+                .boundary0
+                .as_ref()
+                .and_then(|boundary| boundary.boundary_parameter(t))
+                .map(|uv| (uv.x, uv.y));
+            let hint1 = self
+                .boundary1
+                .as_ref()
+                .and_then(|boundary| boundary.boundary_parameter(t))
+                .map(|uv| (uv.x, uv.y));
+            let intersection = IntersectionCurve::new(
+                self.surface0.clone(),
+                self.surface1.clone(),
+                self.leader.clone(),
+            );
+            if hint0.is_some() && hint1.is_some() {
+                intersection
+                    .search_triple_with_hints(t, 8, hint0, hint1)
+                    .map(|triple| triple.0)
+                    .unwrap_or_else(|| self.leader.evaluate(t))
+            } else {
+                intersection.evaluate(t)
+            }
+        }
     }
     fn derivative(&self, t: f64) -> Vector3 {
         IntersectionCurve::new(
@@ -750,8 +797,8 @@ where
     C: ParametricCurve3D + BoundedCurve,
     S0: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3> + Clone,
     S1: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3> + Clone,
-    T0: Clone,
-    T1: Clone,
+    T0: Clone + SurfaceBoundaryParameter,
+    T1: Clone + SurfaceBoundaryParameter,
 {
 }
 
@@ -760,8 +807,8 @@ where
     C: ParametricCurve3D + BoundedCurve + ParameterDivision1D<Point = Point3>,
     S0: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3> + Clone,
     S1: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3> + Clone,
-    T0: Clone,
-    T1: Clone,
+    T0: Clone + SurfaceBoundaryParameter,
+    T1: Clone + SurfaceBoundaryParameter,
 {
     type Point = Point3;
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Point3>) {
@@ -773,8 +820,8 @@ where
 impl<C, S0, S1, T0, T1> Cut for SurfaceCurve<C, S0, S1, T0, T1>
 where
     C: Cut<Point = Point3, Vector = Vector3>,
-    T0: Cut,
-    T1: Cut,
+    T0: Cut + SurfaceBoundaryParameter,
+    T1: Cut + SurfaceBoundaryParameter,
     S0: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3> + Clone,
     S1: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3> + Clone,
 {
@@ -812,8 +859,8 @@ where
     C: ParametricCurve3D + SearchNearestParameter<CurveParameter, Point = Point3>,
     S0: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3> + Clone,
     S1: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3> + Clone,
-    T0: Clone,
-    T1: Clone,
+    T0: Clone + SurfaceBoundaryParameter,
+    T1: Clone + SurfaceBoundaryParameter,
 {
     type Point = Point3;
     fn search_parameter<H: Into<SearchParameterHint1D>>(
@@ -836,8 +883,8 @@ where
     C: ParametricCurve3D + SearchNearestParameter<CurveParameter, Point = Point3>,
     S0: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3> + Clone,
     S1: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3> + Clone,
-    T0: Clone,
-    T1: Clone,
+    T0: Clone + SurfaceBoundaryParameter,
+    T1: Clone + SurfaceBoundaryParameter,
 {
     type Point = Point3;
     fn search_nearest_parameter<H: Into<SearchParameterHint1D>>(

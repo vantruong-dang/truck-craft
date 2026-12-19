@@ -668,6 +668,7 @@ where
         + Sync
         + Clone
         + TryIntoAnalyticSurfaceKind
+        + TryIntoHomogeneousBsplineSurface
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
@@ -707,6 +708,20 @@ where
         .face_iter()
         .map(super::coplanar::plane_and_canonical)
         .unzip();
+    let nurbs_capable0: Vec<bool> = canonical0
+        .iter()
+        .zip(geom_shell0.face_iter())
+        .map(|(canonical, face)| {
+            canonical.is_some() || super::analytic_curves::has_nurbs_patch(&face.surface())
+        })
+        .collect();
+    let nurbs_capable1: Vec<bool> = canonical1
+        .iter()
+        .zip(geom_shell1.face_iter())
+        .map(|(canonical, face)| {
+            canonical.is_some() || super::analytic_curves::has_nurbs_patch(&face.surface())
+        })
+        .collect();
     let pairs: Vec<(usize, usize)> = (0..store0_len)
         .flat_map(|i| (0..store1_len).map(move |j| (i, j)))
         .filter(|&(i, j)| match (&bounds0[i], &bounds1[j]) {
@@ -724,22 +739,30 @@ where
             _ => true,
         })
         .collect();
-    // Analytic trimming applies only when both carriers are canonical and the
-    // pair is not plane-plane; plane-plane stays on the coplanar imprint path.
-    let analytic_pair = |&(i, j): &(usize, usize)| {
-        canonical0[i].is_some()
-            && canonical1[j].is_some()
-            && !(matches!(canonical0[i], Some(CanonicalSurface::Plane(_)))
-                && matches!(canonical1[j], Some(CanonicalSurface::Plane(_))))
+    // Analytic trimming applies when both carriers are canonical and the pair
+    // is not plane-plane; plane-plane stays on the coplanar imprint path.
+    // Non-analytic NURBS/B-spline pairs use the same trimming machinery through
+    // the exact `nurbs_ssi` backend when both carriers convert to homogeneous
+    // patches.
+    let plane_plane_pair = |&(i, j): &(usize, usize)| {
+        matches!(canonical0[i], Some(CanonicalSurface::Plane(_)))
+            && matches!(canonical1[j], Some(CanonicalSurface::Plane(_)))
+    };
+    let exact_pair = |&(i, j): &(usize, usize)| {
+        if plane_plane_pair(&(i, j)) {
+            return false;
+        }
+        (canonical0[i].is_some() && canonical1[j].is_some())
+            || (nurbs_capable0[i] && nurbs_capable1[j])
     };
     let needed0: std::collections::HashSet<usize> = pairs
         .iter()
-        .filter(|pair| analytic_pair(pair))
+        .filter(|pair| exact_pair(pair))
         .map(|&(i, _)| i)
         .collect();
     let needed1: std::collections::HashSet<usize> = pairs
         .iter()
-        .filter(|pair| analytic_pair(pair))
+        .filter(|pair| exact_pair(pair))
         .map(|&(_, j)| j)
         .collect();
     let trims0: Vec<Option<super::analytic_curves::FaceTrim>> = (0..store0_len)
@@ -772,44 +795,65 @@ where
     let curves_of = |&(face_index0, face_index1): &(usize, usize)| {
         let polygon0 = poly_shell0[face_index0].surface()?;
         let polygon1 = poly_shell1[face_index1].surface()?;
-        let analytic = match (
-            canonical0[face_index0],
-            canonical1[face_index1],
-            trims0[face_index0].as_ref(),
-            trims1[face_index1].as_ref(),
-        ) {
-            _ if matches!(canonical0[face_index0], Some(CanonicalSurface::Plane(_)))
-                && matches!(canonical1[face_index1], Some(CanonicalSurface::Plane(_))) =>
-            {
-                None
+        let plane_plane = plane_plane_pair(&(face_index0, face_index1));
+        let surface0 = geom_shell0[face_index0].surface();
+        let surface1 = geom_shell1[face_index1].surface();
+        let analytic = if plane_plane {
+            None
+        } else {
+            match (
+                canonical0[face_index0],
+                canonical1[face_index1],
+                trims0[face_index0].as_ref(),
+                trims1[face_index1].as_ref(),
+            ) {
+                (Some(canonical0), Some(canonical1), Some(trim0), Some(trim1)) => {
+                    super::analytic_curves::clipped_analytic_curves(
+                        &geom_shell0[face_index0],
+                        &geom_shell1[face_index1],
+                        trim0,
+                        trim1,
+                        &surface0,
+                        &surface1,
+                        canonical0,
+                        canonical1,
+                    )
+                }
+                _ => None,
             }
-            (Some(canonical0), Some(canonical1), Some(trim0), Some(trim1)) => {
-                let surface0 = geom_shell0[face_index0].surface();
-                let surface1 = geom_shell1[face_index1].surface();
-                super::analytic_curves::clipped_analytic_curves(
-                    &geom_shell0[face_index0],
-                    &geom_shell1[face_index1],
-                    trim0,
-                    trim1,
-                    &surface0,
-                    &surface1,
-                    canonical0,
-                    canonical1,
-                )
-            }
-            _ => None,
         };
-        let (is_analytic, curves) = match analytic {
-            Some(curves) => (true, curves),
-            None => (
-                false,
-                intersection_curve::intersection_curves(
-                    geom_shell0[face_index0].surface(),
-                    &polygon0,
-                    geom_shell1[face_index1].surface(),
-                    &polygon1,
-                )?,
-            ),
+        let (is_analytic, curves) = if let Some(curves) = analytic {
+            (true, curves)
+        } else {
+            let nurbs = if plane_plane {
+                None
+            } else {
+                match (trims0[face_index0].as_ref(), trims1[face_index1].as_ref()) {
+                    (Some(trim0), Some(trim1))
+                        if nurbs_capable0[face_index0] && nurbs_capable1[face_index1] =>
+                    {
+                        super::analytic_curves::clipped_nurbs_curves(
+                            &geom_shell0[face_index0],
+                            &geom_shell1[face_index1],
+                            trim0,
+                            trim1,
+                            &surface0,
+                            &surface1,
+                            boundary_tol,
+                        )
+                    }
+                    _ => None,
+                }
+            };
+            match nurbs {
+                Some(curves) => (true, curves),
+                None => (
+                    false,
+                    intersection_curve::intersection_curves(
+                        surface0, &polygon0, surface1, &polygon1,
+                    )?,
+                ),
+            }
         };
         let curves = match flat {
             Some(tol) => curves

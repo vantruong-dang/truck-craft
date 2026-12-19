@@ -134,21 +134,37 @@ fn is_coincident_at_root(
     if normal_scale <= 1.0e-30 || normal_a.cross(normal_b).magnitude() > 1.0e-6 * normal_scale {
         return false;
     }
-    let delta = 0.01;
-    let probes_s = if sa + delta <= 1.0 {
-        sa + delta
-    } else {
-        sa - delta
-    };
-    let probes_t = if ta + delta <= 1.0 {
-        ta + delta
-    } else {
-        ta - delta
-    };
-    let probes = [(probes_s, ta, [sb, tb]), (sa, probes_t, [sb, tb])];
-    probes.into_iter().all(|(s, t, guess)| {
-        let target = a.evaluate(s, t).point;
-        closest_on_patch(b, target, guess).is_some_and(|distance| distance <= tolerance)
+    // WHAT/WHY: A 2D probe neighborhood separates tangential contacts from
+    // coincident open regions; this remains a heuristic, not an exact proof.
+    let delta = 0.1;
+    let mut s_probes = [0.0; 2];
+    let mut s_count = 0;
+    if sa + delta <= 1.0 {
+        s_probes[s_count] = sa + delta;
+        s_count += 1;
+    }
+    if sa - delta >= 0.0 {
+        s_probes[s_count] = sa - delta;
+        s_count += 1;
+    }
+    let mut t_probes = [0.0; 2];
+    let mut t_count = 0;
+    if ta + delta <= 1.0 {
+        t_probes[t_count] = ta + delta;
+        t_count += 1;
+    }
+    if ta - delta >= 0.0 {
+        t_probes[t_count] = ta - delta;
+        t_count += 1;
+    }
+    if s_count == 0 || t_count == 0 {
+        return false;
+    }
+    s_probes[..s_count].iter().all(|&s| {
+        t_probes[..t_count].iter().all(|&t| {
+            let target = a.evaluate(s, t).point;
+            closest_on_patch(b, target, [sb, tb]).is_some_and(|distance| distance <= tolerance)
+        })
     })
 }
 

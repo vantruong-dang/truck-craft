@@ -2,6 +2,16 @@ use super::*;
 use monstertruck_core::cgmath64::control_point::ControlPoint;
 use monstertruck_traits::ParametricCurve as ParametricCurveTrait;
 
+impl<C, S> SurfaceBoundaryParameter for ParameterCurve<C, S>
+where
+    C: ParametricCurve2D<Point = Point2>,
+{
+    #[inline(always)]
+    fn boundary_parameter(&self, t: f64) -> Option<Point2> {
+        Some(self.curve().evaluate(t))
+    }
+}
+
 impl<C, S> ParameterCurve<C, S> {
     /// Creates composited
     #[inline(always)]

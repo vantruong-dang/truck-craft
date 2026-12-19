@@ -743,17 +743,33 @@ where
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
     let mut best: Option<(f64, Point3)> = None;
+    let gate_tolerance = 1.0e-3 * (1.0 + point.to_vec().magnitude());
+    let near_tolerance = 2.0e-2 * (1.0 + point.to_vec().magnitude());
     for edge in face.edge_iter() {
         let curve = edge.curve();
-        let (front, back) = (edge.front().point(), edge.back().point());
-        let chord = back - front;
-        let chord_length = chord.magnitude();
-        if chord_length > TOLERANCE {
-            let ratio =
-                ((point - front).dot(chord) / (chord_length * chord_length)).clamp(0.0, 1.0);
-            if (front + chord * ratio).distance(point) > chord_length * 2.0 + TOLERANCE {
-                continue;
+        let (t0, t1) = curve.range_tuple();
+        let front = curve.evaluate(t0);
+        let mut previous = front;
+        let mut near = false;
+        const PROXIMITY_SAMPLES: usize = 16;
+        for index in 1..=PROXIMITY_SAMPLES {
+            let parameter = t0 + (t1 - t0) * index as f64 / PROXIMITY_SAMPLES as f64;
+            let sample = curve.evaluate(parameter);
+            let segment = sample - previous;
+            let length2 = segment.magnitude2();
+            let ratio = if length2 > 0.0 {
+                ((point - previous).dot(segment) / length2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if (point - (previous + segment * ratio)).magnitude() <= near_tolerance {
+                near = true;
+                break;
             }
+            previous = sample;
+        }
+        if !near {
+            continue;
         }
         let Some(mut t) = curve.search_nearest_parameter(point, None, 100) else {
             continue;
@@ -807,9 +823,7 @@ where
             best = Some((distance, q));
         }
     }
-    best.and_then(|(distance, q)| {
-        (distance <= 1.0e-3 * (1.0 + point.to_vec().magnitude())).then_some(q)
-    })
+    best.and_then(|(distance, q)| (distance <= gate_tolerance).then_some(q))
 }
 
 fn refine_endpoint<C, S>(
@@ -827,6 +841,7 @@ where
         + ParametricCurve<Point = Point3, Vector = Vector3>
         + SearchNearestParameter<CurveParameter, Point = Point3>,
     S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
     let a = refine_on_face_boundary(point, face0, surface1, trim1.fast.as_ref());
@@ -851,12 +866,34 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
-    let hint = None;
+    let mut hint = None;
+    on_trim_boundary_hinted(trim, surface, point, &mut hint)
+}
+
+fn on_trim_boundary_hinted<S>(
+    trim: &FaceTrim,
+    surface: &S,
+    point: Point3,
+    hint: &mut Option<(f64, f64)>,
+) -> bool
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let margin = TOLERANCE.max(1.0e-7);
+    if (0..3).any(|axis| {
+        point[axis] < trim.bounds.min()[axis] - margin
+            || point[axis] > trim.bounds.max()[axis] + margin
+    }) {
+        return false;
+    }
     let Some(parameter) =
-        point_parameter_fast(surface, trim.fast.as_ref(), point, hint, TOLERANCE * 100.0)
+        point_parameter_fast(surface, trim.fast.as_ref(), point, *hint, TOLERANCE * 100.0)
     else {
         return false;
     };
+    *hint = Some((parameter.x, parameter.y));
     let tol = trim.param_tol * 16.0;
     trim.loops
         .iter()
@@ -882,18 +919,14 @@ where
         })
 }
 
-/// Returns `Some` when the carrier pair is in the analytic table. The returned
-/// curves (possibly empty after trimming) replace marching for that pair.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn clipped_analytic_curves<C, S>(
+fn clipped_branches_to_curves<C, S>(
     face0: &Face<Point3, C, S>,
     face1: &Face<Point3, C, S>,
     trim0: &FaceTrim,
     trim1: &FaceTrim,
     surface0: &S,
     surface1: &S,
-    canonical0: CanonicalSurface,
-    canonical1: CanonicalSurface,
+    branches: Vec<IntersectionBranch>,
 ) -> Option<Vec<ClippedCurve<S>>>
 where
     C: Clone
@@ -905,12 +938,7 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
-    let result = intersect_canonical(canonical0, canonical1)?;
-    if result.branches.is_empty() && result.singular_points.is_empty() {
-        return Some(Vec::new());
-    }
     let mut curves = Vec::new();
-    let AnalyticIntersection { branches, .. } = result;
     for branch in branches {
         for mut run in clip_branch(&branch, trim0, trim1, surface0, surface1) {
             if run.len() < 2 {
@@ -947,11 +975,12 @@ where
                 run[last] = back;
             }
             let all_on_boundary = |trim: &FaceTrim, surface: &S| {
+                let mut hint = None;
                 run.iter()
-                    .all(|&point| on_trim_boundary(trim, surface, point))
-                    && run
-                        .windows(2)
-                        .all(|pair| on_trim_boundary(trim, surface, pair[0].midpoint(pair[1])))
+                    .all(|&point| on_trim_boundary_hinted(trim, surface, point, &mut hint))
+                    && run.windows(2).all(|pair| {
+                        on_trim_boundary_hinted(trim, surface, pair[0].midpoint(pair[1]), &mut hint)
+                    })
             };
             let along_boundary =
                 all_on_boundary(trim0, surface0) || all_on_boundary(trim1, surface1);
@@ -965,4 +994,188 @@ where
         }
     }
     Some(curves)
+}
+
+/// Returns `Some` when the carrier pair is in the analytic table. The returned
+/// curves (possibly empty after trimming) replace marching for that pair.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn clipped_analytic_curves<C, S>(
+    face0: &Face<Point3, C, S>,
+    face1: &Face<Point3, C, S>,
+    trim0: &FaceTrim,
+    trim1: &FaceTrim,
+    surface0: &S,
+    surface1: &S,
+    canonical0: CanonicalSurface,
+    canonical1: CanonicalSurface,
+) -> Option<Vec<ClippedCurve<S>>>
+where
+    C: Clone
+        + BoundedCurve<Point = Point3>
+        + ParametricCurve<Point = Point3, Vector = Vector3>
+        + SearchNearestParameter<CurveParameter, Point = Point3>,
+    S: Clone
+        + ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let result = intersect_canonical(canonical0, canonical1)?;
+    if result.branches.is_empty() && result.singular_points.is_empty() {
+        return Some(Vec::new());
+    }
+    let AnalyticIntersection { branches, .. } = result;
+    clipped_branches_to_curves(face0, face1, trim0, trim1, surface0, surface1, branches)
+}
+
+// WHAT: Clip a patch to the face trim's UV bounds when narrower than the knot domain.
+// WHY: NURBS SSI subdivision then only searches the visible face instead of the full net.
+fn trimmed_parameter_domain(full: SurfaceDomain, trim: &FaceTrim) -> SurfaceDomain {
+    let Some(mut bounds) = trim.loop_bounds.first().copied() else {
+        return full;
+    };
+    for &(min, max) in &trim.loop_bounds[1..] {
+        bounds.0.x = bounds.0.x.min(min.x);
+        bounds.0.y = bounds.0.y.min(min.y);
+        bounds.1.x = bounds.1.x.max(max.x);
+        bounds.1.y = bounds.1.y.max(max.y);
+    }
+    if bounds.0.x < full.u.0
+        || bounds.1.x > full.u.1
+        || bounds.0.y < full.v.0
+        || bounds.1.y > full.v.1
+    {
+        // Periodic trims may be stored on an unwrapped branch outside the full
+        // knot domain, so only clip when the trim bounds are fully contained.
+        return full;
+    }
+    let pad_u = (bounds.1.x - bounds.0.x).abs().max(1.0) * 1.0e-9;
+    let pad_v = (bounds.1.y - bounds.0.y).abs().max(1.0) * 1.0e-9;
+    SurfaceDomain::new(
+        (bounds.0.x - pad_u).max(full.u.0),
+        (bounds.1.x + pad_u).min(full.u.1),
+        (bounds.0.y - pad_v).max(full.v.0),
+        (bounds.1.y + pad_v).min(full.v.1),
+    )
+    .unwrap_or(full)
+}
+
+fn ssi_patch<S>(surface: &S, trim: &FaceTrim) -> Option<GeneralSurfacePatch>
+where
+    S: TryIntoAnalyticSurfaceKind + TryIntoHomogeneousBsplineSurface + ?Sized,
+{
+    if let Some(AnalyticSurfaceKind::Plane(plane)) = surface.try_into_analytic_surface_kind() {
+        let (min, max) = (trim.bounds.min(), trim.bounds.max());
+        let xs = [min.x, max.x];
+        let ys = [min.y, max.y];
+        let zs = [min.z, max.z];
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        for &x in &xs {
+            for &y in &ys {
+                for &z in &zs {
+                    let parameter = plane.parameter(Point3::new(x, y, z));
+                    u_min = u_min.min(parameter.x);
+                    u_max = u_max.max(parameter.x);
+                    v_min = v_min.min(parameter.y);
+                    v_max = v_max.max(parameter.y);
+                }
+            }
+        }
+        let pad_u = (u_max - u_min).abs().max(1.0) * 1.0e-9;
+        let pad_v = (v_max - v_min).abs().max(1.0) * 1.0e-9;
+        let domain =
+            SurfaceDomain::new(u_min - pad_u, u_max + pad_u, v_min - pad_v, v_max + pad_v).ok()?;
+        return plane.to_ssi_patch(domain).ok();
+    }
+    let homogeneous = surface.try_into_homogeneous_bspline_surface()?;
+    let full = SurfaceDomain::full(&homogeneous).ok()?;
+    let domain = trimmed_parameter_domain(full, trim);
+    GeneralSurfacePatch::new(homogeneous, domain).ok()
+}
+
+/// Exact intersection curves for non-analytic (free-form NURBS/B-spline)
+/// surface pairs, clipped through the same face-trim machinery as the analytic
+/// table. Returns `None` only when the carriers cannot be converted to
+/// homogeneous B-spline patches, so callers can keep the marching fallback.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn clipped_nurbs_curves<C, S>(
+    face0: &Face<Point3, C, S>,
+    face1: &Face<Point3, C, S>,
+    trim0: &FaceTrim,
+    trim1: &FaceTrim,
+    surface0: &S,
+    surface1: &S,
+    tolerance: f64,
+) -> Option<Vec<ClippedCurve<S>>>
+where
+    C: Clone
+        + BoundedCurve<Point = Point3>
+        + ParametricCurve<Point = Point3, Vector = Vector3>
+        + SearchNearestParameter<CurveParameter, Point = Point3>,
+    S: Clone
+        + ParametricSurface3D<Point = Point3>
+        + TryIntoAnalyticSurfaceKind
+        + TryIntoHomogeneousBsplineSurface
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let patch0 = ssi_patch(surface0, trim0)?;
+    let patch1 = ssi_patch(surface1, trim1)?;
+    let solver_tolerance = tolerance.clamp(1.0e-15, 1.0e-8);
+    let result = intersect_surface_patches(&patch0, &patch1, solver_tolerance).ok()?;
+    if result.has_coincident_region && result.branches.is_empty() {
+        return None;
+    }
+    let branches = result
+        .branches
+        .into_iter()
+        .map(|branch| IntersectionBranch {
+            points: branch.points,
+            closed: branch.closed,
+        })
+        .collect();
+    clipped_branches_to_curves(face0, face1, trim0, trim1, surface0, surface1, branches)
+}
+
+/// Projects a polyline of surface points back to the carrier's own parameter
+/// frame, reusing the previous parameter as the next search hint so extended
+/// intersections do not pay a fresh global presearch for every vertex.
+pub(super) fn polyline_parameters<S>(surface: &S, points: &[Point3]) -> Option<Vec<Point2>>
+where
+    S: ParametricSurface3D<Point = Point3>
+        + TryIntoAnalyticSurfaceKind
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let fast = build_fast_map(surface);
+    let mut hint: Option<(f64, f64)> = None;
+    let mut result = Vec::with_capacity(points.len());
+    for &point in points {
+        let parameter = if let Some(map) = fast.as_ref() {
+            let mapped = fast_map_parameter(map, point, hint, true)?;
+            if surface.evaluate(mapped.x, mapped.y).distance(point) <= TOLERANCE * 10.0 {
+                mapped
+            } else {
+                let (u, v) = surface.search_nearest_parameter(point, hint, 100)?;
+                Point2::new(u, v)
+            }
+        } else {
+            let (u, v) = surface.search_nearest_parameter(point, hint, 100)?;
+            Point2::new(u, v)
+        };
+        hint = Some((parameter.x, parameter.y));
+        result.push(parameter);
+    }
+    Some(result)
+}
+
+/// Reports whether a carrier can supply a patch to the NURBS SSI backend.
+pub(super) fn has_nurbs_patch<S>(surface: &S) -> bool
+where
+    S: TryIntoAnalyticSurfaceKind + TryIntoHomogeneousBsplineSurface + ?Sized,
+{
+    surface.try_into_analytic_surface_kind().is_some()
+        || surface.try_into_homogeneous_bspline_surface().is_some()
 }

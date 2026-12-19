@@ -849,3 +849,78 @@ fn collide_with_keeps_collide_triangles_pr_31_57170b8e() {
         "`are_colliding` must not use the coplanar `cross_triangles` path"
     );
 }
+
+fn freeform_profile(cx: f64, cy: f64, half: f64, bulge: f64, z: f64) -> Wire {
+    let corners = [
+        Point3::new(cx - half, cy - half, z),
+        Point3::new(cx + half, cy - half, z),
+        Point3::new(cx + half, cy + half, z),
+        Point3::new(cx - half, cy + half, z),
+    ];
+    let vertices = corners.map(builder::vertex);
+    let controls = [
+        [
+            Point3::new(cx - half * 0.35, cy - half - bulge, z),
+            Point3::new(cx + half * 0.35, cy - half - bulge, z),
+        ],
+        [
+            Point3::new(cx + half + bulge, cy - half * 0.35, z),
+            Point3::new(cx + half + bulge, cy + half * 0.35, z),
+        ],
+        [
+            Point3::new(cx + half * 0.35, cy + half + bulge, z),
+            Point3::new(cx - half * 0.35, cy + half + bulge, z),
+        ],
+        [
+            Point3::new(cx - half - bulge, cy + half * 0.35, z),
+            Point3::new(cx - half - bulge, cy - half * 0.35, z),
+        ],
+    ];
+    let edges: Vec<Edge> = (0..4)
+        .map(|index| {
+            builder::bezier(
+                &vertices[index],
+                &vertices[(index + 1) % 4],
+                vec![controls[index][0], controls[index][1]],
+            )
+        })
+        .collect();
+    edges.into()
+}
+
+fn freeform_extruded_block(cx: f64, cy: f64, half: f64, z0: f64, height: f64) -> Solid {
+    let profile = freeform_profile(cx, cy, half, 0.12 * half, z0);
+    let bottom = builder::try_attach_plane(&[profile]).expect("free-form planar cap");
+    let solid = builder::extrude(&bottom, Vector3::unit_z() * height);
+    assert!(
+        solid.face_iter().any(|face| matches!(
+            face.surface(),
+            Surface::BsplineSurface(_) | Surface::NurbsSurface(_)
+        )),
+        "free-form block must carry B-spline side faces"
+    );
+    solid
+}
+
+/// Guard for the general NURBS Boolean path: two free-form cubic B-spline
+/// blocks must intersect through `clipped_nurbs_curves` into a non-empty closed
+/// oriented shell with a valid Euler characteristic, never an empty fallback.
+#[test]
+fn freeform_cubic_nurbs_boolean_stays_closed_oriented_and_nonempty() {
+    let loops_store = read_workspace("monstertruck-solid/src/transversal/classic/loops_store.rs");
+    assert!(
+        loops_store.contains("clipped_nurbs_curves("),
+        "classic pipeline must route free-form NURBS pairs through `clipped_nurbs_curves`"
+    );
+
+    let first = freeform_extruded_block(0.0, 0.0, 1.0, 0.0, 2.0);
+    let second = freeform_extruded_block(0.0, 0.0, 2.0, 0.5, 2.0);
+    let result = monstertruck_solid::and(&first, &second, TOL)
+        .expect("free-form cubic B-spline intersection must not fail closed empty");
+    assert!(
+        !result.boundaries().is_empty(),
+        "free-form NURBS intersection must not be empty"
+    );
+    let volume = assert_closed_disk_complex("free-form cubic NURBS intersection", &result, Some(2));
+    assert!(volume > 0.1, "free-form NURBS intersection volume {volume}");
+}

@@ -322,3 +322,212 @@ fn division_work_meter_is_stable_across_parallel_threads_b4414965() {
         "global truncations {truncations} did not include all {workers} truncated divisions"
     );
 }
+
+fn cone_plane_case() -> (CanonicalSurface, CanonicalSurface, Plane, Cone) {
+    let cone = Cone::new(Point3::origin(), Vector3::unit_z(), PI / 6.0)
+        .expect("cone")
+        .with_height_range((0.5, 4.0));
+    let plane = Plane::new(
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(1.0, 1.0, 0.0),
+        Point3::new(1.0, 0.0, 1.0),
+    );
+    (
+        CanonicalSurface::Plane(plane),
+        CanonicalSurface::Cone(cone),
+        plane,
+        cone,
+    )
+}
+
+fn point_segment_distance(point: Point3, start: Point3, end: Point3) -> f64 {
+    let ab = end - start;
+    let t = ((point - start).dot(ab) / ab.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
+    point.distance(start + ab * t)
+}
+
+/// Regression guard for the cone-plane hyperbola sampling accuracy: the
+/// open branch must cover the height cap and stay within 1e-5 of the exact
+/// hyperbola, instead of the coarse angular-chord error near 9e-4.
+#[test]
+fn cone_plane_hyperbola_truth_deviation_below_1e5() {
+    let (plane_surface, cone_surface, plane, cone) = cone_plane_case();
+    let result = intersect_canonical(plane_surface, cone_surface).expect("supported pair");
+    assert_eq!(result.branches.len(), 1, "one open hyperbola branch");
+    let branch = &result.branches[0];
+    assert!(!branch.closed, "height-limited hyperbola is an open branch");
+    assert!(result.singular_points.is_empty());
+    assert!(branch.points.len() >= 2);
+    for &point in &branch.points {
+        assert_on_plane_for_guard(point, plane);
+        assert_on_cone(point, cone, "cone-plane hyperbola");
+    }
+    let y_max = (4.0_f64 * 4.0 / 3.0 - 1.0).sqrt();
+    let mut max_deviation = 0.0_f64;
+    for index in 0..4001 {
+        let y = -y_max + 2.0 * y_max * index as f64 / 4000.0;
+        let z = (3.0 * (1.0 + y * y)).sqrt();
+        let truth = Point3::new(1.0, y, z);
+        let deviation = branch
+            .points
+            .windows(2)
+            .map(|pair| point_segment_distance(truth, pair[0], pair[1]))
+            .fold(f64::INFINITY, f64::min);
+        max_deviation = max_deviation.max(deviation);
+    }
+    assert!(
+        max_deviation < 1.0e-5,
+        "cone-plane hyperbola deviation {max_deviation:.3e} must stay below 1e-5; n={} first={:?} last={:?}",
+        branch.points.len(),
+        branch.points.first(),
+        branch.points.last()
+    );
+}
+
+fn assert_on_plane_for_guard(point: Point3, plane: Plane) {
+    let distance = (point - plane.origin()).dot(plane.normal()).abs();
+    assert!(
+        distance <= 1.0e-7 * (1.0 + point.to_vec().magnitude()),
+        "{point:?} is {distance:.3e} off the cutting plane"
+    );
+}
+
+fn homogeneous_surface(rows: &[&[[f64; 3]]]) -> NurbsSurface<Vector4> {
+    let control_points = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|point| Vector4::new(point[0], point[1], point[2], 1.0))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let nu = control_points.len();
+    let nv = control_points[0].len();
+    NurbsSurface::new(BsplineSurface::new_unchecked(
+        (
+            KnotVector::bezier_knot(nu - 1),
+            KnotVector::bezier_knot(nv - 1),
+        ),
+        control_points,
+    ))
+}
+
+/// Regression guard against false-positive coincident-region flags on
+/// tangential NURBS contacts. Both cases touch along a curve or meet at a
+/// singular point whose coordinate axes lie in the tangent plane, but neither
+/// shares an open coincident neighborhood.
+#[test]
+fn tangential_nurbs_contacts_do_not_flag_coincident_region() {
+    let upper_rows: [[[f64; 3]; 5]; 3] = [
+        [
+            [-1.0, -1.0, 1.2],
+            [-1.0, -0.5, -0.3],
+            [-1.0, 0.0, 1.2],
+            [-1.0, 0.5, -1.3],
+            [-1.0, 1.0, 1.2],
+        ],
+        [
+            [0.0, -1.0, 0.8],
+            [0.0, -0.5, -0.7],
+            [0.0, 0.0, 0.8],
+            [0.0, 0.5, -1.7],
+            [0.0, 1.0, 0.8],
+        ],
+        [
+            [1.0, -1.0, 1.2],
+            [1.0, -0.5, -0.3],
+            [1.0, 0.0, 1.2],
+            [1.0, 0.5, -1.3],
+            [1.0, 1.0, 1.2],
+        ],
+    ];
+    let lower_rows: [[[f64; 3]; 5]; 3] = [
+        [
+            [-1.0, -1.0, 0.2],
+            [-1.0, -0.5, 0.7],
+            [-1.0, 0.0, 0.2],
+            [-1.0, 0.5, -0.3],
+            [-1.0, 1.0, 0.2],
+        ],
+        [
+            [0.0, -1.0, -0.2],
+            [0.0, -0.5, 0.3],
+            [0.0, 0.0, -0.2],
+            [0.0, 0.5, -0.7],
+            [0.0, 1.0, -0.2],
+        ],
+        [
+            [1.0, -1.0, 0.2],
+            [1.0, -0.5, 0.7],
+            [1.0, 0.0, 0.2],
+            [1.0, 0.5, -0.3],
+            [1.0, 1.0, 0.2],
+        ],
+    ];
+    let upper_refs: Vec<&[[f64; 3]]> = upper_rows.iter().map(|row| &row[..]).collect();
+    let lower_refs: Vec<&[[f64; 3]]> = lower_rows.iter().map(|row| &row[..]).collect();
+    let upper = homogeneous_surface(&upper_refs);
+    let lower = homogeneous_surface(&lower_refs);
+    let patch_upper = GeneralSurfacePatch::full_nurbs(&upper).expect("upper patch");
+    let patch_lower = GeneralSurfacePatch::full_nurbs(&lower).expect("lower patch");
+    let result = intersect_surface_patches(&patch_upper, &patch_lower, 1.0e-7)
+        .expect("quartic contact intersection");
+    assert!(
+        !result.has_coincident_region,
+        "quartic tangential contact was misclassified as coincident"
+    );
+    assert_eq!(result.branches.len(), 1, "one contact parabola branch");
+    for &point in &result.branches[0].points {
+        assert!(
+            point.y.abs() <= 1.0e-4,
+            "contact parabola must stay near y=0, got {point:?}"
+        );
+    }
+
+    let saddle_rows: [[[f64; 3]; 2]; 2] = [
+        [[-1.0, -1.0, 1.0], [-1.0, 1.0, -1.0]],
+        [[1.0, -1.0, -1.0], [1.0, 1.0, 1.0]],
+    ];
+    let saddle_refs: Vec<&[[f64; 3]]> = saddle_rows.iter().map(|row| &row[..]).collect();
+    let saddle = homogeneous_surface(&saddle_refs);
+    let saddle_patch = GeneralSurfacePatch::full_nurbs(&saddle).expect("saddle patch");
+    let plane = Plane::new(
+        Point3::origin(),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+    );
+    let plane_patch = plane
+        .to_ssi_patch(SurfaceDomain::new(-2.0, 2.0, -2.0, 2.0).expect("plane domain"))
+        .expect("plane patch");
+    let result = intersect_surface_patches(&saddle_patch, &plane_patch, 1.0e-7)
+        .expect("saddle tangent-plane intersection");
+    assert!(
+        !result.has_coincident_region,
+        "tangent saddle plane was misclassified as coincident"
+    );
+    assert_eq!(result.branches.len(), 2, "two crossing lines");
+    assert_eq!(result.singular_points.len(), 1, "origin singular point");
+}
+
+/// Genuine coincident open patches must still be reported as coincident after
+/// tightening the tangential-contact probes.
+#[test]
+fn coincident_plane_patches_still_flag_coincident_region() {
+    let plane = Plane::new(
+        Point3::origin(),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+    );
+    let domain = SurfaceDomain::new(-1.0, 1.0, -1.0, 1.0).expect("domain");
+    let patch = plane.to_ssi_patch(domain).expect("plane patch");
+    let result =
+        intersect_surface_patches(&patch, &patch, 1.0e-7).expect("coincident plane intersection");
+    assert!(
+        result.has_coincident_region,
+        "identical patches are a coincident open region"
+    );
+    assert!(
+        result.branches.is_empty(),
+        "coincident region emits no branch"
+    );
+}

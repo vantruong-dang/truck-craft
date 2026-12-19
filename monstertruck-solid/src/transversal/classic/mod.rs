@@ -65,9 +65,27 @@ fn altshell_to_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                         .chain(iter::once(1.0))
                         .collect::<Vec<_>>(),
                 );
+                let uv0 = analytic_curves::polyline_parameters(&surface0, &points);
+                let uv1 = analytic_curves::polyline_parameters(&surface1, &points);
                 let bspline = BsplineCurve::new(knot_vec, points);
-                let boundary0: Option<ParameterCurve<BoundaryCurve2D, S>> = None;
-                let boundary1: Option<ParameterCurve<BoundaryCurve2D, S>> = None;
+                let make_boundary = |surface: &S, uv: Vec<Point2>| {
+                    if uv.len() < 2 {
+                        return None;
+                    }
+                    let denominator = (uv.len() - 1) as f64;
+                    let knots = KnotVector::from(
+                        iter::once(0.0)
+                            .chain((0..uv.len()).map(|index| index as f64 / denominator))
+                            .chain(iter::once(1.0))
+                            .collect::<Vec<_>>(),
+                    );
+                    Some(ParameterCurve::new(
+                        BoundaryCurve2D::BsplineCurve(BsplineCurve::new(knots, uv)),
+                        surface.clone(),
+                    ))
+                };
+                let boundary0 = uv0.and_then(|uv| make_boundary(&surface0, uv));
+                let boundary1 = uv1.and_then(|uv| make_boundary(&surface1, uv));
                 Some(
                     SurfaceCurve::with_boundaries(
                         surface0, surface1, bspline, boundary0, boundary1,
