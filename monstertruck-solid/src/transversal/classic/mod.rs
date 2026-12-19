@@ -18,6 +18,7 @@
 //!   `None` pipeline result, `InvalidOutputShell` for a rejected solid), since
 //!   the current error enum has no single `Internal` variant.
 
+mod analytic_curves;
 mod coplanar;
 mod divide_face;
 mod faces_classification;
@@ -145,9 +146,12 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         &altshell1,
         &poly_shell1,
         flat.then_some(layers.coplanar_eps),
+        tol,
     )?;
-    let mut cls0 = divide_face::divide_faces(&altshell0, &loops_store0, tol)?;
-    let mut cls1 = divide_face::divide_faces(&altshell1, &loops_store1, tol)?;
+    let cls0 = divide_face::divide_faces(&altshell0, &loops_store0, tol);
+    let mut cls0 = cls0?;
+    let cls1 = divide_face::divide_faces(&altshell1, &loops_store1, tol);
+    let mut cls1 = cls1?;
     let alt_ids = |shell: &Shell<Point3, C, S>,
                    alt: &AltCurveShell<C, S>,
                    marks: &HashMap<FaceId<S>, coplanar::Overlap>| {
@@ -301,7 +305,8 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }
     and0.append(&mut and1);
     or0.append(&mut or1);
-    let (and, or) = (altshell_to_shell(&and0)?, altshell_to_shell(&or0)?);
+    let and = altshell_to_shell(&and0)?;
+    let or = altshell_to_shell(&or0)?;
     match flat {
         true => Some([
             coplanar::sew(&and, layers.local_tol)?,
