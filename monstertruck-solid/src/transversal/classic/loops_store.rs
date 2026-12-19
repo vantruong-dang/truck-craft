@@ -271,7 +271,8 @@ impl<P: Copy, C: Clone> Loops<P, C> {
         };
         // When a vertex is shared by several wires after an earlier split,
         // prefer the one wire that already contains both endpoints. This
-        // splits that region instead of stitching unrelated loops together.
+        // splits that region instead of stitching unrelated loops together
+        // and keeps every resulting loop simple.
         let same_wire = self.iter().enumerate().find_map(|(i, wire)| {
             let a = wire
                 .iter()
@@ -723,6 +724,8 @@ where
             _ => true,
         })
         .collect();
+    // Analytic trimming applies only when both carriers are canonical and the
+    // pair is not plane-plane; plane-plane stays on the coplanar imprint path.
     let analytic_pair = |&(i, j): &(usize, usize)| {
         canonical0[i].is_some()
             && canonical1[j].is_some()

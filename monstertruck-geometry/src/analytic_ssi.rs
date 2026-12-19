@@ -6,6 +6,10 @@
 //! singular points explicitly. Callers that need a trimmed surface intersection
 //! can use an empty result as a proof that marching can be skipped, and fall
 //! back to marching for branches that still need face-domain clipping.
+//! Grazing contacts collapse duplicate tangent roots into one branch or a
+//! singular point, while near-misses return an empty result. Unbounded
+//! straight branches use long finite representatives so trimmed callers can
+//! clip them against their face domains.
 
 use crate::prelude::*;
 use std::f64::consts::{PI, TAU};
@@ -388,12 +392,14 @@ fn plane_cylinder(plane: Plane, cylinder: Cylinder) -> AnalyticIntersection {
         return AnalyticIntersection::default();
     }
     let value = -constant / amplitude;
+    // A plane outside the cylinder radius is a near-miss, not a phantom line.
     if value.abs() > 1.0 + tolerance {
         return AnalyticIntersection::default();
     }
     let value = value.clamp(-1.0, 1.0);
     let phase = cb.atan2(ca);
     let delta = value.acos();
+    // Grazing offsets collapse the two tangent lines into a single branch.
     let angles: Vec<f64> = if delta <= ANGLE_TOLERANCE || PI - delta <= ANGLE_TOLERANCE {
         vec![if PI - delta <= ANGLE_TOLERANCE {
             phase + PI
@@ -1011,6 +1017,8 @@ fn sphere_torus(sphere: Sphere, torus: Torus) -> AnalyticIntersection {
 /// Returns `Some` for every supported canonical pair, including an empty result
 /// when the two surfaces provably do not intersect; returns `None` only when a
 /// pair is outside the analytic dispatch table and the caller must fall back.
+/// Tangent contacts are represented explicitly as singular points or collapsed
+/// branches so callers never see duplicate coincident branches.
 pub fn intersect_canonical(
     a: CanonicalSurface,
     b: CanonicalSurface,

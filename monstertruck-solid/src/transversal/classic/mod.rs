@@ -123,6 +123,8 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         return None;
     }
     let layers = coplanar::tolerance_layers(shell0, shell1, tol);
+    // Keep the caller tolerance in the marching layer; coplanar imprint and
+    // coplanar classification use the strict scale-aware `coplanar_eps` layer.
     let tol = layers.marching_tol;
     let imprinted = coplanar::imprint(shell0, shell1, layers.coplanar_eps);
     let (shell0, shell1) = match &imprinted {
@@ -320,6 +322,8 @@ fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     operation: &'static str,
     shell: Shell<Point3, C, S>,
 ) -> ClassicResult<Solid<Point3, C, S>> {
+    // Fail closed: an empty face list, split result or component set returns
+    // a typed error instead of an empty `Solid`.
     if shell.face_iter().next().is_none() {
         return Err(ShapeOpsError::EmptyOutputShell { operation });
     }
@@ -347,7 +351,9 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     };
     let mut iter0 = solid0.boundaries().iter();
     let mut iter1 = solid1.boundaries().iter();
+    // SAFETY: `Solid::try_new` rejects solids with no boundary shells.
     let shell0 = iter0.next().unwrap();
+    // SAFETY: `Solid::try_new` rejects solids with no boundary shells.
     let shell1 = iter1.next().unwrap();
     let [mut and_shell, _] = pair(shell0, shell1)?;
     for shell in iter0 {
@@ -373,7 +379,9 @@ pub(crate) fn or<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     };
     let mut iter0 = solid0.boundaries().iter();
     let mut iter1 = solid1.boundaries().iter();
+    // SAFETY: `Solid::try_new` rejects solids with no boundary shells.
     let shell0 = iter0.next().unwrap();
+    // SAFETY: `Solid::try_new` rejects solids with no boundary shells.
     let shell1 = iter1.next().unwrap();
     let [_, mut or_shell] = pair(shell0, shell1)?;
     for shell in iter0 {

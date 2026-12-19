@@ -5,7 +5,8 @@
 //! output shell. When both carriers are in the canonical analytic table we
 //! instead evaluate the exact intersection branches and trim them in each
 //! face's parameter domain, producing exact open arcs or closed loops for the
-//! classic loops store.
+//! classic loops store. Runs lying entirely on a face trim boundary are dropped
+//! so the exact branches do not duplicate the existing boundary loops.
 
 use monstertruck_geometry::analytic_ssi::AnalyticIntersection;
 use monstertruck_geometry::analytic_ssi::CanonicalSurface;
@@ -862,6 +863,8 @@ where
             if run.len() < 2 {
                 continue;
             }
+            // Closed runs stay closed by snapping the last point onto the
+            // first; open runs are trimmed to the face boundaries below.
             let closed_run = run.len() > 2 && run[0].distance(*run.last().unwrap()) <= 1.0e-9;
             if closed_run {
                 if run[0].distance(*run.last().unwrap()) > 0.0 {

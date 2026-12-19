@@ -29,6 +29,8 @@ pub(super) struct PlaneOf {
 
 impl PlaneOf {
     fn corners(self) -> [Point3; 8] {
+        // Sample all eight bounding-box corners so a tilted plane cannot pass
+        // on the basis of a single overlapping point.
         let xs = [self.min.x, self.max.x];
         let ys = [self.min.y, self.max.y];
         let zs = [self.min.z, self.max.z];
@@ -38,6 +40,7 @@ impl PlaneOf {
     }
 
     fn max_distance_to(self, plane: PlaneOf) -> f64 {
+        // Include the plane origin as well as every corner of the face extent.
         self.corners()
             .into_iter()
             .chain([self.origin])
@@ -125,6 +128,8 @@ pub(super) fn plane_of<C, S: TryIntoAnalyticSurfaceKind + Clone>(
 
 pub(super) fn coplanar(a: PlaneOf, b: PlaneOf, tol: f64) -> bool {
     const NORMAL_ANGLE_EPS: f64 = 1.0e-9;
+    // Reject tilted planes by their normal cross product before any distance
+    // test; a shallow tilt over a large face must not count as coplanar.
     if a.normal.cross(b.normal).magnitude() > NORMAL_ANGLE_EPS {
         return false;
     }
@@ -261,6 +266,8 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell1: &Shell<Point3, C, S>,
     tol: f64,
 ) -> Option<Imprinted<C, S>> {
+    // `tol` is the strict coplanar layer from `ToleranceLayers::coplanar_eps`,
+    // never the caller's Boolean marching tolerance.
     let planes0: Vec<Option<PlaneOf>> = shell0.face_iter().map(plane_of).collect();
     let planes1: Vec<Option<PlaneOf>> = shell1.face_iter().map(plane_of).collect();
     let faces0: Vec<Face<Point3, C, S>> = shell0.face_iter().cloned().collect();

@@ -369,6 +369,9 @@ fn region_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 }
 
 /// Splits every planar face with inner boundary wires into disk-like faces.
+///
+/// The split keeps the exact boundary curves and shared edge identities so
+/// topology verification sees ordinary disk cells without geometric drift.
 pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell: &Shell<Point3, C, S>,
 ) -> ClassicResult<Shell<Point3, C, S>> {
@@ -381,6 +384,8 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let edges: std::collections::HashSet<_> = shell.edge_iter().map(|edge| edge.id()).collect();
     let faces = shell.face_iter().count();
     let euler = vertices.len() as i128 - edges.len() as i128 + faces as i128;
+    // A closed oriented shell has even `V - E + F <= 2`; a larger count means
+    // planar faces with holes still need to be split into disk-like cells.
     if euler <= 2 && euler.rem_euclid(2) == 0 {
         return Ok(shell.clone());
     }
