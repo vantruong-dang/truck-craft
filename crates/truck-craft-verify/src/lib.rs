@@ -4,6 +4,11 @@ use monstertruck_topology::{Shell as TopologyShell, shell::ShellCondition};
 use serde::Serialize;
 use std::{collections::HashSet, fmt::Debug};
 
+mod geometry;
+pub use geometry::{
+    GeometryMeasurements, TriangleMesh, measure_edge_face_deviation, self_intersection_count,
+};
+
 /// One measured verification check.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CheckRecord {
@@ -45,6 +50,12 @@ pub struct VerificationReceipt {
     pub closed: bool,
     /// Aggregate orientation result.
     pub oriented: bool,
+    /// Maximum sampled edge-to-adjacent-face distance, when measured.
+    pub max_edge_face_deviation: Option<f64>,
+    /// Maximum endpoint-to-edge-polyline distance, when measured.
+    pub max_vertex_edge_deviation: Option<f64>,
+    /// Number of non-adjacent triangle pairs that intersect, when measured.
+    pub self_intersection_count: Option<usize>,
     /// Geometry properties not established by this small TCB.
     pub unchecked_limits: Vec<String>,
 }
@@ -60,6 +71,12 @@ pub enum VerifyFailure {
     EmptyShell,
     /// At least one shell is not oriented and closed.
     InvalidTopology,
+    /// A measured B-rep edge or vertex exceeds the supplied tolerance.
+    GeometricDeviation,
+    /// The mesh contains non-adjacent intersecting triangles.
+    SelfIntersection,
+    /// The supplied triangle mesh is empty or has invalid indices/coordinates.
+    InvalidTriangleMesh,
 }
 
 /// Rejected verification and its measurements.
@@ -81,6 +98,15 @@ impl std::fmt::Display for VerifyError {
             VerifyFailure::EmptyShell => formatter.write_str("an empty shell was supplied"),
             VerifyFailure::InvalidTopology => {
                 formatter.write_str("shell topology is not closed and oriented")
+            }
+            VerifyFailure::GeometricDeviation => {
+                formatter.write_str("sampled edge or vertex deviation exceeds tolerance")
+            }
+            VerifyFailure::SelfIntersection => {
+                formatter.write_str("non-adjacent mesh triangles self-intersect")
+            }
+            VerifyFailure::InvalidTriangleMesh => {
+                formatter.write_str("triangle mesh is empty or invalid")
             }
         }
     }
@@ -189,6 +215,9 @@ pub fn verify_shells<P: Debug, C: Debug, S: Debug>(
         topology: counts,
         closed,
         oriented,
+        max_edge_face_deviation: None,
+        max_vertex_edge_deviation: None,
+        self_intersection_count: None,
         unchecked_limits: vec![
             "self_intersection".to_owned(),
             "edge_face_deviation".to_owned(),
@@ -215,9 +244,109 @@ pub fn verify_shells<P: Debug, C: Debug, S: Debug>(
     }
 }
 
+/// Verifies topology, sampled B-rep edge geometry, and triangle self-intersection.
+///
+/// Face checks use the incident surface carrier; they do not prove containment
+/// inside a trimmed face domain. Triangle pairs sharing a topological or
+/// tolerance-coincident vertex are excluded as expected boundary adjacency.
+pub fn verify_shells_with_geometry<C, S>(
+    shells: &[TopologyShell<monstertruck_geometry::prelude::Point3, C, S>],
+    mesh: &TriangleMesh,
+    tolerance: f64,
+) -> Result<VerificationReceipt, VerifyError>
+where
+    C: monstertruck_geometry::prelude::BoundedCurve<Point = monstertruck_geometry::prelude::Point3>
+        + monstertruck_geometry::prelude::ParametricCurve<
+            Point = monstertruck_geometry::prelude::Point3,
+        > + Clone
+        + Debug,
+    S: monstertruck_geometry::prelude::ParametricSurface<
+            Point = monstertruck_geometry::prelude::Point3,
+        > + monstertruck_geometry::prelude::SearchParameter<
+            monstertruck_geometry::prelude::SurfaceParameter,
+            Point = monstertruck_geometry::prelude::Point3,
+        > + Clone
+        + Debug,
+{
+    let mut receipt = verify_shells(shells, tolerance)?;
+    let valid_mesh = !mesh.triangles.is_empty()
+        && mesh
+            .vertices
+            .iter()
+            .flatten()
+            .all(|coordinate| coordinate.is_finite())
+        && mesh
+            .triangles
+            .iter()
+            .flatten()
+            .all(|index| *index < mesh.vertices.len());
+    let deviation =
+        measure_edge_face_deviation(shells, 8).unwrap_or((f64::INFINITY, f64::INFINITY));
+    let intersections = self_intersection_count(mesh, tolerance);
+    receipt.max_edge_face_deviation = Some(deviation.0);
+    receipt.max_vertex_edge_deviation = Some(deviation.1);
+    receipt.self_intersection_count = Some(intersections);
+    receipt.checks_run.extend([
+        CheckRecord {
+            name: "valid_triangle_mesh".to_owned(),
+            tolerance: None,
+            measured_value: Some(mesh.triangles.len() as f64),
+            passed: valid_mesh,
+        },
+        CheckRecord {
+            name: "edge_face_deviation".to_owned(),
+            tolerance: Some(tolerance),
+            measured_value: Some(deviation.0),
+            passed: deviation.0.is_finite() && deviation.0 <= tolerance,
+        },
+        CheckRecord {
+            name: "vertex_edge_deviation".to_owned(),
+            tolerance: Some(tolerance),
+            measured_value: Some(deviation.1),
+            passed: deviation.1.is_finite() && deviation.1 <= tolerance,
+        },
+        CheckRecord {
+            name: "self_intersection".to_owned(),
+            tolerance: Some(tolerance),
+            measured_value: Some(intersections as f64),
+            passed: intersections == 0,
+        },
+    ]);
+    receipt
+        .unchecked_limits
+        .retain(|limit| !matches!(limit.as_str(), "self_intersection" | "edge_face_deviation"));
+    let deviation_passed = deviation.0.is_finite()
+        && deviation.0 <= tolerance
+        && deviation.1.is_finite()
+        && deviation.1 <= tolerance;
+    let passed = valid_mesh && deviation_passed && intersections == 0;
+    receipt.status = if passed {
+        "GeometryChecked"
+    } else {
+        "Rejected"
+    }
+    .to_owned();
+    if passed {
+        Ok(receipt)
+    } else {
+        let reason = if !valid_mesh {
+            VerifyFailure::InvalidTriangleMesh
+        } else if intersections > 0 {
+            VerifyFailure::SelfIntersection
+        } else {
+            VerifyFailure::GeometricDeviation
+        };
+        Err(VerifyError {
+            reason,
+            receipt: Box::new(receipt),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monstertruck_geometry::prelude::{Line, Plane, Point3};
     use monstertruck_topology::{Edge, Face, Vertex, wire};
 
     fn tetrahedron() -> TopologyShell<(), (), ()> {
@@ -325,5 +454,177 @@ mod tests {
                 assert!(!error.receipt.checks_run[0].passed);
                 assert!(serde_json::to_string(&error.receipt).is_ok());
             });
+    }
+
+    fn geometric_tetrahedron(offset_edge: bool) -> TopologyShell<Point3, Line<Point3>, Plane> {
+        let points = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(0.0, 0.0, 1.0),
+        ];
+        let vertices = Vertex::from_points(points);
+        let edge_points = if offset_edge {
+            [Point3::new(0.0, 0.0, 1.0e-2), Point3::new(1.0, 0.0, 1.0e-2)]
+        } else {
+            [points[0], points[1]]
+        };
+        let edges = [
+            Edge::new(
+                &vertices[0],
+                &vertices[1],
+                Line(edge_points[0], edge_points[1]),
+            ),
+            Edge::new(&vertices[0], &vertices[2], Line(points[0], points[2])),
+            Edge::new(&vertices[0], &vertices[3], Line(points[0], points[3])),
+            Edge::new(&vertices[1], &vertices[2], Line(points[1], points[2])),
+            Edge::new(&vertices[1], &vertices[3], Line(points[1], points[3])),
+            Edge::new(&vertices[2], &vertices[3], Line(points[2], points[3])),
+        ];
+        let mut faces = vec![
+            Face::new(
+                vec![wire![&edges[0], &edges[3], &edges[1].inverse()]],
+                Plane::new(points[0], points[1], points[2]),
+            ),
+            Face::new(
+                vec![wire![&edges[1], &edges[5], &edges[2].inverse()]],
+                Plane::new(points[0], points[2], points[3]),
+            ),
+            Face::new(
+                vec![wire![&edges[2], &edges[4].inverse(), &edges[0].inverse()]],
+                Plane::new(points[0], points[3], points[1]),
+            ),
+            Face::new(
+                vec![wire![&edges[3], &edges[5], &edges[4].inverse()]],
+                Plane::new(points[1], points[3], points[2]),
+            ),
+        ];
+        faces[3].invert();
+        faces.into()
+    }
+
+    fn tetrahedron_mesh() -> TriangleMesh {
+        TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]],
+        }
+    }
+
+    #[test]
+    fn geometric_receipt_measures_clean_brep_and_mesh() {
+        let receipt = verify_shells_with_geometry(
+            &[geometric_tetrahedron(false)],
+            &tetrahedron_mesh(),
+            1.0e-6,
+        )
+        .expect("clean geometry passes");
+        assert_eq!(receipt.status, "GeometryChecked");
+        assert!(
+            receipt
+                .max_edge_face_deviation
+                .is_some_and(|value| value <= 1.0e-6)
+        );
+        assert!(
+            receipt
+                .max_vertex_edge_deviation
+                .is_some_and(|value| value <= 1.0e-6)
+        );
+        assert_eq!(receipt.self_intersection_count, Some(0));
+        assert!(
+            !receipt
+                .unchecked_limits
+                .contains(&"edge_face_deviation".to_owned())
+        );
+        assert!(
+            !receipt
+                .unchecked_limits
+                .contains(&"self_intersection".to_owned())
+        );
+    }
+
+    #[test]
+    fn geometric_receipt_rejects_deviated_edge_and_crossing_mesh() {
+        let mut mesh = tetrahedron_mesh();
+        mesh.vertices
+            .extend([[0.2, 0.2, -0.5], [0.8, 0.2, 0.5], [0.2, 0.8, 0.5]]);
+        mesh.triangles.push([4, 5, 6]);
+        let error = verify_shells_with_geometry(&[geometric_tetrahedron(true)], &mesh, 1.0e-6)
+            .expect_err("deviation and self-intersection rejected");
+        assert_eq!(error.reason, VerifyFailure::SelfIntersection);
+        assert!(error.receipt.max_edge_face_deviation.unwrap_or_default() > 1.0e-2 - 1.0e-8);
+        assert!(error.receipt.self_intersection_count.unwrap_or_default() > 0);
+        assert_eq!(error.receipt.status, "Rejected");
+    }
+
+    #[test]
+    fn clean_cube_and_cylinder_meshes_have_no_self_intersections() {
+        let cube = TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+            triangles: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        };
+        let divisions = 16usize;
+        let mut vertices: Vec<_> = (0..divisions)
+            .map(|index| {
+                let angle = std::f64::consts::TAU * index as f64 / divisions as f64;
+                [angle.cos(), angle.sin(), 0.0]
+            })
+            .chain((0..divisions).map(|index| {
+                let angle = std::f64::consts::TAU * index as f64 / divisions as f64;
+                [angle.cos(), angle.sin(), 1.0]
+            }))
+            .collect();
+        let bottom_center = vertices.len();
+        vertices.push([0.0, 0.0, 0.0]);
+        let top_center = vertices.len();
+        vertices.push([0.0, 0.0, 1.0]);
+        let triangles: Vec<_> = (0..divisions)
+            .flat_map(|index| {
+                let next = (index + 1) % divisions;
+                [
+                    [index, next, divisions + next],
+                    [index, divisions + next, divisions + index],
+                    [bottom_center, next, index],
+                    [top_center, divisions + index, divisions + next],
+                ]
+            })
+            .collect();
+        assert_eq!(self_intersection_count(&cube, 1.0e-8), 0);
+        assert_eq!(
+            self_intersection_count(
+                &TriangleMesh {
+                    vertices,
+                    triangles
+                },
+                1.0e-8
+            ),
+            0
+        );
     }
 }
