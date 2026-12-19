@@ -12,6 +12,24 @@ the two do not line up -- upstream `truck v0.4` has nothing to do with
 monstertruck 0.4.0.
 
 
+## Unreleased
+
+### Changed
+
+- **Workspace pinned to stable Rust `1.100.1`.** `rust-toolchain.toml` no
+  longer floats on nightly, `rustfmt.toml` uses stable options only, and CI
+  jobs use the same pinned toolchain. The tree was reformatted with stable
+  `rustfmt`.
+- **Stack and WASM memory settings.** `.cargo/config.toml` sets an 8 MiB native
+  test-thread stack and an 8 MiB WASM stack link argument; the `justfile` wasm
+  flags repeat the link argument because `RUSTFLAGS` takes precedence over
+  target-specific config flags.
+- **Licence and attribution files.** Added `NOTICE` and `ATTRIBUTION.md` for the
+  Apache-2.0 fork lineage and the reference projects.
+- **`truck-craft-bench` baseline harness.** Added a non-published workspace
+  crate with four suites (coplanar/small-hole, curved SSI, stress/near-miss,
+  STEP/fail-closed) and recorded the `0.4.3` baseline scoreboard in its README.
+
 ## 0.4.3 -- 2026-11-23
 
 ### Fixed

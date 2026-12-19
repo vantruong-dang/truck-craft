@@ -23,11 +23,9 @@ jobs:
           # not recurse. Jobs that compile or run code fetch the public
           # `resources` submodule explicitly below.
           submodules: false
-      # `rustfmt.toml` opts into unstable options (`fn_single_line`,
-      # `where_single_line`, `brace_style = "PreferSameLine"`); stable
-      # rustfmt silently ignores those, so the fmt check has to run on
-      # nightly to actually apply them.
-      - uses: dtolnay/rust-toolchain@nightly
+      # `rustfmt.toml` uses stable options only, so the pinned stable
+      # toolchain applies exactly the same formatting locally and in CI.
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -43,7 +41,7 @@ jobs:
           # `resources` submodule explicitly below.
           submodules: false
       - run: git submodule update --init resources
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -61,7 +59,7 @@ jobs:
           # `resources` submodule explicitly below.
           submodules: false
       - run: git submodule update --init resources
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
       # Pinned: cargo-rdme's output is not stable across major versions, so an
@@ -85,7 +83,7 @@ jobs:
           # `resources` submodule explicitly below.
           submodules: false
       - run: git submodule update --init resources
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v2
       - run: just meshing-features
@@ -101,7 +99,7 @@ jobs:
           # `resources` submodule explicitly below.
           submodules: false
       - run: git submodule update --init resources
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2

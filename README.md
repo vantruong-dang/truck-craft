@@ -47,7 +47,7 @@ Per-crate detail and porting verdicts live in [`TRUCK-PARITY.md`](TRUCK-PARITY.m
 - All crates renamed `truck-*` -> `monstertruck-*`; `truck-platform` -> `monstertruck-gpu`, `truck-stepio/src/{in,out}` -> `monstertruck-io/src/step/{load,save}` (via `monstertruck-step`, since retired), `truck-shapeops` -> `monstertruck-solid`.
 - Rust edition 2024, `wgpu` 29, `rand` 0.10, `criterion` 0.8, `gloo` 0.12; `web_time::Instant` for `wasm`.
 - `vtk` dropped from default features over [RUSTSEC-2026-0041](https://rustsec.org/advisories/RUSTSEC-2026-0041.html); opt-in only.
-- Workspace `Cargo.toml` consolidates shared deps; `just` replaces `cargo-make`; GitHub Actions replaces GitLab CI; `fmt --check` runs on nightly so `rustfmt.toml`'s unstable options actually apply.
+- Workspace `Cargo.toml` consolidates shared deps; `just` replaces `cargo-make`; GitHub Actions replaces GitLab CI; the workspace is pinned to stable Rust `1.100.1` and `rustfmt.toml` uses stable options so `fmt --check` applies the same formatting locally and in CI.
 
 **API Ergonomics & Naming**
 - Result-shaped boolean ops: `solid::and`/`or`/`difference`/`symmetric_difference` return `Result<Solid, ShapeOpsError>`.

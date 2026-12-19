@@ -1,0 +1,8 @@
+# Give recursive NURBS, SSI and fillet code an 8 MiB stack. `RUST_MIN_STACK`
+# covers test threads and other spawned threads on native targets. The wasm
+# link argument grows the linear-memory stack, which has no guard page.
+[env]
+RUST_MIN_STACK = "8388608"
+
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-zstack-size=8388608"]

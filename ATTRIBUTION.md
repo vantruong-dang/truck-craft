@@ -1,0 +1,28 @@
+# Attribution
+
+`truck-craft` is an Apache-2.0 fork of
+[`monstertruck`](https://github.com/virtualritz/monstertruck), which in turn is
+a fork of [`truck`](https://github.com/ricosjp/truck). The upstream `LICENSE`
+and attribution history are kept in this repository. Changes made by
+`truck-craft` are recorded in the repository history.
+
+## Upstream lineage
+
+| Project | Licence | Use in `truck-craft` |
+| --- | --- | --- |
+| [`virtualritz/monstertruck`](https://github.com/virtualritz/monstertruck) | Apache-2.0 | Direct fork basis (`0.4.3`). Copyright and attribution are retained. |
+| [`ricosjp/truck`](https://github.com/ricosjp/truck) | Apache-2.0 | Upstream of `monstertruck`. Copyright and attribution are retained through the fork lineage. |
+
+## Reference projects
+
+These projects are used as references for specifications, test cases and
+architectural ideas. No source code is copied from them unless a file states
+otherwise and carries the required attribution and licence notice.
+
+| Project | Licence | Use in `truck-craft` |
+| --- | --- | --- |
+| [`solidcore`](https://github.com/tangency-labs/solidcore) | Apache-2.0; a Rust port of NVIDIA USD BRep v1.0.1 / SMLib, Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES | Reference for kernel architecture, determinism and benchmark design. "SMLib" and "NVIDIA" are used only to identify the origin of that work, not as branding. |
+| [`SolidCraft`](https://github.com/tangency-labs/solidcraft) | Code: MIT OR Apache-2.0. Branding and artwork: `LICENSE-BRAND` | Reference for test harness structure and synthetic STEP generation. Branding, icons and artwork are not used. |
+| [`jyviko/ssi-corpus`](https://github.com/jyviko/ssi-corpus) | MIT OR Apache-2.0; the 25 `y23_*` cases are CC-BY from Yang, Jia & Yan (2023) | Optional external SSI corpus, fetched into a gitignored directory. Attribution for the `y23_*` cases is retained when fetched. |
+| [`MitCad`](https://github.com/mitcad/Mitcad) | Application/model: MIT. OCCT patches: LGPL-2.1 | Clean-room reference only: the architecture notes are read for edge-case specifications. No code from the `geometry/` layer, OCCT patches or vcpkg ports is copied. |
+| [PR #31 on `v0l/monstertruck`](https://github.com/virtualritz/monstertruck/pull/31) | Apache-2.0 (contribution to an Apache-2.0 repository) | Reference for coplanar and small-hole regression scenarios. Attribution to the author `v0l` is kept when cases are ported or adapted. |

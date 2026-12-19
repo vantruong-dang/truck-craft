@@ -1,28 +1,55 @@
 # Repository Guidelines
 
+## truck-craft Engineering Baseline (Rust 1.100.1 Stable)
+
+- **Toolchain & Gates:** Target `stable 1.100.1`, Rust edition `2024`. Every PR must pass:
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo check --target wasm32-unknown-unknown` (keep 8 MiB stack compatibility)
+- **Rust 1.100.1 Idioms & Performance:**
+  - Prefer the stabilized core `Allocator` API (per-operation arena/bump allocators) for transient Boolean, SSI marching, and CDT buffers.
+  - Use the stabilized never type `!` for clean fail-closed / diverging paths.
+  - Keep dependencies minimal; audit unused dependencies and enforce Cargo `min-publish-age` cooldown.
+  - Avoid `unsafe` in kernel crates unless strictly necessary, minimal, and documented with a `// SAFETY:` proof.
+- **Kernel Correctness & Determinism:**
+  - **Fail-closed:** Never return `Ok` on empty output shells, dropped/skipped fillet edges (silent no-ops), or unverified geometry.
+  - **Same-target determinism:** Never iterate unsorted `HashMap` or reduce `rayon` results in non-deterministic order inside geometry/topology logic.
+  - **Cross-platform gate:** Verify topology invariants (`Closed`, `Oriented`, canonical counts) and volume/area tolerances across native and `wasm32` targets via `truck-craft-bench`.
+  - **Cancellation & budgets:** Long SSI/Boolean/Fillet calls must accept cancellation/work-budget checks so callers cannot hang.
+- **License & Clean-Room Boundary:**
+  - Keep **Apache-2.0** for inherited `monstertruck`/`truck` code and preserve attributions in `LICENSE`, `NOTICE`, and `ATTRIBUTION.md`.
+  - Never copy code from `LGPL-2.1` OCCT patches (e.g., `MitCad` `geometry/` or vcpkg ports) or `LICENSE-BRAND` artwork (`SolidCraft`).
+  - Document any referenced algorithm/spec or corpus (`jyviko/ssi-corpus`, including `CC-BY` attribution for `y23_*` cases) in `ATTRIBUTION.md`.
+
 ## Blueprint Baseline
 
-This repo adopts the shared [`blueprints`](https://github.com/virtualritz/blueprints)
-baseline via the `.blueprints/` git submodule. Those files are the cross-project
-default for agent behavior, code quality, and microtypography; the
-project-specific rules in this file take precedence wherever they conflict.
+This repo adopts the shared `blueprints` baseline via the `.blueprints/` git
+submodule. Those files are the cross-project default for agent behavior, code
+quality, and microtypography; the project-specific rules in this file take
+precedence wherever they conflict.
+
+The upstream `blueprints` repository is not publicly reachable (GitHub returns
+404), so the baseline is referenced by submodule path rather than by clickable
+links.
 
 Core rules (read first):
 
-- [Agent behavior](.blueprints/base/AGENTS.md)
-- [Rust agent rules](.blueprints/lang/rust/AGENTS.md) and [Rust testing](.blueprints/lang/rust/testing.md)
-- [Git safety](.blueprints/base/git-safety.md) and [test ownership](.blueprints/base/test-ownership.md)
+- `base/AGENTS.md` -- agent behavior.
+- `lang/rust/AGENTS.md` -- Rust agent rules.
+- `lang/rust/testing.md` -- Rust testing.
+- `base/git-safety.md` -- git safety.
+- `base/test-ownership.md` -- test ownership.
 
 Reference:
 
-- [Microtypography](.blueprints/base/microtypography.md) -- slashes, dashes, quotes, ellipses, spacing.
-- [Documentation standards](.blueprints/base/documentation.md)
-- [Commit messages](.blueprints/base/commit-messages.md)
-- [API change protocol](.blueprints/base/api-changes.md)
+- `base/microtypography.md` -- slashes, dashes, quotes, ellipses, spacing.
+- `base/documentation.md` -- documentation standards.
+- `base/commit-messages.md` -- commit messages.
+- `base/api-changes.md` -- API change protocol.
 
 ## Build, Test, and Development Commands
 
-**Only use `cargo test` and `cargo run`. NEVER use `cargo check` or `cargo build` for verification.**
+**Only use `cargo test` and `cargo run` for native verification. NEVER use `cargo build` for verification. `cargo check --target wasm32-unknown-unknown` is allowed for the wasm compatibility gate.**
 
 **NEVER run `cargo clean` without asking the user first.**
 

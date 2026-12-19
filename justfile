@@ -6,8 +6,10 @@ cpu_crates := "-p monstertruck-core -p monstertruck-traits -p monstertruck-geome
 # Crates exercised by `test-gpu`.
 gpu_crates := "-p monstertruck-gpu -p monstertruck-render"
 
-# RUSTFLAGS required for the wasm32 target.
-wasm_rustflags := '--cfg=web_sys_unstable_apis --cfg=getrandom_backend="wasm_js"'
+# RUSTFLAGS required for the wasm32 target. The 8 MiB stack matches
+# `.cargo/config.toml`; it is repeated here because `RUSTFLAGS` takes
+# precedence over target-specific config flags.
+wasm_rustflags := '--cfg=web_sys_unstable_apis --cfg=getrandom_backend="wasm_js" -C link-arg=-zstack-size=8388608'
 
 # Default: show available recipes.
 default:
@@ -32,7 +34,7 @@ lint:
 lint-check:
     cargo clippy --all-targets -- -D warnings
 
-# Run CPU-only tests on the stable toolchain.
+# Run CPU-only tests.
 #
 # `cargo nextest run`, not `cargo test`: nextest gives each test its own PROCESS.
 # Some tests here read process-global measurement counters (the
@@ -46,10 +48,6 @@ test-cpu:
 # Doctests. Nextest cannot run these, so they are their own step.
 test-doc:
     cargo test --doc {{ cpu_crates }} --features derive --features polynomial
-
-# Run CPU-only tests on the nightly toolchain.
-test-cpu-nightly:
-    rustup run nightly cargo nextest run {{ cpu_crates }} --features derive --features polynomial
 
 # Run GPU tests (requires a working GPU). Serialized: these create real wgpu
 # devices, which do not tolerate concurrent construction.
@@ -72,7 +70,7 @@ webgl-build:
 
 # Build and run the JS/Deno tests for `monstertruck-wasm`.
 wasm-js-test:
-    RUSTFLAGS='--cfg=getrandom_backend="wasm_js"' bash -c '\
+    RUSTFLAGS='--cfg=getrandom_backend="wasm_js" -C link-arg=-zstack-size=8388608' bash -c '\
         cd monstertruck-wasm && \
         wasm-pack build --target web && \
         deno test -A tests/'
@@ -82,7 +80,7 @@ wasm-test: wasm-build webgl-build wasm-js-test
 
 # Build the ad-hoc viewer (wasm-pack + bootstrap files).
 adhoc-viewer:
-    RUSTFLAGS='--cfg=getrandom_backend="wasm_js"' bash -c '\
+    RUSTFLAGS='--cfg=getrandom_backend="wasm_js" -C link-arg=-zstack-size=8388608' bash -c '\
         cd monstertruck-wasm && \
         wasm-pack build --target web && \
         cp examples/index.html pkg/ && \

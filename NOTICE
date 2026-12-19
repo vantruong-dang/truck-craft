@@ -1,0 +1,12 @@
+truck-craft
+Copyright 2026 The truck-craft contributors
+
+This product is a fork of monstertruck
+(https://github.com/virtualritz/monstertruck), which is itself a fork of
+truck (https://github.com/ricosjp/truck).
+
+Upstream copyright and attribution notices are retained in the source tree and
+in ATTRIBUTION.md. Modifications made by the truck-craft contributors are
+recorded in the repository history.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
