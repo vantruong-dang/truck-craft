@@ -19,6 +19,7 @@ members = [
     "crates/truck-craft-step",
     "crates/truck-craft-topology",
     "crates/truck-craft-bench",
+    "crates/truck-craft-verify",
 ]
 # What a bare `cargo test` / `cargo clippy --all-targets` builds from the
 # workspace root.
@@ -41,6 +42,7 @@ default-members = [
     "crates/truck-craft-step",
     "crates/truck-craft-topology",
     "crates/truck-craft-bench",
+    "crates/truck-craft-verify",
 ]
 
 [workspace.package]
@@ -144,6 +146,7 @@ truck-craft-gpu = { version = "0.1.2", path = "crates/truck-craft-gpu" }
 truck-craft-solid = { version = "0.1.2", path = "crates/truck-craft-solid" }
 truck-craft-topology = { version = "0.1.2", path = "crates/truck-craft-topology" }
 truck-craft-traits = { version = "0.1.2", path = "crates/truck-craft-traits" }
+truck-craft-verify = { version = "0.1.0", path = "crates/truck-craft-verify" }
 
 
 # Build scripts and proc-macro crates otherwise compile with full debug info,
