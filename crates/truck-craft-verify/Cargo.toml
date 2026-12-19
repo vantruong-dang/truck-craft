@@ -1,0 +1,12 @@
+[package]
+name = "truck-craft-verify"
+version = "0.1.0"
+edition = "2024"
+description = "Small, fail-closed topology verification receipts for truck-craft"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+monstertruck-topology = { workspace = true }
+serde = { workspace = true }
+
