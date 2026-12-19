@@ -23,6 +23,7 @@ mod divide_face;
 mod faces_classification;
 mod intersection_curve;
 mod loops_store;
+mod planar_faces;
 
 use super::integrate::{ShapeOpsCurve, ShapeOpsError, ShapeOpsSurface};
 use crate::alternative::Alternative;
@@ -314,7 +315,17 @@ fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     operation: &'static str,
     shell: Shell<Point3, C, S>,
 ) -> ClassicResult<Solid<Point3, C, S>> {
+    if shell.face_iter().next().is_none() {
+        return Err(ShapeOpsError::EmptyOutputShell { operation });
+    }
+    let shell = planar_faces::split_faces_with_holes(&shell)?;
+    if shell.face_iter().next().is_none() {
+        return Err(ShapeOpsError::EmptyOutputShell { operation });
+    }
     let boundaries = shell.connected_components();
+    if boundaries.is_empty() {
+        return Err(ShapeOpsError::EmptyOutputShell { operation });
+    }
     Solid::try_new(boundaries)
         .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source })
 }
