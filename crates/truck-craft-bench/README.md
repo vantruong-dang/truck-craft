@@ -23,12 +23,15 @@ Native cases run in isolated child processes with a 120-second per-case timeout,
 then return in canonical case-ID order. Panics and timeouts become failures.
 `wasm32` uses the same cases sequentially. `--json PATH` writes cases, oracle
 results, and SSI corpus results as JSON. `--ssi-corpus` calls
-`analytic_ssi::intersect_canonical` for recognized plane, cylinder, sphere,
-cone, and torus pairs and compares branch topology plus sampled truth. The
-adapter applies cone height ranges and handles the two corpus-specific trimmed
-cylinder cases (`c1_plane_halfcyl_arc` and `c5_cyl_quilt_seam`). Other finite
-face trims are not clipped, so this is not full trimmed-face certification.
-NURBS and `y23_*` remain explicit skips. External checks are optional: build with the
+`analytic_ssi::intersect_canonical` for pure analytic plane, cylinder, sphere,
+cone, and torus pairs and routes all NURBS and `y23_*` pairs through
+`nurbs_ssi::intersect_surface_patches`, comparing strict branch, closed,
+singular, and isolated counts, `max_truth_deviation`, finite output, and
+per-sample surface residuals. The analytic adapter applies cone height ranges
+and handles the two corpus-specific trimmed cylinder cases
+(`c1_plane_halfcyl_arc` and `c5_cyl_quilt_seam`). Other finite face trims are
+not clipped, so this is not full trimmed-face certification. External checks are
+optional: build with the
 `external-oracles` feature and pass one or more Builder-produced STEP files via
 `--oracle-step PATH` (or `TRUCK_CRAFT_ORACLE_STEP`, using semicolons between
 paths on Windows). `solidcraft-cli eval` checks STEP import and measurement;

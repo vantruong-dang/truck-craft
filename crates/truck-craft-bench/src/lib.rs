@@ -17,6 +17,7 @@
 pub mod cases;
 pub mod check;
 mod ssi_corpus;
+mod ssi_nurbs;
 
 use serde::Serialize;
 use std::panic::{AssertUnwindSafe, catch_unwind};

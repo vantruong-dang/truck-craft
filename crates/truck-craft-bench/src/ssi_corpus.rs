@@ -77,6 +77,9 @@ fn score_case(path: &Path) -> SsiCaseRecord {
             ))
         });
     let family = family(&case);
+    if family == "nurbs_y23" {
+        return crate::ssi_nurbs::score_case(&id, family, &case);
+    }
     match pair {
         Some((a, b)) => match coincident_cylinder_seam(&case).or_else(|| intersect_canonical(a, b))
         {
@@ -450,29 +453,18 @@ fn family(case: &Value) -> &'static str {
                 .iter()
                 .any(|surface| surface.get("type").and_then(Value::as_str) == Some("nurbs"))
         });
-    if id.starts_with("y23_") {
-        "nurbs_y23"
-    } else if case
-        .get("surfaces")
-        .and_then(Value::as_array)
-        .is_some_and(|surfaces| {
-            surfaces
-                .iter()
-                .all(|surface| canonical_surface(surface).is_some())
-        })
-    {
-        "analytic"
-    } else if has_nurbs {
+    if id.starts_with("y23_") || has_nurbs {
         "nurbs_y23"
     } else if case
         .get("surfaces")
         .and_then(Value::as_array)
         .is_some_and(|surfaces| {
             surfaces.iter().all(|surface| {
-                matches!(
-                    surface.get("type").and_then(Value::as_str),
-                    Some("plane" | "cylinder" | "sphere" | "cone" | "torus")
-                )
+                canonical_surface(surface).is_some()
+                    || matches!(
+                        surface.get("type").and_then(Value::as_str),
+                        Some("plane" | "cylinder" | "sphere" | "cone" | "torus")
+                    )
             })
         })
     {
