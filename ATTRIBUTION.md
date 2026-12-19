@@ -22,6 +22,7 @@ commit SHA.
 | PR | Original commit | Files / change |
 | --- | --- | --- |
 | [#32](https://github.com/virtualritz/monstertruck/pull/32) | `1b6f1de61e929ecd636cf7dadf8b64174f9b4986` | `fix(geometry): cut onto a knot just above the cut parameter`; adapted to the 0.4.3 tree with the new `cut_near_knot` regression test. |
+| [#29](https://github.com/virtualritz/monstertruck/pull/29) | `882d6cfb25b6a38c7caade2e5ebd7cbf357616b3` | `perf: divide intersection curves along their leader, thinned to the tolerance`; includes `thin_division`, leader-following division, and the geometry/modeling division tests. |
 
 ## Reference projects
 
