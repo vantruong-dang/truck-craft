@@ -26,7 +26,9 @@ impl_curve_scalar_function!(NurbsCurve<Vector2>);
 
 impl<T: CurveScalarFunction> CurveScalarFunction for &T {
     #[inline(always)]
-    fn derivative_n(&self, n: usize, t: f64) -> f64 { (**self).derivative_n(n, t) }
+    fn derivative_n(&self, n: usize, t: f64) -> f64 {
+        (**self).derivative_n(n, t)
+    }
 }
 
 impl SurfaceScalarFunction for f64 {

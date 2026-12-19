@@ -359,7 +359,9 @@ fn concave_wire_divisor(vertices: &[(usize, Point2)]) -> Option<(usize, usize)> 
     })
 }
 
-fn polygon_area(points: &[Point2]) -> f64 { polygon_loop(points).area() }
+fn polygon_area(points: &[Point2]) -> f64 {
+    polygon_loop(points).area()
+}
 
 fn polygon_loop(points: &[Point2]) -> PolylineCurve<Point2> {
     let mut loop_points = points.to_vec();
@@ -894,7 +896,8 @@ where
         + ParameterBoundary2D<S>
         + TryFrom<ParameterCurve<Line<Point2>, S>>,
     S: ParametricSurface3D,
-    Sp: SP<S>, {
+    Sp: SP<S>,
+{
     let SplitBoundariesByDivisorInput {
         face_index,
         face: Face {
@@ -1313,7 +1316,8 @@ fn assort_boundary<C, S, Sp>(input: AssortBoundaryInput<'_, C, S, Sp>) -> Option
 where
     C: ParameterBoundary2D<S>,
     S: ParametricSurface3D,
-    Sp: SP<S>, {
+    Sp: SP<S>,
+{
     let AssortBoundaryInput {
         face_index,
         surface,
@@ -1369,7 +1373,8 @@ fn divide_face<C, S, Sp>(input: DivideFaceInput<'_, C, S, Sp>) -> Option<Vec<Fac
 where
     S: ParametricSurface3D,
     C: ParameterBoundary2D<S>,
-    Sp: SP<S>, {
+    Sp: SP<S>,
+{
     let DivideFaceInput {
         face_index,
         face: Face {
@@ -1479,7 +1484,9 @@ fn closure_get_poly<P: Clone>(
 }
 
 fn closure_to_poly<P, C>(tol: f64) -> impl Fn(&Edge<C>) -> PolylineCurve<P> + 'static
-where C: BoundedCurve + ParameterDivision1D<Point = P> {
+where
+    C: BoundedCurve + ParameterDivision1D<Point = P>,
+{
     move |Edge { curve, .. }: &Edge<C>| PolylineCurve::from_curve(curve, curve.range_tuple(), tol)
 }
 

@@ -10,16 +10,22 @@ impl Revolution {
         }
     }
     #[inline(always)]
-    fn rotation_matrix(self, v: f64) -> Matrix3 { Matrix3::from_axis_angle(self.axis, Rad(v)) }
+    fn rotation_matrix(self, v: f64) -> Matrix3 {
+        Matrix3::from_axis_angle(self.axis, Rad(v))
+    }
     #[inline(always)]
-    fn invert(&mut self) { self.axis *= -1.0; }
+    fn invert(&mut self) {
+        self.axis *= -1.0;
+    }
     #[inline(always)]
     fn inverse(mut self) -> Self {
         self.axis *= -1.0;
         self
     }
     #[inline(always)]
-    fn contains(self, p: Point3) -> bool { (p - self.origin).cross(self.axis).so_small() }
+    fn contains(self, p: Point3) -> bool {
+        (p - self.origin).cross(self.axis).so_small()
+    }
     #[inline(always)]
     fn proj_point(&self, p: Point3) -> Point2 {
         let r = p - self.origin;
@@ -115,9 +121,13 @@ impl<C: ParametricCurve3D> ParametricSurface for RevolutionSurface<C> {
         )
     }
     #[inline(always)]
-    fn period_u(&self) -> Option<f64> { self.curve.period() }
+    fn period_u(&self) -> Option<f64> {
+        self.curve.period()
+    }
     #[inline(always)]
-    fn period_v(&self) -> Option<f64> { Some(2.0 * PI) }
+    fn period_v(&self) -> Option<f64> {
+        Some(2.0 * PI)
+    }
 }
 
 impl<C: ParametricCurve3D + BoundedCurve> ParametricSurface3D for RevolutionSurface<C> {
@@ -161,7 +171,9 @@ impl<C: ParametricCurve3D> v2::ParametricSurface for RevolutionSurface<C> {
     type Vector = Vector3;
 
     #[inline(always)]
-    fn evaluate(&self, u: f64, v: f64) -> Point3 { ParametricSurface::evaluate(self, u, v) }
+    fn evaluate(&self, u: f64, v: f64) -> Point3 {
+        ParametricSurface::evaluate(self, u, v)
+    }
     #[inline(always)]
     fn derivative_u(&self, u: f64, v: f64) -> Vector3 {
         ParametricSurface::derivative_u(self, u, v)
@@ -183,19 +195,27 @@ impl<C: ParametricCurve3D> v2::ParametricSurface for RevolutionSurface<C> {
         ParametricSurface::derivative_vv(self, u, v)
     }
     #[inline(always)]
-    fn period_u(&self) -> Option<f64> { ParametricSurface::period_u(self) }
+    fn period_u(&self) -> Option<f64> {
+        ParametricSurface::period_u(self)
+    }
     #[inline(always)]
-    fn period_v(&self) -> Option<f64> { ParametricSurface::period_v(self) }
+    fn period_v(&self) -> Option<f64> {
+        ParametricSurface::period_v(self)
+    }
 }
 
 impl<C: ParametricCurve3D + BoundedCurve> v2::BoundedSurface for RevolutionSurface<C> {
     #[inline(always)]
-    fn range_tuple(&self) -> ((f64, f64), (f64, f64)) { BoundedSurface::range_tuple(self) }
+    fn range_tuple(&self) -> ((f64, f64), (f64, f64)) {
+        BoundedSurface::range_tuple(self)
+    }
 }
 
 impl<C: ParametricCurve3D + BoundedCurve> v2::ParametricSurface3D for RevolutionSurface<C> {
     #[inline(always)]
-    fn normal(&self, u: f64, v: f64) -> Vector3 { ParametricSurface3D::normal(self, u, v) }
+    fn normal(&self, u: f64, v: f64) -> Vector3 {
+        ParametricSurface3D::normal(self, u, v)
+    }
 }
 
 impl<C: ParametricCurve3D + BoundedCurve> v2::SearchParameter<v2::D2<f64>>
@@ -230,7 +250,9 @@ impl<C: ParametricCurve3D + BoundedCurve> v2::SearchNearestParameter<v2::D2<f64>
 
 impl<C: Clone> Invertible for RevolutionSurface<C> {
     #[inline(always)]
-    fn invert(&mut self) { self.revolution.invert() }
+    fn invert(&mut self) {
+        self.revolution.invert()
+    }
     #[inline(always)]
     fn inverse(&self) -> Self {
         RevolutionSurface {
@@ -259,7 +281,9 @@ impl<C: ParametricCurve3D> ParametricCurveTrait for ProjectedCurve<C> {
         }
     }
     #[inline(always)]
-    fn evaluate(&self, t: f64) -> Self::Point { self.revolution.proj_point(self.curve.evaluate(t)) }
+    fn evaluate(&self, t: f64) -> Self::Point {
+        self.revolution.proj_point(self.curve.evaluate(t))
+    }
     #[inline(always)]
     fn derivative(&self, t: f64) -> Self::Vector {
         self.revolution
@@ -274,9 +298,13 @@ impl<C: ParametricCurve3D> ParametricCurveTrait for ProjectedCurve<C> {
         )
     }
     #[inline(always)]
-    fn parameter_range(&self) -> ParameterRange { self.curve.parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        self.curve.parameter_range()
+    }
     #[inline(always)]
-    fn period(&self) -> Option<f64> { self.curve.period() }
+    fn period(&self) -> Option<f64> {
+        self.curve.period()
+    }
 }
 
 impl<C: ParametricCurve3D + BoundedCurve> BoundedCurve for ProjectedCurve<C> {}
@@ -336,16 +364,24 @@ impl<C> RevolutionSurface<C> {
     }
     /// Returns the curve before revoluted.
     #[inline(always)]
-    pub const fn entity_curve(&self) -> &C { &self.curve }
+    pub const fn entity_curve(&self) -> &C {
+        &self.curve
+    }
     /// Into the curve before revoluted.
     #[inline(always)]
-    pub fn into_entity_curve(self) -> C { self.curve }
+    pub fn into_entity_curve(self) -> C {
+        self.curve
+    }
     /// Returns origin of revolution
     #[inline(always)]
-    pub const fn origin(&self) -> Point3 { self.revolution.origin }
+    pub const fn origin(&self) -> Point3 {
+        self.revolution.origin
+    }
     /// Returns axis of revolution
     #[inline(always)]
-    pub const fn axis(&self) -> Vector3 { self.revolution.axis }
+    pub const fn axis(&self) -> Vector3 {
+        self.revolution.axis
+    }
 }
 
 impl<C: ParametricCurve3D + BoundedCurve> RevolutionSurface<C> {
@@ -363,7 +399,9 @@ impl<C: ParametricCurve3D + BoundedCurve> RevolutionSurface<C> {
     /// assert!(!surface1.is_front_fixed());
     /// ```
     #[inline(always)]
-    pub fn is_front_fixed(&self) -> bool { self.revolution.contains(self.curve.front()) }
+    pub fn is_front_fixed(&self) -> bool {
+        self.revolution.contains(self.curve.front())
+    }
     /// Returns true if the back point of the curve is on the axis of rotation.
     /// # Examples
     /// ```
@@ -378,7 +416,9 @@ impl<C: ParametricCurve3D + BoundedCurve> RevolutionSurface<C> {
     /// assert!(!surface1.is_back_fixed());
     /// ```
     #[inline(always)]
-    pub fn is_back_fixed(&self) -> bool { self.revolution.contains(self.curve.back()) }
+    pub fn is_back_fixed(&self) -> bool {
+        self.revolution.contains(self.curve.back())
+    }
 }
 
 impl<C: ParametricCurve3D + BoundedCurve> SearchParameter<SurfaceParameter>
@@ -573,7 +613,8 @@ impl IncludeCurve<NurbsCurve<Vector4>> for RevolutionSurface<NurbsCurve<Vector4>
 }
 
 impl<C> ParameterDivision2D for RevolutionSurface<C>
-where C: ParametricCurve3D + ParameterDivision1D<Point = Point3>
+where
+    C: ParametricCurve3D + ParameterDivision1D<Point = Point3>,
 {
     fn parameter_division(
         &self,

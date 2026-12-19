@@ -207,7 +207,9 @@ impl Import {
     /// Distinct from a file that held no geometry, which is
     /// [`Error::NoGeometry`]: this means bodies were present and none of them
     /// could be represented.
-    pub fn is_empty(&self) -> bool { self.bodies.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty()
+    }
 
     /// How many bodies the file held, converted or not, counted per instance.
     pub fn total(&self) -> usize {

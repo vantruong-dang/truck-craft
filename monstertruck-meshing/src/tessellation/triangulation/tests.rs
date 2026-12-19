@@ -18,7 +18,9 @@ struct SampledTrim {
 }
 
 impl ExactTrimBoundary2D for SampledTrim {
-    fn exact_trim_boundary_2d(&self, _: f64) -> Vec<Point2> { self.samples.clone() }
+    fn exact_trim_boundary_2d(&self, _: f64) -> Vec<Point2> {
+        self.samples.clone()
+    }
 }
 
 fn sampled_trim(samples: impl IntoIterator<Item = Point2>) -> SampledTrim {

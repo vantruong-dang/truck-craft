@@ -96,34 +96,50 @@ impl<P> BsplineSurface<P> {
     }
     /// Returns the reference of the knot vectors.
     #[inline(always)]
-    pub const fn knot_vectors(&self) -> &(KnotVector, KnotVector) { &self.knot_vecs }
+    pub const fn knot_vectors(&self) -> &(KnotVector, KnotVector) {
+        &self.knot_vecs
+    }
 
     /// Renamed to [`knot_vectors`](Self::knot_vectors).
     #[deprecated(note = "renamed to knot_vectors")]
     #[inline(always)]
-    pub const fn knot_vecs(&self) -> &(KnotVector, KnotVector) { &self.knot_vecs }
+    pub const fn knot_vecs(&self) -> &(KnotVector, KnotVector) {
+        &self.knot_vecs
+    }
 
     /// Returns the u knot vector.
     #[inline(always)]
-    pub const fn knot_vector_u(&self) -> &KnotVector { &self.knot_vecs.0 }
+    pub const fn knot_vector_u(&self) -> &KnotVector {
+        &self.knot_vecs.0
+    }
     /// Returns the v knot vector.
     #[inline(always)]
-    pub const fn knot_vector_v(&self) -> &KnotVector { &self.knot_vecs.1 }
+    pub const fn knot_vector_v(&self) -> &KnotVector {
+        &self.knot_vecs.1
+    }
 
     /// Returns the `idx`th u knot.
     #[inline(always)]
-    pub fn knot_u(&self, idx: usize) -> f64 { self.knot_vecs.0[idx] }
+    pub fn knot_u(&self, idx: usize) -> f64 {
+        self.knot_vecs.0[idx]
+    }
     /// returns the `idx`th v knot.
     #[inline(always)]
-    pub fn knot_v(&self, idx: usize) -> f64 { self.knot_vecs.1[idx] }
+    pub fn knot_v(&self, idx: usize) -> f64 {
+        self.knot_vecs.1[idx]
+    }
 
     /// Returns the reference of the vector of the control points
     #[inline(always)]
-    pub const fn control_points(&self) -> &Vec<Vec<P>> { &self.control_points }
+    pub const fn control_points(&self) -> &Vec<Vec<P>> {
+        &self.control_points
+    }
 
     /// Returns the reference of the control point corresponding to the index `(idx0, idx1)`.
     #[inline(always)]
-    pub fn control_point(&self, idx0: usize, idx1: usize) -> &P { &self.control_points[idx0][idx1] }
+    pub fn control_point(&self, idx0: usize, idx1: usize) -> &P {
+        &self.control_points[idx0][idx1]
+    }
     /// Apply the given transformation to all control points.
     #[inline(always)]
     pub fn transform_control_points<F: FnMut(&mut P)>(&mut self, f: F) {
@@ -204,7 +220,9 @@ impl<P> BsplineSurface<P> {
     /// assert_eq!(bspsurface.udegree(), 1);
     /// ```
     #[inline(always)]
-    pub fn udegree(&self) -> usize { self.knot_vecs.0.len() - self.control_points.len() - 1 }
+    pub fn udegree(&self) -> usize {
+        self.knot_vecs.0.len() - self.control_points.len() - 1
+    }
 
     /// Returns the degrees of B-spline surface
     /// # Examples
@@ -221,7 +239,9 @@ impl<P> BsplineSurface<P> {
     /// assert_eq!(bspsurface.vdegree(), 2);
     /// ```
     #[inline(always)]
-    pub fn vdegree(&self) -> usize { self.knot_vecs.1.len() - self.control_points[0].len() - 1 }
+    pub fn vdegree(&self) -> usize {
+        self.knot_vecs.1.len() - self.control_points[0].len() - 1
+    }
 
     /// Returns the degrees of B-spline surface
     /// # Examples
@@ -238,7 +258,9 @@ impl<P> BsplineSurface<P> {
     /// assert_eq!(bspsurface.degrees(), (1, 2));
     /// ```
     #[inline(always)]
-    pub fn degrees(&self) -> (usize, usize) { (self.udegree(), self.vdegree()) }
+    pub fn degrees(&self) -> (usize, usize) {
+        (self.udegree(), self.vdegree())
+    }
     /// Returns whether the knot vectors are clamped or not.
     #[inline(always)]
     pub fn is_clamped(&self) -> bool {
@@ -266,7 +288,9 @@ impl<P> BsplineSurface<P> {
     /// assert_eq!(bspsurface0.swap_axes(), &bspsurface1);
     /// ```
     pub fn swap_axes(&mut self) -> &mut Self
-    where P: Clone {
+    where
+        P: Clone,
+    {
         let knot_vec = self.knot_vecs.0.clone();
         self.knot_vecs.0 = self.knot_vecs.1.clone();
         self.knot_vecs.1 = knot_vec;
@@ -331,7 +355,9 @@ impl<P> BsplineSurface<P> {
     /// );
     /// ```
     pub fn curve_v(&self, index_u: usize) -> BsplineCurve<P>
-    where P: Clone {
+    where
+        P: Clone,
+    {
         let knot_vec = self.knot_vector_v().clone();
         let control_points = self.control_points[index_u].clone();
         BsplineCurve::new_unchecked(knot_vec, control_points)
@@ -345,7 +371,9 @@ impl<P> BsplineSurface<P> {
     #[deprecated(since = "0.3.4", note = "renamed to `curve_v` (it varies v)")]
     #[inline(always)]
     pub fn column_curve(&self, row_idx: usize) -> BsplineCurve<P>
-    where P: Clone {
+    where
+        P: Clone,
+    {
         self.curve_v(row_idx)
     }
     /// Creates the sectional curve along u, at the given v control-point index.
@@ -369,7 +397,9 @@ impl<P> BsplineSurface<P> {
     /// );
     /// ```
     pub fn curve_u(&self, index_v: usize) -> BsplineCurve<P>
-    where P: Clone {
+    where
+        P: Clone,
+    {
         let knot_vec = self.knot_vector_u().clone();
         let control_points: Vec<_> = self.control_points_row_iter(index_v).cloned().collect();
         BsplineCurve::new_unchecked(knot_vec, control_points)
@@ -383,7 +413,9 @@ impl<P> BsplineSurface<P> {
     #[deprecated(since = "0.3.4", note = "renamed to `curve_u` (it varies u)")]
     #[inline(always)]
     pub fn row_curve(&self, column_idx: usize) -> BsplineCurve<P>
-    where P: Clone {
+    where
+        P: Clone,
+    {
         self.curve_u(column_idx)
     }
 }

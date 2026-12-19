@@ -29,7 +29,9 @@ pub(super) struct SurfacePoint {
 }
 
 impl From<(Point2, Point3)> for SurfacePoint {
-    fn from((uv, point): (Point2, Point3)) -> Self { Self { point, uv } }
+    fn from((uv, point): (Point2, Point3)) -> Self {
+        Self { point, uv }
+    }
 }
 
 fn connect_edges<P>(vecs: impl IntoIterator<Item = Vec<P>>) -> Vec<P> {
@@ -42,7 +44,9 @@ fn connect_edges<P>(vecs: impl IntoIterator<Item = Vec<P>>) -> Vec<P> {
 
 pub(super) type UvKey = (u64, u64);
 
-pub(super) fn uv_key(uv: Point2) -> UvKey { (uv.x.to_bits(), uv.y.to_bits()) }
+pub(super) fn uv_key(uv: Point2) -> UvKey {
+    (uv.x.to_bits(), uv.y.to_bits())
+}
 
 pub(super) fn surface_point_with_cache(
     surface: &impl PreMeshableSurface,

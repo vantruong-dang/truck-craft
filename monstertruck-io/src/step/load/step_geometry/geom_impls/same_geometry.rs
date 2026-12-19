@@ -5,32 +5,44 @@ use super::*;
 
 impl ToSameGeometry<Curve2D> for Line<Point2> {
     #[inline]
-    fn to_same_geometry(&self) -> Curve2D { Curve2D::Line(*self) }
+    fn to_same_geometry(&self) -> Curve2D {
+        Curve2D::Line(*self)
+    }
 }
 
 impl ToSameGeometry<Curve2D> for Processor<TrimmedCurve<UnitCircle<Point2>>, Matrix3> {
     #[inline]
-    fn to_same_geometry(&self) -> Curve2D { Curve2D::Conic(Conic2D::Ellipse(*self)) }
+    fn to_same_geometry(&self) -> Curve2D {
+        Curve2D::Conic(Conic2D::Ellipse(*self))
+    }
 }
 
 impl ToSameGeometry<Curve2D> for BsplineCurve<Point2> {
     #[inline]
-    fn to_same_geometry(&self) -> Curve2D { Curve2D::BsplineCurve(self.clone()) }
+    fn to_same_geometry(&self) -> Curve2D {
+        Curve2D::BsplineCurve(self.clone())
+    }
 }
 
 impl ToSameGeometry<Curve3D> for Line<Point3> {
     #[inline]
-    fn to_same_geometry(&self) -> Curve3D { Curve3D::Line(*self) }
+    fn to_same_geometry(&self) -> Curve3D {
+        Curve3D::Line(*self)
+    }
 }
 
 impl ToSameGeometry<Curve3D> for Processor<TrimmedCurve<UnitCircle<Point3>>, Matrix4> {
     #[inline]
-    fn to_same_geometry(&self) -> Curve3D { Curve3D::Conic(Conic3D::Ellipse(*self)) }
+    fn to_same_geometry(&self) -> Curve3D {
+        Curve3D::Conic(Conic3D::Ellipse(*self))
+    }
 }
 
 impl ToSameGeometry<Curve3D> for BsplineCurve<Point3> {
     #[inline]
-    fn to_same_geometry(&self) -> Curve3D { Curve3D::BsplineCurve(self.clone()) }
+    fn to_same_geometry(&self) -> Curve3D {
+        Curve3D::BsplineCurve(self.clone())
+    }
 }
 
 impl Conic3D {

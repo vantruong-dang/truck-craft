@@ -3,7 +3,9 @@ use super::*;
 impl<P> UnitParabola<P> {
     /// constructor
     #[inline]
-    pub const fn new() -> Self { Self(std::marker::PhantomData) }
+    pub const fn new() -> Self {
+        Self(std::marker::PhantomData)
+    }
 }
 
 impl ParametricCurve for UnitParabola<Point2> {
@@ -19,11 +21,17 @@ impl ParametricCurve for UnitParabola<Point2> {
         }
     }
     #[inline]
-    fn evaluate(&self, t: f64) -> Self::Point { Self::Point::from_vec(self.derivative_n(0, t)) }
+    fn evaluate(&self, t: f64) -> Self::Point {
+        Self::Point::from_vec(self.derivative_n(0, t))
+    }
     #[inline]
-    fn derivative(&self, t: f64) -> Self::Vector { self.derivative_n(1, t) }
+    fn derivative(&self, t: f64) -> Self::Vector {
+        self.derivative_n(1, t)
+    }
     #[inline]
-    fn derivative_2(&self, t: f64) -> Self::Vector { self.derivative_n(2, t) }
+    fn derivative_2(&self, t: f64) -> Self::Vector {
+        self.derivative_n(2, t)
+    }
 }
 
 impl ParametricCurve for UnitParabola<Point3> {
@@ -38,11 +46,17 @@ impl ParametricCurve for UnitParabola<Point3> {
         }
     }
     #[inline]
-    fn evaluate(&self, t: f64) -> Self::Point { Self::Point::from_vec(self.derivative_n(0, t)) }
+    fn evaluate(&self, t: f64) -> Self::Point {
+        Self::Point::from_vec(self.derivative_n(0, t))
+    }
     #[inline]
-    fn derivative(&self, t: f64) -> Self::Vector { self.derivative_n(1, t) }
+    fn derivative(&self, t: f64) -> Self::Vector {
+        self.derivative_n(1, t)
+    }
     #[inline]
-    fn derivative_2(&self, t: f64) -> Self::Vector { self.derivative_n(2, t) }
+    fn derivative_2(&self, t: f64) -> Self::Vector {
+        self.derivative_n(2, t)
+    }
 }
 
 impl<P> ParameterDivision1D for UnitParabola<P>
@@ -147,11 +161,17 @@ impl v2::ParametricCurve for UnitParabola<Point2> {
     type Vector = Vector2;
 
     #[inline]
-    fn evaluate(&self, t: f64) -> Point2 { Point2::new(t * t, 2.0 * t) }
+    fn evaluate(&self, t: f64) -> Point2 {
+        Point2::new(t * t, 2.0 * t)
+    }
     #[inline]
-    fn derivative(&self, t: f64) -> Vector2 { Vector2::new(2.0 * t, 2.0) }
+    fn derivative(&self, t: f64) -> Vector2 {
+        Vector2::new(2.0 * t, 2.0)
+    }
     #[inline]
-    fn derivative_2(&self, _: f64) -> Vector2 { Vector2::new(2.0, 0.0) }
+    fn derivative_2(&self, _: f64) -> Vector2 {
+        Vector2::new(2.0, 0.0)
+    }
     #[inline]
     fn derivative_n(&self, n: usize, t: f64) -> Vector2 {
         match n {
@@ -162,9 +182,13 @@ impl v2::ParametricCurve for UnitParabola<Point2> {
         }
     }
     #[inline]
-    fn period(&self) -> Option<f64> { None }
+    fn period(&self) -> Option<f64> {
+        None
+    }
     #[inline]
-    fn try_range_tuple(&self) -> Option<(f64, f64)> { None }
+    fn try_range_tuple(&self) -> Option<(f64, f64)> {
+        None
+    }
 }
 
 impl v2::ParametricCurve for UnitParabola<Point3> {
@@ -173,11 +197,17 @@ impl v2::ParametricCurve for UnitParabola<Point3> {
     type Vector = Vector3;
 
     #[inline]
-    fn evaluate(&self, t: f64) -> Point3 { Point3::new(t * t, 2.0 * t, 0.0) }
+    fn evaluate(&self, t: f64) -> Point3 {
+        Point3::new(t * t, 2.0 * t, 0.0)
+    }
     #[inline]
-    fn derivative(&self, t: f64) -> Vector3 { Vector3::new(2.0 * t, 2.0, 0.0) }
+    fn derivative(&self, t: f64) -> Vector3 {
+        Vector3::new(2.0 * t, 2.0, 0.0)
+    }
     #[inline]
-    fn derivative_2(&self, _: f64) -> Vector3 { Vector3::new(2.0, 0.0, 0.0) }
+    fn derivative_2(&self, _: f64) -> Vector3 {
+        Vector3::new(2.0, 0.0, 0.0)
+    }
     #[inline]
     fn derivative_n(&self, n: usize, t: f64) -> Vector3 {
         match n {
@@ -188,9 +218,13 @@ impl v2::ParametricCurve for UnitParabola<Point3> {
         }
     }
     #[inline]
-    fn period(&self) -> Option<f64> { None }
+    fn period(&self) -> Option<f64> {
+        None
+    }
     #[inline]
-    fn try_range_tuple(&self) -> Option<(f64, f64)> { None }
+    fn try_range_tuple(&self) -> Option<(f64, f64)> {
+        None
+    }
 }
 
 macro_rules! impl_v2_parabola_search {

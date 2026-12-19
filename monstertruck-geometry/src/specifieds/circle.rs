@@ -4,7 +4,9 @@ use std::f64::consts::TAU;
 impl<P> UnitCircle<P> {
     /// constructor
     #[inline]
-    pub const fn new() -> Self { Self(std::marker::PhantomData) }
+    pub const fn new() -> Self {
+        Self(std::marker::PhantomData)
+    }
 }
 
 impl ParametricCurve for UnitCircle<Point2> {
@@ -20,13 +22,21 @@ impl ParametricCurve for UnitCircle<Point2> {
         }
     }
     #[inline]
-    fn evaluate(&self, t: f64) -> Point2 { Point2::from_vec(self.derivative_n(0, t)) }
+    fn evaluate(&self, t: f64) -> Point2 {
+        Point2::from_vec(self.derivative_n(0, t))
+    }
     #[inline]
-    fn derivative(&self, t: f64) -> Vector2 { self.derivative_n(1, t) }
+    fn derivative(&self, t: f64) -> Vector2 {
+        self.derivative_n(1, t)
+    }
     #[inline]
-    fn derivative_2(&self, t: f64) -> Vector2 { self.derivative_n(2, t) }
+    fn derivative_2(&self, t: f64) -> Vector2 {
+        self.derivative_n(2, t)
+    }
     #[inline]
-    fn parameter_range(&self) -> ParameterRange { (Bound::Included(0.0), Bound::Excluded(TAU)) }
+    fn parameter_range(&self) -> ParameterRange {
+        (Bound::Included(0.0), Bound::Excluded(TAU))
+    }
 }
 
 impl BoundedCurve for UnitCircle<Point2> {}
@@ -44,15 +54,25 @@ impl ParametricCurve for UnitCircle<Point3> {
         }
     }
     #[inline]
-    fn evaluate(&self, t: f64) -> Point3 { Point3::from_vec(self.derivative_n(0, t)) }
+    fn evaluate(&self, t: f64) -> Point3 {
+        Point3::from_vec(self.derivative_n(0, t))
+    }
     #[inline]
-    fn derivative(&self, t: f64) -> Vector3 { self.derivative_n(1, t) }
+    fn derivative(&self, t: f64) -> Vector3 {
+        self.derivative_n(1, t)
+    }
     #[inline]
-    fn derivative_2(&self, t: f64) -> Vector3 { self.derivative_n(2, t) }
+    fn derivative_2(&self, t: f64) -> Vector3 {
+        self.derivative_n(2, t)
+    }
     #[inline]
-    fn period(&self) -> Option<f64> { Some(TAU) }
+    fn period(&self) -> Option<f64> {
+        Some(TAU)
+    }
     #[inline]
-    fn parameter_range(&self) -> ParameterRange { (Bound::Included(0.0), Bound::Excluded(TAU)) }
+    fn parameter_range(&self) -> ParameterRange {
+        (Bound::Included(0.0), Bound::Excluded(TAU))
+    }
 }
 
 impl BoundedCurve for UnitCircle<Point3> {}
@@ -81,17 +101,25 @@ macro_rules! impl_v2_circle {
             type Vector = $vector;
 
             #[inline]
-            fn evaluate(&self, t: f64) -> $point { ParametricCurve::evaluate(self, t) }
+            fn evaluate(&self, t: f64) -> $point {
+                ParametricCurve::evaluate(self, t)
+            }
             #[inline]
-            fn derivative(&self, t: f64) -> $vector { ParametricCurve::derivative(self, t) }
+            fn derivative(&self, t: f64) -> $vector {
+                ParametricCurve::derivative(self, t)
+            }
             #[inline]
-            fn derivative_2(&self, t: f64) -> $vector { ParametricCurve::derivative_2(self, t) }
+            fn derivative_2(&self, t: f64) -> $vector {
+                ParametricCurve::derivative_2(self, t)
+            }
             #[inline]
             fn derivative_n(&self, n: usize, t: f64) -> $vector {
                 ParametricCurve::derivative_n(self, n, t)
             }
             #[inline]
-            fn period(&self) -> Option<f64> { ParametricCurve::period(self) }
+            fn period(&self) -> Option<f64> {
+                ParametricCurve::period(self)
+            }
             #[inline]
             fn try_range_tuple(&self) -> Option<(f64, f64)> {
                 ParametricCurve::try_range_tuple(self)
@@ -100,7 +128,9 @@ macro_rules! impl_v2_circle {
 
         impl v2::BoundedCurve for UnitCircle<$point> {
             #[inline]
-            fn range_tuple(&self) -> (f64, f64) { BoundedCurve::range_tuple(self) }
+            fn range_tuple(&self) -> (f64, f64) {
+                BoundedCurve::range_tuple(self)
+            }
         }
     };
 }
@@ -147,7 +177,8 @@ impl_v2_circle_search!(Point2);
 impl_v2_circle_search!(Point3);
 
 impl<P> ParameterDivision1D for UnitCircle<P>
-where UnitCircle<P>: ParametricCurve<Point = P>
+where
+    UnitCircle<P>: ParametricCurve<Point = P>,
 {
     type Point = P;
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<P>) {

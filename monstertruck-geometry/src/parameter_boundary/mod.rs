@@ -123,7 +123,8 @@ where
 }
 
 impl<C, S> ParameterBoundary2D<S> for TrimmedCurve<C>
-where C: ParameterBoundary2D<S>
+where
+    C: ParameterBoundary2D<S>,
 {
     fn parameter_boundary_2d(&self, surface: &S, tolerance: f64) -> Option<Vec<Point2>> {
         self.curve().parameter_boundary_2d(surface, tolerance)
@@ -244,7 +245,8 @@ where
     B: ParametricCurve<Point = P>
         + BoundedCurve<Point = P>
         + SearchParameter<CurveParameter, Point = P>,
-    P: Copy, {
+    P: Copy,
+{
     let (t0, t1) = curve.range_tuple();
     let samples = [
         t0,
@@ -620,7 +622,8 @@ impl ExactParameterBoundary2D<NurbsSurface<Vector4>> for NurbsCurve<Vector4> {
 }
 
 impl<C> ExactParameterBoundary2D<RevolutionSurface<C>> for Line<Point3>
-where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve
+where
+    C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve,
 {
     type BoundaryCurve = ParameterCurve<Line<Point2>, RevolutionSurface<C>>;
 
@@ -633,7 +636,8 @@ where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCur
 }
 
 impl<C> ExactParameterBoundary2D<RevolutionSurface<C>> for BsplineCurve<Point3>
-where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve
+where
+    C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve,
 {
     type BoundaryCurve = ParameterCurve<Line<Point2>, RevolutionSurface<C>>;
 
@@ -646,7 +650,8 @@ where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCur
 }
 
 impl<C> ExactParameterBoundary2D<RevolutionSurface<C>> for NurbsCurve<Vector4>
-where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve
+where
+    C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve,
 {
     type BoundaryCurve = ParameterCurve<Line<Point2>, RevolutionSurface<C>>;
 
@@ -659,7 +664,8 @@ where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCur
 }
 
 impl<C> ExactParameterBoundary2D<Processor<RevolutionSurface<C>, Matrix4>> for Line<Point3>
-where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve
+where
+    C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve,
 {
     type BoundaryCurve = ParameterCurve<Line<Point2>, Processor<RevolutionSurface<C>, Matrix4>>;
 
@@ -672,7 +678,8 @@ where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCur
 }
 
 impl<C> ExactParameterBoundary2D<Processor<RevolutionSurface<C>, Matrix4>> for BsplineCurve<Point3>
-where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve
+where
+    C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve,
 {
     type BoundaryCurve = ParameterCurve<Line<Point2>, Processor<RevolutionSurface<C>, Matrix4>>;
 
@@ -685,7 +692,8 @@ where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCur
 }
 
 impl<C> ExactParameterBoundary2D<Processor<RevolutionSurface<C>, Matrix4>> for NurbsCurve<Vector4>
-where C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve
+where
+    C: Clone + ParametricCurve3D + BoundedCurve + TryIntoHomogeneousBsplineCurve,
 {
     type BoundaryCurve = ParameterCurve<Line<Point2>, Processor<RevolutionSurface<C>, Matrix4>>;
 

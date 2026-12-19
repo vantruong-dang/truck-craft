@@ -46,7 +46,9 @@ impl Table {
             .ok()
     }
     /// Gets shell indices.
-    pub fn shell_indices(&self) -> Vec<u64> { self.0.shell.keys().copied().collect() }
+    pub fn shell_indices(&self) -> Vec<u64> {
+        self.0.shell.keys().copied().collect()
+    }
     /// Gets a shape from an entity index.
     pub fn shape(&self, idx: u64) -> Option<ShapeFromStep> {
         let stepshell = self.shell.get(&idx)?;

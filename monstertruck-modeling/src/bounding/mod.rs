@@ -96,7 +96,9 @@ pub const ANALYTIC_SPHERE_LOOSENESS: f64 = 6.0 / std::f64::consts::PI;
 /// The ratio of the certified box's volume to the enclosed ball's volume, for a
 /// ball of any radius: exactly [`ANALYTIC_SPHERE_LOOSENESS`].
 #[inline]
-pub const fn analytic_sphere_looseness() -> f64 { ANALYTIC_SPHERE_LOOSENESS }
+pub const fn analytic_sphere_looseness() -> f64 {
+    ANALYTIC_SPHERE_LOOSENESS
+}
 
 /// Relative tolerance for judging a `Matrix4` a similarity.
 const SIMILARITY_TOL: f64 = 1.0e-9;

@@ -3,7 +3,9 @@ use super::*;
 impl<P: ControlPoint<f64>> BsplineSurface<P> {
     /// Returns the closure of substitution.
     #[inline(always)]
-    pub fn closure(&self) -> impl Fn(f64, f64) -> P + '_ { move |u, v| self.subs(u, v) }
+    pub fn closure(&self) -> impl Fn(f64, f64) -> P + '_ {
+        move |u, v| self.subs(u, v)
+    }
 
     /// Calculate derived B-spline surface by the first parameter `u`.
     /// # Examples
@@ -178,18 +180,32 @@ impl<P: ControlPoint<f64>> ParametricSurface for BsplineSurface<P> {
         }
     }
     #[inline(always)]
-    fn evaluate(&self, u: f64, v: f64) -> P { P::from_vec(self.derivative_mn(0, 0, u, v)) }
+    fn evaluate(&self, u: f64, v: f64) -> P {
+        P::from_vec(self.derivative_mn(0, 0, u, v))
+    }
     #[inline(always)]
-    fn derivative_u(&self, u: f64, v: f64) -> P::Diff { self.derivative_mn(1, 0, u, v) }
+    fn derivative_u(&self, u: f64, v: f64) -> P::Diff {
+        self.derivative_mn(1, 0, u, v)
+    }
     #[inline(always)]
-    fn derivative_v(&self, u: f64, v: f64) -> P::Diff { self.derivative_mn(0, 1, u, v) }
+    fn derivative_v(&self, u: f64, v: f64) -> P::Diff {
+        self.derivative_mn(0, 1, u, v)
+    }
     #[inline(always)]
-    fn derivative_uu(&self, u: f64, v: f64) -> P::Diff { self.derivative_mn(2, 0, u, v) }
+    fn derivative_uu(&self, u: f64, v: f64) -> P::Diff {
+        self.derivative_mn(2, 0, u, v)
+    }
     #[inline(always)]
-    fn derivative_uv(&self, u: f64, v: f64) -> P::Diff { self.derivative_mn(1, 1, u, v) }
+    fn derivative_uv(&self, u: f64, v: f64) -> P::Diff {
+        self.derivative_mn(1, 1, u, v)
+    }
     #[inline(always)]
-    fn derivative_vv(&self, u: f64, v: f64) -> P::Diff { self.derivative_mn(0, 2, u, v) }
+    fn derivative_vv(&self, u: f64, v: f64) -> P::Diff {
+        self.derivative_mn(0, 2, u, v)
+    }
 
     #[inline(always)]
-    fn parameter_range(&self) -> (ParameterRange, ParameterRange) { self.parameter_range() }
+    fn parameter_range(&self) -> (ParameterRange, ParameterRange) {
+        self.parameter_range()
+    }
 }

@@ -95,25 +95,39 @@ impl<C, S0, S1> IntersectionCurve<C, S0, S1> {
     }
     /// This curve is a part of intersection of `self.surface0()` and `self.surface1()`.
     #[inline(always)]
-    pub fn surface0(&self) -> &S0 { &self.surface0 }
+    pub fn surface0(&self) -> &S0 {
+        &self.surface0
+    }
     /// This curve is a part of intersection of `self.surface0()` and `self.surface1()`.
     #[inline(always)]
-    pub fn surface1(&self) -> &S1 { &self.surface1 }
+    pub fn surface1(&self) -> &S1 {
+        &self.surface1
+    }
     /// Returns the polyline leading this curve.
     #[inline(always)]
-    pub fn leader(&self) -> &C { &self.leader }
+    pub fn leader(&self) -> &C {
+        &self.leader
+    }
     /// This curve is a part of intersection of `self.surface0()` and `self.surface1()`.
     #[inline(always)]
-    pub fn surface0_mut(&mut self) -> &mut S0 { &mut self.surface0 }
+    pub fn surface0_mut(&mut self) -> &mut S0 {
+        &mut self.surface0
+    }
     /// This curve is a part of intersection of `self.surface0()` and `self.surface1()`.
     #[inline(always)]
-    pub fn surface1_mut(&mut self) -> &mut S1 { &mut self.surface1 }
+    pub fn surface1_mut(&mut self) -> &mut S1 {
+        &mut self.surface1
+    }
     /// Returns the curve leading this curve.
     #[inline(always)]
-    pub fn leader_mut(&mut self) -> &mut C { &mut self.leader }
+    pub fn leader_mut(&mut self) -> &mut C {
+        &mut self.leader
+    }
     /// destruct `self`.
     #[inline(always)]
-    pub fn destruct(self) -> (S0, S1, C) { (self.surface0, self.surface1, self.leader) }
+    pub fn destruct(self) -> (S0, S1, C) {
+        (self.surface0, self.surface1, self.leader)
+    }
 }
 
 impl<C, S0, S1, T0, T1> SurfaceCurve<C, S0, S1, T0, T1> {
@@ -136,34 +150,54 @@ impl<C, S0, S1, T0, T1> SurfaceCurve<C, S0, S1, T0, T1> {
     }
     /// This curve is carried by `self.surface0()` and `self.surface1()`.
     #[inline(always)]
-    pub fn surface0(&self) -> &S0 { &self.surface0 }
+    pub fn surface0(&self) -> &S0 {
+        &self.surface0
+    }
     /// This curve is carried by `self.surface0()` and `self.surface1()`.
     #[inline(always)]
-    pub fn surface1(&self) -> &S1 { &self.surface1 }
+    pub fn surface1(&self) -> &S1 {
+        &self.surface1
+    }
     /// Returns the 3D leader curve.
     #[inline(always)]
-    pub fn leader(&self) -> &C { &self.leader }
+    pub fn leader(&self) -> &C {
+        &self.leader
+    }
     /// This curve is carried by `self.surface0()` and `self.surface1()`.
     #[inline(always)]
-    pub fn surface0_mut(&mut self) -> &mut S0 { &mut self.surface0 }
+    pub fn surface0_mut(&mut self) -> &mut S0 {
+        &mut self.surface0
+    }
     /// This curve is carried by `self.surface0()` and `self.surface1()`.
     #[inline(always)]
-    pub fn surface1_mut(&mut self) -> &mut S1 { &mut self.surface1 }
+    pub fn surface1_mut(&mut self) -> &mut S1 {
+        &mut self.surface1
+    }
     /// Returns the 3D leader curve.
     #[inline(always)]
-    pub fn leader_mut(&mut self) -> &mut C { &mut self.leader }
+    pub fn leader_mut(&mut self) -> &mut C {
+        &mut self.leader
+    }
     /// Returns the exact face-local boundary on `surface0`, if available.
     #[inline(always)]
-    pub fn boundary0(&self) -> Option<&T0> { self.boundary0.as_ref() }
+    pub fn boundary0(&self) -> Option<&T0> {
+        self.boundary0.as_ref()
+    }
     /// Returns the exact face-local boundary on `surface1`, if available.
     #[inline(always)]
-    pub fn boundary1(&self) -> Option<&T1> { self.boundary1.as_ref() }
+    pub fn boundary1(&self) -> Option<&T1> {
+        self.boundary1.as_ref()
+    }
     /// Returns the mutable exact face-local boundary on `surface0`, if available.
     #[inline(always)]
-    pub fn boundary0_mut(&mut self) -> Option<&mut T0> { self.boundary0.as_mut() }
+    pub fn boundary0_mut(&mut self) -> Option<&mut T0> {
+        self.boundary0.as_mut()
+    }
     /// Returns the mutable exact face-local boundary on `surface1`, if available.
     #[inline(always)]
-    pub fn boundary1_mut(&mut self) -> Option<&mut T1> { self.boundary1.as_mut() }
+    pub fn boundary1_mut(&mut self) -> Option<&mut T1> {
+        self.boundary1.as_mut()
+    }
     /// Destructs `self`, preserving face-local boundaries.
     #[inline(always)]
     pub fn destruct_with_boundaries(self) -> (S0, S1, C, Option<T0>, Option<T1>) {
@@ -409,7 +443,9 @@ where
         n * k
     }
     #[inline(always)]
-    fn derivative_2(&self, t: f64) -> Vector3 { self.derivative_n(2, t) }
+    fn derivative_2(&self, t: f64) -> Vector3 {
+        self.derivative_n(2, t)
+    }
     #[inline(always)]
     fn derivative_n(&self, n: usize, t: f64) -> Vector3 {
         match n {
@@ -452,7 +488,9 @@ where
         cders
     }
     #[inline(always)]
-    fn parameter_range(&self) -> ParameterRange { self.leader.parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        self.leader.parameter_range()
+    }
 }
 
 impl<C, S0, S1> BoundedCurve for IntersectionCurve<C, S0, S1>
@@ -500,7 +538,9 @@ where
 }
 
 impl<C: Invertible, S0: Clone, S1: Clone> Invertible for IntersectionCurve<C, S0, S1> {
-    fn invert(&mut self) { self.leader.invert(); }
+    fn invert(&mut self) {
+        self.leader.invert();
+    }
 }
 
 impl<C, S0, S1> SearchParameter<CurveParameter> for IntersectionCurve<C, S0, S1>
@@ -619,7 +659,9 @@ where
         .derivatives(n, t)
     }
     #[inline(always)]
-    fn parameter_range(&self) -> ParameterRange { self.leader.parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        self.leader.parameter_range()
+    }
 }
 
 impl<C, S0, S1, T0, T1> BoundedCurve for SurfaceCurve<C, S0, S1, T0, T1>

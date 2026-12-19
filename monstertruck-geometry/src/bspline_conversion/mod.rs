@@ -211,7 +211,9 @@ pub trait TryIntoBsplineSurface {
 
 impl TryIntoBsplineSurface for BsplineSurface<Point3> {
     #[inline]
-    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> { Some(self.clone()) }
+    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> {
+        Some(self.clone())
+    }
 }
 
 impl TryIntoHomogeneousBsplineSurface for BsplineSurface<Point3> {
@@ -223,7 +225,9 @@ impl TryIntoHomogeneousBsplineSurface for BsplineSurface<Point3> {
 
 impl SupportsExactPatchDomains for BsplineSurface<Point3> {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { true }
+    fn supports_exact_patch_domains(&self) -> bool {
+        true
+    }
 }
 
 impl TryIntoHomogeneousBsplineSurface for BsplineSurface<Vector4> {
@@ -235,7 +239,9 @@ impl TryIntoHomogeneousBsplineSurface for BsplineSurface<Vector4> {
 
 impl SupportsExactPatchDomains for BsplineSurface<Vector4> {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { true }
+    fn supports_exact_patch_domains(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +257,9 @@ impl TryIntoHomogeneousBsplineSurface for NurbsSurface<Vector4> {
 
 impl SupportsExactPatchDomains for NurbsSurface<Vector4> {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { true }
+    fn supports_exact_patch_domains(&self) -> bool {
+        true
+    }
 }
 
 impl TryIntoBsplineSurface for NurbsSurface<Vector4> {
@@ -294,7 +302,9 @@ impl TryIntoHomogeneousBsplineSurface for Plane {
 
 impl SupportsExactPatchDomains for Plane {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { false }
+    fn supports_exact_patch_domains(&self) -> bool {
+        false
+    }
 }
 
 fn full_unit_circle_curve() -> BsplineCurve<Vector4> {
@@ -327,7 +337,8 @@ fn circle_orbit_transform(center: Point3, radial: Vector3, axis: Vector3) -> Mat
 }
 
 impl<C> RevolutionSurface<C>
-where C: TryIntoHomogeneousBsplineCurve
+where
+    C: TryIntoHomogeneousBsplineCurve,
 {
     /// The profile curve to sweep, given the face's trim rectangle in this
     /// surface's own parameter frame (`u` = profile parameter, `v` = revolution
@@ -402,7 +413,8 @@ where C: TryIntoHomogeneousBsplineCurve
 }
 
 impl<C> TryIntoHomogeneousBsplineSurface for RevolutionSurface<C>
-where C: TryIntoHomogeneousBsplineCurve
+where
+    C: TryIntoHomogeneousBsplineCurve,
 {
     fn try_into_homogeneous_bspline_surface(&self) -> Option<BsplineSurface<Vector4>> {
         let profile = self.entity_curve().try_into_homogeneous_bspline_curve()?;
@@ -425,7 +437,9 @@ where C: TryIntoHomogeneousBsplineCurve
 
 impl<C> SupportsExactPatchDomains for RevolutionSurface<C> {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { false }
+    fn supports_exact_patch_domains(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -516,12 +530,16 @@ impl TryIntoHomogeneousBsplineSurface for Sphere {
 
 impl SupportsExactPatchDomains for Sphere {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { false }
+    fn supports_exact_patch_domains(&self) -> bool {
+        false
+    }
 }
 
 impl TryIntoBsplineSurface for Sphere {
     #[inline]
-    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> { None }
+    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> {
+        None
+    }
 }
 
 impl TryIntoHomogeneousBsplineSurface for Torus {
@@ -583,21 +601,28 @@ impl TryIntoHomogeneousBsplineSurface for Torus {
 
 impl SupportsExactPatchDomains for Torus {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { false }
+    fn supports_exact_patch_domains(&self) -> bool {
+        false
+    }
 }
 
 impl TryIntoBsplineSurface for Torus {
     #[inline]
-    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> { None }
+    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> {
+        None
+    }
 }
 
 impl<C> TryIntoBsplineSurface for RevolutionSurface<C> {
     #[inline]
-    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> { None }
+    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> {
+        None
+    }
 }
 
 impl<C> TryIntoHomogeneousBsplineSurface for ExtrusionSurface<C, Vector3>
-where C: TryIntoHomogeneousBsplineCurve
+where
+    C: TryIntoHomogeneousBsplineCurve,
 {
     fn try_into_homogeneous_bspline_surface(&self) -> Option<BsplineSurface<Vector4>> {
         let curve = self.entity_curve().try_into_homogeneous_bspline_curve()?;
@@ -637,11 +662,14 @@ where C: TryIntoHomogeneousBsplineCurve
 
 impl<C> SupportsExactPatchDomains for ExtrusionSurface<C, Vector3> {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { false }
+    fn supports_exact_patch_domains(&self) -> bool {
+        false
+    }
 }
 
 impl<C> TryIntoBsplineSurface for ExtrusionSurface<C, Vector3>
-where C: TryIntoHomogeneousBsplineCurve
+where
+    C: TryIntoHomogeneousBsplineCurve,
 {
     fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> {
         let hom = self.try_into_homogeneous_bspline_surface()?;
@@ -664,7 +692,8 @@ where C: TryIntoHomogeneousBsplineCurve
 }
 
 impl<T> TryIntoHomogeneousBsplineSurface for Processor<T, Matrix4>
-where T: TryIntoHomogeneousBsplineSurface
+where
+    T: TryIntoHomogeneousBsplineSurface,
 {
     #[inline]
     fn try_into_homogeneous_bspline_surface(&self) -> Option<BsplineSurface<Vector4>> {
@@ -715,14 +744,18 @@ where T: TryIntoHomogeneousBsplineSurface
 }
 
 impl<T> SupportsExactPatchDomains for Processor<T, Matrix4>
-where T: SupportsExactPatchDomains
+where
+    T: SupportsExactPatchDomains,
 {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { self.entity().supports_exact_patch_domains() }
+    fn supports_exact_patch_domains(&self) -> bool {
+        self.entity().supports_exact_patch_domains()
+    }
 }
 
 impl<T> TryIntoHomogeneousBsplineCurve for Processor<T, Matrix4>
-where T: TryIntoHomogeneousBsplineCurve
+where
+    T: TryIntoHomogeneousBsplineCurve,
 {
     #[inline]
     fn try_into_homogeneous_bspline_curve(&self) -> Option<BsplineCurve<Vector4>> {
@@ -755,33 +788,45 @@ where
 
 impl TryIntoHomogeneousBsplineSurface for Tmesh<Point3> {
     #[inline]
-    fn try_into_homogeneous_bspline_surface(&self) -> Option<BsplineSurface<Vector4>> { None }
+    fn try_into_homogeneous_bspline_surface(&self) -> Option<BsplineSurface<Vector4>> {
+        None
+    }
 }
 
 impl SupportsExactPatchDomains for Tmesh<Point3> {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { false }
+    fn supports_exact_patch_domains(&self) -> bool {
+        false
+    }
 }
 
 impl TryIntoBsplineSurface for Tmesh<Point3> {
     #[inline]
-    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> { None }
+    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> {
+        None
+    }
 }
 
 // IntersectionCurve as a surface: not applicable.
 impl<C, S0, S1> TryIntoHomogeneousBsplineSurface for IntersectionCurve<C, S0, S1> {
     #[inline]
-    fn try_into_homogeneous_bspline_surface(&self) -> Option<BsplineSurface<Vector4>> { None }
+    fn try_into_homogeneous_bspline_surface(&self) -> Option<BsplineSurface<Vector4>> {
+        None
+    }
 }
 
 impl<C, S0, S1> SupportsExactPatchDomains for IntersectionCurve<C, S0, S1> {
     #[inline]
-    fn supports_exact_patch_domains(&self) -> bool { false }
+    fn supports_exact_patch_domains(&self) -> bool {
+        false
+    }
 }
 
 impl<C, S0, S1> TryIntoBsplineSurface for IntersectionCurve<C, S0, S1> {
     #[inline]
-    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> { None }
+    fn try_into_bspline_surface(&self) -> Option<BsplineSurface<Point3>> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -19,11 +19,21 @@ impl ParametricSurface for NonConvergingSurface {
         // 1e9 cycles across the unit domain: no level of halving resolves it.
         Point3::new(u, v, f64::sin(1.0e9 * u) * f64::cos(1.0e9 * v))
     }
-    fn derivative_u(&self, _: f64, _: f64) -> Vector3 { Vector3::unit_x() }
-    fn derivative_v(&self, _: f64, _: f64) -> Vector3 { Vector3::unit_y() }
-    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn derivative_u(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::unit_x()
+    }
+    fn derivative_v(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::unit_y()
+    }
+    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     fn derivative_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Vector3 {
         match (m, n) {
             (0, 0) => self.evaluate(u, v).to_vec(),
@@ -42,12 +52,24 @@ struct FlatSurface;
 impl ParametricSurface for FlatSurface {
     type Point = Point3;
     type Vector = Vector3;
-    fn evaluate(&self, u: f64, v: f64) -> Point3 { Point3::new(u, v, 0.0) }
-    fn derivative_u(&self, _: f64, _: f64) -> Vector3 { Vector3::unit_x() }
-    fn derivative_v(&self, _: f64, _: f64) -> Vector3 { Vector3::unit_y() }
-    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn evaluate(&self, u: f64, v: f64) -> Point3 {
+        Point3::new(u, v, 0.0)
+    }
+    fn derivative_u(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::unit_x()
+    }
+    fn derivative_v(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::unit_y()
+    }
+    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     fn derivative_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Vector3 {
         match (m, n) {
             (0, 0) => self.evaluate(u, v).to_vec(),

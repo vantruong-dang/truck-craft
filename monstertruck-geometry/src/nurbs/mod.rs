@@ -48,28 +48,38 @@ impl BasisWindow {
     /// `start_index() .. start_index() + len()` may be non-zero; all others
     /// are exactly zero.
     #[inline(always)]
-    pub const fn start_index(&self) -> usize { self.start }
+    pub const fn start_index(&self) -> usize {
+        self.start
+    }
 
     /// Number of basis functions whose values are stored.
     ///
     /// Equals `degree + 1` for a non-degenerate evaluation; equals `0` for
     /// the empty window produced when `degree < der_rank`.
     #[inline(always)]
-    pub fn len(&self) -> usize { self.values.len() }
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
 
     /// True when the window stores no values.
     #[inline(always)]
-    pub fn is_empty(&self) -> bool { self.values.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
 
     /// Stored basis-function values, ordered by ascending basis-function index.
     #[inline(always)]
-    pub fn values(&self) -> &[f64] { &self.values }
+    pub fn values(&self) -> &[f64] {
+        &self.values
+    }
 
     /// Total length of the (sparse) basis-function vector this window was extracted from.
     ///
     /// Equal to the number of control points along the corresponding axis.
     #[inline(always)]
-    pub const fn total_length(&self) -> usize { self.total_length }
+    pub const fn total_length(&self) -> usize {
+        self.total_length
+    }
 
     /// Reconstructs the full basis-function vector with zeros outside the window.
     ///
@@ -107,7 +117,9 @@ impl BasisWindow {
 
 impl AsRef<[f64]> for BasisWindow {
     #[inline(always)]
-    fn as_ref(&self) -> &[f64] { &self.values }
+    fn as_ref(&self) -> &[f64] {
+        &self.values
+    }
 }
 
 /// B-spline curve

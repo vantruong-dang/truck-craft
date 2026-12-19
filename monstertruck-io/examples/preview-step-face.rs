@@ -122,7 +122,8 @@ fn shell_bounding_box<C, S, T>(
 ) -> BoundingBox<Point3>
 where
     C: ParametricCurve3D + BoundedCurve,
-    S: ParametricSurface3D, {
+    S: ParametricSurface3D,
+{
     let mut bounds: BoundingBox<Point3> = shell.vertices.iter().collect();
     shell.edges.iter().for_each(|edge| {
         let (front, back) = edge.curve.range_tuple();
@@ -228,7 +229,9 @@ fn oriented_edge_uses<T>(
     }
 }
 
-fn format_point(point: &Point2) -> String { format!("({:.6},{:.6})", point.x, point.y) }
+fn format_point(point: &Point2) -> String {
+    format!("({:.6},{:.6})", point.x, point.y)
+}
 
 fn render_face_pair(
     shell: &MeshShell,

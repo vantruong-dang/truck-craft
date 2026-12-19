@@ -15,7 +15,9 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 ///
 /// Changing the seed re-rolls the sample and is a real change to what is
 /// measured; do it deliberately, and re-measure the pass counts below.
-fn trial_rng() -> StdRng { StdRng::seed_from_u64(0x5445_5354_5F52_4E47) }
+fn trial_rng() -> StdRng {
+    StdRng::seed_from_u64(0x5445_5354_5F52_4E47)
+}
 
 #[test]
 fn polycurve_test() {

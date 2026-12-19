@@ -7,17 +7,29 @@ impl ParametricCurve for SurfaceCurve3D {
     type Point = Point3;
     type Vector = Vector3;
 
-    fn evaluate(&self, t: f64) -> Self::Point { self.leader().evaluate(t) }
+    fn evaluate(&self, t: f64) -> Self::Point {
+        self.leader().evaluate(t)
+    }
 
-    fn derivative(&self, t: f64) -> Self::Vector { self.leader().derivative(t) }
+    fn derivative(&self, t: f64) -> Self::Vector {
+        self.leader().derivative(t)
+    }
 
-    fn derivative_2(&self, t: f64) -> Self::Vector { self.leader().derivative_2(t) }
+    fn derivative_2(&self, t: f64) -> Self::Vector {
+        self.leader().derivative_2(t)
+    }
 
-    fn derivative_n(&self, n: usize, t: f64) -> Self::Vector { self.leader().derivative_n(n, t) }
+    fn derivative_n(&self, n: usize, t: f64) -> Self::Vector {
+        self.leader().derivative_n(n, t)
+    }
 
-    fn parameter_range(&self) -> ParameterRange { self.leader().parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        self.leader().parameter_range()
+    }
 
-    fn period(&self) -> Option<f64> { self.leader().period() }
+    fn period(&self) -> Option<f64> {
+        self.leader().period()
+    }
 }
 
 impl BoundedCurve for SurfaceCurve3D {}
@@ -220,7 +232,9 @@ impl ParameterDivision1D for Curve3D {
 }
 
 impl ToSameGeometry<Curve3D> for SurfaceCurve3D {
-    fn to_same_geometry(&self) -> Curve3D { Curve3D::SurfaceCurve(self.clone()) }
+    fn to_same_geometry(&self) -> Curve3D {
+        Curve3D::SurfaceCurve(self.clone())
+    }
 }
 
 impl From<IntersectionCurve<BsplineCurve<Point3>, Surface, Surface>> for Curve3D {

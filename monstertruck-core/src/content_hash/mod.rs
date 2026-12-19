@@ -30,12 +30,18 @@ impl std::fmt::Debug for ContentHasher {
 
 impl ContentHasher {
     /// Create a new hasher with the default seed.
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 impl Hasher for ContentHasher {
-    fn finish(&self) -> u64 { self.0.finish() }
-    fn write(&mut self, bytes: &[u8]) { self.0.write(bytes) }
+    fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.write(bytes)
+    }
 }
 
 /// Deterministic content hash for BRep cache invalidation.
@@ -64,47 +70,69 @@ impl DeterministicContentHash for () {
 }
 
 impl DeterministicContentHash for bool {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(*self as u8);
+    }
 }
 
 impl DeterministicContentHash for u8 {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_u8(*self); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(*self);
+    }
 }
 
 impl DeterministicContentHash for u16 {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_u16(*self); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u16(*self);
+    }
 }
 
 impl DeterministicContentHash for u32 {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_u32(*self); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u32(*self);
+    }
 }
 
 impl DeterministicContentHash for u64 {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_u64(*self); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(*self);
+    }
 }
 
 impl DeterministicContentHash for usize {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_usize(*self); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(*self);
+    }
 }
 
 impl DeterministicContentHash for i8 {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_i8(*self); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_i8(*self);
+    }
 }
 
 impl DeterministicContentHash for i16 {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_i16(*self); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_i16(*self);
+    }
 }
 
 impl DeterministicContentHash for i32 {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_i32(*self); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_i32(*self);
+    }
 }
 
 impl DeterministicContentHash for i64 {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_i64(*self); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_i64(*self);
+    }
 }
 
 impl DeterministicContentHash for isize {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_isize(*self); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_isize(*self);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -112,11 +140,15 @@ impl DeterministicContentHash for isize {
 // ---------------------------------------------------------------------------
 
 impl DeterministicContentHash for f32 {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_u32(self.to_bits()); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u32(self.to_bits());
+    }
 }
 
 impl DeterministicContentHash for f64 {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { state.write_u64(self.to_bits()); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.to_bits());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -131,7 +163,9 @@ impl DeterministicContentHash for str {
 }
 
 impl DeterministicContentHash for String {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { self.as_str().content_hash(state); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().content_hash(state);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -156,7 +190,9 @@ impl<T: DeterministicContentHash, const N: usize> DeterministicContentHash for [
 // ---------------------------------------------------------------------------
 
 impl<T: DeterministicContentHash> DeterministicContentHash for Vec<T> {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { self.as_slice().content_hash(state); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().content_hash(state);
+    }
 }
 
 impl<T: DeterministicContentHash> DeterministicContentHash for Option<T> {
@@ -210,11 +246,15 @@ impl<A: DeterministicContentHash, B: DeterministicContentHash, C: DeterministicC
 // ---------------------------------------------------------------------------
 
 impl<T: DeterministicContentHash + ?Sized> DeterministicContentHash for &T {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { (**self).content_hash(state); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        (**self).content_hash(state);
+    }
 }
 
 impl<T: DeterministicContentHash + ?Sized> DeterministicContentHash for Box<T> {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { (**self).content_hash(state); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        (**self).content_hash(state);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -282,7 +322,9 @@ impl DeterministicContentHash for Matrix4<f64> {
 // ---------------------------------------------------------------------------
 
 impl DeterministicContentHash for StableId {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { self.raw().content_hash(state); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        self.raw().content_hash(state);
+    }
 }
 
 // ---------------------------------------------------------------------------

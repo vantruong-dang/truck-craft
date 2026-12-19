@@ -155,7 +155,9 @@ pub trait StepFormat {
 }
 
 impl<T: StepFormat> StepFormat for &T {
-    fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result { StepFormat::fmt(*self, idx, f) }
+    fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
+        StepFormat::fmt(*self, idx, f)
+    }
 }
 
 impl<T: StepFormat> StepFormat for Box<T> {
@@ -182,7 +184,8 @@ pub struct StepDisplay<T> {
 }
 
 impl<T> Display for SliceDisplay<'_, StepDisplay<T>>
-where StepDisplay<T>: Display
+where
+    StepDisplay<T>: Display,
 {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         self.0.iter().try_for_each(|x| Display::fmt(x, f))
@@ -192,17 +195,25 @@ where StepDisplay<T>: Display
 impl<T> StepDisplay<T> {
     /// constructor
     #[inline]
-    pub const fn new(entity: T, idx: usize) -> Self { Self { entity, idx } }
+    pub const fn new(entity: T, idx: usize) -> Self {
+        Self { entity, idx }
+    }
     /// return entity
     #[inline]
-    pub const fn entity(&self) -> &T { &self.entity }
+    pub const fn entity(&self) -> &T {
+        &self.entity
+    }
     /// return index
     #[inline]
-    pub const fn index(&self) -> usize { self.idx }
+    pub const fn index(&self) -> usize {
+        self.idx
+    }
 }
 
 impl<T: StepFormat> Display for StepDisplay<T> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result { StepFormat::fmt(&self.entity, self.idx, f) }
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        StepFormat::fmt(&self.entity, self.idx, f)
+    }
 }
 
 /// Calculate how many lines are used in outputting an object to a STEP file
@@ -213,12 +224,16 @@ pub trait StepLength {
 
 impl<T: StepLength> StepLength for &T {
     #[inline(always)]
-    fn step_length(&self) -> usize { StepLength::step_length(*self) }
+    fn step_length(&self) -> usize {
+        StepLength::step_length(*self)
+    }
 }
 
 impl<T: StepLength> StepLength for Box<T> {
     #[inline(always)]
-    fn step_length(&self) -> usize { self.as_ref().step_length() }
+    fn step_length(&self) -> usize {
+        self.as_ref().step_length()
+    }
 }
 
 /// Constant numbers of lines for outputting an object to a STEP file.
@@ -252,34 +267,46 @@ macro_rules! impl_const_step_length {
 pub trait StepCurve {
     /// the parameter `same_sense`.
     #[inline(always)]
-    fn same_sense(&self) -> bool { true }
+    fn same_sense(&self) -> bool {
+        true
+    }
 }
 
 impl<T: StepCurve> StepCurve for &T {
     #[inline(always)]
-    fn same_sense(&self) -> bool { (*self).same_sense() }
+    fn same_sense(&self) -> bool {
+        (*self).same_sense()
+    }
 }
 
 impl<T: StepCurve> StepCurve for Box<T> {
     #[inline(always)]
-    fn same_sense(&self) -> bool { self.as_ref().same_sense() }
+    fn same_sense(&self) -> bool {
+        self.as_ref().same_sense()
+    }
 }
 
 /// Additional information for output to `face_surface`.
 pub trait StepSurface {
     /// the parameter `same_sense`.
     #[inline(always)]
-    fn same_sense(&self) -> bool { true }
+    fn same_sense(&self) -> bool {
+        true
+    }
 }
 
 impl<T: StepSurface> StepSurface for &T {
     #[inline(always)]
-    fn same_sense(&self) -> bool { (*self).same_sense() }
+    fn same_sense(&self) -> bool {
+        (*self).same_sense()
+    }
 }
 
 impl<T: StepSurface> StepSurface for Box<T> {
     #[inline(always)]
-    fn same_sense(&self) -> bool { self.as_ref().same_sense() }
+    fn same_sense(&self) -> bool {
+        self.as_ref().same_sense()
+    }
 }
 
 /// Describe STEP file header
@@ -442,7 +469,9 @@ impl Default for StepMeasurementContext {
 
 impl StepMeasurementContext {
     /// STEP `REAL` literal for the distance accuracy value.
-    pub(super) fn accuracy(&self) -> StepReal { StepReal(self.distance_accuracy_value) }
+    pub(super) fn accuracy(&self) -> StepReal {
+        StepReal(self.distance_accuracy_value)
+    }
 }
 
 /// Formats an `f64` as a STEP `REAL` literal: shortest round-tripping form with

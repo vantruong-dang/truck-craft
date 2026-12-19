@@ -101,13 +101,17 @@ std::thread_local! {
 /// Reads the work charged on this thread since the last [`take_division_work`],
 /// without clearing it.
 #[must_use]
-pub fn division_work() -> DivisionWork { DIVISION_WORK.with(std::cell::Cell::get) }
+pub fn division_work() -> DivisionWork {
+    DIVISION_WORK.with(std::cell::Cell::get)
+}
 
 /// Reads and clears the work charged on this thread.
 ///
 /// Call it immediately BEFORE a division to zero the meter and immediately
 /// AFTER to read that division's cost, including any nested ones.
-pub fn take_division_work() -> DivisionWork { DIVISION_WORK.replace(DivisionWork::default()) }
+pub fn take_division_work() -> DivisionWork {
+    DIVISION_WORK.replace(DivisionWork::default())
+}
 
 /// Process-wide cells examined, across every thread.
 ///
@@ -188,7 +192,9 @@ pub fn presearch_nodes_total() -> u64 {
 
 /// Reads the process-wide high-water mark of cells spent by one division.
 #[must_use]
-pub fn division_max_cells() -> u64 { DIVISION_CELLS_MAX.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn division_max_cells() -> u64 {
+    DIVISION_CELLS_MAX.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Zeroes the high-water mark and returns what it held.
 pub fn take_division_max_cells() -> u64 {
@@ -270,7 +276,8 @@ pub trait SearchNearestParameterVector: InnerSpace<Scalar = f64> + Tolerance {
     type Matrix: Jacobian<Self>;
     #[doc(hidden)]
     fn subs<S>(surface: &S, point: Self::Point, param: Self) -> CalcOutput<Self, Self::Matrix>
-    where S: ParametricSurface<Point = Self::Point, Vector = Self>;
+    where
+        S: ParametricSurface<Point = Self::Point, Vector = Self>;
     #[doc(hidden)]
     fn into_param(self) -> (f64, f64);
     #[doc(hidden)]
@@ -293,8 +300,12 @@ impl SearchNearestParameterVector for Vector2 {
             derivation: Matrix2::from_cols(surface.derivative_u(u, v), surface.derivative_v(u, v)),
         }
     }
-    fn into_param(self) -> (f64, f64) { self.into() }
-    fn from_param(param: (f64, f64)) -> Self { param.into() }
+    fn into_param(self) -> (f64, f64) {
+        self.into()
+    }
+    fn from_param(param: (f64, f64)) -> Self {
+        param.into()
+    }
 }
 
 impl SearchNearestParameterVector for Vector3 {
@@ -324,8 +335,12 @@ impl SearchNearestParameterVector for Vector3 {
             ),
         }
     }
-    fn into_param(self) -> (f64, f64) { self.truncate().into() }
-    fn from_param((u, v): (f64, f64)) -> Self { Self::new(u, v, 0.0) }
+    fn into_param(self) -> (f64, f64) {
+        self.truncate().into()
+    }
+    fn from_param((u, v): (f64, f64)) -> Self {
+        Self::new(u, v, 0.0)
+    }
 }
 
 /// Searches the parameter by Newton's method.
@@ -352,7 +367,8 @@ pub trait SearchParameterVector: InnerSpace<Scalar = f64> + Tolerance {
     type Point;
     #[doc(hidden)]
     fn subs<S>(surface: &S, point: Self::Point, param: Vector2) -> CalcOutput<Vector2, Matrix2>
-    where S: ParametricSurface<Point = Self::Point, Vector = Self>;
+    where
+        S: ParametricSurface<Point = Self::Point, Vector = Self>;
 }
 
 impl SearchParameterVector for Vector2 {
@@ -688,7 +704,9 @@ mod division_budget_tests;
 /// The natural periodic range is one full lap, so its midpoint is the antipode
 /// of its start and the two samples are diametrically opposite.
 fn periodic_radius<S>(surface: &S, band_axis: usize, band: f64, lap: (f64, f64)) -> f64
-where S: ParametricSurface<Point = Point3> {
+where
+    S: ParametricSurface<Point = Point3>,
+{
     let point = |periodic: f64| match band_axis {
         0 => surface.evaluate(band, periodic),
         _ => surface.evaluate(periodic, band),
@@ -704,7 +722,9 @@ where S: ParametricSurface<Point = Point3> {
 /// collapsed, and that answer is rejected. Returns `None` when the surface does
 /// not taper, is not periodic across `band_axis`, or never reaches zero radius.
 pub fn apex_parameter<S>(surface: &S, band_axis: usize, tolerance: f64) -> Option<f64>
-where S: ParametricSurface<Point = Point3> {
+where
+    S: ParametricSurface<Point = Point3>,
+{
     let (urange, vrange) = surface.try_range_tuple();
     let (lap, band) = match band_axis {
         0 => (vrange?, urange?),

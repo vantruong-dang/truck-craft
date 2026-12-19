@@ -25,7 +25,9 @@ fn rect_wire(x0: f64, y0: f64, x1: f64, y1: f64) -> Wire {
 }
 
 /// Helper: builds a CW (clockwise) rectangular wire in the XY plane.
-fn rect_wire_cw(x0: f64, y0: f64, x1: f64, y1: f64) -> Wire { rect_wire(x0, y0, x1, y1).inverse() }
+fn rect_wire_cw(x0: f64, y0: f64, x1: f64, y1: f64) -> Wire {
+    rect_wire(x0, y0, x1, y1).inverse()
+}
 
 #[test]
 fn single_wire_ccw() {

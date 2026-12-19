@@ -516,7 +516,9 @@ pub(crate) fn record_axis(surface: &Surface, axis: Axis, real_range: bool, event
     });
 }
 
-pub(crate) fn record_point() { record(|census| census.points += 1); }
+pub(crate) fn record_point() {
+    record(|census| census.points += 1);
+}
 
 pub(crate) fn begin_chain() {
     record(|census| {
@@ -535,11 +537,15 @@ pub(crate) fn end_chain() {
 
 /// Snapshot of the census on the calling thread.
 #[cfg(test)]
-pub(crate) fn snapshot() -> ClampCensus { CENSUS.with(|census| *census.borrow()) }
+pub(crate) fn snapshot() -> ClampCensus {
+    CENSUS.with(|census| *census.borrow())
+}
 
 /// Clears the census on the calling thread.
 #[cfg(test)]
-pub(crate) fn reset() { CENSUS.with(|census| *census.borrow_mut() = ClampCensus::default()); }
+pub(crate) fn reset() {
+    CENSUS.with(|census| *census.borrow_mut() = ClampCensus::default());
+}
 
 #[cfg(test)]
 mod tests;

@@ -61,7 +61,9 @@ impl<P> Tmesh<P> {
     }
 
     /// Returns an immutable reference to the control points vector
-    pub fn control_points(&self) -> &Vec<Arc<RwLock<TmeshControlPoint<P>>>> { &self.control_points }
+    pub fn control_points(&self) -> &Vec<Arc<RwLock<TmeshControlPoint<P>>>> {
+        &self.control_points
+    }
 
     /// Inserts a control point with real space coordinates `p` on the side `connection_side`
     /// of `con`. The knot interval of the connection between con and the new control point
@@ -808,7 +810,8 @@ impl<P> Tmesh<P> {
 }
 
 impl<P> Tmesh<P>
-where P: PartialEq
+where
+    P: PartialEq,
 {
     /// Finds the first point that was added to a T-mesh with a specific cartesian coordinate
     ///

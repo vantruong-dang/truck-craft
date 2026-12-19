@@ -19,7 +19,9 @@ enum Curve {
 }
 
 impl From<ParameterCurve<Line<Point2>, Surface>> for Curve {
-    fn from(value: ParameterCurve<Line<Point2>, Surface>) -> Self { Self::ParameterCurve(value) }
+    fn from(value: ParameterCurve<Line<Point2>, Surface>) -> Self {
+        Self::ParameterCurve(value)
+    }
 }
 
 impl ParameterBoundary2D<Surface> for Curve {

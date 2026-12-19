@@ -36,13 +36,27 @@ struct TestPatch;
 impl ParametricSurface for TestPatch {
     type Point = Point3;
     type Vector = Vector3;
-    fn evaluate(&self, u: f64, v: f64) -> Point3 { Point3::new(u * 10.0, v * 20.0, 0.0) }
-    fn derivative_u(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_v(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_mn(&self, _: usize, _: usize, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn evaluate(&self, u: f64, v: f64) -> Point3 {
+        Point3::new(u * 10.0, v * 20.0, 0.0)
+    }
+    fn derivative_u(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_v(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_mn(&self, _: usize, _: usize, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     fn parameter_range(&self) -> (ParameterRange, ParameterRange) {
         use std::ops::Bound::Included;
         (
@@ -60,10 +74,18 @@ struct TestSegment;
 impl ParametricCurve for TestSegment {
     type Point = Point3;
     type Vector = Vector3;
-    fn evaluate(&self, t: f64) -> Point3 { Point3::new(t, 0.0, 0.0) }
-    fn derivative(&self, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_2(&self, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_n(&self, _: usize, _: f64) -> Vector3 { Vector3::zero() }
+    fn evaluate(&self, t: f64) -> Point3 {
+        Point3::new(t, 0.0, 0.0)
+    }
+    fn derivative(&self, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_2(&self, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_n(&self, _: usize, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     fn parameter_range(&self) -> ParameterRange {
         use std::ops::Bound::Included;
         (Included(0.0), Included(1.0))

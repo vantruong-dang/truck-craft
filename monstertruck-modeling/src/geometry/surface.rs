@@ -87,7 +87,9 @@ const ANALYTIC_INCLUDE_CURVE_TRIALS: usize = 100;
 /// used -- interior points of each knot span, `2 * degree` of them -- rather
 /// than the control polygon, whose points are not on a rational curve at all.
 fn analytic_surface_includes_curve<S>(surface: &S, curve: &Curve) -> bool
-where S: SearchParameter<SurfaceParameter, Point = Point3> {
+where
+    S: SearchParameter<SurfaceParameter, Point = Point3>,
+{
     let lifted = NurbsCurve::new(curve.lift_up());
     let (knots, _) = lifted.knot_vector().to_single_multi();
     let degree = usize::max(lifted.degree() * 2, 2);
@@ -342,7 +344,9 @@ impl IncludeCurve<Curve> for Plane {
 }
 
 impl ToSameGeometry<Surface> for Plane {
-    fn to_same_geometry(&self) -> Surface { (*self).into() }
+    fn to_same_geometry(&self) -> Surface {
+        (*self).into()
+    }
 }
 
 impl ToSameGeometry<Surface> for RevolutionSurface<Curve> {

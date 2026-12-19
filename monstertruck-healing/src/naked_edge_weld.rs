@@ -103,7 +103,9 @@ pub struct SnapReport {
 
 impl SnapReport {
     /// Whether the weld changed the shell.
-    pub fn changed(&self) -> bool { self.merged_vertices > 0 || self.merged_edges > 0 }
+    pub fn changed(&self) -> bool {
+        self.merged_vertices > 0 || self.merged_edges > 0
+    }
 
     fn unchanged<P, C, S>(
         shell: &CompressedShell<P, C, S>,
@@ -542,7 +544,9 @@ struct BoundedPolyline {
 /// where `d` is the largest distance from a control point to the chord. Spans
 /// are halved by de Casteljau until `d <= flatness`.
 fn bounded_polyline<C>(curve: &C, flatness: f64) -> Option<BoundedPolyline>
-where C: ParametricCurve<Point = Point3, Vector = Vector3> + TryIntoHomogeneousBsplineCurve {
+where
+    C: ParametricCurve<Point = Point3, Vector = Vector3> + TryIntoHomogeneousBsplineCurve,
+{
     let homogeneous = curve.try_into_homogeneous_bspline_curve()?;
     if !conversion_matches(curve, &homogeneous) {
         return None;
@@ -571,7 +575,9 @@ where C: ParametricCurve<Point = Point3, Vector = Vector3> + TryIntoHomogeneousB
 /// with the curve at every distinct knot and between each pair of them. This
 /// guards against a conversion that is only an approximation.
 fn conversion_matches<C>(curve: &C, homogeneous: &BsplineCurve<Vector4>) -> bool
-where C: ParametricCurve<Point = Point3, Vector = Vector3> {
+where
+    C: ParametricCurve<Point = Point3, Vector = Vector3>,
+{
     let rational = NurbsCurve::new(homogeneous.clone());
     let (Some((t0, t1)), Some((s0, s1))) = (curve.try_range_tuple(), rational.try_range_tuple())
     else {

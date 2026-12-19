@@ -17,15 +17,21 @@ impl Torus {
 
     /// get center
     #[inline(always)]
-    pub const fn center(&self) -> Point3 { self.center }
+    pub const fn center(&self) -> Point3 {
+        self.center
+    }
 
     /// get large radius
     #[inline(always)]
-    pub const fn large_radius(&self) -> f64 { self.large_radius }
+    pub const fn large_radius(&self) -> f64 {
+        self.large_radius
+    }
 
     /// get small radius
     #[inline(always)]
-    pub const fn small_radius(&self) -> f64 { self.small_radius }
+    pub const fn small_radius(&self) -> f64 {
+        self.small_radius
+    }
 }
 
 impl ParametricSurface for Torus {
@@ -96,9 +102,13 @@ impl ParametricSurface for Torus {
         (RANGE, RANGE)
     }
     #[inline(always)]
-    fn period_u(&self) -> Option<f64> { Some(2.0 * PI) }
+    fn period_u(&self) -> Option<f64> {
+        Some(2.0 * PI)
+    }
     #[inline(always)]
-    fn period_v(&self) -> Option<f64> { Some(2.0 * PI) }
+    fn period_v(&self) -> Option<f64> {
+        Some(2.0 * PI)
+    }
 }
 
 impl ParametricSurface3D for Torus {
@@ -131,7 +141,9 @@ impl v2::ParametricSurface for Torus {
     type Vector = Vector3;
 
     #[inline(always)]
-    fn evaluate(&self, u: f64, v: f64) -> Point3 { ParametricSurface::evaluate(self, u, v) }
+    fn evaluate(&self, u: f64, v: f64) -> Point3 {
+        ParametricSurface::evaluate(self, u, v)
+    }
     #[inline(always)]
     fn derivative_u(&self, u: f64, v: f64) -> Vector3 {
         ParametricSurface::derivative_u(self, u, v)
@@ -153,14 +165,20 @@ impl v2::ParametricSurface for Torus {
         ParametricSurface::derivative_vv(self, u, v)
     }
     #[inline(always)]
-    fn period_u(&self) -> Option<f64> { ParametricSurface::period_u(self) }
+    fn period_u(&self) -> Option<f64> {
+        ParametricSurface::period_u(self)
+    }
     #[inline(always)]
-    fn period_v(&self) -> Option<f64> { ParametricSurface::period_v(self) }
+    fn period_v(&self) -> Option<f64> {
+        ParametricSurface::period_v(self)
+    }
 }
 
 impl v2::BoundedSurface for Torus {
     #[inline(always)]
-    fn range_tuple(&self) -> ((f64, f64), (f64, f64)) { BoundedSurface::range_tuple(self) }
+    fn range_tuple(&self) -> ((f64, f64), (f64, f64)) {
+        BoundedSurface::range_tuple(self)
+    }
 }
 
 impl v2::ParametricSurface3D for Torus {}

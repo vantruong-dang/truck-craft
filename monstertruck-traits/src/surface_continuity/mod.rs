@@ -19,10 +19,14 @@ pub struct UnsupportedContinuityOrder {
 
 impl UnsupportedContinuityOrder {
     /// Returns the rejected order.
-    pub const fn requested(self) -> usize { self.requested }
+    pub const fn requested(self) -> usize {
+        self.requested
+    }
 
     /// Returns the highest represented order.
-    pub const fn maximum(self) -> usize { self.maximum }
+    pub const fn maximum(self) -> usize {
+        self.maximum
+    }
 }
 
 /// Checked geometric-continuity order.
@@ -60,21 +64,29 @@ impl ContinuityOrder {
 
     /// Returns the numeric derivative order.
     #[inline(always)]
-    pub const fn as_usize(self) -> usize { self.0 as usize }
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
 
     /// Returns whether this order is experimental.
     #[inline(always)]
-    pub const fn is_experimental(self) -> bool { self.0 == Self::G4.0 }
+    pub const fn is_experimental(self) -> bool {
+        self.0 == Self::G4.0
+    }
 }
 
 impl TryFrom<usize> for ContinuityOrder {
     type Error = UnsupportedContinuityOrder;
 
-    fn try_from(value: usize) -> Result<Self, Self::Error> { Self::new(value) }
+    fn try_from(value: usize) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
 }
 
 impl From<ContinuityOrder> for usize {
-    fn from(value: ContinuityOrder) -> Self { value.as_usize() }
+    fn from(value: ContinuityOrder) -> Self {
+        value.as_usize()
+    }
 }
 
 /// Side of a full tensor-product surface parameter domain.
@@ -162,10 +174,14 @@ pub struct InvalidContinuityCapability {
 
 impl InvalidContinuityCapability {
     /// Returns the requested continuity order.
-    pub const fn requested(self) -> ContinuityOrder { self.requested }
+    pub const fn requested(self) -> ContinuityOrder {
+        self.requested
+    }
 
     /// Returns the inconsistent maximum order.
-    pub const fn maximum(self) -> ContinuityOrder { self.maximum }
+    pub const fn maximum(self) -> ContinuityOrder {
+        self.maximum
+    }
 }
 
 /// Typed support determination for one continuity capability report.
@@ -254,13 +270,19 @@ impl SurfaceContinuityCapability {
     }
 
     /// Returns the inspected surface side.
-    pub const fn side(self) -> BoundarySide { self.side }
+    pub const fn side(self) -> BoundarySide {
+        self.side
+    }
 
     /// Returns the requested continuity order.
-    pub const fn requested(self) -> ContinuityOrder { self.requested }
+    pub const fn requested(self) -> ContinuityOrder {
+        self.requested
+    }
 
     /// Returns the typed support determination.
-    pub const fn support(self) -> SurfaceContinuitySupport { self.support }
+    pub const fn support(self) -> SurfaceContinuitySupport {
+        self.support
+    }
 
     /// Returns the highest supported order when it is known.
     pub const fn maximum_supported_order(self) -> Option<ContinuityOrder> {

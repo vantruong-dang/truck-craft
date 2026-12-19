@@ -5,13 +5,16 @@ trait StepAssociatedEntity {
 }
 
 impl<T> StepAssociatedEntity for T
-where T: StepFormat + StepLength
+where
+    T: StepFormat + StepLength,
 {
     fn fmt(&self, idx: usize, formatter: &mut Formatter<'_>) -> Result {
         StepFormat::fmt(self, idx, formatter)
     }
 
-    fn step_length(&self) -> usize { StepLength::step_length(self) }
+    fn step_length(&self) -> usize {
+        StepLength::step_length(self)
+    }
 }
 
 enum StepAssociatedGeometry<'a> {
@@ -64,7 +67,8 @@ struct StepSurfaceCurve<'a, C> {
 }
 
 impl<C> StepFormat for StepSurfaceCurve<'_, C>
-where C: StepFormat + StepLength
+where
+    C: StepFormat + StepLength,
 {
     fn fmt(&self, idx: usize, formatter: &mut Formatter<'_>) -> Result {
         let leader_idx = idx + 1;
@@ -99,7 +103,8 @@ where C: StepFormat + StepLength
 }
 
 impl<C> StepLength for StepSurfaceCurve<'_, C>
-where C: StepLength
+where
+    C: StepLength,
 {
     fn step_length(&self) -> usize {
         1 + self.leader.step_length()
@@ -112,9 +117,12 @@ where C: StepLength
 }
 
 impl<C> StepCurve for StepSurfaceCurve<'_, C>
-where C: StepCurve
+where
+    C: StepCurve,
 {
-    fn same_sense(&self) -> bool { self.leader.same_sense() }
+    fn same_sense(&self) -> bool {
+        self.leader.same_sense()
+    }
 }
 
 enum StepEdgeGeometry<'a, C> {
@@ -123,7 +131,8 @@ enum StepEdgeGeometry<'a, C> {
 }
 
 impl<C> StepFormat for StepEdgeGeometry<'_, C>
-where C: StepFormat + StepLength
+where
+    C: StepFormat + StepLength,
 {
     fn fmt(&self, idx: usize, formatter: &mut Formatter<'_>) -> Result {
         match self {
@@ -134,7 +143,8 @@ where C: StepFormat + StepLength
 }
 
 impl<C> StepLength for StepEdgeGeometry<'_, C>
-where C: StepLength
+where
+    C: StepLength,
 {
     fn step_length(&self) -> usize {
         match self {
@@ -145,7 +155,8 @@ where C: StepLength
 }
 
 impl<C> StepCurve for StepEdgeGeometry<'_, C>
-where C: StepCurve
+where
+    C: StepCurve,
 {
     fn same_sense(&self) -> bool {
         match self {
@@ -581,7 +592,9 @@ where
     S: StepLength,
 {
     fn new_trimmed<T>(solid: &'a CompressedTrimmedSolid<P, C, S, T>, idx: usize) -> Self
-    where T: StepFormat + StepLength {
+    where
+        T: StepFormat + StepLength,
+    {
         let mut cursor = idx + 1;
         let boundaries = solid
             .boundaries
@@ -676,7 +689,9 @@ where
     C: StepLength,
     S: StepLength,
 {
-    fn from(solid: &'a CompressedSolid<P, C, S>) -> Self { Self::Solid(StepSolid::new(solid, 16)) }
+    fn from(solid: &'a CompressedSolid<P, C, S>) -> Self {
+        Self::Solid(StepSolid::new(solid, 16))
+    }
 }
 
 impl<'a, P, C, S, T> From<&'a CompressedTrimmedShell<P, C, S, T>> for PreStepModel<'a, P, C, S>
@@ -786,7 +801,9 @@ where
     }
 
     /// Returns the length unit and distance accuracy written into the preamble.
-    pub fn measurement_context(&self) -> StepMeasurementContext { self.1 }
+    pub fn measurement_context(&self) -> StepMeasurementContext {
+        self.1
+    }
 }
 
 impl<'a, P, C, S, T> From<&'a CompressedTrimmedShell<P, C, S, T>> for StepModel<'a, P, C, S>
@@ -865,7 +882,9 @@ where
     S: StepLength,
 {
     /// The next available entity index after all pushed models.
-    pub fn next_idx(&self) -> usize { self.next_idx }
+    pub fn next_idx(&self) -> usize {
+        self.next_idx
+    }
 
     /// Overrides the length unit and distance accuracy written into the
     /// representation-context preamble. The default preserves millimetre
@@ -876,7 +895,9 @@ where
     }
 
     /// Returns the length unit and distance accuracy written into the preamble.
-    pub fn measurement_context(&self) -> StepMeasurementContext { self.measurement_context }
+    pub fn measurement_context(&self) -> StepMeasurementContext {
+        self.measurement_context
+    }
     /// push a shell to step models
     pub fn push_shell(&mut self, shell: &'a CompressedShell<P, C, S>) {
         let model = PreStepModel::Shell(StepShell::new(shell, self.next_idx + 1, true));
@@ -914,7 +935,9 @@ where
 {
     /// Pushes a trimmed shell to step models.
     pub fn push_trimmed_shell<T>(&mut self, shell: &'a CompressedTrimmedShell<P, C, S, T>)
-    where T: StepFormat + StepLength {
+    where
+        T: StepFormat + StepLength,
+    {
         let model = PreStepModel::Shell(StepShell::new_trimmed(shell, self.next_idx + 1, true));
         self.next_idx += model.step_length();
         self.models.push(model)
@@ -922,7 +945,9 @@ where
 
     /// Pushes a trimmed solid to step models.
     pub fn push_trimmed_solid<T>(&mut self, solid: &'a CompressedTrimmedSolid<P, C, S, T>)
-    where T: StepFormat + StepLength {
+    where
+        T: StepFormat + StepLength,
+    {
         let model = PreStepModel::Solid(StepSolid::new_trimmed(solid, self.next_idx));
         self.next_idx += model.step_length();
         self.models.push(model)

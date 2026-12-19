@@ -176,7 +176,8 @@ macro_rules! methods {
 }
 
 impl<'a, I> Method<I>
-where I: IntoIterator<Item = &'a Variant> + 'a + Copy
+where
+    I: IntoIterator<Item = &'a Variant> + 'a + Copy,
 {
     fn to_token_stream(&'a self) -> TokenStream2 {
         let method_name = &self.name;
@@ -1312,7 +1313,9 @@ fn derive_step_format_impl(input: TokenStream) -> TokenStream {
 /// Derive macro generating an impl of the trait `StepFormat` for enums or single field tuple structs.
 #[proc_macro_error]
 #[proc_macro_derive(StepFormat)]
-pub fn derive_step_format(input: TokenStream) -> TokenStream { derive_step_format_impl(input) }
+pub fn derive_step_format(input: TokenStream) -> TokenStream {
+    derive_step_format_impl(input)
+}
 
 // `DisplayByStep` is the upstream `truck-stepio` derive name. We renamed
 // the trait to `StepFormat` because "display by step" reads as
@@ -1323,7 +1326,9 @@ pub fn derive_step_format(input: TokenStream) -> TokenStream { derive_step_forma
 /// Deprecated alias for [`StepFormat`].
 #[proc_macro_error]
 #[proc_macro_derive(DisplayByStep)]
-pub fn derive_display_by_step(input: TokenStream) -> TokenStream { derive_step_format_impl(input) }
+pub fn derive_display_by_step(input: TokenStream) -> TokenStream {
+    derive_step_format_impl(input)
+}
 
 /// Derive macro generating an impl of the trait `StepCurve` for enums or single field tuple structs.
 #[proc_macro_error]

@@ -19,7 +19,8 @@ pub trait FilletableSurface:
     Clone
     + ParametricSurface<Point = Point3>
     + TryInto<NurbsSurface<Vector4>>
-    + From<NurbsSurface<Vector4>> {
+    + From<NurbsSurface<Vector4>>
+{
     /// Converts this surface to a NURBS surface used by internal fillet logic.
     fn to_nurbs_surface(&self) -> Option<NurbsSurface<Vector4>> {
         self.clone()
@@ -29,7 +30,8 @@ pub trait FilletableSurface:
     }
 }
 
-impl<T> FilletableSurface for T where T: Clone
+impl<T> FilletableSurface for T where
+    T: Clone
         + ParametricSurface<Point = Point3>
         + TryInto<NurbsSurface<Vector4>>
         + From<NurbsSurface<Vector4>>
@@ -46,7 +48,8 @@ pub trait FilletableCurve:
     + TryInto<NurbsCurve<Vector4>>
     + From<NurbsCurve<Vector4>>
     + From<ParameterCurveLinear>
-    + From<FilletIntersectionCurve> {
+    + From<FilletIntersectionCurve>
+{
     /// Converts this curve to the exact NURBS curve used by internal fillet
     /// logic, or `None` when the curve has no exact NURBS representation.
     ///
@@ -54,10 +57,13 @@ pub trait FilletableCurve:
     /// [`fillet_edges_generic`](super::fillet_edges_generic); it must never
     /// be papered over with a sampled approximation, or exact boolean seam
     /// leaders would silently degrade into polylines.
-    fn to_nurbs_curve(&self) -> Option<NurbsCurve<Vector4>> { self.clone().try_into().ok() }
+    fn to_nurbs_curve(&self) -> Option<NurbsCurve<Vector4>> {
+        self.clone().try_into().ok()
+    }
 }
 
-impl<T> FilletableCurve for T where T: Clone
+impl<T> FilletableCurve for T where
+    T: Clone
         + ParametricCurve<Point = Point3>
         + BoundedCurve
         + TryInto<NurbsCurve<Vector4>>

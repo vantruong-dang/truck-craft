@@ -5,7 +5,9 @@
 
 use super::*;
 
-fn into_vertices(iter: &[usize]) -> Vec<Vertex> { iter.iter().map(|i| i.into()).collect() }
+fn into_vertices(iter: &[usize]) -> Vec<Vertex> {
+    iter.iter().map(|i| i.into()).collect()
+}
 
 #[test]
 fn degenerate_polygon_test() {

@@ -252,11 +252,21 @@ impl ParametricSurface for Tmesh<Point3> {
         Tmesh::subs(self, u, v).expect("T-mesh evaluation failed")
     }
 
-    fn derivative_u(&self, u: f64, v: f64) -> Vector3 { self.derivative_mn(1, 0, u, v) }
-    fn derivative_v(&self, u: f64, v: f64) -> Vector3 { self.derivative_mn(0, 1, u, v) }
-    fn derivative_uu(&self, u: f64, v: f64) -> Vector3 { self.derivative_mn(2, 0, u, v) }
-    fn derivative_uv(&self, u: f64, v: f64) -> Vector3 { self.derivative_mn(1, 1, u, v) }
-    fn derivative_vv(&self, u: f64, v: f64) -> Vector3 { self.derivative_mn(0, 2, u, v) }
+    fn derivative_u(&self, u: f64, v: f64) -> Vector3 {
+        self.derivative_mn(1, 0, u, v)
+    }
+    fn derivative_v(&self, u: f64, v: f64) -> Vector3 {
+        self.derivative_mn(0, 1, u, v)
+    }
+    fn derivative_uu(&self, u: f64, v: f64) -> Vector3 {
+        self.derivative_mn(2, 0, u, v)
+    }
+    fn derivative_uv(&self, u: f64, v: f64) -> Vector3 {
+        self.derivative_mn(1, 1, u, v)
+    }
+    fn derivative_vv(&self, u: f64, v: f64) -> Vector3 {
+        self.derivative_mn(0, 2, u, v)
+    }
 
     fn derivative_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Vector3 {
         if m == 0 && n == 0 {

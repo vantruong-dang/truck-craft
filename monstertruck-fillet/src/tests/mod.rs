@@ -52,7 +52,9 @@ impl DisplayByStep for Curve {
 }
 
 impl StepLength for Curve {
-    fn step_length(&self) -> usize { step_polyline(self).step_length() }
+    fn step_length(&self) -> usize {
+        step_polyline(self).step_length()
+    }
 }
 
 impl StepCurve for Curve {}
@@ -101,7 +103,9 @@ fn dump_shell_step(name: &str, shell: &Shell) {
 }
 
 fn dump_surface_step<S>(name: &str, surface: &S)
-where S: DisplayByStep + StepLength {
+where
+    S: DisplayByStep + StepLength,
+{
     let (entity, _) = format_entity(surface, 1);
     write_step(
         test_artifact_dir().join(format!("{name}.step")),
@@ -111,7 +115,9 @@ where S: DisplayByStep + StepLength {
 }
 
 fn dump_surface_pair_step<S>(name: &str, surface0: &S, surface1: &S)
-where S: DisplayByStep + StepLength {
+where
+    S: DisplayByStep + StepLength,
+{
     let (entity0, next) = format_entity(surface0, 1);
     let (entity1, _) = format_entity(surface1, next);
     write_step(

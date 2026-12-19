@@ -249,7 +249,9 @@ fn unsupported(kind: &'static str, context: &Context<'_>) -> Error {
 
 /// A carrier whose exact form is rational, as a [`Curve::NurbsCurve`].
 fn rational<T>(curve: &T, context: &Context<'_>) -> Result<Curve>
-where T: monstertruck_geometry::prelude::TryIntoHomogeneousBsplineCurve {
+where
+    T: monstertruck_geometry::prelude::TryIntoHomogeneousBsplineCurve,
+{
     curve
         .try_into_homogeneous_bspline_curve()
         .map(|net| Curve::NurbsCurve(NurbsCurve::new(net)))
@@ -413,7 +415,9 @@ fn periodic_span<P: ControlPoint<f64> + Tolerance>(
 }
 
 /// The parameter slack a range check allows on a span of `width`.
-fn slack(width: f64) -> f64 { monstertruck_modeling::TOLERANCE.max(width.abs() * 1.0e-9) }
+fn slack(width: f64) -> f64 {
+    monstertruck_modeling::TOLERANCE.max(width.abs() * 1.0e-9)
+}
 
 /// Restrict a clamped net to the increasing interval `[low, high]` on its own
 /// parameterization.

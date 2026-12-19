@@ -427,13 +427,19 @@ pub trait CurveScalarFunction: Clone {
     fn derivative_n(&self, n: usize, t: f64) -> f64;
     /// Substitutes the parameter `t` and returns the function value.
     #[inline]
-    fn evaluate(&self, t: f64) -> f64 { self.derivative_n(0, t) }
+    fn evaluate(&self, t: f64) -> f64 {
+        self.derivative_n(0, t)
+    }
     /// Returns the first derivative.
     #[inline]
-    fn derivative(&self, t: f64) -> f64 { self.derivative_n(1, t) }
+    fn derivative(&self, t: f64) -> f64 {
+        self.derivative_n(1, t)
+    }
     /// Returns the second derivative.
     #[inline]
-    fn derivative_2(&self, t: f64) -> f64 { self.derivative_n(2, t) }
+    fn derivative_2(&self, t: f64) -> f64 {
+        self.derivative_n(2, t)
+    }
     /// Returns derivatives `0..=max_order` as a [`CurveDerivatives<f64>`].
     #[inline]
     fn derivatives(&self, max_order: usize, t: f64) -> CurveDerivatives<f64> {
@@ -453,22 +459,34 @@ pub trait SurfaceScalarFunction: Clone {
     fn derivative_mn(&self, m: usize, n: usize, u: f64, v: f64) -> f64;
     /// Substitutes the parameter `(u, v)` and returns the function value.
     #[inline]
-    fn evaluate(&self, u: f64, v: f64) -> f64 { self.derivative_mn(0, 0, u, v) }
+    fn evaluate(&self, u: f64, v: f64) -> f64 {
+        self.derivative_mn(0, 0, u, v)
+    }
     /// First partial derivative with respect to `u`.
     #[inline]
-    fn derivative_u(&self, u: f64, v: f64) -> f64 { self.derivative_mn(1, 0, u, v) }
+    fn derivative_u(&self, u: f64, v: f64) -> f64 {
+        self.derivative_mn(1, 0, u, v)
+    }
     /// First partial derivative with respect to `v`.
     #[inline]
-    fn derivative_v(&self, u: f64, v: f64) -> f64 { self.derivative_mn(0, 1, u, v) }
+    fn derivative_v(&self, u: f64, v: f64) -> f64 {
+        self.derivative_mn(0, 1, u, v)
+    }
     /// Second partial derivative with respect to `u`.
     #[inline]
-    fn derivative_uu(&self, u: f64, v: f64) -> f64 { self.derivative_mn(2, 0, u, v) }
+    fn derivative_uu(&self, u: f64, v: f64) -> f64 {
+        self.derivative_mn(2, 0, u, v)
+    }
     /// Mixed second partial derivative with respect to `u` and `v`.
     #[inline]
-    fn derivative_uv(&self, u: f64, v: f64) -> f64 { self.derivative_mn(1, 1, u, v) }
+    fn derivative_uv(&self, u: f64, v: f64) -> f64 {
+        self.derivative_mn(1, 1, u, v)
+    }
     /// Second partial derivative with respect to `v`.
     #[inline]
-    fn derivative_vv(&self, u: f64, v: f64) -> f64 { self.derivative_mn(0, 2, u, v) }
+    fn derivative_vv(&self, u: f64, v: f64) -> f64 {
+        self.derivative_mn(0, 2, u, v)
+    }
     /// Returns the lower-triangular block of partial derivatives up to total order `max_order`.
     #[inline]
     fn derivatives(&self, max_order: usize, u: f64, v: f64) -> SurfaceDerivatives<f64> {
@@ -534,7 +552,8 @@ fn bound2opt<T>(x: Bound<T>) -> Option<T> {
 fn range_common_part<R0, R1>(range0: &R0, range1: &R1) -> ParameterRange
 where
     R0: std::ops::RangeBounds<f64>,
-    R1: std::ops::RangeBounds<f64>, {
+    R1: std::ops::RangeBounds<f64>,
+{
     use std::cmp::Ordering;
     let (t00, t01) = (range0.start_bound(), range0.end_bound());
     let (t10, t11) = (range1.start_bound(), range1.end_bound());
@@ -577,7 +596,8 @@ fn test_range_common_part() {
     where
         R0: RangeBounds<f64>,
         R1: RangeBounds<f64>,
-        R2: RangeBounds<f64>, {
+        R2: RangeBounds<f64>,
+    {
         assert_eq!(
             range_common_part(&range0, &range1),
             to_parameter_range(&range2),

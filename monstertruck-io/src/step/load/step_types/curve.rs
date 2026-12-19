@@ -125,7 +125,9 @@ pub struct Polyline {
 }
 impl<'a, P: From<&'a CartesianPoint>> From<&'a Polyline> for PolylineCurve<P> {
     #[inline(always)]
-    fn from(poly: &'a Polyline) -> Self { Self(poly.points.iter().map(|pt| P::from(pt)).collect()) }
+    fn from(poly: &'a Polyline) -> Self {
+        Self(poly.points.iter().map(|pt| P::from(pt)).collect())
+    }
 }
 
 /// `b_spline_curve_form`

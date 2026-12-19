@@ -295,17 +295,23 @@ impl
 
 impl ToSameGeometry<Curve> for Line<Point3> {
     #[inline]
-    fn to_same_geometry(&self) -> Curve { Curve::from(*self) }
+    fn to_same_geometry(&self) -> Curve {
+        Curve::from(*self)
+    }
 }
 
 impl ToSameGeometry<Curve> for Processor<TrimmedCurve<UnitCircle<Point3>>, Matrix4> {
     #[inline]
-    fn to_same_geometry(&self) -> Curve { Curve::NurbsCurve(self.to_same_geometry()) }
+    fn to_same_geometry(&self) -> Curve {
+        Curve::NurbsCurve(self.to_same_geometry())
+    }
 }
 
 impl ToSameGeometry<Curve> for BsplineCurve<Point3> {
     #[inline]
-    fn to_same_geometry(&self) -> Curve { Curve::from(self.clone()) }
+    fn to_same_geometry(&self) -> Curve {
+        Curve::from(self.clone())
+    }
 }
 
 impl Curve {

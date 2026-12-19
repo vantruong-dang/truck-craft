@@ -958,7 +958,9 @@ fn test_t_mesh_subs() {
 }
 
 /// Returns a point half-way between `a` and `b`.
-fn average_points(a: Point3, b: Point3) -> Point3 { 0.5 * (a + ControlPoint::to_vec(b)) }
+fn average_points(a: Point3, b: Point3) -> Point3 {
+    0.5 * (a + ControlPoint::to_vec(b))
+}
 
 /// Subdivides a T-mesh from a two by two into a three by three, checking that the connections and knot vectors
 /// are correct. Does not check if control points are correctly spaced in cartesian space, since that is calculated
@@ -1019,7 +1021,9 @@ fn test_t_mesh_subdivide() {
 }
 
 /// Checks if two `Point3` instances are eqaul using tollerance.
-fn points_eq(a: Point3, b: Point3) -> bool { (a.x + a.y + a.z - (b.x + b.y + b.z)).so_small() }
+fn points_eq(a: Point3, b: Point3) -> bool {
+    (a.x + a.y + a.z - (b.x + b.y + b.z)).so_small()
+}
 
 /// Test legal local knot insertion by creating two identical surfaces, then performing LKI on one of
 /// them and checking with `subs` if the surfaces differ. In order to maximize any differences between the

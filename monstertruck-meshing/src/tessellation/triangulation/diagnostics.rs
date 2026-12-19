@@ -55,7 +55,9 @@ impl FaceDropReason {
 }
 
 impl std::fmt::Display for FaceDropReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.tag()) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.tag())
+    }
 }
 
 static FACE_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -63,16 +65,22 @@ static FACE_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Number of faces the tessellator has silently dropped in this process since
 /// start (or since the last [`reset_face_drop_count`]). A nonzero value means
 /// at least one emitted shell is missing a face and its volume is understated.
-pub fn face_drop_count() -> u64 { FACE_DROP_COUNT.load(Ordering::Relaxed) }
+pub fn face_drop_count() -> u64 {
+    FACE_DROP_COUNT.load(Ordering::Relaxed)
+}
 
 /// Resets the global face-drop counter to zero and returns its previous value.
 /// Intended for tests and per-run blast-radius measurement.
-pub fn reset_face_drop_count() -> u64 { FACE_DROP_COUNT.swap(0, Ordering::Relaxed) }
+pub fn reset_face_drop_count() -> u64 {
+    FACE_DROP_COUNT.swap(0, Ordering::Relaxed)
+}
 
 /// Whether the machine-readable census `eprintln!` line is enabled. Gated so
 /// normal runs stay quiet; set `MT_FACE_DROP=1` (or the broader `MT_MESH_TRACE`)
 /// to capture drops for a census.
-fn census_enabled() -> bool { env::var_os("MT_FACE_DROP").is_some() || mesh_trace_enabled() }
+fn census_enabled() -> bool {
+    env::var_os("MT_FACE_DROP").is_some() || mesh_trace_enabled()
+}
 
 /// Classifies a completed face polygon into a drop reason, or `None` if the face
 /// meshed successfully. This is the single source of truth for "is this a

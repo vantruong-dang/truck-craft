@@ -25,15 +25,21 @@ impl<E, T: One> Processor<E, T> {
 
     /// Returns the reference of entity
     #[inline(always)]
-    pub const fn entity(&self) -> &E { &self.entity }
+    pub const fn entity(&self) -> &E {
+        &self.entity
+    }
 
     /// Returns the reference of transform
     #[inline(always)]
-    pub const fn transform(&self) -> &T { &self.transform }
+    pub const fn transform(&self) -> &T {
+        &self.transform
+    }
 
     /// Returns the orientation of surface
     #[inline(always)]
-    pub const fn orientation(&self) -> bool { self.orientation }
+    pub const fn orientation(&self) -> bool {
+        self.orientation
+    }
 
     #[inline(always)]
     fn sign(&self) -> f64 {
@@ -56,7 +62,9 @@ impl<E, T: One> Processor<E, T> {
     /// apply the function to the entity geometry
     #[inline(always)]
     pub fn map_ref<G, F: FnOnce(&E) -> G>(&self, f: F) -> Processor<G, T>
-    where T: Copy {
+    where
+        T: Copy,
+    {
         Processor {
             entity: f(&self.entity),
             transform: self.transform,
@@ -66,7 +74,9 @@ impl<E, T: One> Processor<E, T> {
 
     /// apply the transform and inverse
     pub fn contract(self) -> E
-    where E: Transformed<T> + Invertible {
+    where
+        E: Transformed<T> + Invertible,
+    {
         let mut res = self.entity;
         res.transform_by(self.transform);
         if !self.orientation {
@@ -78,7 +88,9 @@ impl<E, T: One> Processor<E, T> {
 
 impl<E: Clone, T: Clone> Invertible for Processor<E, T> {
     #[inline(always)]
-    fn invert(&mut self) { self.orientation = !self.orientation; }
+    fn invert(&mut self) {
+        self.orientation = !self.orientation;
+    }
     #[inline(always)]
     fn inverse(&self) -> Self {
         Processor {
@@ -135,9 +147,13 @@ where
         self.transform.transform_vector(self.entity.derivative_2(t))
     }
     #[inline(always)]
-    fn parameter_range(&self) -> ParameterRange { self.entity.parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        self.entity.parameter_range()
+    }
     #[inline(always)]
-    fn period(&self) -> Option<f64> { self.entity.period() }
+    fn period(&self) -> Option<f64> {
+        self.entity.period()
+    }
 }
 
 impl<C, T> BoundedCurve for Processor<C, T>
@@ -319,7 +335,9 @@ where
     type Vector = Vector3;
 
     #[inline(always)]
-    fn evaluate(&self, u: f64, v: f64) -> Point3 { ParametricSurface::evaluate(self, u, v) }
+    fn evaluate(&self, u: f64, v: f64) -> Point3 {
+        ParametricSurface::evaluate(self, u, v)
+    }
     #[inline(always)]
     fn derivative_u(&self, u: f64, v: f64) -> Vector3 {
         ParametricSurface::derivative_u(self, u, v)
@@ -341,9 +359,13 @@ where
         ParametricSurface::derivative_vv(self, u, v)
     }
     #[inline(always)]
-    fn period_u(&self) -> Option<f64> { ParametricSurface::period_u(self) }
+    fn period_u(&self) -> Option<f64> {
+        ParametricSurface::period_u(self)
+    }
     #[inline(always)]
-    fn period_v(&self) -> Option<f64> { ParametricSurface::period_v(self) }
+    fn period_v(&self) -> Option<f64> {
+        ParametricSurface::period_v(self)
+    }
 }
 
 impl<S, T> v2::BoundedSurface for Processor<S, T>
@@ -352,7 +374,9 @@ where
     T: Transform<Point3> + SquareMatrix<Scalar = f64> + Clone,
 {
     #[inline(always)]
-    fn range_tuple(&self) -> ((f64, f64), (f64, f64)) { BoundedSurface::range_tuple(self) }
+    fn range_tuple(&self) -> ((f64, f64), (f64, f64)) {
+        BoundedSurface::range_tuple(self)
+    }
 }
 
 impl<S, T> v2::ParametricSurface3D for Processor<S, T>
@@ -361,7 +385,9 @@ where
     T: Transform<Point3> + SquareMatrix<Scalar = f64> + Clone,
 {
     #[inline(always)]
-    fn normal(&self, u: f64, v: f64) -> Vector3 { ParametricSurface3D::normal(self, u, v) }
+    fn normal(&self, u: f64, v: f64) -> Vector3 {
+        ParametricSurface3D::normal(self, u, v)
+    }
 }
 
 impl<E, T> v2::SearchParameter<v2::D1<f64>> for Processor<E, T>
@@ -441,12 +467,16 @@ where
 impl<E, T> Deref for Processor<E, T> {
     type Target = E;
     #[inline(always)]
-    fn deref(&self) -> &E { &self.entity }
+    fn deref(&self) -> &E {
+        &self.entity
+    }
 }
 
 impl<E, T> DerefMut for Processor<E, T> {
     #[inline(always)]
-    fn deref_mut(&mut self) -> &mut E { &mut self.entity }
+    fn deref_mut(&mut self) -> &mut E {
+        &mut self.entity
+    }
 }
 
 impl<E, T> Transformed<T> for Processor<E, T>
@@ -455,7 +485,9 @@ where
     E: Clone,
 {
     #[inline(always)]
-    fn transform_by(&mut self, trans: T) { self.transform = trans * self.transform; }
+    fn transform_by(&mut self, trans: T) {
+        self.transform = trans * self.transform;
+    }
     #[inline(always)]
     fn transformed(&self, trans: T) -> Self {
         Self {
@@ -484,7 +516,8 @@ where
 }
 
 impl<C> ParameterDivision1D for Processor<C, Matrix3>
-where C: ParameterDivision1D<Point = Point2> + BoundedCurve<Point = Point2>
+where
+    C: ParameterDivision1D<Point = Point2> + BoundedCurve<Point = Point2>,
 {
     type Point = Point2;
 
@@ -544,7 +577,8 @@ where C: ParameterDivision1D<Point = Point2> + BoundedCurve<Point = Point2>
 }
 
 impl<C> ParameterDivision1D for Processor<C, Matrix4>
-where C: ParameterDivision1D<Point = Point3> + BoundedCurve<Point = Point3>
+where
+    C: ParameterDivision1D<Point = Point3> + BoundedCurve<Point = Point3>,
 {
     type Point = Point3;
 

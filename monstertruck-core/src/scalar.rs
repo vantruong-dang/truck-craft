@@ -35,16 +35,24 @@ pub trait ToleranceScalar: NumericScalar {
 
 impl ToleranceScalar for f32 {
     #[inline]
-    fn tolerance() -> Self { 1.0e-4 }
+    fn tolerance() -> Self {
+        1.0e-4
+    }
     #[inline]
-    fn tolerance2() -> Self { 1.0e-8 }
+    fn tolerance2() -> Self {
+        1.0e-8
+    }
 }
 
 impl ToleranceScalar for f64 {
     #[inline]
-    fn tolerance() -> Self { 1.0e-6 }
+    fn tolerance() -> Self {
+        1.0e-6
+    }
     #[inline]
-    fn tolerance2() -> Self { 1.0e-12 }
+    fn tolerance2() -> Self {
+        1.0e-12
+    }
 }
 
 /// Scalar-generic tolerance trait.
@@ -53,10 +61,14 @@ impl ToleranceScalar for f64 {
 /// whose `AbsDiffEq::Epsilon` implements [`ToleranceScalar`], rather than
 /// requiring `Epsilon = f64`.
 pub trait ToleranceV2: AbsDiffEq + Debug
-where Self::Epsilon: ToleranceScalar {
+where
+    Self::Epsilon: ToleranceScalar,
+{
     /// The "distance" is less than the scalar's tolerance.
     #[inline]
-    fn near_v2(&self, other: &Self) -> bool { self.abs_diff_eq(other, Self::Epsilon::tolerance()) }
+    fn near_v2(&self, other: &Self) -> bool {
+        self.abs_diff_eq(other, Self::Epsilon::tolerance())
+    }
 
     /// The "distance" is less than the scalar's squared tolerance.
     #[inline]
@@ -72,14 +84,20 @@ impl<T: AbsDiffEq + Debug> ToleranceV2 for T where T::Epsilon: ToleranceScalar {
 /// Replacement for [`crate::tolerance::Origin`] that works with any scalar
 /// whose `AbsDiffEq::Epsilon` implements [`ToleranceScalar`].
 pub trait OriginV2: ToleranceV2 + cgmath::Zero
-where Self::Epsilon: ToleranceScalar {
+where
+    Self::Epsilon: ToleranceScalar,
+{
     /// Near origin.
     #[inline]
-    fn so_small_v2(&self) -> bool { self.near_v2(&Self::zero()) }
+    fn so_small_v2(&self) -> bool {
+        self.near_v2(&Self::zero())
+    }
 
     /// Near origin in square order.
     #[inline]
-    fn so_small2_v2(&self) -> bool { self.near2_v2(&Self::zero()) }
+    fn so_small2_v2(&self) -> bool {
+        self.near2_v2(&Self::zero())
+    }
 }
 
 impl<T: ToleranceV2 + cgmath::Zero> OriginV2 for T where T::Epsilon: ToleranceScalar {}

@@ -280,7 +280,9 @@ impl TryIntoAnalyticSurfaceKind for BsplineSurface<Point3> {
 }
 
 impl TryIntoAnalyticSurfaceKind for Tmesh<Point3> {
-    fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> { None }
+    fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> {
+        None
+    }
 }
 
 /// `None`, deliberately -- see [`TryIntoAnalyticSurfaceKind for Torus`].
@@ -295,18 +297,23 @@ impl TryIntoAnalyticSurfaceKind for Tmesh<Point3> {
 /// display-path fix. Recorded as follow-on work, not landed.
 impl TryIntoAnalyticSurfaceKind for Sphere {
     #[inline]
-    fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> { None }
+    fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> {
+        None
+    }
 }
 
 /// `None`: no [`AnalyticSurfaceKind`] variant describes a torus, and its net
 /// answered `None` too.
 impl TryIntoAnalyticSurfaceKind for Torus {
     #[inline]
-    fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> { None }
+    fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> {
+        None
+    }
 }
 
 impl<C> TryIntoAnalyticSurfaceKind for RevolutionSurface<C>
-where C: ParametricCurve3D + TryIntoHomogeneousBsplineCurve
+where
+    C: ParametricCurve3D + TryIntoHomogeneousBsplineCurve,
 {
     fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> {
         let profile = self.entity_curve().try_into_homogeneous_bspline_curve()?;
@@ -321,7 +328,8 @@ where C: ParametricCurve3D + TryIntoHomogeneousBsplineCurve
 }
 
 impl<C> TryIntoAnalyticSurfaceKind for Processor<C, Matrix4>
-where C: TryIntoAnalyticSurfaceKind
+where
+    C: TryIntoAnalyticSurfaceKind,
 {
     fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> {
         let kind = self.entity().try_into_analytic_surface_kind()?;

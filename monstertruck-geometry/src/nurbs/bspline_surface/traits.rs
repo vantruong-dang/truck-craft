@@ -3,9 +3,10 @@ use algo::surface::{SearchNearestParameterVector, SearchParameterVector};
 use std::ops::*;
 
 impl<P: ControlPoint<f64>> ParameterDivision2D for BsplineSurface<P>
-where P: EuclideanSpace<Scalar = f64, Diff = <P as ControlPoint<f64>>::Diff>
+where
+    P: EuclideanSpace<Scalar = f64, Diff = <P as ControlPoint<f64>>::Diff>
         + MetricSpace<Metric = f64>
-        + HashGen<f64>
+        + HashGen<f64>,
 {
     #[inline(always)]
     fn parameter_division(
@@ -27,7 +28,8 @@ use monstertruck_core::scalar::HasScalar;
 use monstertruck_traits::v2;
 
 impl<P> v2::ParametricSurface for BsplineSurface<P>
-where P: HasScalar<Scalar = f64> + ControlPoint<f64>
+where
+    P: HasScalar<Scalar = f64> + ControlPoint<f64>,
 {
     type Scalar = f64;
     type Point = P;
@@ -58,9 +60,13 @@ where P: HasScalar<Scalar = f64> + ControlPoint<f64>
         ParametricSurface::derivative_vv(self, u, v)
     }
     #[inline(always)]
-    fn period_u(&self) -> Option<Self::Scalar> { ParametricSurface::period_u(self) }
+    fn period_u(&self) -> Option<Self::Scalar> {
+        ParametricSurface::period_u(self)
+    }
     #[inline(always)]
-    fn period_v(&self) -> Option<Self::Scalar> { ParametricSurface::period_v(self) }
+    fn period_v(&self) -> Option<Self::Scalar> {
+        ParametricSurface::period_v(self)
+    }
 }
 
 impl<P> v2::BoundedSurface for BsplineSurface<P>
@@ -119,7 +125,9 @@ where
 
 impl<V: Clone> Invertible for BsplineSurface<V> {
     #[inline(always)]
-    fn invert(&mut self) { self.swap_axes(); }
+    fn invert(&mut self) {
+        self.swap_axes();
+    }
 }
 
 impl<P, V> SearchParameter<SurfaceParameter> for BsplineSurface<P>
@@ -297,7 +305,9 @@ macro_rules! impl_mat_multi {
         }
         impl Mul<&BsplineSurface<$vector>> for $matrix {
             type Output = BsplineSurface<$vector>;
-            fn mul(self, spline: &BsplineSurface<$vector>) -> Self::Output { self * spline.clone() }
+            fn mul(self, spline: &BsplineSurface<$vector>) -> Self::Output {
+                self * spline.clone()
+            }
         }
     };
 }
@@ -307,11 +317,15 @@ macro_rules! impl_scalar_multi {
         impl_mat_multi!($vector, $scalar);
         impl Mul<$scalar> for &BsplineSurface<$vector> {
             type Output = BsplineSurface<$vector>;
-            fn mul(self, scalar: $scalar) -> Self::Output { scalar * self }
+            fn mul(self, scalar: $scalar) -> Self::Output {
+                scalar * self
+            }
         }
         impl Mul<$scalar> for BsplineSurface<$vector> {
             type Output = BsplineSurface<$vector>;
-            fn mul(self, scalar: $scalar) -> Self::Output { scalar * self }
+            fn mul(self, scalar: $scalar) -> Self::Output {
+                scalar * self
+            }
         }
     };
 }
@@ -324,7 +338,8 @@ impl_mat_multi!(Vector4, Matrix4);
 impl_scalar_multi!(Vector4, f64);
 
 impl<M, P: EuclideanSpace<Scalar = f64>> Transformed<M> for BsplineSurface<P>
-where M: Transform<P>
+where
+    M: Transform<P>,
 {
     #[inline(always)]
     fn transform_by(&mut self, trans: M) {
@@ -336,10 +351,13 @@ where M: Transform<P>
 }
 
 impl<'de, P> Deserialize<'de> for BsplineSurface<P>
-where P: Deserialize<'de>
+where
+    P: Deserialize<'de>,
 {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where D: serde::Deserializer<'de> {
+    where
+        D: serde::Deserializer<'de>,
+    {
         #[derive(Deserialize)]
         struct BsplineSurface_<P> {
             knot_vecs: (KnotVector, KnotVector),

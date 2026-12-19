@@ -78,11 +78,15 @@ fn bisect(label: &str, name: &str) {
 
 #[test]
 #[ignore = "tokenizer bisection probe"]
-fn bisect_umc500() { bisect("UMC-500", "UMC-500_SS_Solid_Model_2019-06_r1.stp") }
+fn bisect_umc500() {
+    bisect("UMC-500", "UMC-500_SS_Solid_Model_2019-06_r1.stp")
+}
 
 #[test]
 #[ignore = "tokenizer bisection probe"]
-fn bisect_ai14r() { bisect("Ai-14R", "Ai-14R.stp") }
+fn bisect_ai14r() {
+    bisect("Ai-14R", "Ai-14R.stp")
+}
 
 /// Minimal reproduction: a part-21 string containing an ESCAPED APOSTROPHE.
 ///

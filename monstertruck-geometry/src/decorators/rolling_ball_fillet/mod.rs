@@ -16,21 +16,31 @@ impl<C, S0, S1, R> RollingBallFilletSurface<C, S0, S1, R> {
 
     /// returns edge curve
     #[inline]
-    pub const fn edge_curve(&self) -> &C { &self.edge_curve }
+    pub const fn edge_curve(&self) -> &C {
+        &self.edge_curve
+    }
     /// returns first surface
     #[inline]
-    pub const fn surface0(&self) -> &S0 { &self.surface0 }
+    pub const fn surface0(&self) -> &S0 {
+        &self.surface0
+    }
     /// returns second surface
     #[inline]
-    pub const fn surface1(&self) -> &S1 { &self.surface1 }
+    pub const fn surface1(&self) -> &S1 {
+        &self.surface1
+    }
     /// returns radius function
     #[inline]
-    pub const fn radius(&self) -> &R { &self.radius }
+    pub const fn radius(&self) -> &R {
+        &self.radius
+    }
 
     /// returns the orbit curve of contact point with `surface0`.
     #[inline]
     pub fn contact_curve0(&self) -> RollingBallFilletContactCurve<C, S0, S1, R>
-    where Self: Clone {
+    where
+        Self: Clone,
+    {
         RollingBallFilletContactCurve {
             surface: self.clone(),
             index: 0,
@@ -39,7 +49,9 @@ impl<C, S0, S1, R> RollingBallFilletSurface<C, S0, S1, R> {
     /// returns the orbit curve of contact point with `surface1`.
     #[inline]
     pub fn contact_curve1(&self) -> RollingBallFilletContactCurve<C, S0, S1, R>
-    where Self: Clone {
+    where
+        Self: Clone,
+    {
         RollingBallFilletContactCurve {
             surface: self.clone(),
             index: 1,
@@ -50,23 +62,33 @@ impl<C, S0, S1, R> RollingBallFilletSurface<C, S0, S1, R> {
 /// Trait for radius functions.
 pub trait RadiusFunction: Clone {
     /// Returns the `n`-th derivative at parameter `t`.
-    fn derivative_n(&self, n: usize, t: f64) -> f64 { self.der_n(n, t) }
+    fn derivative_n(&self, n: usize, t: f64) -> f64 {
+        self.der_n(n, t)
+    }
     /// Returns the `n`-th derivative at parameter `t`.
     fn der_n(&self, _n: usize, _t: f64) -> f64 {
         panic!("`RadiusFunction` implementors must override `derivative_n` or `der_n`.")
     }
     /// Evaluates the radius at parameter `t`.
     #[inline]
-    fn evaluate(&self, t: f64) -> f64 { self.derivative_n(0, t) }
+    fn evaluate(&self, t: f64) -> f64 {
+        self.derivative_n(0, t)
+    }
     /// Substitutes parameter `t` and returns the radius.
     #[inline]
-    fn subs(&self, t: f64) -> f64 { self.evaluate(t) }
+    fn subs(&self, t: f64) -> f64 {
+        self.evaluate(t)
+    }
     /// Returns the first derivative at parameter `t`.
     #[inline]
-    fn derivative(&self, t: f64) -> f64 { self.derivative_n(1, t) }
+    fn derivative(&self, t: f64) -> f64 {
+        self.derivative_n(1, t)
+    }
     /// Returns the second derivative at parameter `t`.
     #[inline]
-    fn derivative_2(&self, t: f64) -> f64 { self.derivative_n(2, t) }
+    fn derivative_2(&self, t: f64) -> f64 {
+        self.derivative_n(2, t)
+    }
     /// Returns all derivatives at parameter `t` with order `0..=max_order`.
     #[inline]
     fn derivatives(&self, max_order: usize, t: f64) -> CurveDerivatives<f64> {
@@ -108,12 +130,16 @@ pub struct ContactPoint {
 
 impl From<(Point3, Point2)> for ContactPoint {
     #[inline]
-    fn from((point, uv): (Point3, Point2)) -> Self { Self { point, uv } }
+    fn from((point, uv): (Point3, Point2)) -> Self {
+        Self { point, uv }
+    }
 }
 
 impl From<ContactPoint> for (Point3, (f64, f64)) {
     #[inline]
-    fn from(cp: ContactPoint) -> Self { (cp.point, (cp.uv.x, cp.uv.y)) }
+    fn from(cp: ContactPoint) -> Self {
+        (cp.point, (cp.uv.x, cp.uv.y))
+    }
 }
 
 /// Contact circle for rolling ball fillet.
@@ -175,7 +201,9 @@ where
     fn derivative_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Vector3 {
         self.sub_der_mn(m, n, u, self.contact_circle(v).unwrap())
     }
-    fn evaluate(&self, u: f64, v: f64) -> Point3 { self.contact_circle(v).unwrap().evaluate(u) }
+    fn evaluate(&self, u: f64, v: f64) -> Point3 {
+        self.contact_circle(v).unwrap().evaluate(u)
+    }
     fn derivative_u(&self, u: f64, v: f64) -> Vector3 {
         self.contact_circle(v).unwrap().derivative(u)
     }
@@ -201,7 +229,9 @@ where
             self.edge_curve.parameter_range(),
         )
     }
-    fn period_v(&self) -> Option<f64> { self.edge_curve.period() }
+    fn period_v(&self) -> Option<f64> {
+        self.edge_curve.period()
+    }
 }
 
 impl<C, S0, S1, R> ParametricSurface3D for RollingBallFilletSurface<C, S0, S1, R>
@@ -280,10 +310,14 @@ where
 impl<C, S0, S1, R> RollingBallFilletContactCurve<C, S0, S1, R> {
     /// original fillet surface
     #[inline]
-    pub const fn fillet_surface(&self) -> &RollingBallFilletSurface<C, S0, S1, R> { &self.surface }
+    pub const fn fillet_surface(&self) -> &RollingBallFilletSurface<C, S0, S1, R> {
+        &self.surface
+    }
     /// curve index: curve on `surface0` => 0, curve on `surface1` => 1.
     #[inline]
-    pub const fn index(&self) -> usize { self.index }
+    pub const fn index(&self) -> usize {
+        self.index
+    }
 }
 
 impl<C, S0, S1, R> ParametricCurveTrait for RollingBallFilletContactCurve<C, S0, S1, R>
@@ -309,7 +343,9 @@ where
             _ => cc_ders.contact1_ders,
         }
     }
-    fn derivative_n(&self, n: usize, t: f64) -> Self::Vector { self.derivatives(n, t)[n] }
+    fn derivative_n(&self, n: usize, t: f64) -> Self::Vector {
+        self.derivatives(n, t)[n]
+    }
     fn evaluate(&self, t: f64) -> Self::Point {
         // SAFETY: `t` is within the edge curve parameter range, so `contact_circle` succeeds.
         let cc = self.surface.contact_circle(t).unwrap();
@@ -318,12 +354,20 @@ where
             _ => cc.contact_point1.point,
         }
     }
-    fn derivative(&self, t: f64) -> Self::Vector { self.derivative_n(1, t) }
-    fn derivative_2(&self, t: f64) -> Self::Vector { self.derivative_n(2, t) }
+    fn derivative(&self, t: f64) -> Self::Vector {
+        self.derivative_n(1, t)
+    }
+    fn derivative_2(&self, t: f64) -> Self::Vector {
+        self.derivative_n(2, t)
+    }
     #[inline]
-    fn parameter_range(&self) -> ParameterRange { self.surface.edge_curve.parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        self.surface.edge_curve.parameter_range()
+    }
     #[inline]
-    fn period(&self) -> Option<f64> { self.surface.edge_curve.period() }
+    fn period(&self) -> Option<f64> {
+        self.surface.edge_curve.period()
+    }
 }
 
 impl<C, S0, S1, R> BoundedCurve for RollingBallFilletContactCurve<C, S0, S1, R>

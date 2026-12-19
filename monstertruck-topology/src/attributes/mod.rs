@@ -44,19 +44,29 @@ pub struct Attribute {
 
 impl Attribute {
     /// Creates a new empty attribute.
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Gets the value for a given element.
-    pub fn get(&self, id: StableId) -> Option<&AttributeValue> { self.values.get(&id) }
+    pub fn get(&self, id: StableId) -> Option<&AttributeValue> {
+        self.values.get(&id)
+    }
 
     /// Sets the value for a given element.
-    pub fn set(&mut self, id: StableId, value: AttributeValue) { self.values.insert(id, value); }
+    pub fn set(&mut self, id: StableId, value: AttributeValue) {
+        self.values.insert(id, value);
+    }
 
     /// Removes the value for a given element, returning it if present.
-    pub fn remove(&mut self, id: StableId) -> Option<AttributeValue> { self.values.remove(&id) }
+    pub fn remove(&mut self, id: StableId) -> Option<AttributeValue> {
+        self.values.remove(&id)
+    }
 
     /// Returns whether a value exists for the given element.
-    pub fn contains(&self, id: StableId) -> bool { self.values.contains_key(&id) }
+    pub fn contains(&self, id: StableId) -> bool {
+        self.values.contains_key(&id)
+    }
 
     /// Returns an iterator over all `(StableId, &AttributeValue)` pairs.
     pub fn iter(&self) -> impl Iterator<Item = (StableId, &AttributeValue)> + '_ {
@@ -64,13 +74,19 @@ impl Attribute {
     }
 
     /// Returns the number of elements with values.
-    pub fn len(&self) -> usize { self.values.len() }
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
 
     /// Returns whether no elements have values.
-    pub fn is_empty(&self) -> bool { self.values.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
 
     /// Removes all values.
-    pub fn clear(&mut self) { self.values.clear(); }
+    pub fn clear(&mut self) {
+        self.values.clear();
+    }
 }
 
 /// All named attributes for one element type.
@@ -85,7 +101,9 @@ pub struct ElementAttributes {
 
 impl ElementAttributes {
     /// Creates a new empty element attributes container.
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Gets a value for a named attribute on a given element.
     pub fn get(&self, name: &str, id: StableId) -> Option<&AttributeValue> {
@@ -106,7 +124,9 @@ impl ElementAttributes {
     }
 
     /// Returns a reference to the named attribute, if it exists.
-    pub fn attribute(&self, name: &str) -> Option<&Attribute> { self.attrs.get(name) }
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attrs.get(name)
+    }
 
     /// Returns a mutable reference to the named attribute, creating it if absent.
     pub fn attribute_mut(&mut self, name: &str) -> &mut Attribute {
@@ -114,13 +134,19 @@ impl ElementAttributes {
     }
 
     /// Removes an entire named attribute, returning it if present.
-    pub fn remove_attribute(&mut self, name: &str) -> Option<Attribute> { self.attrs.remove(name) }
+    pub fn remove_attribute(&mut self, name: &str) -> Option<Attribute> {
+        self.attrs.remove(name)
+    }
 
     /// Returns an iterator over all attribute names.
-    pub fn names(&self) -> impl Iterator<Item = &str> { self.attrs.keys().map(String::as_str) }
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.attrs.keys().map(String::as_str)
+    }
 
     /// Returns whether there are no named attributes.
-    pub fn is_empty(&self) -> bool { self.attrs.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.attrs.is_empty()
+    }
 }
 
 /// Complete attribute storage for a Solid.
@@ -144,7 +170,9 @@ pub struct SolidAttributes {
 
 impl SolidAttributes {
     /// Creates a new empty attribute store.
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Returns whether all element attribute stores are empty.
     pub fn is_empty(&self) -> bool {

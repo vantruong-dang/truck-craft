@@ -46,7 +46,9 @@ pub struct CompressedEdgeIndex {
 }
 
 impl From<(usize, bool)> for CompressedEdgeIndex {
-    fn from((index, orientation): (usize, bool)) -> Self { Self { index, orientation } }
+    fn from((index, orientation): (usize, bool)) -> Self {
+        Self { index, orientation }
+    }
 }
 
 /// Face-local use of an edge in a compressed boundary.
@@ -372,7 +374,9 @@ impl<P: Clone, C: Clone, S: Clone> Shell<P, C, S> {
     pub fn compress_with_exact_face_trims(
         &self,
     ) -> CompressedTrimmedShell<P, C, S, <C as ExactParameterBoundary2D<S>>::BoundaryCurve>
-    where C: ExactParameterBoundary2D<S> {
+    where
+        C: ExactParameterBoundary2D<S>,
+    {
         self.compress_with_face_trims(|edge, surface| {
             edge.with_curve(|curve| curve.exact_parameter_boundary_2d(surface))
         })
@@ -454,7 +458,9 @@ impl<S, T> CompressedTrimmedFace<S, T> {
 
     /// Clones into a plain `CompressedFace` without cloning trim data.
     pub fn cloned_without_trims(&self) -> CompressedFace<S>
-    where S: Clone {
+    where
+        S: Clone,
+    {
         CompressedFace {
             boundaries: self
                 .boundaries
@@ -497,7 +503,9 @@ where
     ///
     /// Vertices and sampled edge curves define the box. Unbounded curves are
     /// skipped rather than panicking.
-    pub fn bounding_box(&self) -> BoundingBox<P> { self.bounding_box_with(|point| point) }
+    pub fn bounding_box(&self) -> BoundingBox<P> {
+        self.bounding_box_with(|point| point)
+    }
 
     /// Bounding box of the shell's geometry, with every sampled point passed
     /// through `map` first.
@@ -608,7 +616,8 @@ impl<P, C, S, T> CompressedTrimmedShell<P, C, S, T> {
     where
         P: Clone,
         C: Clone,
-        S: Clone, {
+        S: Clone,
+    {
         CompressedShell {
             vertices: self.vertices.clone(),
             edges: self.edges.clone(),
@@ -643,7 +652,8 @@ impl<P, C, S, T> CompressedTrimmedSolid<P, C, S, T> {
     where
         P: Clone,
         C: Clone,
-        S: Clone, {
+        S: Clone,
+    {
         CompressedSolid {
             boundaries: self
                 .boundaries
@@ -659,7 +669,9 @@ impl<P, C, S, T> CompressedTrimmedSolid<P, C, S, T> {
 impl<P: Clone, C: Clone, S: Clone> CompressedShell<P, C, S> {
     /// Maps the shared edge curves into a new [`CompressedShell`].
     pub fn map_curves<D, F>(&self, mut map_curve: F) -> CompressedShell<P, D, S>
-    where F: FnMut(&C) -> D {
+    where
+        F: FnMut(&C) -> D,
+    {
         CompressedShell {
             vertices: self.vertices.clone(),
             edges: self
@@ -679,7 +691,9 @@ impl<P: Clone, C: Clone, S: Clone> CompressedShell<P, C, S> {
 
     /// Attaches face-local trims to each edge-use in this compressed shell.
     pub fn with_face_trims<T, F>(&self, mut trim_curve: F) -> CompressedTrimmedShell<P, C, S, T>
-    where F: FnMut(&C, &S) -> Option<T> {
+    where
+        F: FnMut(&C, &S) -> Option<T>,
+    {
         CompressedTrimmedShell {
             vertices: self.vertices.clone(),
             edges: self.edges.clone(),
@@ -716,7 +730,9 @@ impl<P: Clone, C: Clone, S: Clone> CompressedShell<P, C, S> {
     pub fn with_exact_face_trims(
         &self,
     ) -> CompressedTrimmedShell<P, C, S, <C as ExactParameterBoundary2D<S>>::BoundaryCurve>
-    where C: ExactParameterBoundary2D<S> {
+    where
+        C: ExactParameterBoundary2D<S>,
+    {
         self.with_face_trims(|curve, surface| curve.exact_parameter_boundary_2d(surface))
     }
 }
@@ -724,7 +740,9 @@ impl<P: Clone, C: Clone, S: Clone> CompressedShell<P, C, S> {
 impl<P: Clone, C: Clone, S: Clone> CompressedSolid<P, C, S> {
     /// Maps the shared edge curves into a new [`CompressedSolid`].
     pub fn map_curves<D, F>(&self, mut map_curve: F) -> CompressedSolid<P, D, S>
-    where F: FnMut(&C) -> D {
+    where
+        F: FnMut(&C) -> D,
+    {
         CompressedSolid {
             boundaries: self
                 .boundaries
@@ -738,7 +756,9 @@ impl<P: Clone, C: Clone, S: Clone> CompressedSolid<P, C, S> {
 
     /// Attaches face-local trims to each edge-use in this compressed solid.
     pub fn with_face_trims<T, F>(&self, mut trim_curve: F) -> CompressedTrimmedSolid<P, C, S, T>
-    where F: FnMut(&C, &S) -> Option<T> {
+    where
+        F: FnMut(&C, &S) -> Option<T>,
+    {
         CompressedTrimmedSolid {
             boundaries: self
                 .boundaries
@@ -752,7 +772,9 @@ impl<P: Clone, C: Clone, S: Clone> CompressedSolid<P, C, S> {
     pub fn with_exact_face_trims(
         &self,
     ) -> CompressedTrimmedSolid<P, C, S, <C as ExactParameterBoundary2D<S>>::BoundaryCurve>
-    where C: ExactParameterBoundary2D<S> {
+    where
+        C: ExactParameterBoundary2D<S>,
+    {
         self.with_face_trims(|curve, surface| curve.exact_parameter_boundary_2d(surface))
     }
 }
@@ -796,7 +818,9 @@ impl<P: Clone, C: Clone, S: Clone> Solid<P, C, S> {
     pub fn compress_with_exact_face_trims(
         &self,
     ) -> CompressedTrimmedSolid<P, C, S, <C as ExactParameterBoundary2D<S>>::BoundaryCurve>
-    where C: ExactParameterBoundary2D<S> {
+    where
+        C: ExactParameterBoundary2D<S>,
+    {
         self.compress_with_face_trims(|edge, surface| {
             edge.curve().exact_parameter_boundary_2d(surface)
         })
@@ -877,7 +901,8 @@ fn hash_shell_geometry<P, C, S>(shell: &CompressedShell<P, C, S>, hasher: &mut C
 where
     P: DeterministicContentHash,
     C: DeterministicContentHash,
-    S: DeterministicContentHash, {
+    S: DeterministicContentHash,
+{
     shell.vertices.content_hash(hasher);
     shell
         .edges
@@ -1123,7 +1148,9 @@ where
     S: Clone + Deserialize<'de>,
 {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where D: serde::Deserializer<'de> {
+    where
+        D: serde::Deserializer<'de>,
+    {
         use serde::de::Error;
         let compressed = CompressedShell::<P, C, S>::deserialize(deserializer)?;
         Shell::extract(compressed).map_err(D::Error::custom)
@@ -1154,7 +1181,9 @@ where
     S: Clone + Deserialize<'de>,
 {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where D: serde::Deserializer<'de> {
+    where
+        D: serde::Deserializer<'de>,
+    {
         use serde::de::Error;
         let compressed = CompressedSolid::<P, C, S>::deserialize(deserializer)?;
         Solid::extract(compressed).map_err(D::Error::custom)
@@ -1185,7 +1214,9 @@ where
     S: Clone + Deserialize<'de>,
 {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where D: serde::Deserializer<'de> {
+    where
+        D: serde::Deserializer<'de>,
+    {
         Shell::deserialize(deserializer).map(|mut shell| {
             // SAFETY: a serialized Face round-trips through a single-element Shell, so pop always succeeds.
             shell.pop().unwrap()

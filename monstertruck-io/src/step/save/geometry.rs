@@ -133,7 +133,9 @@ where
     P::Diff: ConstStepLength,
 {
     #[inline(always)]
-    fn step_length(&self) -> usize { <Self as ConstStepLength>::LENGTH }
+    fn step_length(&self) -> usize {
+        <Self as ConstStepLength>::LENGTH
+    }
 }
 
 impl<P> ConstStepLength for Line<P>
@@ -147,7 +149,8 @@ where
 impl<P> StepCurve for Line<P> {}
 
 impl<P> StepFormat for PolylineCurve<P>
-where P: Copy + ConstStepLength + StepFormat
+where
+    P: Copy + ConstStepLength + StepFormat,
 {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
         f.write_fmt(format_args!(
@@ -161,13 +164,16 @@ where P: Copy + ConstStepLength + StepFormat
 
 impl<P: ConstStepLength> StepLength for PolylineCurve<P> {
     #[inline(always)]
-    fn step_length(&self) -> usize { 1 + self.0.len() * P::LENGTH }
+    fn step_length(&self) -> usize {
+        1 + self.0.len() * P::LENGTH
+    }
 }
 
 impl<P> StepCurve for PolylineCurve<P> {}
 
 impl<P> StepFormat for BsplineCurve<P>
-where P: Copy + ConstStepLength + StepFormat
+where
+    P: Copy + ConstStepLength + StepFormat,
 {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
         let (knots, multi) = self.knot_vector().to_single_multi();
@@ -190,7 +196,9 @@ where P: Copy + ConstStepLength + StepFormat
 
 impl<P> StepLength for BsplineCurve<P> {
     #[inline(always)]
-    fn step_length(&self) -> usize { self.control_points().len() + 1 }
+    fn step_length(&self) -> usize {
+        self.control_points().len() + 1
+    }
 }
 
 impl<P> StepCurve for BsplineCurve<P> {}
@@ -238,7 +246,9 @@ where
 
 impl<V> StepLength for NurbsCurve<V> {
     #[inline(always)]
-    fn step_length(&self) -> usize { self.control_points().len() + 1 }
+    fn step_length(&self) -> usize {
+        self.control_points().len() + 1
+    }
 }
 
 impl<V> StepCurve for NurbsCurve<V> {}
@@ -394,7 +404,9 @@ impl_const_step_length!(Processor<TrimmedCurve<UnitParabola<Point3>>, Matrix4>, 
 
 impl<C, M: One> StepCurve for Processor<C, M> {
     #[inline(always)]
-    fn same_sense(&self) -> bool { self.orientation() }
+    fn same_sense(&self) -> bool {
+        self.orientation()
+    }
 }
 
 impl<C, S0, S1> StepFormat for IntersectionCurve<C, S0, S1>
@@ -490,7 +502,9 @@ where
 
 impl<C: StepCurve, S0, S1> StepCurve for IntersectionCurve<C, S0, S1> {
     #[inline(always)]
-    fn same_sense(&self) -> bool { self.leader().same_sense() }
+    fn same_sense(&self) -> bool {
+        self.leader().same_sense()
+    }
 }
 
 impl<C, S> StepFormat for ParameterCurve<C, S>
@@ -519,7 +533,9 @@ where
 }
 
 impl<C: StepLength, S: StepLength> StepLength for ParameterCurve<C, S> {
-    fn step_length(&self) -> usize { 3 + self.curve().step_length() + self.surface().step_length() }
+    fn step_length(&self) -> usize {
+        3 + self.curve().step_length() + self.surface().step_length()
+    }
 }
 
 impl<C, S> ConstStepLength for ParameterCurve<C, S>
@@ -532,7 +548,9 @@ where
 
 impl<C: StepCurve, S> StepCurve for ParameterCurve<C, S> {
     #[inline(always)]
-    fn same_sense(&self) -> bool { self.curve().same_sense() }
+    fn same_sense(&self) -> bool {
+        self.curve().same_sense()
+    }
 }
 
 impl StepFormat for ModelingConic2D {
@@ -698,7 +716,9 @@ impl_const_step_length!(Processor<Torus, Matrix4>, 5);
 
 impl StepSurface for Processor<Torus, Matrix4> {
     #[inline(always)]
-    fn same_sense(&self) -> bool { self.orientation() }
+    fn same_sense(&self) -> bool {
+        self.orientation()
+    }
 }
 
 impl StepFormat for Torus {
@@ -710,7 +730,8 @@ impl_const_step_length!(Torus, 5);
 impl StepSurface for Torus {}
 
 impl<P> StepFormat for BsplineSurface<P>
-where P: Copy + StepFormat
+where
+    P: Copy + StepFormat,
 {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
         let control_points = self.control_points();
@@ -748,7 +769,9 @@ where P: Copy + StepFormat
 
 impl<P> StepLength for BsplineSurface<P> {
     #[inline(always)]
-    fn step_length(&self) -> usize { 1 + self.control_points().iter().map(Vec::len).sum::<usize>() }
+    fn step_length(&self) -> usize {
+        1 + self.control_points().iter().map(Vec::len).sum::<usize>()
+    }
 }
 impl<P> StepSurface for BsplineSurface<P> {}
 
@@ -810,12 +833,15 @@ where
 
 impl<V> StepLength for NurbsSurface<V> {
     #[inline(always)]
-    fn step_length(&self) -> usize { 1 + self.control_points().iter().map(Vec::len).sum::<usize>() }
+    fn step_length(&self) -> usize {
+        1 + self.control_points().iter().map(Vec::len).sum::<usize>()
+    }
 }
 impl<V> StepSurface for NurbsSurface<V> {}
 
 impl<C> StepFormat for ExtrusionSurface<C, Vector3>
-where C: StepLength + StepFormat
+where
+    C: StepLength + StepFormat,
 {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
         let curve = self.entity_curve();
@@ -830,7 +856,9 @@ where C: StepLength + StepFormat
     }
 }
 impl<C: StepLength> StepLength for ExtrusionSurface<C, Vector3> {
-    fn step_length(&self) -> usize { 1 + self.entity_curve().step_length() + Vector3::LENGTH }
+    fn step_length(&self) -> usize {
+        1 + self.entity_curve().step_length() + Vector3::LENGTH
+    }
 }
 impl<C: ConstStepLength> ConstStepLength for ExtrusionSurface<C, Vector3> {
     const LENGTH: usize = 1 + C::LENGTH + Vector3::LENGTH;
@@ -839,11 +867,14 @@ impl<C> StepSurface for ExtrusionSurface<C, Vector3> {}
 
 impl<C, T: One> StepSurface for Processor<ExtrusionSurface<C, Vector3>, T> {
     #[inline(always)]
-    fn same_sense(&self) -> bool { self.orientation() }
+    fn same_sense(&self) -> bool {
+        self.orientation()
+    }
 }
 
 impl<C> StepFormat for RevolutionSurface<C>
-where C: StepLength + StepFormat
+where
+    C: StepLength + StepFormat,
 {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
         let curve = self.entity_curve();
@@ -863,7 +894,9 @@ where C: StepLength + StepFormat
 
 impl<C: StepLength> StepLength for RevolutionSurface<C> {
     #[inline(always)]
-    fn step_length(&self) -> usize { 4 + self.entity_curve().step_length() }
+    fn step_length(&self) -> usize {
+        4 + self.entity_curve().step_length()
+    }
 }
 
 impl<C: ConstStepLength> ConstStepLength for RevolutionSurface<C> {
@@ -872,11 +905,14 @@ impl<C: ConstStepLength> ConstStepLength for RevolutionSurface<C> {
 
 impl<C> StepSurface for RevolutionSurface<C> {
     #[inline(always)]
-    fn same_sense(&self) -> bool { false }
+    fn same_sense(&self) -> bool {
+        false
+    }
 }
 
 impl<C> StepFormat for Processor<RevolutionSurface<C>, Matrix4>
-where C: StepLength + Transformed<Matrix4> + StepFormat
+where
+    C: StepLength + Transformed<Matrix4> + StepFormat,
 {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
         let surface = self.entity();
@@ -900,12 +936,16 @@ where C: StepLength + Transformed<Matrix4> + StepFormat
     }
 }
 impl<C: StepLength> StepLength for Processor<RevolutionSurface<C>, Matrix4> {
-    fn step_length(&self) -> usize { self.entity().step_length() }
+    fn step_length(&self) -> usize {
+        self.entity().step_length()
+    }
 }
 
 impl<C, T: One> StepSurface for Processor<RevolutionSurface<C>, T> {
     #[inline(always)]
-    fn same_sense(&self) -> bool { !self.orientation() }
+    fn same_sense(&self) -> bool {
+        !self.orientation()
+    }
 }
 
 /// Placement of a STEP `CYLINDRICAL_SURFACE`, expressed in world coordinates.

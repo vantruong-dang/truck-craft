@@ -232,7 +232,9 @@ fn sample_curve(curve: &Curve3D, out: &mut Vec<Point3>) {
     }
 }
 
-fn finite(v: Vector3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn finite(v: Vector3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
 
 // --------------------------------------------------------- the measurement
 
@@ -437,9 +439,13 @@ mod matrix {
         Matrix4, Point3, SquareMatrix, Transform,
     };
 
-    pub fn invert(matrix: &Matrix4) -> Option<Matrix4> { matrix.invert() }
+    pub fn invert(matrix: &Matrix4) -> Option<Matrix4> {
+        matrix.invert()
+    }
 
-    pub fn transform_point(matrix: &Matrix4, p: Point3) -> Point3 { matrix.transform_point(p) }
+    pub fn transform_point(matrix: &Matrix4, p: Point3) -> Point3 {
+        matrix.transform_point(p)
+    }
 }
 
 // ----------------------------------------- emitted-net fidelity (not extent)

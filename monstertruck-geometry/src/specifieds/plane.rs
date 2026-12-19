@@ -12,27 +12,37 @@ impl Plane {
     }
     /// Returns the origin
     #[inline(always)]
-    pub const fn origin(&self) -> Point3 { self.o }
+    pub const fn origin(&self) -> Point3 {
+        self.o
+    }
     /// Returns the u-axis
     #[inline(always)]
-    pub fn axis_u(&self) -> Vector3 { self.p - self.o }
+    pub fn axis_u(&self) -> Vector3 {
+        self.p - self.o
+    }
     /// Returns the v-axis
     #[inline(always)]
-    pub fn axis_v(&self) -> Vector3 { self.q - self.o }
+    pub fn axis_v(&self) -> Vector3 {
+        self.q - self.o
+    }
     /// Deprecated alias for [`axis_u`](Plane::axis_u).
     ///
     /// Renamed for `<property>_<direction>` consistency with `derivative_u`,
     /// `knot_vector_u` and `cut_u`, which is the convention across this crate.
     #[deprecated(since = "0.3.4", note = "renamed to `axis_u`")]
     #[inline(always)]
-    pub fn u_axis(&self) -> Vector3 { self.axis_u() }
+    pub fn u_axis(&self) -> Vector3 {
+        self.axis_u()
+    }
     /// Deprecated alias for [`axis_v`](Plane::axis_v).
     ///
     /// Renamed for `<property>_<direction>` consistency with `derivative_v`,
     /// `knot_vector_v` and `cut_v`, which is the convention across this crate.
     #[deprecated(since = "0.3.4", note = "renamed to `axis_v`")]
     #[inline(always)]
-    pub fn v_axis(&self) -> Vector3 { self.axis_v() }
+    pub fn v_axis(&self) -> Vector3 {
+        self.axis_v()
+    }
     /// Returns the normal
     /// # Examples
     /// ```
@@ -45,7 +55,9 @@ impl Plane {
     /// assert_near!(plane.normal(), Vector3::unit_z());
     /// ```
     #[inline(always)]
-    pub fn normal(&self) -> Vector3 { self.axis_u().cross(self.axis_v()).normalize() }
+    pub fn normal(&self) -> Vector3 {
+        self.axis_u().cross(self.axis_v()).normalize()
+    }
     /// Gets the parameter of `pt` in plane's matrix.
     /// # Examples
     /// ```
@@ -120,15 +132,25 @@ impl ParametricSurface for Plane {
         self.o + u * (self.p - self.o) + v * (self.q - self.o)
     }
     #[inline(always)]
-    fn derivative_u(&self, _: f64, _: f64) -> Vector3 { self.p - self.o }
+    fn derivative_u(&self, _: f64, _: f64) -> Vector3 {
+        self.p - self.o
+    }
     #[inline(always)]
-    fn derivative_v(&self, _: f64, _: f64) -> Vector3 { self.q - self.o }
+    fn derivative_v(&self, _: f64, _: f64) -> Vector3 {
+        self.q - self.o
+    }
     #[inline(always)]
-    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     #[inline(always)]
-    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     #[inline(always)]
-    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     /// The unit square `[0, 1] x [0, 1]` -- a FICTION, and a load-bearing one.
     ///
     /// A plane is unbounded in both parameters: `evaluate(u, v)` is defined and
@@ -188,11 +210,17 @@ impl ParametricSurface for Plane {
 
 impl ParametricSurface3D for Plane {
     #[inline(always)]
-    fn normal(&self, _: f64, _: f64) -> Vector3 { self.normal() }
+    fn normal(&self, _: f64, _: f64) -> Vector3 {
+        self.normal()
+    }
     #[inline(always)]
-    fn normal_uder(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn normal_uder(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     #[inline(always)]
-    fn normal_vder(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn normal_vder(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
 }
 
 impl BoundedSurface for Plane {}
@@ -207,7 +235,9 @@ impl Invertible for Plane {
         }
     }
     #[inline(always)]
-    fn invert(&mut self) { *self = self.inverse(); }
+    fn invert(&mut self) {
+        *self = self.inverse();
+    }
 }
 
 impl IncludeCurve<Line<Point3>> for Plane {
@@ -314,7 +344,9 @@ impl From<Plane> for BsplineSurface<Point3> {
 }
 
 impl ToSameGeometry<BsplineSurface<Point3>> for Plane {
-    fn to_same_geometry(&self) -> BsplineSurface<Point3> { (*self).into() }
+    fn to_same_geometry(&self) -> BsplineSurface<Point3> {
+        (*self).into()
+    }
 }
 
 // -- v2 scalar-generic impls ------------------------------------------------
@@ -331,24 +363,40 @@ impl v2::ParametricSurface for Plane {
         self.o + u * (self.p - self.o) + v * (self.q - self.o)
     }
     #[inline(always)]
-    fn derivative_u(&self, _: f64, _: f64) -> Vector3 { self.p - self.o }
+    fn derivative_u(&self, _: f64, _: f64) -> Vector3 {
+        self.p - self.o
+    }
     #[inline(always)]
-    fn derivative_v(&self, _: f64, _: f64) -> Vector3 { self.q - self.o }
+    fn derivative_v(&self, _: f64, _: f64) -> Vector3 {
+        self.q - self.o
+    }
     #[inline(always)]
-    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     #[inline(always)]
-    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     #[inline(always)]
-    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     #[inline(always)]
-    fn period_u(&self) -> Option<f64> { None }
+    fn period_u(&self) -> Option<f64> {
+        None
+    }
     #[inline(always)]
-    fn period_v(&self) -> Option<f64> { None }
+    fn period_v(&self) -> Option<f64> {
+        None
+    }
 }
 
 impl v2::BoundedSurface for Plane {
     #[inline(always)]
-    fn range_tuple(&self) -> ((f64, f64), (f64, f64)) { ((0.0, 1.0), (0.0, 1.0)) }
+    fn range_tuple(&self) -> ((f64, f64), (f64, f64)) {
+        ((0.0, 1.0), (0.0, 1.0))
+    }
 }
 
 impl v2::ParametricSurface3D for Plane {}

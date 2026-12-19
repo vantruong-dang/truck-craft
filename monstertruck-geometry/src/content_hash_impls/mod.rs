@@ -14,7 +14,9 @@ use crate::specifieds::*;
 // ---------------------------------------------------------------------------
 
 impl DeterministicContentHash for KnotVector {
-    fn content_hash<H: Hasher>(&self, state: &mut H) { self.as_slice().content_hash(state); }
+    fn content_hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().content_hash(state);
+    }
 }
 
 impl<P: DeterministicContentHash> DeterministicContentHash for BsplineCurve<P> {

@@ -55,19 +55,27 @@ impl<P, C, S, T> TrimmedFace<P, C, S, T> {
 
     /// Returns the wrapped face.
     #[inline(always)]
-    pub const fn face(&self) -> &Face<P, C, S> { &self.face }
+    pub const fn face(&self) -> &Face<P, C, S> {
+        &self.face
+    }
 
     /// Returns the face-local trims matching [`Face::absolute_boundaries`].
     #[inline(always)]
-    pub const fn trims(&self) -> &Vec<Vec<Option<T>>> { &self.trims }
+    pub const fn trims(&self) -> &Vec<Vec<Option<T>>> {
+        &self.trims
+    }
 
     /// Consumes `self` and drops trim storage.
     #[inline(always)]
-    pub fn erase_trims(self) -> Face<P, C, S> { self.face }
+    pub fn erase_trims(self) -> Face<P, C, S> {
+        self.face
+    }
 
     /// Destructures into the face and trim storage.
     #[inline(always)]
-    pub fn into_parts(self) -> TrimmedFaceParts<P, C, S, T> { (self.face, self.trims) }
+    pub fn into_parts(self) -> TrimmedFaceParts<P, C, S, T> {
+        (self.face, self.trims)
+    }
 }
 
 impl<P, C, S, T> From<Face<P, C, S>> for TrimmedFace<P, C, S, T> {
@@ -82,7 +90,9 @@ impl<P, C, S, T> From<Face<P, C, S>> for TrimmedFace<P, C, S, T> {
 }
 
 impl<P, C, S, T> From<TrimmedFace<P, C, S, T>> for Face<P, C, S> {
-    fn from(face: TrimmedFace<P, C, S, T>) -> Self { face.erase_trims() }
+    fn from(face: TrimmedFace<P, C, S, T>) -> Self {
+        face.erase_trims()
+    }
 }
 
 impl<P, C, S, T> FromIterator<TrimmedFace<P, C, S, T>> for TrimmedShell<P, C, S, T> {
@@ -96,7 +106,9 @@ impl<P, C, S, T> FromIterator<TrimmedFace<P, C, S, T>> for TrimmedShell<P, C, S,
 impl<P, C, S, T> TrimmedShell<P, C, S, T> {
     /// Returns the faces.
     #[inline(always)]
-    pub const fn faces(&self) -> &Vec<TrimmedFace<P, C, S, T>> { &self.face_list }
+    pub const fn faces(&self) -> &Vec<TrimmedFace<P, C, S, T>> {
+        &self.face_list
+    }
 
     /// Consumes `self` and drops trim storage.
     pub fn erase_trims(self) -> Shell<P, C, S> {
@@ -123,11 +135,15 @@ impl<P, C, S, T> TrimmedShell<P, C, S, T> {
 }
 
 impl<P, C, S, T> From<Shell<P, C, S>> for TrimmedShell<P, C, S, T> {
-    fn from(shell: Shell<P, C, S>) -> Self { shell.into_iter().map(TrimmedFace::from).collect() }
+    fn from(shell: Shell<P, C, S>) -> Self {
+        shell.into_iter().map(TrimmedFace::from).collect()
+    }
 }
 
 impl<P, C, S, T> From<TrimmedShell<P, C, S, T>> for Shell<P, C, S> {
-    fn from(shell: TrimmedShell<P, C, S, T>) -> Self { shell.erase_trims() }
+    fn from(shell: TrimmedShell<P, C, S, T>) -> Self {
+        shell.erase_trims()
+    }
 }
 
 impl<P, C, S, T> TrimmedSolid<P, C, S, T> {
@@ -148,7 +164,9 @@ impl<P, C, S, T> TrimmedSolid<P, C, S, T> {
     /// Use [`Self::try_new`] whenever the boundaries come from data rather
     /// than from a construction that already established the invariant.
     #[inline(always)]
-    pub const fn new(boundaries: Vec<TrimmedShell<P, C, S, T>>) -> Self { Self { boundaries } }
+    pub const fn new(boundaries: Vec<TrimmedShell<P, C, S, T>>) -> Self {
+        Self { boundaries }
+    }
 
     /// Creates a trimmed solid whose boundaries must be non-empty, connected,
     /// and closed manifold -- the SAME precondition as [`Solid::try_new`],
@@ -171,11 +189,15 @@ impl<P, C, S, T> TrimmedSolid<P, C, S, T> {
 
     /// Returns the boundary shells.
     #[inline(always)]
-    pub const fn boundaries(&self) -> &Vec<TrimmedShell<P, C, S, T>> { &self.boundaries }
+    pub const fn boundaries(&self) -> &Vec<TrimmedShell<P, C, S, T>> {
+        &self.boundaries
+    }
 
     /// Consumes `self` and returns the boundary shells.
     #[inline(always)]
-    pub fn into_boundaries(self) -> Vec<TrimmedShell<P, C, S, T>> { self.boundaries }
+    pub fn into_boundaries(self) -> Vec<TrimmedShell<P, C, S, T>> {
+        self.boundaries
+    }
 
     /// Consumes `self` and drops trim storage.
     pub fn erase_trims(self) -> Solid<P, C, S> {
@@ -201,7 +223,9 @@ impl<P, C, S, T> From<Solid<P, C, S>> for TrimmedSolid<P, C, S, T> {
 }
 
 impl<P, C, S, T> From<TrimmedSolid<P, C, S, T>> for Solid<P, C, S> {
-    fn from(solid: TrimmedSolid<P, C, S, T>) -> Self { solid.erase_trims() }
+    fn from(solid: TrimmedSolid<P, C, S, T>) -> Self {
+        solid.erase_trims()
+    }
 }
 
 impl<P, C, S, T> FromIterator<TrimmedShell<P, C, S, T>> for TrimmedSolid<P, C, S, T> {
@@ -215,7 +239,9 @@ impl<P, C, S, T> FromIterator<TrimmedShell<P, C, S, T>> for TrimmedSolid<P, C, S
 impl<P: Clone, C: Clone, S: Clone> Shell<P, C, S> {
     /// Creates a runtime trimmed shell by evaluating `trim_curve` for each edge-use.
     pub fn to_trimmed_with_face_trims<T, F>(&self, mut trim_curve: F) -> TrimmedShell<P, C, S, T>
-    where F: FnMut(&Edge<P, C>, &S) -> Option<T> {
+    where
+        F: FnMut(&Edge<P, C>, &S) -> Option<T>,
+    {
         self.iter()
             .map(|face| {
                 let surface = face.surface();
@@ -233,7 +259,9 @@ impl<P: Clone, C: Clone, S: Clone> Shell<P, C, S> {
     pub fn to_trimmed_with_exact_face_trims(
         &self,
     ) -> TrimmedShell<P, C, S, <C as ExactParameterBoundary2D<S>>::BoundaryCurve>
-    where C: ExactParameterBoundary2D<S> {
+    where
+        C: ExactParameterBoundary2D<S>,
+    {
         self.to_trimmed_with_face_trims(|edge, surface| {
             edge.curve().exact_parameter_boundary_2d(surface)
         })
@@ -243,7 +271,9 @@ impl<P: Clone, C: Clone, S: Clone> Shell<P, C, S> {
 impl<P: Clone, C: Clone, S: Clone> Solid<P, C, S> {
     /// Creates a runtime trimmed solid by evaluating `trim_curve` for each edge-use.
     pub fn to_trimmed_with_face_trims<T, F>(&self, mut trim_curve: F) -> TrimmedSolid<P, C, S, T>
-    where F: FnMut(&Edge<P, C>, &S) -> Option<T> {
+    where
+        F: FnMut(&Edge<P, C>, &S) -> Option<T>,
+    {
         TrimmedSolid {
             boundaries: self
                 .boundaries()
@@ -257,7 +287,9 @@ impl<P: Clone, C: Clone, S: Clone> Solid<P, C, S> {
     pub fn to_trimmed_with_exact_face_trims(
         &self,
     ) -> TrimmedSolid<P, C, S, <C as ExactParameterBoundary2D<S>>::BoundaryCurve>
-    where C: ExactParameterBoundary2D<S> {
+    where
+        C: ExactParameterBoundary2D<S>,
+    {
         self.to_trimmed_with_face_trims(|edge, surface| {
             edge.curve().exact_parameter_boundary_2d(surface)
         })

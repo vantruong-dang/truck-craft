@@ -134,7 +134,9 @@ impl<S> ParameterBoundary2D<S> for PolylineCurve<Point3> {}
 impl<P: monstertruck_core::DeterministicContentHash> monstertruck_core::DeterministicContentHash
     for PolylineCurve<P>
 {
-    fn content_hash<H: std::hash::Hasher>(&self, state: &mut H) { self.0.content_hash(state); }
+    fn content_hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.content_hash(state);
+    }
 }
 
 mod attributes;

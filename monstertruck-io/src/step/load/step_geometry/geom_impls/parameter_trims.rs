@@ -346,7 +346,9 @@ fn projected_conic_transform_on_plane(transform: &Matrix4, plane: &Plane) -> Mat
 }
 
 fn pcurve_matches_surface_curve<C>(curve: &C, trim: &Curve2D, surface: &Surface) -> bool
-where C: ParametricCurve3D<Point = Point3> + BoundedCurve {
+where
+    C: ParametricCurve3D<Point = Point3> + BoundedCurve,
+{
     let (t0, t1) = curve.range_tuple();
     [
         t0,

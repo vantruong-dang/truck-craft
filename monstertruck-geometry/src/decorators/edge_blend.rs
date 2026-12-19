@@ -18,28 +18,44 @@ impl<C0, S0, C1, S1, F0, F1> EdgeBlendSurface<C0, S0, F0, C1, S1, F1> {
     }
     /// Returns the first boundary parameter curve.
     #[inline]
-    pub fn pcurve0(&self) -> &ParameterCurve<C0, S0> { &self.pcurve0 }
+    pub fn pcurve0(&self) -> &ParameterCurve<C0, S0> {
+        &self.pcurve0
+    }
     /// Returns the second boundary parameter curve.
     #[inline]
-    pub fn pcurve1(&self) -> &ParameterCurve<C1, S1> { &self.pcurve1 }
+    pub fn pcurve1(&self) -> &ParameterCurve<C1, S1> {
+        &self.pcurve1
+    }
     /// Returns a mutable reference to the first boundary parameter curve.
     #[inline]
-    pub fn pcurve0_mut(&mut self) -> &mut ParameterCurve<C0, S0> { &mut self.pcurve0 }
+    pub fn pcurve0_mut(&mut self) -> &mut ParameterCurve<C0, S0> {
+        &mut self.pcurve0
+    }
     /// Returns a mutable reference to the second boundary parameter curve.
     #[inline]
-    pub fn pcurve1_mut(&mut self) -> &mut ParameterCurve<C1, S1> { &mut self.pcurve1 }
+    pub fn pcurve1_mut(&mut self) -> &mut ParameterCurve<C1, S1> {
+        &mut self.pcurve1
+    }
     /// Returns the first tangent-magnitude function.
     #[inline]
-    pub fn magnitude0(&self) -> &F0 { &self.magnitude0 }
+    pub fn magnitude0(&self) -> &F0 {
+        &self.magnitude0
+    }
     /// Returns the second tangent-magnitude function.
     #[inline]
-    pub fn magnitude1(&self) -> &F1 { &self.magnitude1 }
+    pub fn magnitude1(&self) -> &F1 {
+        &self.magnitude1
+    }
     /// Returns a mutable reference to the first tangent-magnitude function.
     #[inline]
-    pub fn magnitude0_mut(&mut self) -> &mut F0 { &mut self.magnitude0 }
+    pub fn magnitude0_mut(&mut self) -> &mut F0 {
+        &mut self.magnitude0
+    }
     /// Returns a mutable reference to the second tangent-magnitude function.
     #[inline]
-    pub fn magnitude1_mut(&mut self) -> &mut F1 { &mut self.magnitude1 }
+    pub fn magnitude1_mut(&mut self) -> &mut F1 {
+        &mut self.magnitude1
+    }
 }
 
 /// The `order`-th derivative (with respect to `u`) of the four cubic Bezier
@@ -175,15 +191,25 @@ where
         Point3::from_vec(self.derivatives(0, u, v)[0][0])
     }
     #[inline]
-    fn derivative_u(&self, u: f64, v: f64) -> Self::Vector { self.derivative_mn(1, 0, u, v) }
+    fn derivative_u(&self, u: f64, v: f64) -> Self::Vector {
+        self.derivative_mn(1, 0, u, v)
+    }
     #[inline]
-    fn derivative_v(&self, u: f64, v: f64) -> Self::Vector { self.derivative_mn(0, 1, u, v) }
+    fn derivative_v(&self, u: f64, v: f64) -> Self::Vector {
+        self.derivative_mn(0, 1, u, v)
+    }
     #[inline]
-    fn derivative_uu(&self, u: f64, v: f64) -> Self::Vector { self.derivative_mn(2, 0, u, v) }
+    fn derivative_uu(&self, u: f64, v: f64) -> Self::Vector {
+        self.derivative_mn(2, 0, u, v)
+    }
     #[inline]
-    fn derivative_uv(&self, u: f64, v: f64) -> Self::Vector { self.derivative_mn(1, 1, u, v) }
+    fn derivative_uv(&self, u: f64, v: f64) -> Self::Vector {
+        self.derivative_mn(1, 1, u, v)
+    }
     #[inline]
-    fn derivative_vv(&self, u: f64, v: f64) -> Self::Vector { self.derivative_mn(0, 2, u, v) }
+    fn derivative_vv(&self, u: f64, v: f64) -> Self::Vector {
+        self.derivative_mn(0, 2, u, v)
+    }
     #[inline]
     fn parameter_range(&self) -> (ParameterRange, ParameterRange) {
         let range0 = self.pcurve0.parameter_range();

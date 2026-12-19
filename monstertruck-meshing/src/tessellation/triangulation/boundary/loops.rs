@@ -36,7 +36,9 @@ fn loop_signed_area(curve: &[SurfacePoint]) -> f64 {
         .fold(0.0, |sum, (p, q)| sum + (q.x + p.x) * (q.y - p.y))
 }
 
-fn loop_orientation(curve: &[SurfacePoint]) -> bool { loop_signed_area(curve) > 0.0 }
+fn loop_orientation(curve: &[SurfacePoint]) -> bool {
+    loop_signed_area(curve) > 0.0
+}
 
 fn normalize_closed_loop_winding(closed: &mut [Vec<SurfacePoint>]) {
     let outer_index = closed
@@ -243,7 +245,9 @@ impl PolyBoundary {
                 // SAFETY: open.len() == 2 was matched above.
                 let mut curve1 = open.pop().unwrap();
                 let mut curve0 = open.pop().unwrap();
-                fn end_pts<T: Copy>(vec: &[T]) -> (T, T) { (vec[0], vec[vec.len() - 1]) }
+                fn end_pts<T: Copy>(vec: &[T]) -> (T, T) {
+                    (vec[0], vec[vec.len() - 1])
+                }
                 let full_period_pair_aligned =
                     align_full_period_open_pair(&mut curve0, &mut curve1, surface);
                 let ((p0, p1), (q0, q1)) = (end_pts(&curve0), end_pts(&curve1));

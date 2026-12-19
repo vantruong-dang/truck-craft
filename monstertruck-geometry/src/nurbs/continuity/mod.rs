@@ -62,7 +62,8 @@ impl<P: ControlPoint<f64>> BsplineSurface<P> {
 }
 
 impl<V> NurbsSurface<V>
-where V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>
+where
+    V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>,
 {
     /// Reports whether this positive-weight NURBS representation can expose
     /// the requested derivatives along a full parameter-domain side.

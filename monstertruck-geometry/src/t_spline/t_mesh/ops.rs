@@ -3,7 +3,8 @@ use super::*;
 use std::fmt;
 
 impl<P> Tmesh<P>
-where P: ControlPoint<f64>
+where
+    P: ControlPoint<f64>,
 {
     /// Attempts to insert a new control point between two existing control points using the technique from \[Sederberg et al. 2003\]
     /// called local knot insertion (LKI), returning the added control point if successful. In order to do so, the knot vectors perpendicular
@@ -658,7 +659,8 @@ impl<P> fmt::Display for Tmesh<P> {
 }
 
 impl<P> Tmesh<P>
-where P: Clone
+where
+    P: Clone,
 {
     /// Subdivides a mesh by inserting a new control point parametrically halfway between every pair of connected control points
     /// already present in the mesh. This includes any implicit edges created during the subdivision of the mesh. Thus, a 2x2
@@ -676,7 +678,9 @@ where P: Clone
     /// # Borrows
     /// Mutably borrows every control point in `self.control_points`.
     pub fn subdivide<F>(&mut self, f: F) -> Result<()>
-    where F: Fn(P, P) -> P {
+    where
+        F: Fn(P, P) -> P,
+    {
         // Get all (pairs of) control points with horizontal point to point connections
         let righties: Vec<_> = self
             .control_points()
@@ -729,7 +733,8 @@ where P: Clone
 }
 
 impl<P> Clone for Tmesh<P>
-where P: Clone
+where
+    P: Clone,
 {
     fn clone(&self) -> Tmesh<P> {
         // Vector containing new point objects which have the same positions as the points in the original mesh
@@ -880,7 +885,8 @@ impl<T> Drop for Tmesh<T> {
 }
 
 impl<T> Tmesh<T>
-where T: Debug + Clone
+where
+    T: Debug + Clone,
 {
     /// Prints the knot vectors for every point in the mesh.
     ///
@@ -902,7 +908,8 @@ where T: Debug + Clone
     }
 }
 impl<P> Tmesh<P>
-where P: ControlPoint<f64> + Debug + Clone
+where
+    P: ControlPoint<f64> + Debug + Clone,
 {
     /// Creates a T-mesh from a quad mesh by converting to a T-NURCC, applying
     /// CC subdivision, and extracting a parametric surface patch.

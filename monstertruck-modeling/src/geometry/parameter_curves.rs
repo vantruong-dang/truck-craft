@@ -105,7 +105,9 @@ pub(super) fn boundary_matches_surface_curve(
 }
 
 fn boundary_curve_orientation<C>(curve: &C, boundary: &C) -> Option<bool>
-where C: ParametricCurve<Point = Point3> + BoundedCurve<Point = Point3> {
+where
+    C: ParametricCurve<Point = Point3> + BoundedCurve<Point = Point3>,
+{
     let curve_range = curve.range_tuple();
     let boundary_range = boundary.range_tuple();
     let samples = [0.0, 0.25, 0.5, 0.75, 1.0];

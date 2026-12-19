@@ -89,7 +89,8 @@ pub use parallelizable::*;
 
 /// Gathered the traits used in tessellation.
 pub trait PolylineableCurve:
-    ParametricCurve3D + BoundedCurve + ParameterDivision1D<Point = Point3> + Parallelizable {
+    ParametricCurve3D + BoundedCurve + ParameterDivision1D<Point = Point3> + Parallelizable
+{
 }
 impl<C: ParametricCurve3D + BoundedCurve + ParameterDivision1D<Point = Point3> + Parallelizable>
     PolylineableCurve for C
@@ -102,7 +103,8 @@ impl<S: ParametricSurface3D + ParameterDivision2D + Parallelizable> PreMeshableS
 
 /// The generated mesh can be trimmed only if the boundary curves ride strictly on a surface.
 pub trait MeshableSurface:
-    PreMeshableSurface + SearchParameter<SurfaceParameter, Point = Point3> {
+    PreMeshableSurface + SearchParameter<SurfaceParameter, Point = Point3>
+{
 }
 impl<S: PreMeshableSurface + SearchParameter<SurfaceParameter, Point = Point3>> MeshableSurface
     for S
@@ -111,7 +113,8 @@ impl<S: PreMeshableSurface + SearchParameter<SurfaceParameter, Point = Point3>> 
 
 /// The generated mesh can be trimmed if the boundary curves does not ride strictly on a surface.
 pub trait RobustMeshableSurface:
-    MeshableSurface + SearchNearestParameter<SurfaceParameter, Point = Point3> {
+    MeshableSurface + SearchNearestParameter<SurfaceParameter, Point = Point3>
+{
 }
 impl<S: MeshableSurface + SearchNearestParameter<SurfaceParameter, Point = Point3>>
     RobustMeshableSurface for S
@@ -292,7 +295,8 @@ impl MeshedShape for Shell<Point3, PolylineCurve, Option<PolygonMesh>> {
 }
 
 impl<P, C, S> MeshedShape for Solid<P, C, S>
-where Shell<P, C, S>: MeshedShape
+where
+    Shell<P, C, S>: MeshedShape,
 {
     fn to_polygon(&self) -> PolygonMesh {
         let mut polygon = PolygonMesh::default();
@@ -330,7 +334,8 @@ impl MeshedShape for CompressedShell<Point3, PolylineCurve, Option<PolygonMesh>>
 }
 
 impl<P, C, S> MeshedShape for CompressedSolid<P, C, S>
-where CompressedShell<P, C, S>: MeshedShape
+where
+    CompressedShell<P, C, S>: MeshedShape,
 {
     fn to_polygon(&self) -> PolygonMesh {
         let mut polygon = PolygonMesh::default();

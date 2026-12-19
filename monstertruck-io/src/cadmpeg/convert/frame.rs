@@ -20,13 +20,19 @@ use monstertruck_modeling::{InnerSpace, Matrix4, Point3, Vector3};
 ///
 /// cadmpeg normalises lengths to millimetres on decode, so there is no unit
 /// factor to apply here -- see the module note on [`crate::cadmpeg`].
-pub(super) fn point(value: &IrPoint3) -> Point3 { Point3::new(value.x, value.y, value.z) }
+pub(super) fn point(value: &IrPoint3) -> Point3 {
+    Point3::new(value.x, value.y, value.z)
+}
 
 /// An admitted (finite) intermediate-representation point.
-pub(super) fn finite_point(value: FinitePoint3) -> Point3 { point(&value.get()) }
+pub(super) fn finite_point(value: FinitePoint3) -> Point3 {
+    point(&value.get())
+}
 
 /// A direction as monstertruck spells it, not yet normalised.
-pub(super) fn vector(value: &IrVector3) -> Vector3 { Vector3::new(value.x, value.y, value.z) }
+pub(super) fn vector(value: &IrVector3) -> Vector3 {
+    Vector3::new(value.x, value.y, value.z)
+}
 
 /// A row-major intermediate-representation transform as a column-major
 /// [`Matrix4`].
@@ -65,7 +71,9 @@ pub(super) struct Frame {
 
 impl Frame {
     /// The third axis, completing a right-handed triple.
-    pub(super) fn co_reference(&self) -> Vector3 { self.axis.cross(self.reference) }
+    pub(super) fn co_reference(&self) -> Vector3 {
+        self.axis.cross(self.reference)
+    }
 
     /// The matrix that maps the canonical frame -- x to `reference`, y to
     /// `axis x reference`, z to `axis`, origin to `origin` -- into place, with

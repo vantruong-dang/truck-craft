@@ -49,10 +49,14 @@ impl<'a> SurfaceCurveTrimRef<'a> {
     }
 
     /// Returns the referenced STEP `surface_curve`.
-    pub const fn curve(self) -> &'a SurfaceCurve3D { self.curve }
+    pub const fn curve(self) -> &'a SurfaceCurve3D {
+        self.curve
+    }
 
     /// Returns the target surface.
-    pub const fn surface(self) -> &'a Surface { self.surface }
+    pub const fn surface(self) -> &'a Surface {
+        self.surface
+    }
 }
 
 /// STEP curve trim lookup on a specific surface.
@@ -64,13 +68,19 @@ pub struct CurveTrimRef<'a> {
 
 impl<'a> CurveTrimRef<'a> {
     /// Creates a new trim lookup reference.
-    pub const fn new(curve: &'a Curve3D, surface: &'a Surface) -> Self { Self { curve, surface } }
+    pub const fn new(curve: &'a Curve3D, surface: &'a Surface) -> Self {
+        Self { curve, surface }
+    }
 
     /// Returns the referenced curve.
-    pub const fn curve(self) -> &'a Curve3D { self.curve }
+    pub const fn curve(self) -> &'a Curve3D {
+        self.curve
+    }
 
     /// Returns the target surface.
-    pub const fn surface(self) -> &'a Surface { self.surface }
+    pub const fn surface(self) -> &'a Surface {
+        self.surface
+    }
 }
 
 /// Preferred master representation for a STEP `surface_curve`.
@@ -161,16 +171,24 @@ impl SurfaceCurve3D {
     }
 
     /// Returns the STEP `surface_curve` flavor.
-    pub fn kind(&self) -> SurfaceCurveKind { self.kind }
+    pub fn kind(&self) -> SurfaceCurveKind {
+        self.kind
+    }
 
     /// Returns the master representation.
-    pub fn master_representation(&self) -> SurfaceCurveRepresentation { self.master_representation }
+    pub fn master_representation(&self) -> SurfaceCurveRepresentation {
+        self.master_representation
+    }
 
     /// Returns the 3D leader curve.
-    pub fn leader(&self) -> &Curve3D { self.leader.as_ref() }
+    pub fn leader(&self) -> &Curve3D {
+        self.leader.as_ref()
+    }
 
     /// Returns the mutable 3D leader curve.
-    pub fn leader_mut(&mut self) -> &mut Curve3D { self.leader.as_mut() }
+    pub fn leader_mut(&mut self) -> &mut Curve3D {
+        self.leader.as_mut()
+    }
 
     /// Returns the associated geometries.
     pub fn associated_geometry(&self) -> &[SurfaceCurveAssociatedGeometry] {
@@ -410,7 +428,9 @@ pub struct Sphere(pub monstertruck_geometry::prelude::Sphere);
 
 impl save::StepSurface for Processor<Sphere, Matrix4> {
     #[inline(always)]
-    fn same_sense(&self) -> bool { self.orientation() }
+    fn same_sense(&self) -> bool {
+        self.orientation()
+    }
 }
 
 mod sphere;

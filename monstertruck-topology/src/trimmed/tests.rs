@@ -27,7 +27,9 @@ fn tetrahedron() -> Shell<(), (), ()> {
     .collect()
 }
 
-fn trimmed(shell: Shell<(), (), ()>) -> TrimmedShell<(), (), (), ()> { TrimmedShell::from(shell) }
+fn trimmed(shell: Shell<(), (), ()>) -> TrimmedShell<(), (), (), ()> {
+    TrimmedShell::from(shell)
+}
 
 /// `TrimmedSolid::try_new` must accept exactly what `Solid::try_new`
 /// accepts. Both are checked on the same shell so the two cannot drift

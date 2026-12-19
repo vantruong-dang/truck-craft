@@ -8,7 +8,9 @@ mod non_simple_wires;
 mod shell_orientation;
 
 fn sp<S>(surface: &S, p: Point3, hint: Option<(f64, f64)>) -> Option<(f64, f64)>
-where S: SearchParameter<SurfaceParameter, Point = Point3> {
+where
+    S: SearchParameter<SurfaceParameter, Point = Point3>,
+{
     surface.search_parameter(p, hint, 10)
 }
 

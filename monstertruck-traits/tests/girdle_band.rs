@@ -26,12 +26,24 @@ impl ParametricSurface for TaperedTube {
         let radius = self.base_radius + (self.tip_radius - self.base_radius) * v;
         Point3::new(radius * u.cos(), radius * u.sin(), v)
     }
-    fn derivative_u(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_v(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 { Vector3::zero() }
-    fn derivative_mn(&self, _: usize, _: usize, _: f64, _: f64) -> Vector3 { Vector3::zero() }
+    fn derivative_u(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_v(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_uu(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_uv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_vv(&self, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
+    fn derivative_mn(&self, _: usize, _: usize, _: f64, _: f64) -> Vector3 {
+        Vector3::zero()
+    }
     fn parameter_range(&self) -> (ParameterRange, ParameterRange) {
         use std::ops::Bound::Included;
         (
@@ -39,7 +51,9 @@ impl ParametricSurface for TaperedTube {
             (Included(0.0), Included(1.0)),
         )
     }
-    fn period_u(&self) -> Option<f64> { Some(TAU) }
+    fn period_u(&self) -> Option<f64> {
+        Some(TAU)
+    }
 }
 
 /// Radius 2 -> 1 across `v` in `[0, 1]` keeps shrinking to zero at `v = 2`.

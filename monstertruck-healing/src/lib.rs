@@ -427,7 +427,8 @@ where
         S: ParametricSurface3D
             + SearchParameter<SurfaceParameter, Point = Point3>
             + SearchNearestParameter<SurfaceParameter, Point = Point3>,
-        T: BoundaryCurveFromSamples<S>, {
+        T: BoundaryCurveFromSamples<S>,
+    {
         let normalize_uv = |uv: Point2, previous: Option<Point2>| {
             let (u_range, v_range) = surface.try_range_tuple();
             Some(Point2::new(
@@ -675,8 +676,10 @@ where
             self.faces.len() <= 1 && !force_single_face_pass_through;
         let started = Instant::now();
         fn sp<S>(surface: &S, point: Point3, hint: Option<(f64, f64)>) -> Option<(f64, f64)>
-        where S: SearchParameter<SurfaceParameter, Point = Point3>
-                + SearchNearestParameter<SurfaceParameter, Point = Point3> {
+        where
+            S: SearchParameter<SurfaceParameter, Point = Point3>
+                + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+        {
             surface
                 .search_parameter(point, hint, 100)
                 .or_else(|| surface.search_parameter(point, None, 100))
@@ -773,8 +776,10 @@ where
             self.faces.len() <= 1 && !force_single_face_pass_through;
         let started = Instant::now();
         fn sp<S>(surface: &S, point: Point3, hint: Option<(f64, f64)>) -> Option<(f64, f64)>
-        where S: SearchParameter<SurfaceParameter, Point = Point3>
-                + SearchNearestParameter<SurfaceParameter, Point = Point3> {
+        where
+            S: SearchParameter<SurfaceParameter, Point = Point3>
+                + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+        {
             surface
                 .search_parameter(point, hint, 100)
                 .or_else(|| surface.search_parameter(point, None, 100))

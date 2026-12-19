@@ -5,7 +5,9 @@ impl<P: Copy> Line<P> {
     /// initialize line from vector
     #[inline]
     pub fn from_origin_direction<V>(origin: P, direction: V) -> Self
-    where P: std::ops::Add<V, Output = P> {
+    where
+        P: std::ops::Add<V, Output = P>,
+    {
         Self(origin, origin + direction)
     }
 }
@@ -106,14 +108,22 @@ impl<P: ControlPoint<f64>> ParametricCurve for Line<P> {
         }
     }
     #[inline]
-    fn evaluate(&self, t: f64) -> Self::Point { self.0 + (self.1 - self.0) * t }
+    fn evaluate(&self, t: f64) -> Self::Point {
+        self.0 + (self.1 - self.0) * t
+    }
     #[inline]
-    fn derivative(&self, _: f64) -> Self::Vector { self.1 - self.0 }
+    fn derivative(&self, _: f64) -> Self::Vector {
+        self.1 - self.0
+    }
     #[inline]
-    fn derivative_2(&self, _: f64) -> Self::Vector { Self::Vector::zero() }
+    fn derivative_2(&self, _: f64) -> Self::Vector {
+        Self::Vector::zero()
+    }
     /// Return `0.0..=1.0` i.e. we regard it as a segment
     #[inline]
-    fn parameter_range(&self) -> ParameterRange { (Bound::Included(0.0), Bound::Included(1.0)) }
+    fn parameter_range(&self) -> ParameterRange {
+        (Bound::Included(0.0), Bound::Included(1.0))
+    }
 }
 
 impl<P: ControlPoint<f64>> BoundedCurve for Line<P> {}
@@ -141,9 +151,13 @@ impl<P: ControlPoint<f64>> ParameterDivision1D for Line<P> {
 
 impl<P: Copy> Invertible for Line<P> {
     #[inline]
-    fn invert(&mut self) { *self = Self(self.1, self.0); }
+    fn invert(&mut self) {
+        *self = Self(self.1, self.0);
+    }
     #[inline]
-    fn inverse(&self) -> Self { Self(self.1, self.0) }
+    fn inverse(&self) -> Self {
+        Self(self.1, self.0)
+    }
 }
 
 impl<P> SearchNearestParameter<CurveParameter> for Line<P>
@@ -205,7 +219,9 @@ impl<P> From<Line<P>> for BsplineCurve<P> {
 }
 
 impl<P: Copy> ToSameGeometry<BsplineCurve<P>> for Line<P> {
-    fn to_same_geometry(&self) -> BsplineCurve<P> { BsplineCurve::from(*self) }
+    fn to_same_geometry(&self) -> BsplineCurve<P> {
+        BsplineCurve::from(*self)
+    }
 }
 
 // -- v2 scalar-generic impls ------------------------------------------------
@@ -214,18 +230,25 @@ use monstertruck_core::scalar::{HasScalar, ToleranceScalar, ToleranceV2};
 use monstertruck_traits::v2;
 
 impl<P> v2::ParametricCurve for Line<P>
-where P: HasScalar + ControlPoint<<P as HasScalar>::Scalar>
+where
+    P: HasScalar + ControlPoint<<P as HasScalar>::Scalar>,
 {
     type Scalar = <P as HasScalar>::Scalar;
     type Point = P;
     type Vector = P::Diff;
 
     #[inline]
-    fn evaluate(&self, t: Self::Scalar) -> P { self.0 + (self.1 - self.0) * t }
+    fn evaluate(&self, t: Self::Scalar) -> P {
+        self.0 + (self.1 - self.0) * t
+    }
     #[inline]
-    fn derivative(&self, _: Self::Scalar) -> P::Diff { self.1 - self.0 }
+    fn derivative(&self, _: Self::Scalar) -> P::Diff {
+        self.1 - self.0
+    }
     #[inline]
-    fn derivative_2(&self, _: Self::Scalar) -> P::Diff { P::Diff::zero() }
+    fn derivative_2(&self, _: Self::Scalar) -> P::Diff {
+        P::Diff::zero()
+    }
     #[inline]
     fn derivative_n(&self, n: usize, t: Self::Scalar) -> P::Diff {
         match n {
@@ -235,7 +258,9 @@ where P: HasScalar + ControlPoint<<P as HasScalar>::Scalar>
         }
     }
     #[inline]
-    fn period(&self) -> Option<Self::Scalar> { None }
+    fn period(&self) -> Option<Self::Scalar> {
+        None
+    }
     #[inline]
     fn try_range_tuple(&self) -> Option<(Self::Scalar, Self::Scalar)> {
         Some((Self::Scalar::zero(), Self::Scalar::one()))
@@ -243,7 +268,8 @@ where P: HasScalar + ControlPoint<<P as HasScalar>::Scalar>
 }
 
 impl<P> v2::BoundedCurve for Line<P>
-where P: HasScalar + ControlPoint<<P as HasScalar>::Scalar>
+where
+    P: HasScalar + ControlPoint<<P as HasScalar>::Scalar>,
 {
     #[inline]
     fn range_tuple(&self) -> (Self::Scalar, Self::Scalar) {
@@ -252,7 +278,8 @@ where P: HasScalar + ControlPoint<<P as HasScalar>::Scalar>
 }
 
 impl<P> v2::Cut for Line<P>
-where P: HasScalar + ControlPoint<<P as HasScalar>::Scalar>
+where
+    P: HasScalar + ControlPoint<<P as HasScalar>::Scalar>,
 {
     #[inline]
     fn cut(&mut self, t: Self::Scalar) -> Self {

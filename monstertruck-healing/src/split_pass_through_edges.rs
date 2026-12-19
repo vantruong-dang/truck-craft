@@ -8,7 +8,9 @@ struct EdgeSplitInfo {
 }
 
 fn debug_translated_focus_edge<C>(edge: &Edge<C>) -> bool
-where C: ParametricCurve3D<Point = Point3> + BoundedCurve<Point = Point3> {
+where
+    C: ParametricCurve3D<Point = Point3> + BoundedCurve<Point = Point3>,
+{
     let Ok(debug) = env::var("MT_BOOL_DEBUG_PASS_THROUGH") else {
         return false;
     };
@@ -49,9 +51,11 @@ where C: ParametricCurve3D<Point = Point3> + BoundedCurve<Point = Point3> {
 }
 
 fn sampled_curve_aabb<C>(edge: &Edge<C>, tol: f64) -> (Point3, Point3)
-where C: ParametricCurve3D<Point = Point3>
+where
+    C: ParametricCurve3D<Point = Point3>
         + BoundedCurve<Point = Point3>
-        + ParameterDivision1D<Point = Point3> {
+        + ParameterDivision1D<Point = Point3>,
+{
     let (_, samples) = edge
         .curve
         .parameter_division(edge.curve.range_tuple(), f64::max(tol, 10.0 * TOLERANCE));
@@ -70,10 +74,12 @@ where C: ParametricCurve3D<Point = Point3>
 }
 
 fn split_parameters<C>(edge: &Edge<C>, vertices: &[Point3], tol: f64) -> Vec<(f64, usize)>
-where C: ParametricCurve3D<Point = Point3>
+where
+    C: ParametricCurve3D<Point = Point3>
         + BoundedCurve<Point = Point3>
         + ParameterDivision1D<Point = Point3>
-        + SearchNearestParameter<CurveParameter, Point = Point3> {
+        + SearchNearestParameter<CurveParameter, Point = Point3>,
+{
     let debug_focus = debug_translated_focus_edge(edge);
     let tol2 = tol * tol;
     let (t0, t1) = edge.curve.range_tuple();
@@ -302,13 +308,15 @@ fn replace_trimmed_edge_uses<T, C>(
 }
 
 pub(super) fn split_pass_through_edges<C, S>(shell: &mut Shell<Point3, C, S>, tol: f64)
-where C: ParametricCurve3D<Point = Point3>
+where
+    C: ParametricCurve3D<Point = Point3>
         + BoundedCurve<Point = Point3>
         + Cut
         + ParameterDivision1D<Point = Point3>
         + SearchNearestParameter<CurveParameter, Point = Point3>
         + SnapCurveEndpoints
-        + Clone {
+        + Clone,
+{
     let len = shell.edges.len();
     let replacements: HashMap<_, _> = (0..len)
         .filter_map(|edge_index| {

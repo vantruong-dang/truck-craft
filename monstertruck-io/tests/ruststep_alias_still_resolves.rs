@@ -16,7 +16,9 @@
 use monstertruck_io::step::load::{ruststep, step_p21};
 
 /// Compiles only if `ruststep::ast::Name` and `step_p21::ast::Name` are one type.
-fn _the_two_paths_name_one_type(name: ruststep::ast::Name) -> step_p21::ast::Name { name }
+fn _the_two_paths_name_one_type(name: ruststep::ast::Name) -> step_p21::ast::Name {
+    name
+}
 
 #[test]
 fn the_deprecated_ruststep_path_still_resolves() {

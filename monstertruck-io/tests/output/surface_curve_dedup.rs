@@ -22,7 +22,9 @@ fn unit_cube() -> Solid {
 }
 
 /// Counts non-overlapping occurrences of `needle` in `haystack`.
-fn count(haystack: &str, needle: &str) -> usize { haystack.matches(needle).count() }
+fn count(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
 
 #[test]
 fn surface_is_emitted_once_per_face_not_per_edge() {

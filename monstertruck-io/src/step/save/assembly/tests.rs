@@ -19,7 +19,9 @@ impl StepFormat for MockShape {
 }
 
 impl StepLength for MockShape {
-    fn step_length(&self) -> usize { 1 }
+    fn step_length(&self) -> usize {
+        1
+    }
 }
 
 #[test]

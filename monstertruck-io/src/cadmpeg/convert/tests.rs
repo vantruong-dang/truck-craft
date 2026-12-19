@@ -67,7 +67,8 @@ use super::*;
 fn ident<T>(raw: &str) -> T
 where
     T: TryFrom<String>,
-    T::Error: std::fmt::Debug, {
+    T::Error: std::fmt::Debug,
+{
     T::try_from(raw.to_owned()).expect("a test identity is well formed")
 }
 
@@ -257,16 +258,22 @@ impl Builder {
         body
     }
 
-    fn convert(&self) -> Result<Vec<ImportedBody>> { convert(&self.ir, "TEST") }
+    fn convert(&self) -> Result<Vec<ImportedBody>> {
+        convert(&self.ir, "TEST")
+    }
 
-    fn import(&self) -> Result<Import> { import(&self.ir, "TEST") }
+    fn import(&self) -> Result<Import> {
+        import(&self.ir, "TEST")
+    }
 }
 
 fn solved_surface(geometry: SolvedSurfaceGeometry) -> SurfaceGeometry {
     SurfaceGeometry::Solved(geometry)
 }
 
-fn solved_curve(geometry: SolvedCurveGeometry) -> CurveGeometry { CurveGeometry::Solved(geometry) }
+fn solved_curve(geometry: SolvedCurveGeometry) -> CurveGeometry {
+    CurveGeometry::Solved(geometry)
+}
 
 /// The z = 0 plane, x-aligned.
 fn xy_plane() -> SurfaceGeometry {
@@ -2158,4 +2165,6 @@ fn decoder_losses_ride_on_the_import_and_reach_the_summary() {
 
 /// A conversion context over a document, for the tests that exercise one carrier
 /// rather than a whole body.
-fn context_over(ir: &cadmpeg_ir::CadIr) -> Context<'_> { Context::new(ir, "TEST") }
+fn context_over(ir: &cadmpeg_ir::CadIr) -> Context<'_> {
+    Context::new(ir, "TEST")
+}

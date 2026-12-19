@@ -12,7 +12,9 @@ fn as_nurbs(surface: BsplineSurface<Vector4>) -> NurbsSurface<Vector4> {
     NurbsSurface::new(surface)
 }
 
-fn grid_params() -> impl Iterator<Item = f64> { (0..GRID).map(|i| i as f64 / (GRID - 1) as f64) }
+fn grid_params() -> impl Iterator<Item = f64> {
+    (0..GRID).map(|i| i as f64 / (GRID - 1) as f64)
+}
 
 /// Exact `param -> angle` map of the full rational-quadratic unit circle the
 /// conversion uses. The map is non-linear inside each 90-degree arc, so it

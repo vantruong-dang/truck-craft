@@ -134,7 +134,9 @@ impl<'a, 'd> ShellBuilder<'a, 'd> {
     }
 
     /// Whether anything was built at all.
-    pub(super) fn is_empty(&self) -> bool { self.faces.is_empty() }
+    pub(super) fn is_empty(&self) -> bool {
+        self.faces.is_empty()
+    }
 
     fn build_face(&mut self, face: &IrFace) -> Result<CompressedFace<Surface>> {
         let carrier = self.context.surface(face.surface.as_str())?;

@@ -8,24 +8,32 @@ pub struct Id<T>(usize, PhantomData<T>);
 impl<T> Id<T> {
     /// Creates the Id by a raw pointer.
     #[inline(always)]
-    pub fn new(ptr: *const T) -> Id<T> { Id(ptr as usize, PhantomData) }
+    pub fn new(ptr: *const T) -> Id<T> {
+        Id(ptr as usize, PhantomData)
+    }
 }
 
 impl<T> Clone for Id<T> {
     #[inline(always)]
-    fn clone(&self) -> Id<T> { *self }
+    fn clone(&self) -> Id<T> {
+        *self
+    }
 }
 
 impl<T> Copy for Id<T> {}
 
 impl<T> Hash for Id<T> {
     #[inline(always)]
-    fn hash<H: Hasher>(&self, state: &mut H) { self.0.hash(state) }
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state)
+    }
 }
 
 impl<T> PartialEq for Id<T> {
     #[inline(always)]
-    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
 }
 
 impl<T> Eq for Id<T> {}
@@ -66,18 +74,26 @@ impl StableId {
     }
 
     /// Get the raw u64 value.
-    pub fn raw(self) -> u64 { self.0 }
+    pub fn raw(self) -> u64 {
+        self.0
+    }
 
     /// Whether this ID has been assigned.
-    pub fn is_assigned(self) -> bool { self.0 != 0 }
+    pub fn is_assigned(self) -> bool {
+        self.0 != 0
+    }
 }
 
 impl Default for StableId {
-    fn default() -> Self { Self::UNASSIGNED }
+    fn default() -> Self {
+        Self::UNASSIGNED
+    }
 }
 
 impl std::fmt::Display for StableId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "#{}", self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
 }
 
 /// Monotonic counter for assigning fresh [`StableId`]s within a Solid.
@@ -92,7 +108,9 @@ pub struct StableIdAllocator {
 
 impl StableIdAllocator {
     /// Create a new allocator starting at 1.
-    pub const fn new() -> Self { Self { next: 1 } }
+    pub const fn new() -> Self {
+        Self { next: 1 }
+    }
 
     /// Allocate the next [`StableId`].
     pub fn allocate(&mut self) -> StableId {
@@ -109,11 +127,15 @@ impl StableIdAllocator {
     }
 
     /// Current counter value (next ID that will be allocated).
-    pub fn peek(&self) -> u64 { self.next }
+    pub fn peek(&self) -> u64 {
+        self.next
+    }
 }
 
 impl Default for StableIdAllocator {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[test]

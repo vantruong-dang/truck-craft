@@ -22,9 +22,11 @@ pub trait ShapeOpsSurface:
     + Clone
     + Invertible
     + Send
-    + Sync {
+    + Sync
+{
 }
-impl<S> ShapeOpsSurface for S where S: ParametricSurface3D
+impl<S> ShapeOpsSurface for S where
+    S: ParametricSurface3D
         + ParameterDivision2D
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>
@@ -68,9 +70,11 @@ pub trait ShapeOpsCurve<S: ShapeOpsSurface>:
     + SearchNearestParameter<CurveParameter, Point = Point3>
     + SnapCurveEndpoints
     + Send
-    + Sync {
+    + Sync
+{
 }
-impl<C, S: ShapeOpsSurface> ShapeOpsCurve<S> for C where C: ParametricCurve3D
+impl<C, S: ShapeOpsSurface> ShapeOpsCurve<S> for C where
+    C: ParametricCurve3D
         + ParameterDivision1D<Point = Point3>
         + ParameterBoundary2D<S>
         + Cut
@@ -103,19 +107,25 @@ impl<C, S: ShapeOpsSurface> ShapeOpsCurve<S> for C where C: ParametricCurve3D
 
 /// Internal extension for boolean stages that preserve exact face-local trims.
 pub trait TrimAwareShapeOpsCurve<S: ShapeOpsSurface>:
-    ShapeOpsCurve<S> + ExactParameterBoundary2D<S> {
+    ShapeOpsCurve<S> + ExactParameterBoundary2D<S>
+{
 }
 
-impl<C, S: ShapeOpsSurface> TrimAwareShapeOpsCurve<S> for C where C: ShapeOpsCurve<S> + ExactParameterBoundary2D<S> {}
+impl<C, S: ShapeOpsSurface> TrimAwareShapeOpsCurve<S> for C where
+    C: ShapeOpsCurve<S> + ExactParameterBoundary2D<S>
+{
+}
 
 /// Internal exact-trim boolean lane whose face-local trims can be split.
 pub trait CuttableTrimAwareShapeOpsCurve<S: ShapeOpsSurface>: TrimAwareShapeOpsCurve<S>
-where <Self as ExactParameterBoundary2D<S>>::BoundaryCurve: ParametricCurve3D<Point = Point3>
+where
+    <Self as ExactParameterBoundary2D<S>>::BoundaryCurve: ParametricCurve3D<Point = Point3>
         + BoundedCurve<Point = Point3>
         + SearchNearestParameter<CurveParameter, Point = Point3>
         + Cut
         + Clone
-        + Invertible {
+        + Invertible,
+{
 }
 
 impl<C, S: ShapeOpsSurface> CuttableTrimAwareShapeOpsCurve<S> for C
@@ -302,7 +312,8 @@ where
 fn transformed_solid<C, S>(solid: &Solid<Point3, C, S>, transform: Matrix4) -> Solid<Point3, C, S>
 where
     C: Transformed<Matrix4>,
-    S: Transformed<Matrix4>, {
+    S: Transformed<Matrix4>,
+{
     solid.mapped(
         |point| transform.transform_point(*point),
         |curve| curve.transformed(transform),
@@ -344,7 +355,9 @@ fn half_space_clip_margin(bounds: BoundingBox<Point3>, tol: f64) -> f64 {
 }
 
 fn line_edge<C>(front: &Vertex<Point3>, back: &Vertex<Point3>) -> Edge<Point3, C>
-where Line<Point3>: ToSameGeometry<C> {
+where
+    Line<Point3>: ToSameGeometry<C>,
+{
     Edge::new(
         front,
         back,
@@ -355,7 +368,8 @@ where Line<Point3>: ToSameGeometry<C> {
 fn axis_aligned_cuboid<C, S>(bounds: BoundingBox<Point3>) -> ShapeOpsResult<Solid<Point3, C, S>>
 where
     Line<Point3>: ToSameGeometry<C>,
-    Plane: ToSameGeometry<S>, {
+    Plane: ToSameGeometry<S>,
+{
     let p = bounds.min();
     let q = bounds.max();
     let vertices = [

@@ -4,46 +4,68 @@ use algo::surface::{SearchNearestParameterVector, SearchParameterVector};
 impl<V> NurbsSurface<V> {
     /// constructor
     #[inline(always)]
-    pub const fn new(bspsurface: BsplineSurface<V>) -> Self { NurbsSurface(bspsurface) }
+    pub const fn new(bspsurface: BsplineSurface<V>) -> Self {
+        NurbsSurface(bspsurface)
+    }
 
     /// Returns the nurbs surface before rationalized
     #[inline(always)]
-    pub const fn non_rationalized(&self) -> &BsplineSurface<V> { &self.0 }
+    pub const fn non_rationalized(&self) -> &BsplineSurface<V> {
+        &self.0
+    }
     /// Returns the nurbs surface before rationalized
     #[inline(always)]
-    pub fn non_rationalized_mut(&mut self) -> &mut BsplineSurface<V> { &mut self.0 }
+    pub fn non_rationalized_mut(&mut self) -> &mut BsplineSurface<V> {
+        &mut self.0
+    }
 
     /// Returns the nurbs surface before rationalized
     #[deprecated(note = "use `BsplineSurface::from()` or `.into()` instead")]
     #[inline(always)]
-    pub fn into_non_rationalized(self) -> BsplineSurface<V> { self.into() }
+    pub fn into_non_rationalized(self) -> BsplineSurface<V> {
+        self.into()
+    }
 
     /// Returns the reference of the knot vectors.
     #[inline(always)]
-    pub const fn knot_vectors(&self) -> &(KnotVector, KnotVector) { &self.0.knot_vecs }
+    pub const fn knot_vectors(&self) -> &(KnotVector, KnotVector) {
+        &self.0.knot_vecs
+    }
 
     /// Renamed to [`knot_vectors`](Self::knot_vectors).
     #[deprecated(note = "renamed to knot_vectors")]
     #[inline(always)]
-    pub const fn knot_vecs(&self) -> &(KnotVector, KnotVector) { &self.0.knot_vecs }
+    pub const fn knot_vecs(&self) -> &(KnotVector, KnotVector) {
+        &self.0.knot_vecs
+    }
 
     /// Returns the u knot vector.
     #[inline(always)]
-    pub const fn knot_vector_u(&self) -> &KnotVector { &self.0.knot_vecs.0 }
+    pub const fn knot_vector_u(&self) -> &KnotVector {
+        &self.0.knot_vecs.0
+    }
     /// Returns the v knot vector.
     #[inline(always)]
-    pub const fn knot_vector_v(&self) -> &KnotVector { &self.0.knot_vecs.1 }
+    pub const fn knot_vector_v(&self) -> &KnotVector {
+        &self.0.knot_vecs.1
+    }
 
     /// Returns the `idx`th u knot.
     #[inline(always)]
-    pub fn knot_u(&self, idx: usize) -> f64 { self.0.knot_vecs.0[idx] }
+    pub fn knot_u(&self, idx: usize) -> f64 {
+        self.0.knot_vecs.0[idx]
+    }
     /// returns the `idx`th v knot.
     #[inline(always)]
-    pub fn knot_v(&self, idx: usize) -> f64 { self.0.knot_vecs.1[idx] }
+    pub fn knot_v(&self, idx: usize) -> f64 {
+        self.0.knot_vecs.1[idx]
+    }
 
     /// Returns the reference of the vector of the control points
     #[inline(always)]
-    pub const fn control_points(&self) -> &Vec<Vec<V>> { &self.0.control_points }
+    pub const fn control_points(&self) -> &Vec<Vec<V>> {
+        &self.0.control_points
+    }
 
     /// Returns the reference of the control point corresponding to the index `(idx0, idx1)`.
     #[inline(always)]
@@ -131,7 +153,9 @@ impl<V> NurbsSurface<V> {
     /// assert_eq!(bspsurface.udegree(), 1);
     /// ```
     #[inline(always)]
-    pub fn udegree(&self) -> usize { self.0.udegree() }
+    pub fn udegree(&self) -> usize {
+        self.0.udegree()
+    }
 
     /// Returns the degrees of B-spline surface
     /// # Examples
@@ -148,7 +172,9 @@ impl<V> NurbsSurface<V> {
     /// assert_eq!(bspsurface.vdegree(), 2);
     /// ```
     #[inline(always)]
-    pub fn vdegree(&self) -> usize { self.0.vdegree() }
+    pub fn vdegree(&self) -> usize {
+        self.0.vdegree()
+    }
 
     /// Returns the degrees of B-spline surface
     /// # Examples
@@ -165,29 +191,41 @@ impl<V> NurbsSurface<V> {
     /// assert_eq!(bspsurface.degrees(), (1, 2));
     /// ```
     #[inline(always)]
-    pub fn degrees(&self) -> (usize, usize) { (self.udegree(), self.vdegree()) }
+    pub fn degrees(&self) -> (usize, usize) {
+        (self.udegree(), self.vdegree())
+    }
     /// Returns whether the knot vectors are clamped or not.
     #[inline(always)]
-    pub fn is_clamped(&self) -> bool { self.0.is_clamped() }
+    pub fn is_clamped(&self) -> bool {
+        self.0.is_clamped()
+    }
     /// Swaps two parameters.
     pub fn swap_axes(&mut self) -> &mut Self
-    where V: Clone {
+    where
+        V: Clone,
+    {
         self.0.swap_axes();
         self
     }
     /// The range of the parameter of the surface.
     #[inline(always)]
-    pub fn parameter_range(&self) -> (ParameterRange, ParameterRange) { self.0.parameter_range() }
+    pub fn parameter_range(&self) -> (ParameterRange, ParameterRange) {
+        self.0.parameter_range()
+    }
     /// Creates the sectional curve along v, at the given u control-point index.
     #[inline(always)]
     pub fn curve_v(&self, index_u: usize) -> NurbsCurve<V>
-    where V: Clone {
+    where
+        V: Clone,
+    {
         NurbsCurve(self.0.curve_v(index_u))
     }
     /// Creates the sectional curve along u, at the given v control-point index.
     #[inline(always)]
     pub fn curve_u(&self, index_v: usize) -> NurbsCurve<V>
-    where V: Clone {
+    where
+        V: Clone,
+    {
         NurbsCurve(self.0.curve_u(index_v))
     }
     /// Deprecated alias for [`curve_v`](NurbsSurface::curve_v), the name
@@ -195,7 +233,9 @@ impl<V> NurbsSurface<V> {
     #[deprecated(since = "0.3.4", note = "renamed to `curve_v` (it varies v)")]
     #[inline(always)]
     pub fn column_curve(&self, row_idx: usize) -> NurbsCurve<V>
-    where V: Clone {
+    where
+        V: Clone,
+    {
         self.curve_v(row_idx)
     }
     /// Deprecated alias for [`curve_u`](NurbsSurface::curve_u), the name
@@ -203,7 +243,9 @@ impl<V> NurbsSurface<V> {
     #[deprecated(since = "0.3.4", note = "renamed to `curve_u` (it varies u)")]
     #[inline(always)]
     pub fn row_curve(&self, column_idx: usize) -> NurbsCurve<V>
-    where V: Clone {
+    where
+        V: Clone,
+    {
         self.curve_u(column_idx)
     }
 }
@@ -248,11 +290,14 @@ impl<V: Homogeneous<Scalar = f64>> NurbsSurface<V> {
 impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> NurbsSurface<V> {
     /// Returns the closure of substitution.
     #[inline(always)]
-    pub fn closure(&self) -> impl Fn(f64, f64) -> V::Point + '_ { move |u, v| self.subs(u, v) }
+    pub fn closure(&self) -> impl Fn(f64, f64) -> V::Point + '_ {
+        move |u, v| self.subs(u, v)
+    }
 }
 
 impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> NurbsSurface<V>
-where V::Point: Tolerance
+where
+    V::Point: Tolerance,
 {
     /// Returns whether constant curve or not, i.e. all control points are same or not.
     /// # Examples
@@ -411,11 +456,15 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V> + Tolerance> Nur
 
     /// Cuts the surface into two surfaces at the parameter `u`
     #[inline(always)]
-    pub fn cut_u(&mut self, u: f64) -> Self { Self::new(self.0.cut_u(u)) }
+    pub fn cut_u(&mut self, u: f64) -> Self {
+        Self::new(self.0.cut_u(u))
+    }
 
     /// Cuts the surface into two surfaces at the parameter `v`
     #[inline(always)]
-    pub fn cut_v(&mut self, v: f64) -> Self { Self::new(self.0.cut_v(v)) }
+    pub fn cut_v(&mut self, v: f64) -> Self {
+        Self::new(self.0.cut_v(v))
+    }
 
     /// Normalizes the knot vectors
     #[inline(always)]
@@ -501,11 +550,14 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V> + Tolerance> Nur
 
     /// Extracts the boundary of surface
     #[inline(always)]
-    pub fn boundary(&self) -> NurbsCurve<V> { NurbsCurve::new(self.0.boundary()) }
+    pub fn boundary(&self) -> NurbsCurve<V> {
+        NurbsCurve::new(self.0.boundary())
+    }
 }
 
 impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> NurbsSurface<V>
-where V::Point: MetricSpace<Metric = f64> + Copy
+where
+    V::Point: MetricSpace<Metric = f64> + Copy,
 {
     /// Separable-basis presearch: bit-identical to [`algo::surface::presearch`]
     /// for this surface, but computes each grid row's `u`-direction basis window
@@ -623,7 +675,8 @@ where
 }
 
 impl<V: Homogeneous<Scalar = f64>> NurbsSurface<V>
-where V::Point: Bounded<Scalar = f64>
+where
+    V::Point: Bounded<Scalar = f64>,
 {
     /// Returns the bounding box including all control points.
     #[inline(always)]
@@ -639,7 +692,9 @@ where V::Point: Bounded<Scalar = f64>
 
 impl<V: Clone> Invertible for NurbsSurface<V> {
     #[inline(always)]
-    fn invert(&mut self) { self.swap_axes(); }
+    fn invert(&mut self) {
+        self.swap_axes();
+    }
     #[inline(always)]
     fn inverse(&self) -> Self {
         let mut surface = self.clone();
@@ -669,7 +724,9 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> ParametricSurfa
         }
     }
     #[inline(always)]
-    fn evaluate(&self, u: f64, v: f64) -> V::Point { self.0.evaluate(u, v).to_point() }
+    fn evaluate(&self, u: f64, v: f64) -> V::Point {
+        self.0.evaluate(u, v).to_point()
+    }
     #[inline(always)]
     fn derivative_u(&self, u: f64, v: f64) -> Self::Vector {
         rational_derivative(&[self.0.evaluate(u, v), self.0.derivative_u(u, v)])
@@ -702,7 +759,9 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> ParametricSurfa
         ])
     }
     #[inline(always)]
-    fn parameter_range(&self) -> (ParameterRange, ParameterRange) { self.parameter_range() }
+    fn parameter_range(&self) -> (ParameterRange, ParameterRange) {
+        self.parameter_range()
+    }
 }
 
 impl ParametricSurface3D for NurbsSurface<Vector4> {
@@ -750,7 +809,8 @@ impl ParametricSurface3D for NurbsSurface<Vector4> {
 
 impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> ParameterDivision2D
     for NurbsSurface<V>
-where V::Point: MetricSpace<Metric = f64> + HashGen<f64>
+where
+    V::Point: MetricSpace<Metric = f64> + HashGen<f64>,
 {
     #[inline(always)]
     fn parameter_division(
@@ -770,7 +830,8 @@ use monstertruck_core::scalar::HasScalar;
 use monstertruck_traits::v2;
 
 impl<V> v2::ParametricSurface for NurbsSurface<V>
-where V: HasScalar<Scalar = f64> + Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>
+where
+    V: HasScalar<Scalar = f64> + Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>,
 {
     type Scalar = f64;
     type Point = V::Point;
@@ -801,9 +862,13 @@ where V: HasScalar<Scalar = f64> + Homogeneous<Scalar = f64> + ControlPoint<f64,
         ParametricSurface::derivative_vv(self, u, v)
     }
     #[inline(always)]
-    fn period_u(&self) -> Option<Self::Scalar> { ParametricSurface::period_u(self) }
+    fn period_u(&self) -> Option<Self::Scalar> {
+        ParametricSurface::period_u(self)
+    }
     #[inline(always)]
-    fn period_v(&self) -> Option<Self::Scalar> { ParametricSurface::period_v(self) }
+    fn period_v(&self) -> Option<Self::Scalar> {
+        ParametricSurface::period_v(self)
+    }
 }
 
 impl<V> v2::BoundedSurface for NurbsSurface<V>
@@ -812,7 +877,9 @@ where
     Self: ParametricSurface + BoundedSurface,
 {
     #[inline(always)]
-    fn range_tuple(&self) -> ((f64, f64), (f64, f64)) { BoundedSurface::range_tuple(self) }
+    fn range_tuple(&self) -> ((f64, f64), (f64, f64)) {
+        BoundedSurface::range_tuple(self)
+    }
 }
 
 impl v2::ParametricSurface3D for NurbsSurface<Vector4> {}
@@ -962,7 +1029,8 @@ impl IncludeCurve<NurbsCurve<Vector4>> for NurbsSurface<Vector4> {
 }
 
 impl<M, V: Copy> Transformed<M> for NurbsSurface<V>
-where M: Copy + std::ops::Mul<V, Output = V>
+where
+    M: Copy + std::ops::Mul<V, Output = V>,
 {
     #[inline(always)]
     fn transform_by(&mut self, trans: M) {
@@ -1037,7 +1105,9 @@ impl<V: Homogeneous<Scalar = f64>> From<BsplineSurface<V::Point>> for NurbsSurfa
 
 impl<V> From<NurbsSurface<V>> for BsplineSurface<V> {
     #[inline(always)]
-    fn from(nurbs: NurbsSurface<V>) -> Self { nurbs.0 }
+    fn from(nurbs: NurbsSurface<V>) -> Self {
+        nurbs.0
+    }
 }
 
 #[test]

@@ -26,7 +26,8 @@ fn assert_division_samples_match_parameters<C, P>(
 fn assert_division_points_match_parameters<C, P>(curve: &C)
 where
     C: BoundedCurve + ParameterDivision1D<Point = P> + ParametricCurve<Point = P>,
-    P: Tolerance, {
+    P: Tolerance,
+{
     let range = curve.range_tuple();
     assert_division_samples_match_parameters(curve, curve.parameter_division(range, 0.01));
     let Some(samples) = curve.try_parameter_division(range, 0.01) else {

@@ -75,12 +75,16 @@ struct Graph(HashMap<PointIndex, Node>);
 impl std::ops::Deref for Graph {
     type Target = HashMap<PointIndex, Node>;
     #[inline(always)]
-    fn deref(&self) -> &Self::Target { &self.0 }
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl std::ops::DerefMut for Graph {
     #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl Graph {

@@ -28,7 +28,9 @@ fn plane() -> Surface {
     ))
 }
 
-fn p(x: f64, y: f64) -> Point3 { Point3::new(x, y, 0.0) }
+fn p(x: f64, y: f64) -> Point3 {
+    Point3::new(x, y, 0.0)
+}
 
 /// A shell of planar faces from vertices, edges as `(front, back, curve)` and
 /// one boundary wire per face as `(edge, orientation)` uses.
@@ -102,7 +104,9 @@ fn two_quads(gap: f64, bulge_a: f64, bulge_b: f64) -> ModelShell {
     )
 }
 
-fn seam(gap: f64) -> ModelShell { two_quads(gap, 0.1, 0.1) }
+fn seam(gap: f64) -> ModelShell {
+    two_quads(gap, 0.1, 0.1)
+}
 
 fn naked_count(shell: &ModelShell) -> usize {
     let mut counts = vec![0usize; shell.edges.len()];

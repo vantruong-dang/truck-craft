@@ -34,22 +34,34 @@ pub trait ParametricCurve: Clone {
     }
     /// Deprecated: use [`evaluate`](ParametricCurve::evaluate).
     #[inline(always)]
-    fn subs(&self, t: f64) -> Self::Point { self.evaluate(t) }
+    fn subs(&self, t: f64) -> Self::Point {
+        self.evaluate(t)
+    }
     /// Deprecated: use [`derivative`](ParametricCurve::derivative).
     #[inline(always)]
-    fn der(&self, t: f64) -> Self::Vector { self.derivative(t) }
+    fn der(&self, t: f64) -> Self::Vector {
+        self.derivative(t)
+    }
     /// Deprecated: use [`derivative_2`](ParametricCurve::derivative_2).
     #[inline(always)]
-    fn der2(&self, t: f64) -> Self::Vector { self.derivative_2(t) }
+    fn der2(&self, t: f64) -> Self::Vector {
+        self.derivative_2(t)
+    }
     /// Deprecated: use [`derivative_n`](ParametricCurve::derivative_n).
     #[inline(always)]
-    fn der_n(&self, n: usize, t: f64) -> Self::Vector { self.derivative_n(n, t) }
+    fn der_n(&self, n: usize, t: f64) -> Self::Vector {
+        self.derivative_n(n, t)
+    }
     /// Deprecated: use [`derivatives`](ParametricCurve::derivatives).
     #[inline(always)]
-    fn ders(&self, n: usize, t: f64) -> CurveDerivatives<Self::Vector> { self.derivatives(n, t) }
+    fn ders(&self, n: usize, t: f64) -> CurveDerivatives<Self::Vector> {
+        self.derivatives(n, t)
+    }
     /// Returns default parameter range
     #[inline(always)]
-    fn parameter_range(&self) -> ParameterRange { (Bound::Unbounded, Bound::Unbounded) }
+    fn parameter_range(&self) -> ParameterRange {
+        (Bound::Unbounded, Bound::Unbounded)
+    }
     /// Return the ends of `parameter_range` by tuple.
     /// If the range is unbounded, return `None`.
     #[inline(always)]
@@ -59,14 +71,18 @@ pub trait ParametricCurve: Clone {
     }
     /// `None` in default implementation; `Some(period)` if periodic.
     #[inline(always)]
-    fn period(&self) -> Option<f64> { None }
+    fn period(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// bounded parametric curves i.e. it is guaranteed that the return value of `parameter_range` is not `Bound::Unbounded`.
 pub trait BoundedCurve: ParametricCurve {
     /// Return the ends of `parameter_range` by tuple.
     #[inline(always)]
-    fn range_tuple(&self) -> (f64, f64) { self.try_range_tuple().expect(UNBOUNDED_ERROR) }
+    fn range_tuple(&self) -> (f64, f64) {
+        self.try_range_tuple().expect(UNBOUNDED_ERROR)
+    }
     /// The front end point of the curve.
     #[inline(always)]
     fn front(&self) -> Self::Point {
@@ -85,16 +101,24 @@ pub trait BoundedCurve: ParametricCurve {
 impl ParametricCurve for (usize, usize) {
     type Point = usize;
     type Vector = usize;
-    fn derivative_n(&self, _: usize, _: f64) -> Self::Vector { self.1 - self.0 }
+    fn derivative_n(&self, _: usize, _: f64) -> Self::Vector {
+        self.1 - self.0
+    }
     fn evaluate(&self, t: f64) -> Self::Point {
         match t < 0.5 {
             true => self.0,
             false => self.1,
         }
     }
-    fn derivative(&self, _: f64) -> Self::Vector { self.1 - self.0 }
-    fn derivative_2(&self, _: f64) -> Self::Vector { self.1 - self.0 }
-    fn parameter_range(&self) -> ParameterRange { (Bound::Included(0.0), Bound::Included(1.0)) }
+    fn derivative(&self, _: f64) -> Self::Vector {
+        self.1 - self.0
+    }
+    fn derivative_2(&self, _: f64) -> Self::Vector {
+        self.1 - self.0
+    }
+    fn parameter_range(&self) -> ParameterRange {
+        (Bound::Included(0.0), Bound::Included(1.0))
+    }
 }
 
 /// Implementation for the test of topological methods.
@@ -103,60 +127,94 @@ impl BoundedCurve for (usize, usize) {}
 impl<C: ParametricCurve> ParametricCurve for &C {
     type Point = C::Point;
     type Vector = C::Vector;
-    fn evaluate(&self, t: f64) -> Self::Point { (*self).evaluate(t) }
+    fn evaluate(&self, t: f64) -> Self::Point {
+        (*self).evaluate(t)
+    }
     #[inline(always)]
-    fn derivative(&self, t: f64) -> Self::Vector { (*self).derivative(t) }
+    fn derivative(&self, t: f64) -> Self::Vector {
+        (*self).derivative(t)
+    }
     #[inline(always)]
-    fn derivative_2(&self, t: f64) -> Self::Vector { (*self).derivative_2(t) }
+    fn derivative_2(&self, t: f64) -> Self::Vector {
+        (*self).derivative_2(t)
+    }
     #[inline(always)]
-    fn derivative_n(&self, n: usize, t: f64) -> Self::Vector { (*self).derivative_n(n, t) }
+    fn derivative_n(&self, n: usize, t: f64) -> Self::Vector {
+        (*self).derivative_n(n, t)
+    }
     #[inline(always)]
     fn derivatives(&self, n: usize, t: f64) -> CurveDerivatives<Self::Vector> {
         (*self).derivatives(n, t)
     }
     #[inline(always)]
-    fn parameter_range(&self) -> ParameterRange { (*self).parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        (*self).parameter_range()
+    }
     #[inline(always)]
-    fn period(&self) -> Option<f64> { (*self).period() }
+    fn period(&self) -> Option<f64> {
+        (*self).period()
+    }
 }
 
 impl<C: BoundedCurve> BoundedCurve for &C {
     #[inline(always)]
-    fn front(&self) -> Self::Point { (*self).front() }
+    fn front(&self) -> Self::Point {
+        (*self).front()
+    }
     #[inline(always)]
-    fn back(&self) -> Self::Point { (*self).back() }
+    fn back(&self) -> Self::Point {
+        (*self).back()
+    }
 }
 
 impl<C: ParametricCurve> ParametricCurve for Box<C> {
     type Point = C::Point;
     type Vector = C::Vector;
-    fn evaluate(&self, t: f64) -> Self::Point { (**self).evaluate(t) }
+    fn evaluate(&self, t: f64) -> Self::Point {
+        (**self).evaluate(t)
+    }
     #[inline(always)]
-    fn derivative(&self, t: f64) -> Self::Vector { (**self).derivative(t) }
+    fn derivative(&self, t: f64) -> Self::Vector {
+        (**self).derivative(t)
+    }
     #[inline(always)]
-    fn derivative_2(&self, t: f64) -> Self::Vector { (**self).derivative_2(t) }
+    fn derivative_2(&self, t: f64) -> Self::Vector {
+        (**self).derivative_2(t)
+    }
     #[inline(always)]
-    fn derivative_n(&self, n: usize, t: f64) -> Self::Vector { (**self).derivative_n(n, t) }
+    fn derivative_n(&self, n: usize, t: f64) -> Self::Vector {
+        (**self).derivative_n(n, t)
+    }
     #[inline(always)]
     fn derivatives(&self, n: usize, t: f64) -> CurveDerivatives<Self::Vector> {
         (**self).derivatives(n, t)
     }
     #[inline(always)]
-    fn parameter_range(&self) -> ParameterRange { (**self).parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        (**self).parameter_range()
+    }
     #[inline(always)]
-    fn period(&self) -> Option<f64> { (**self).period() }
+    fn period(&self) -> Option<f64> {
+        (**self).period()
+    }
 }
 
 impl<C: BoundedCurve> BoundedCurve for Box<C> {
     #[inline(always)]
-    fn front(&self) -> Self::Point { (**self).front() }
+    fn front(&self) -> Self::Point {
+        (**self).front()
+    }
     #[inline(always)]
-    fn back(&self) -> Self::Point { (**self).back() }
+    fn back(&self) -> Self::Point {
+        (**self).back()
+    }
 }
 
 impl<C: Cut> Cut for Box<C> {
     #[inline(always)]
-    fn cut(&mut self, t: f64) -> Self { Box::new((**self).cut(t)) }
+    fn cut(&mut self, t: f64) -> Self {
+        Box::new((**self).cut(t))
+    }
 }
 
 /// 2D parametric curve
@@ -225,7 +283,9 @@ pub trait ParameterBoundary2D<S> {
     /// Returns the boundary polyline in the parameter domain of `surface`.
     ///
     /// Returns `None` when `self` does not carry an exact boundary on `surface`.
-    fn parameter_boundary_2d(&self, _surface: &S, _tolerance: f64) -> Option<Vec<Point2>> { None }
+    fn parameter_boundary_2d(&self, _surface: &S, _tolerance: f64) -> Option<Vec<Point2>> {
+        None
+    }
 }
 
 /// Exact face-local trim of a 3D curve on a given surface.
@@ -243,7 +303,9 @@ pub trait ExactParameterBoundary2D<S> {
     /// Returns the exact boundary curve in the parameter domain of `surface`.
     ///
     /// Returns `None` when `self` does not carry an exact trim on `surface`.
-    fn exact_parameter_boundary_2d(&self, _surface: &S) -> Option<Self::BoundaryCurve> { None }
+    fn exact_parameter_boundary_2d(&self, _surface: &S) -> Option<Self::BoundaryCurve> {
+        None
+    }
 }
 
 /// Builds a face-local boundary curve from sampled parameter-space points.
@@ -256,7 +318,8 @@ pub trait BoundaryCurveFromSamples<S>: Sized {
 }
 
 impl<C, S> ParameterBoundary2D<S> for &C
-where C: ParameterBoundary2D<S>
+where
+    C: ParameterBoundary2D<S>,
 {
     fn parameter_boundary_2d(&self, surface: &S, tolerance: f64) -> Option<Vec<Point2>> {
         (*self).parameter_boundary_2d(surface, tolerance)
@@ -264,7 +327,8 @@ where C: ParameterBoundary2D<S>
 }
 
 impl<C, S> ParameterBoundary2D<S> for Box<C>
-where C: ParameterBoundary2D<S>
+where
+    C: ParameterBoundary2D<S>,
 {
     fn parameter_boundary_2d(&self, surface: &S, tolerance: f64) -> Option<Vec<Point2>> {
         (**self).parameter_boundary_2d(surface, tolerance)
@@ -272,7 +336,8 @@ where C: ParameterBoundary2D<S>
 }
 
 impl<C, S> ExactParameterBoundary2D<S> for &C
-where C: ExactParameterBoundary2D<S>
+where
+    C: ExactParameterBoundary2D<S>,
 {
     type BoundaryCurve = C::BoundaryCurve;
 
@@ -282,7 +347,8 @@ where C: ExactParameterBoundary2D<S>
 }
 
 impl<C, S> ExactParameterBoundary2D<S> for Box<C>
-where C: ExactParameterBoundary2D<S>
+where
+    C: ExactParameterBoundary2D<S>,
 {
     type BoundaryCurve = C::BoundaryCurve;
 
@@ -292,7 +358,8 @@ where C: ExactParameterBoundary2D<S>
 }
 
 impl<C, S> BoundaryCurveFromSamples<S> for Box<C>
-where C: BoundaryCurveFromSamples<S>
+where
+    C: BoundaryCurveFromSamples<S>,
 {
     fn boundary_curve_from_samples(surface: &S, points: Vec<Point2>) -> Option<Self> {
         C::boundary_curve_from_samples(surface, points).map(Box::new)
@@ -347,7 +414,9 @@ impl<C: ParameterTransform> ParameterTransform for Box<C> {
 /// Concats two curves
 pub trait Concat<Rhs: BoundedCurve<Point = Self::Point, Vector = Self::Vector>>:
     BoundedCurve
-where Self::Point: Debug {
+where
+    Self::Point: Debug,
+{
     /// The result of concat two curves
     type Output: BoundedCurve<Point = Self::Point, Vector = Self::Vector>;
     /// Try concat two curves.
@@ -372,7 +441,9 @@ where
     fn try_concat(&self, rhs: &Rhs) -> Result<Self::Output, ConcatError<C::Point>> {
         (**self).try_concat(rhs)
     }
-    fn concat(&self, rhs: &Rhs) -> Self::Output { (**self).concat(rhs) }
+    fn concat(&self, rhs: &Rhs) -> Self::Output {
+        (**self).concat(rhs)
+    }
 }
 
 /// Error for concat curves
@@ -394,7 +465,9 @@ impl<T: Debug> ConcatError<T> {
     /// into the
     #[inline(always)]
     pub fn point_map<U: Debug, F>(self, f: F) -> ConcatError<U>
-    where F: Fn(T) -> U {
+    where
+        F: Fn(T) -> U,
+    {
         match self {
             ConcatError::DisconnectedParameters(a, b) => ConcatError::DisconnectedParameters(a, b),
             ConcatError::DisconnectedPoints(p, q) => ConcatError::DisconnectedPoints(f(p), f(q)),
@@ -418,7 +491,8 @@ impl<C> CurveCollector<C> {
     where
         C: Concat<Rhs, Output = C>,
         C::Point: Debug,
-        Rhs: BoundedCurve<Point = C::Point, Vector = C::Vector> + Into<C>, {
+        Rhs: BoundedCurve<Point = C::Point, Vector = C::Vector> + Into<C>,
+    {
         match self {
             CurveCollector::Singleton => {
                 *self = CurveCollector::Curve(curve.clone().into());
@@ -435,7 +509,8 @@ impl<C> CurveCollector<C> {
     where
         C: Concat<Rhs, Output = C>,
         C::Point: Debug,
-        Rhs: BoundedCurve<Point = C::Point, Vector = C::Vector> + Into<C>, {
+        Rhs: BoundedCurve<Point = C::Point, Vector = C::Vector> + Into<C>,
+    {
         self.try_concat(curve)
             .unwrap_or_else(|error| panic!("{}", error))
     }
@@ -498,14 +573,17 @@ impl<C: SnapCurveEndpoints> SnapCurveEndpoints for Box<C> {
 /// unchanged; only the verdict became reproducible.
 ///
 /// Changing the seed re-rolls what these helpers cover, in every caller at once.
-fn trial_rng() -> StdRng { StdRng::seed_from_u64(0x4355_5256_455F_524E) }
+fn trial_rng() -> StdRng {
+    StdRng::seed_from_u64(0x4355_5256_455F_524E)
+}
 
 /// positive test implementation for `ParameterTransform` by random transformation
 pub fn parameter_transform_random_test<C>(curve: &C, trials: usize)
 where
     C: ParameterTransform,
     C::Point: Debug + Tolerance,
-    C::Vector: Debug + Tolerance + std::ops::Mul<f64, Output = C::Vector>, {
+    C::Vector: Debug + Tolerance + std::ops::Mul<f64, Output = C::Vector>,
+{
     let mut rng = trial_rng();
     (0..trials).for_each(|_| exec_parameter_transform_random_test(curve, &mut rng))
 }
@@ -514,7 +592,8 @@ fn exec_parameter_transform_random_test<C>(curve: &C, rng: &mut StdRng)
 where
     C: ParameterTransform,
     C::Point: Debug + Tolerance,
-    C::Vector: Debug + Tolerance + std::ops::Mul<f64, Output = C::Vector>, {
+    C::Vector: Debug + Tolerance + std::ops::Mul<f64, Output = C::Vector>,
+{
     let a = rng.random::<f64>() + 0.5;
     let b = rng.random::<f64>() * 2.0;
     let transformed = curve.parameter_transformed(a, b);
@@ -541,7 +620,8 @@ where
     C0::Point: Debug + Tolerance,
     C0::Vector: Debug + Tolerance,
     C0::Output: BoundedCurve<Point = C0::Point, Vector = C0::Vector> + Debug,
-    C1: BoundedCurve<Point = C0::Point, Vector = C0::Vector>, {
+    C1: BoundedCurve<Point = C0::Point, Vector = C0::Vector>,
+{
     let mut rng = trial_rng();
     (0..trials).for_each(|_| exec_concat_random_test(curve0, curve1, &mut rng))
 }
@@ -552,7 +632,8 @@ where
     C0::Point: Debug + Tolerance,
     C0::Vector: Debug + Tolerance,
     C0::Output: BoundedCurve<Point = C0::Point, Vector = C0::Vector> + Debug,
-    C1: BoundedCurve<Point = C0::Point, Vector = C0::Vector>, {
+    C1: BoundedCurve<Point = C0::Point, Vector = C0::Vector>,
+{
     // SAFETY: this is a test utility; panicking on concat failure is the intended behavior.
     let concatted = curve0.try_concat(curve1).unwrap();
     let (t0, t1) = curve0.range_tuple();
@@ -580,7 +661,8 @@ pub fn cut_random_test<C>(curve: &C, trials: usize)
 where
     C: Cut,
     C::Point: Debug + Tolerance,
-    C::Vector: Debug + Tolerance, {
+    C::Vector: Debug + Tolerance,
+{
     let mut rng = trial_rng();
     (0..trials).for_each(|_| exec_cut_random_test(curve, &mut rng))
 }
@@ -589,7 +671,8 @@ fn exec_cut_random_test<C>(curve: &C, rng: &mut StdRng)
 where
     C: Cut,
     C::Point: Debug + Tolerance,
-    C::Vector: Debug + Tolerance, {
+    C::Vector: Debug + Tolerance,
+{
     let mut part0 = curve.clone();
     let (t0, t1) = curve.range_tuple();
     let p = rng.random::<f64>();

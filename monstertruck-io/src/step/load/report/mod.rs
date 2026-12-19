@@ -265,7 +265,9 @@ pub struct CategoryCount {
 
 impl CategoryCount {
     /// `listed - kept`, saturating (they cannot legitimately invert).
-    pub fn lost(&self) -> usize { self.listed.saturating_sub(self.kept) }
+    pub fn lost(&self) -> usize {
+        self.listed.saturating_sub(self.kept)
+    }
 }
 
 /// What one conversion kept and lost, per category, with reasons.
@@ -293,16 +295,22 @@ impl ShellLoadReport {
     }
 
     /// How many items of `category` were lost.
-    pub fn lost(&self, category: LossCategory) -> usize { self.count(category).lost() }
+    pub fn lost(&self, category: LossCategory) -> usize {
+        self.count(category).lost()
+    }
 
     /// How many items were lost across every category.
-    pub fn total_lost(&self) -> usize { LossCategory::ALL.iter().map(|c| self.lost(*c)).sum() }
+    pub fn total_lost(&self) -> usize {
+        LossCategory::ALL.iter().map(|c| self.lost(*c)).sum()
+    }
 
     /// Did this conversion keep every single thing the STEP data listed?
     ///
     /// Note what this does NOT claim: a lossless conversion can still be
     /// geometrically wrong. It claims only that nothing silently vanished.
-    pub fn is_lossless(&self) -> bool { self.total_lost() == 0 }
+    pub fn is_lossless(&self) -> bool {
+        self.total_lost() == 0
+    }
 
     /// Every (category, reason) that fired, in [`LossCategory::ALL`] order then
     /// reason order.
@@ -450,13 +458,19 @@ pub struct EntityLoadReport {
 
 impl EntityLoadReport {
     /// Did the table-building pass swallow nothing at all?
-    pub fn is_empty(&self) -> bool { self.total() == 0 }
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
 
     /// How many records were swallowed, both kinds together.
-    pub fn total(&self) -> usize { self.total_refused() + self.total_shape_unexpected() }
+    pub fn total(&self) -> usize {
+        self.total_refused() + self.total_shape_unexpected()
+    }
 
     /// How many records had a typed `Deserialize` refusal.
-    pub fn total_refused(&self) -> usize { self.refused.values().map(|t| t.count).sum() }
+    pub fn total_refused(&self) -> usize {
+        self.refused.values().map(|t| t.count).sum()
+    }
 
     /// How many records vanished in an arity-guarded arm with no `else`.
     pub fn total_shape_unexpected(&self) -> usize {
@@ -568,7 +582,9 @@ impl LossSink {
         self.0.borrow_mut().note_lost(category, reason, id, detail);
     }
 
-    pub(crate) fn into_report(self) -> ShellLoadReport { self.0.into_inner() }
+    pub(crate) fn into_report(self) -> ShellLoadReport {
+        self.0.into_inner()
+    }
 }
 
 #[cfg(test)]

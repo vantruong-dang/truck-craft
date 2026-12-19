@@ -86,11 +86,15 @@ pub struct Vector {
 }
 impl From<&Vector> for Vector2 {
     #[inline(always)]
-    fn from(vec: &Vector) -> Self { Self::from(&vec.orientation) * vec.magnitude }
+    fn from(vec: &Vector) -> Self {
+        Self::from(&vec.orientation) * vec.magnitude
+    }
 }
 impl From<&Vector> for Vector3 {
     #[inline(always)]
-    fn from(vec: &Vector) -> Self { Self::from(&vec.orientation) * vec.magnitude }
+    fn from(vec: &Vector) -> Self {
+        Self::from(&vec.orientation) * vec.magnitude
+    }
 }
 
 /// `placement`
@@ -105,11 +109,15 @@ pub struct Placement {
 }
 impl From<&Placement> for Point2 {
     #[inline(always)]
-    fn from(p: &Placement) -> Self { Self::from(&p.location) }
+    fn from(p: &Placement) -> Self {
+        Self::from(&p.location)
+    }
 }
 impl From<&Placement> for Point3 {
     #[inline(always)]
-    fn from(p: &Placement) -> Self { Self::from(&p.location) }
+    fn from(p: &Placement) -> Self {
+        Self::from(&p.location)
+    }
 }
 
 /// `axis1_placement`

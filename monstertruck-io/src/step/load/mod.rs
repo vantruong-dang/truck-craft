@@ -61,15 +61,21 @@ pub enum LoadError {
 }
 
 impl From<StepConvertingError> for LoadError {
-    fn from(value: StepConvertingError) -> Self { Self::Conversion(value.to_string()) }
+    fn from(value: StepConvertingError) -> Self {
+        Self::Conversion(value.to_string())
+    }
 }
 
 impl From<&str> for LoadError {
-    fn from(value: &str) -> Self { Self::Conversion(value.to_owned()) }
+    fn from(value: &str) -> Self {
+        Self::Conversion(value.to_owned())
+    }
 }
 
 impl From<String> for LoadError {
-    fn from(value: String) -> Self { Self::Conversion(value) }
+    fn from(value: String) -> Self {
+        Self::Conversion(value)
+    }
 }
 
 use step_geometry::*;

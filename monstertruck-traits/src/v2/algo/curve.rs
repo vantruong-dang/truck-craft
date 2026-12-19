@@ -10,7 +10,8 @@ pub fn presearch<S, C>(curve: &C, point: C::Point, range: (S, S), division: usiz
 where
     S: Float,
     C: v2::ParametricCurve<Scalar = S>,
-    C::Point: MetricSpace<Metric = S> + Copy, {
+    C::Point: MetricSpace<Metric = S> + Copy,
+{
     let (t0, t1) = range;
     let mut res = t0;
     let mut min = S::infinity();

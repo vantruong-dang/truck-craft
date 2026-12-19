@@ -6,19 +6,29 @@ use monstertruck_traits::ParametricCurve as ParametricCurveTrait;
 impl<C0, C1> HomotopySurface<C0, C1> {
     /// constructor
     #[inline(always)]
-    pub fn new(curve0: C0, curve1: C1) -> Self { Self { curve0, curve1 } }
+    pub fn new(curve0: C0, curve1: C1) -> Self {
+        Self { curve0, curve1 }
+    }
     /// Returns the first curve.
     #[inline(always)]
-    pub fn first_curve(&self) -> &C0 { &self.curve0 }
+    pub fn first_curve(&self) -> &C0 {
+        &self.curve0
+    }
     /// Returns the second curve.
     #[inline(always)]
-    pub fn second_curve(&self) -> &C1 { &self.curve1 }
+    pub fn second_curve(&self) -> &C1 {
+        &self.curve1
+    }
     /// Returns the first curve.
     #[inline(always)]
-    pub fn first_curve_mut(&mut self) -> &mut C0 { &mut self.curve0 }
+    pub fn first_curve_mut(&mut self) -> &mut C0 {
+        &mut self.curve0
+    }
     /// Returns the second curve.
     #[inline(always)]
-    pub fn second_curve_mut(&mut self) -> &mut C1 { &mut self.curve1 }
+    pub fn second_curve_mut(&mut self) -> &mut C1 {
+        &mut self.curve1
+    }
 }
 
 impl<C0, C1> ParametricSurface for HomotopySurface<C0, C1>
@@ -73,7 +83,9 @@ where
         self.curve1.derivative(u) - self.curve0.derivative(u)
     }
     #[inline(always)]
-    fn derivative_vv(&self, _: f64, _: f64) -> Self::Vector { Self::Vector::zero() }
+    fn derivative_vv(&self, _: f64, _: f64) -> Self::Vector {
+        Self::Vector::zero()
+    }
     #[inline(always)]
     fn parameter_range(&self) -> (ParameterRange, ParameterRange) {
         let range0 = self.curve0.parameter_range();
@@ -174,7 +186,8 @@ where
 }
 
 impl<P> From<HomotopySurface<BsplineCurve<P>, BsplineCurve<P>>> for BsplineSurface<P>
-where P: ControlPoint<f64> + Tolerance
+where
+    P: ControlPoint<f64> + Tolerance,
 {
     fn from(value: HomotopySurface<BsplineCurve<P>, BsplineCurve<P>>) -> Self {
         let HomotopySurface {

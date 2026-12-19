@@ -217,7 +217,9 @@ fn typed_class(table: &Table, id: u64) -> Option<&'static str> {
 /// `Table::dummy` stores `format!("{record:?}")`, whose derived `Debug` puts the
 /// entity name in the first quoted field. Extracting it is a diagnostic
 /// convenience, not a contract -- an unparseable shape degrades to `?`.
-fn unrecognised_name(record: &str) -> String { record.split('"').nth(1).unwrap_or("?").to_owned() }
+fn unrecognised_name(record: &str) -> String {
+    record.split('"').nth(1).unwrap_or("?").to_owned()
+}
 
 fn class_of(table: &Table, id: u64) -> Class {
     typed_class(table, id).map(Class::Typed).unwrap_or_else(|| {
@@ -301,14 +303,18 @@ struct ClassTally {
 }
 
 impl ClassTally {
-    fn panics(&self) -> usize { self.panicked.values().sum() }
+    fn panics(&self) -> usize {
+        self.panicked.values().sum()
+    }
     fn total(&self) -> usize {
         self.converted
             + self.refused_conversion.values().sum::<usize>()
             + self.refused_resolution.values().sum::<usize>()
             + self.panics()
     }
-    fn refused(&self) -> usize { self.total() - self.converted - self.panics() }
+    fn refused(&self) -> usize {
+        self.total() - self.converted - self.panics()
+    }
 }
 
 #[derive(Default)]

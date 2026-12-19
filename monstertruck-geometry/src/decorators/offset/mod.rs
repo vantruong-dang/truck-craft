@@ -4,25 +4,37 @@ use monstertruck_core::cgmath64::control_point::ControlPoint;
 impl<C, N> OffsetCurve<C, N> {
     /// Constructs an offset curve from an `entity` and an offset curve.
     #[inline(always)]
-    pub const fn new(entity: C, offset: N) -> Self { Self { entity, offset } }
+    pub const fn new(entity: C, offset: N) -> Self {
+        Self { entity, offset }
+    }
     /// Returns a reference to the entity geometry.
     #[inline(always)]
-    pub const fn entity(&self) -> &C { &self.entity }
+    pub const fn entity(&self) -> &C {
+        &self.entity
+    }
     /// Returns a reference to the offset geometry.
     #[inline(always)]
-    pub const fn offset(&self) -> &N { &self.offset }
+    pub const fn offset(&self) -> &N {
+        &self.offset
+    }
 }
 
 impl<S, N> OffsetSurface<S, N> {
     /// Constructs an offset surface from an `entity` and an offset surface.
     #[inline(always)]
-    pub const fn new(entity: S, offset: N) -> Self { Self { entity, offset } }
+    pub const fn new(entity: S, offset: N) -> Self {
+        Self { entity, offset }
+    }
     /// Returns a reference to the entity geometry.
     #[inline(always)]
-    pub const fn entity(&self) -> &S { &self.entity }
+    pub const fn entity(&self) -> &S {
+        &self.entity
+    }
     /// Returns a reference to the offset geometry.
     #[inline(always)]
-    pub const fn offset(&self) -> &N { &self.offset }
+    pub const fn offset(&self) -> &N {
+        &self.offset
+    }
 }
 
 impl<C, N> ParametricCurve for OffsetCurve<C, N>
@@ -35,7 +47,9 @@ where
     type Point = C::Point;
     type Vector = C::Vector;
     #[inline(always)]
-    fn evaluate(&self, t: f64) -> Self::Point { self.entity.evaluate(t) + self.offset.evaluate(t) }
+    fn evaluate(&self, t: f64) -> Self::Point {
+        self.entity.evaluate(t) + self.offset.evaluate(t)
+    }
     #[inline(always)]
     fn derivative(&self, t: f64) -> Self::Vector {
         self.entity.derivative(t) + self.offset.derivative(t)
@@ -56,7 +70,9 @@ where
     }
     /// Inherits the parameter range from the entity curve.
     #[inline(always)]
-    fn parameter_range(&self) -> ParameterRange { self.entity.parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        self.entity.parameter_range()
+    }
     #[inline(always)]
     fn period(&self) -> Option<f64> {
         match (self.entity.period(), self.offset.period()) {
@@ -111,7 +127,9 @@ where
     }
     /// Inherits the parameter range from the entity surface.
     #[inline(always)]
-    fn parameter_range(&self) -> (ParameterRange, ParameterRange) { self.entity.parameter_range() }
+    fn parameter_range(&self) -> (ParameterRange, ParameterRange) {
+        self.entity.parameter_range()
+    }
     #[inline(always)]
     fn period_u(&self) -> Option<f64> {
         match (self.entity.period_u(), self.offset.period_u()) {
@@ -131,13 +149,19 @@ where
 impl<T, F> NormalOffsetField<T, F> {
     /// Constructs a normal offset field from `entity` and a scalar magnitude function.
     #[inline(always)]
-    pub fn new(entity: T, scalar: F) -> Self { Self { entity, scalar } }
+    pub fn new(entity: T, scalar: F) -> Self {
+        Self { entity, scalar }
+    }
     /// Returns a reference to the entity geometry.
     #[inline(always)]
-    pub const fn entity(&self) -> &T { &self.entity }
+    pub const fn entity(&self) -> &T {
+        &self.entity
+    }
     /// Returns a reference to the scalar magnitude function.
     #[inline(always)]
-    pub const fn scalar(&self) -> &F { &self.scalar }
+    pub const fn scalar(&self) -> &F {
+        &self.scalar
+    }
 }
 
 impl<C, F> ParametricCurve for NormalOffsetField<C, F>
@@ -162,15 +186,25 @@ where
         derivatives.combinatorial_derivatives(&scalar_derivatives, |x, y| x * y)
     }
     #[inline(always)]
-    fn evaluate(&self, t: f64) -> Self::Point { self.derivatives(0, t)[0] }
+    fn evaluate(&self, t: f64) -> Self::Point {
+        self.derivatives(0, t)[0]
+    }
     #[inline(always)]
-    fn derivative(&self, t: f64) -> Self::Vector { self.derivatives(1, t)[1] }
+    fn derivative(&self, t: f64) -> Self::Vector {
+        self.derivatives(1, t)[1]
+    }
     #[inline(always)]
-    fn derivative_2(&self, t: f64) -> Self::Vector { self.derivatives(2, t)[2] }
+    fn derivative_2(&self, t: f64) -> Self::Vector {
+        self.derivatives(2, t)[2]
+    }
     #[inline(always)]
-    fn derivative_n(&self, n: usize, t: f64) -> Self::Vector { self.derivatives(n, t)[n] }
+    fn derivative_n(&self, n: usize, t: f64) -> Self::Vector {
+        self.derivatives(n, t)[n]
+    }
     #[inline(always)]
-    fn parameter_range(&self) -> ParameterRange { self.entity.parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        self.entity.parameter_range()
+    }
 }
 
 impl<S, F> ParametricSurface for NormalOffsetField<S, F>
@@ -201,15 +235,27 @@ where
         self.derivatives(m + n, u, v)[m][n]
     }
     #[inline(always)]
-    fn evaluate(&self, u: f64, v: f64) -> Self::Point { self.derivative_mn(0, 0, u, v) }
+    fn evaluate(&self, u: f64, v: f64) -> Self::Point {
+        self.derivative_mn(0, 0, u, v)
+    }
     #[inline(always)]
-    fn derivative_u(&self, u: f64, v: f64) -> Self::Vector { self.derivative_mn(1, 0, u, v) }
+    fn derivative_u(&self, u: f64, v: f64) -> Self::Vector {
+        self.derivative_mn(1, 0, u, v)
+    }
     #[inline(always)]
-    fn derivative_v(&self, u: f64, v: f64) -> Self::Vector { self.derivative_mn(0, 1, u, v) }
+    fn derivative_v(&self, u: f64, v: f64) -> Self::Vector {
+        self.derivative_mn(0, 1, u, v)
+    }
     #[inline(always)]
-    fn derivative_uu(&self, u: f64, v: f64) -> Self::Vector { self.derivative_mn(2, 0, u, v) }
+    fn derivative_uu(&self, u: f64, v: f64) -> Self::Vector {
+        self.derivative_mn(2, 0, u, v)
+    }
     #[inline(always)]
-    fn derivative_uv(&self, u: f64, v: f64) -> Self::Vector { self.derivative_mn(1, 1, u, v) }
+    fn derivative_uv(&self, u: f64, v: f64) -> Self::Vector {
+        self.derivative_mn(1, 1, u, v)
+    }
     #[inline(always)]
-    fn derivative_vv(&self, u: f64, v: f64) -> Self::Vector { self.derivative_mn(0, 2, u, v) }
+    fn derivative_vv(&self, u: f64, v: f64) -> Self::Vector {
+        self.derivative_mn(0, 2, u, v)
+    }
 }

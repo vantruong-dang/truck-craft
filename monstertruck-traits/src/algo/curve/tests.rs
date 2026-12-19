@@ -13,9 +13,15 @@ struct NanCurve;
 impl ParametricCurve for NanCurve {
     type Point = Point3;
     type Vector = Vector3;
-    fn evaluate(&self, _: f64) -> Point3 { Point3::new(f64::NAN, f64::NAN, f64::NAN) }
-    fn derivative(&self, _: f64) -> Vector3 { Vector3::new(f64::NAN, f64::NAN, f64::NAN) }
-    fn derivative_2(&self, _: f64) -> Vector3 { Vector3::new(f64::NAN, f64::NAN, f64::NAN) }
+    fn evaluate(&self, _: f64) -> Point3 {
+        Point3::new(f64::NAN, f64::NAN, f64::NAN)
+    }
+    fn derivative(&self, _: f64) -> Vector3 {
+        Vector3::new(f64::NAN, f64::NAN, f64::NAN)
+    }
+    fn derivative_2(&self, _: f64) -> Vector3 {
+        Vector3::new(f64::NAN, f64::NAN, f64::NAN)
+    }
     fn derivative_n(&self, _: usize, _: f64) -> Vector3 {
         Vector3::new(f64::NAN, f64::NAN, f64::NAN)
     }

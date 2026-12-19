@@ -71,7 +71,8 @@ where
 fn lifted_trim_boundary_2d<C, S>(trim_curve: &ParameterCurve<C, S>, tolerance: f64) -> Vec<Point2>
 where
     C: ParametricCurve2D + BoundedCurve + ParameterDivision1D<Point = Point2>,
-    S: ParametricSurface3D, {
+    S: ParametricSurface3D,
+{
     let (parameters, boundary) = trim_curve
         .curve()
         .parameter_division(trim_curve.curve().range_tuple(), tolerance);
@@ -141,7 +142,9 @@ fn append_lifted_trim_segment<C, S>(
     }
 }
 
-fn mesh_trace_enabled() -> bool { env::var_os("MT_MESH_TRACE").is_some() }
+fn mesh_trace_enabled() -> bool {
+    env::var_os("MT_MESH_TRACE").is_some()
+}
 
 fn boundary_tolerance_candidates(tolerance: f64) -> Vec<f64> {
     iter::successors(Some(tolerance), |current| {
@@ -333,11 +336,7 @@ fn point_segment_distance2(point: Point3, front: Point3, back: Point3) -> f64 {
     }
 }
 
-fn simplify_parameter_boundary<S>(
-    surface: &S,
-    boundary: Vec<Point2>,
-    tolerance: f64,
-) -> Vec<Point2>
+fn simplify_parameter_boundary<S>(surface: &S, boundary: Vec<Point2>, tolerance: f64) -> Vec<Point2>
 where
     S: ParametricSurface3D,
 {
@@ -451,9 +450,13 @@ fn log_mesh_trace(face_idx: usize, stage: &str, extra: impl AsRef<str>, elapsed:
 }
 
 pub(super) trait SP<S>:
-    Fn(&S, Point3, Option<(f64, f64)>) -> Option<(f64, f64)> + Parallelizable {
+    Fn(&S, Point3, Option<(f64, f64)>) -> Option<(f64, f64)> + Parallelizable
+{
 }
-impl<S, F> SP<S> for F where F: Fn(&S, Point3, Option<(f64, f64)>) -> Option<(f64, f64)> + Parallelizable {}
+impl<S, F> SP<S> for F where
+    F: Fn(&S, Point3, Option<(f64, f64)>) -> Option<(f64, f64)> + Parallelizable
+{
+}
 
 pub(super) fn search_parameter_sp<S: MeshableSurface>(trials: usize) -> impl SP<S> {
     move |surface: &S, point: Point3, hint: Option<(f64, f64)>| {
