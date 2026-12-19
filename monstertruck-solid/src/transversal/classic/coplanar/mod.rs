@@ -25,6 +25,23 @@ pub(super) struct PlaneOf {
     normal: Vector3,
 }
 
+/// Strict geometric tolerance for deciding whether two faces are coplanar.
+///
+/// This is deliberately much tighter than the Boolean marching tolerance `tol`:
+/// a `1e-4..1e-3` near-miss gap must not be merged as coplanar, while rounding
+/// noise (such as `2e-16` offsets) still fits inside the tolerance.
+pub(super) fn imprint_tolerance<C, S>(
+    shell0: &Shell<Point3, C, S>,
+    shell1: &Shell<Point3, C, S>,
+) -> f64 {
+    let bounds: BoundingBox<Point3> = shell0
+        .vertex_iter()
+        .chain(shell1.vertex_iter())
+        .map(|vertex| vertex.point())
+        .collect();
+    (TOLERANCE * 10.0).max(1.0e-10 * bounds.diameter())
+}
+
 pub(super) fn plane_of<C, S: TryIntoAnalyticSurfaceKind + Clone>(
     face: &Face<Point3, C, S>,
 ) -> Option<PlaneOf> {
@@ -125,6 +142,20 @@ fn overlapping<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .into_iter()
             .any(|p| strictly(&pb, p) && strictly(&pa, p))
     {
+        return true;
+    }
+    let boundary_inside = |own: &[Vec<Point2>], other: &[Vec<Point2>]| {
+        own.iter().any(|polygon| {
+            let n = polygon.len();
+            (0..n).any(|i| {
+                let (a, b) = (polygon[i], polygon[(i + 1) % n]);
+                [0.25, 0.5, 0.75]
+                    .into_iter()
+                    .any(|k| strictly(other, a + (b - a) * k))
+            })
+        })
+    };
+    if boundary_inside(&pa, &pb) || boundary_inside(&pb, &pa) {
         return true;
     }
     let segments = |polygons: &[Vec<Point2>]| -> Vec<(Point2, Point2)> {

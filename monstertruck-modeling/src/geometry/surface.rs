@@ -118,6 +118,8 @@ impl IncludeCurve<Curve> for Surface {
     fn include(&self, curve: &Curve) -> bool {
         if let Curve::ParameterCurve(curve) = curve {
             same_surface(curve.surface().as_ref(), self)
+        } else if let Curve::IntersectionCurve(curve) = curve {
+            same_surface(curve.surface0(), self) || same_surface(curve.surface1(), self)
         } else {
             match self {
                 Surface::BsplineSurface(surface) => match curve {

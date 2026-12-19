@@ -232,6 +232,10 @@ pub(super) fn curve2d_from_sampled_boundary(points: Vec<Point2>) -> Option<Curve
 pub(super) fn same_surface(lhs: &Surface, rhs: &Surface) -> bool {
     if std::mem::discriminant(lhs) != std::mem::discriminant(rhs) {
         false
+    } else if let (Surface::Plane(lhs), Surface::Plane(rhs)) = (lhs, rhs) {
+        let (normal, other_normal) = (lhs.normal(), rhs.normal());
+        normal.cross(other_normal).magnitude().so_small()
+            && (rhs.origin() - lhs.origin()).dot(normal).so_small()
     } else if content_hash64(lhs) == content_hash64(rhs) {
         true
     } else if let (Some((lu0, lu1)), Some((lv0, lv1)), Some((ru0, ru1)), Some((rv0, rv1))) = (
