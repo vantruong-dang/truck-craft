@@ -78,6 +78,37 @@ fn altshell_to_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     )
 }
 
+fn shell_mesh_bounds(
+    shell: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+) -> Option<BoundingBox<Point3>> {
+    let bounds: BoundingBox<Point3> = shell
+        .face_iter()
+        .filter_map(|face| face.surface())
+        .flat_map(|mesh| mesh.positions().to_vec())
+        .collect();
+    (!bounds.is_empty()).then_some(bounds)
+}
+
+fn face_mesh_bounds<C, S>(
+    alt: &AltCurveShell<C, S>,
+    poly: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+) -> HashMap<FaceId<S>, BoundingBox<Point3>> {
+    alt.face_iter()
+        .zip(poly.face_iter())
+        .filter_map(|(face, poly)| {
+            let mesh = poly.surface()?;
+            let bounds: BoundingBox<Point3> = mesh.positions().iter().copied().collect();
+            (!bounds.is_empty()).then_some((face.id(), bounds))
+        })
+        .collect()
+}
+
+fn bounds_disjoint(a: &BoundingBox<Point3>, b: &BoundingBox<Point3>, margin: f64) -> bool {
+    (0..3).any(|axis| {
+        a.max()[axis] + margin < b.min()[axis] || b.max()[axis] + margin < a.min()[axis]
+    })
+}
+
 /// Split one pair of shells into `[and_shell, or_shell]` (0.3.2 verbatim): build
 /// intersection loops, divide faces, classify each divided face as `and`/`or`,
 /// then ray-cast the remaining `unknown` faces against the other shell.
@@ -143,6 +174,10 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .collect(),
         false => Default::default(),
     };
+    let bounds0 = shell_mesh_bounds(&poly_shell0);
+    let bounds1 = shell_mesh_bounds(&poly_shell1);
+    let face_bounds0 = face_mesh_bounds(&altshell0, &poly_shell0);
+    let face_bounds1 = face_mesh_bounds(&altshell1, &poly_shell1);
     let probe = |face: &Face<Point3, AltCurve<C, S>, S>| -> Point3 {
         let from_mesh = || {
             let mesh = meshes.get(&face.id())?;
@@ -166,6 +201,20 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let (shift0, shift1) = (inverted(&poly_shell0), inverted(&poly_shell1));
     let [mut and0, mut or0, unknown0] = cls0.and_or_unknown();
     unknown0.into_iter().try_for_each(|face| {
+        // Far-feature fast path: an untouched face whose mesh bounds are
+        // disjoint from the other operand cannot lie inside it, so it has the
+        // same winding count (zero) as a ray test without paying for the scan.
+        if let (Some(face_bounds), Some(other_bounds)) =
+            (face_bounds0.get(&face.id()), bounds1.as_ref())
+            && bounds_disjoint(face_bounds, other_bounds, tol)
+        {
+            if shift1 >= 1 {
+                and0.push(face);
+            } else {
+                or0.push(face);
+            }
+            return Some(());
+        }
         let pt = probe(&face);
         let rays = if flat { 5 } else { 1 };
         let mut inside = 0;
@@ -198,6 +247,17 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     })?;
     let [mut and1, mut or1, unknown1] = cls1.and_or_unknown();
     unknown1.into_iter().try_for_each(|face| {
+        if let (Some(face_bounds), Some(other_bounds)) =
+            (face_bounds1.get(&face.id()), bounds0.as_ref())
+            && bounds_disjoint(face_bounds, other_bounds, tol)
+        {
+            if shift0 >= 1 {
+                and1.push(face);
+            } else {
+                or1.push(face);
+            }
+            return Some(());
+        }
         let pt = probe(&face);
         let rays = if flat { 5 } else { 1 };
         let mut inside = 0;
