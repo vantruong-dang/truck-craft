@@ -12,3 +12,10 @@ monstertruck-meshing = { workspace = true }
 monstertruck-modeling = { workspace = true }
 monstertruck-solid = { workspace = true }
 monstertruck-topology = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "kernel"
+harness = false
