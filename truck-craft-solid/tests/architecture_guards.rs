@@ -382,6 +382,251 @@ fn tcb_verifier_and_license_boundary_stay_clean_room() {
     }
 }
 
+/// Names of functions defined on a line: `fn name`, `pub fn name`,
+/// `const fn name`, `async fn name`.
+fn fn_definition_names(line: &str) -> Vec<String> {
+    let Some((_, tail)) = line.split_once("fn ") else {
+        return Vec::new();
+    };
+    let name: String = tail
+        .chars()
+        .take_while(|character| character.is_alphanumeric() || *character == '_')
+        .collect();
+    if name.is_empty() {
+        Vec::new()
+    } else {
+        vec![name]
+    }
+}
+
+/// Whether a line calls `name` directly: a free call `name(...)`, a method on
+/// `self` (`self.name(...)`) or an associated call (`Self::name(...)`).
+/// Method calls on other receivers (`self.field.name(...)`) do not count.
+fn calls_itself(line: &str, name: &str) -> bool {
+    line.match_indices(name).any(|(start, _)| {
+        if !line[start + name.len()..].starts_with('(') {
+            return false;
+        }
+        let before = &line[..start];
+        match before.chars().next_back() {
+            None => true,
+            Some(character) if character.is_alphanumeric() || character == '_' => false,
+            Some('.') => before[..before.len() - 1].trim_end() == "self",
+            Some(':') => {
+                before.ends_with("::") && before[..before.len() - 2].trim_end().ends_with("Self")
+            }
+            Some(_) => true,
+        }
+    })
+}
+
+/// Lines of the body of the function starting at `start`, found by counting
+/// braces. Strings containing unbalanced braces can fool the count, so this is
+/// deliberately only used to bound a lexical guard.
+fn function_body<'a>(lines: &[&'a str], start: usize) -> Vec<&'a str> {
+    let mut body = Vec::new();
+    let mut depth = 0i32;
+    let mut opened = false;
+    for line in &lines[start..] {
+        for character in line.chars() {
+            match character {
+                '{' => {
+                    depth += 1;
+                    opened = true;
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        body.push(*line);
+        if opened && depth <= 0 {
+            break;
+        }
+    }
+    body
+}
+
+/// Recursive walkers that predate the stack guard and terminate on a
+/// well-founded measure rather than a hard depth cap. Each entry names the
+/// measure that strictly decreases; a new recursive function must either take a
+/// depth/budget parameter or justify an entry here.
+const RECURSION_ALLOWLIST: &[(&str, &str)] = &[
+    // Recurses only while the `v` division vector grows; every call inserts at
+    // least one parameter, so it stops once no interval needs splitting.
+    // Rewriting it as an explicit stack is deferred to the watertight
+    // tessellation work.
+    (
+        "truck-craft-geometry/src/decorators/rolling_ball_fillet/algo.rs",
+        "parameter_division_v_for_fillet",
+    ),
+    // `trialis` is decremented on every call and the `trialis == 0` arm returns
+    // `None`.
+    (
+        "truck-craft-geometry/src/nurbs/bspline_curve.rs",
+        "sub_cubic_approximation",
+    ),
+    // `der_order` is decremented on every call and reaches the closed-form arms
+    // for 0, 1 and 2.
+    (
+        "truck-craft-geometry/src/t_spline/t_mesh/basis.rs",
+        "basis_function_der",
+    ),
+    // Each call receives a strictly shorter polygon: the split happens at a
+    // repeated vertex, so both halves are shorter than the input.
+    (
+        "truck-craft-meshing/src/filters/optimizing/mod.rs",
+        "split_into_nondegenerate",
+    ),
+    // Every call peels one hole off the region; the base case is a region with
+    // no holes left.
+    (
+        "truck-craft-solid/src/transversal/classic/planar_faces.rs",
+        "split_region",
+    ),
+    // The interval halves on every call and stops once it is shorter than a
+    // quarter of the target.
+    (
+        "truck-craft-healing/src/naked_edge_weld.rs",
+        "segment_bound",
+    ),
+];
+
+/// Stack-safety guard: directly recursive kernel walkers must carry a
+/// depth/budget parameter or check a bounded constant.
+///
+/// `.cargo/config.toml` caps both the native thread stack and the wasm32 stack
+/// at 8 MiB. A recursive descent over a deep BVH, subdivision tree or winding
+/// ray set can exhaust that without a single allocation to blame, so the
+/// walkers that JCDE tessellation and Antipodal GWN will add are constrained
+/// here before they land. Indirect recursion across functions is out of scope
+/// for this lexical guard.
+#[test]
+fn kernel_recursive_walkers_are_depth_bounded() {
+    let mut violations = Vec::new();
+    let guard_tokens = ["depth", "budget", "limit", "max_", "remaining", "stack"];
+    for crate_name in [
+        "truck-craft-geometry",
+        "truck-craft-meshing",
+        "truck-craft-solid",
+        "truck-craft-healing",
+        "truck-craft-modeling",
+        "truck-craft-fillet",
+    ] {
+        for (relative, source) in crate_sources(crate_name) {
+            if is_test_source(&relative) {
+                continue;
+            }
+            let lines: Vec<&str> = source.lines().collect();
+            let defined: Vec<String> = lines
+                .iter()
+                .flat_map(|line| fn_definition_names(strip_line_comment(line)))
+                .collect();
+            for (index, raw_line) in lines.iter().enumerate() {
+                let code = strip_line_comment(raw_line);
+                let Some(name) = fn_definition_names(code).into_iter().next() else {
+                    continue;
+                };
+                // Overloaded names (`new`, `search`) cannot be attributed to one
+                // body, so they are not checked.
+                if defined.iter().filter(|other| **other == name).count() != 1 {
+                    continue;
+                }
+                let body = function_body(&lines, index);
+                let recursive = body
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .any(|(_, line)| calls_itself(strip_line_comment(line), &name));
+                if !recursive {
+                    continue;
+                }
+                if RECURSION_ALLOWLIST
+                    .iter()
+                    .any(|(file, function)| *file == relative && *function == name)
+                {
+                    continue;
+                }
+                let text = body.join("\n");
+                if !guard_tokens.iter().any(|token| text.contains(token)) {
+                    violations.push(format!(
+                        "{relative}:{}: `{name}` recurses without a depth/budget guard",
+                        index + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "unbounded recursion in kernel source:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Stack-budget guard: the 8 MiB stack contract stays pinned for native and
+/// wasm32 builds.
+#[test]
+fn native_and_wasm_stack_budgets_stay_at_eight_mib() {
+    let config = read_workspace(".cargo/config.toml");
+    assert!(
+        config.contains("RUST_MIN_STACK = \"8388608\""),
+        ".cargo/config.toml must keep the 8 MiB native stack"
+    );
+    assert!(
+        config.contains("-zstack-size=8388608"),
+        ".cargo/config.toml must keep the 8 MiB wasm32 stack"
+    );
+}
+
+/// Panic ratchet for the newest kernel modules.
+///
+/// `winding`, `nurbs_ssi`, `analytic_ssi` and the whole healing crate are
+/// written to fail closed rather than panic. The counts below are the
+/// pre-existing, invariant-justified sites: they may shrink but never grow, and
+/// a new file starts at zero. Test sources and `#[cfg(test)]` sections are not
+/// counted (the first `#[cfg(test)]` line ends the scan, since test modules sit
+/// at the end of these files).
+#[test]
+fn new_kernel_modules_do_not_add_panicking_unwraps() {
+    const BASELINE: &[(&str, usize)] = &[
+        ("truck-craft-geometry/src/analytic_ssi.rs", 4),
+        ("truck-craft-geometry/src/nurbs_ssi/bezier.rs", 4),
+        ("truck-craft-healing/src/split_seam_faces.rs", 1),
+    ];
+    for crate_name in ["truck-craft-geometry", "truck-craft-healing"] {
+        for (relative, source) in crate_sources(crate_name) {
+            if is_test_source(&relative) {
+                continue;
+            }
+            let guarded = relative.ends_with("/winding.rs")
+                || relative.contains("/nurbs_ssi/")
+                || relative.ends_with("/analytic_ssi.rs")
+                || crate_name == "truck-craft-healing";
+            if !guarded {
+                continue;
+            }
+            let count = source
+                .lines()
+                .take_while(|line| !line.contains("#[cfg(test)]"))
+                .filter(|line| {
+                    let code = strip_line_comment(line);
+                    code.contains(".unwrap()") || code.contains(".expect(")
+                })
+                .count();
+            let baseline = BASELINE
+                .iter()
+                .find(|(file, _)| *file == relative.as_str())
+                .map_or(0, |(_, count)| *count);
+            assert!(
+                count <= baseline,
+                "{relative}: {count} `.unwrap()`/`.expect()` in production code, baseline \
+                 {baseline}: new panicking sites are not allowed in winding, nurbs_ssi, \
+                 analytic_ssi or healing"
+            );
+        }
+    }
+}
+
 /// Fail-closed guard: public Boolean entry points validate tolerance, and
 /// neither Boolean nor fillet public entry files contain bare panic unwraps.
 #[test]

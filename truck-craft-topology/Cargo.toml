@@ -3,10 +3,10 @@ name = "truck-craft-topology"
 version = "0.4.3"
 authors = ["Yoshinori Tanimura <tanimura@ricos.co.jp>", "Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
+rust-version.workspace = true
 description = "Topological data structures: vertices, edges, wires, faces, shells, and solids"
-homepage = "https://github.com/virtualritz/monstertruck"
-repository = "https://github.com/virtualritz/monstertruck"
-license = "Apache-2.0"
+repository.workspace = true
+license.workspace = true
 
 keywords = ["truck", "graphics"]
 categories = ["graphics"]
@@ -29,3 +29,6 @@ truck-craft-traits = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+
+[lints]
+workspace = true

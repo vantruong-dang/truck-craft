@@ -6,16 +6,19 @@ authors = [
     "Moritz Moeller <virtualritz@protonmail.com>",
 ]
 edition = "2024"
+rust-version.workspace = true
 description = "Deprecated: STEP support moved into truck-craft-io behind the `step` feature"
-homepage = "https://github.com/virtualritz/monstertruck"
-repository = "https://github.com/virtualritz/monstertruck"
+repository.workspace = true
 readme = "README.md"
 keywords = ["truck", "graphics"]
 categories = ["graphics"]
-license = "Apache-2.0"
+license.workspace = true
 
 # Nothing in this workspace depends on this crate any more -- it exists solely so
 # a `truck-craft-step = "0.3"` requirement already published against keeps
 # resolving and compiling. The implementation lives in truck-craft-io.
 [dependencies]
 truck-craft-io = { workspace = true, features = ["step"] }
+
+[lints]
+workspace = true

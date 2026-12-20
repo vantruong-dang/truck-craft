@@ -3,10 +3,13 @@ name = "truck-craft-solid"
 version = "0.4.3"
 authors = ["Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
+rust-version.workspace = true
 description = "Boolean operations for solids"
-homepage = "https://github.com/virtualritz/monstertruck"
-repository = "https://github.com/virtualritz/monstertruck"
-license = "Apache-2.0"
+repository.workspace = true
+license.workspace = true
+
+keywords = ["truck", "graphics"]
+categories = ["graphics"]
 
 [features]
 default = ["marching-ssi"]
@@ -56,3 +59,6 @@ truck-craft-io = { path = "../truck-craft-io", features = ["step"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 getrandom = { workspace = true }
+
+[lints]
+workspace = true

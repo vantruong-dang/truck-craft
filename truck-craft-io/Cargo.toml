@@ -6,13 +6,13 @@ authors = [
     "Moritz Moeller <virtualritz@protonmail.com>",
 ]
 edition = "2024"
+rust-version.workspace = true
 description = "Read and write CAD exchange formats as truck-craft B-rep"
-homepage = "https://github.com/virtualritz/monstertruck"
-repository = "https://github.com/virtualritz/monstertruck"
+repository.workspace = true
 readme = "README.md"
 keywords = ["cad", "step", "iges", "brep", "truck"]
 categories = ["graphics", "science", "parser-implementations"]
-license = "Apache-2.0"
+license.workspace = true
 
 # One feature per format, so a consumer that wants STEP does not compile an IGES
 # reader. `step` is on by default because it is the format truck-craft reads and
@@ -90,3 +90,6 @@ truck-craft-modeling = { workspace = true, features = ["fillet"] }
 # through its public `extract_healed_trimmed_solid`.
 truck-craft-healing = { workspace = true }
 vtkio = { workspace = true }
+
+[lints]
+workspace = true

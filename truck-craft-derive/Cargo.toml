@@ -3,10 +3,13 @@ name = "truck-craft-derive"
 version = "0.4.3"
 authors = ["Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
+rust-version.workspace = true
 description = "Derive macros for geometric traits"
-homepage = "https://github.com/virtualritz/monstertruck"
-repository = "https://github.com/virtualritz/monstertruck"
-license = "Apache-2.0"
+repository.workspace = true
+license.workspace = true
+
+keywords = ["truck", "graphics"]
+categories = ["graphics"]
 
 [lib]
 proc-macro = true
@@ -16,3 +19,6 @@ proc-macro-error = { workspace = true }
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 syn = { workspace = true }
+
+[lints]
+workspace = true

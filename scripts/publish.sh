@@ -33,7 +33,7 @@ CRATES=(
     truck-craft-solid
     truck-craft-modeling
     truck-craft-step
-    truck-craft-render
+    # truck-craft-render is `publish = false` (legacy wgpu fixture); not released.
     truck-craft-wasm
     truck-craft
 )

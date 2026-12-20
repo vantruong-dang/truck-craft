@@ -2,6 +2,7 @@
 name = "truck-craft-bench"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Baseline and regression benchmark harness for truck-craft"
 license = "Apache-2.0"
 publish = false
@@ -19,3 +20,6 @@ criterion = { workspace = true }
 [[bench]]
 name = "kernel"
 harness = false
+
+[lints]
+workspace = true

@@ -3,10 +3,10 @@ name = "truck-craft-modeling"
 version = "0.4.3"
 authors = ["Yoshinori Tanimura <tanimura@ricos.co.jp>", "Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
+rust-version.workspace = true
 description = "Integrated geometric and topological modeling algorithms"
-homepage = "https://github.com/virtualritz/monstertruck"
-repository = "https://github.com/virtualritz/monstertruck"
-license = "Apache-2.0"
+repository.workspace = true
+license.workspace = true
 
 keywords = ["truck", "graphics"]
 categories = ["graphics"]
@@ -40,3 +40,6 @@ proptest = { workspace = true }
 serde_json = { workspace = true }
 truck-craft-core = { workspace = true }
 truck-craft-topology = { workspace = true }
+
+[lints]
+workspace = true

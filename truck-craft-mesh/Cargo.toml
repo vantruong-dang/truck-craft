@@ -3,10 +3,10 @@ name = "truck-craft-mesh"
 version = "0.4.3"
 authors = ["Yoshinori Tanimura <tanimura@ricos.co.jp>", "Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
+rust-version.workspace = true
 description = "Polygon mesh data structures and algorithms"
-homepage = "https://github.com/virtualritz/monstertruck"
-repository = "https://github.com/virtualritz/monstertruck"
-license = "Apache-2.0"
+repository.workspace = true
+license.workspace = true
 
 keywords = ["truck", "graphics", "mesh", "obj", "stl"]
 categories = ["graphics"]
@@ -27,3 +27,6 @@ rayon = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+
+[lints]
+workspace = true

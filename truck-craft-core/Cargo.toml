@@ -3,10 +3,10 @@ name = "truck-craft-core"
 version = "0.4.3"
 authors = ["Yoshinori Tanimura <tanimura@ricos.co.jp>", "Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
+rust-version.workspace = true
 description = "Core types and traits for linear algebra, curves, surfaces, and tolerances"
-homepage = "https://github.com/virtualritz/monstertruck"
-repository = "https://github.com/virtualritz/monstertruck"
-license = "Apache-2.0"
+repository.workspace = true
+license.workspace = true
 
 keywords = ["truck", "graphics"]
 categories = ["graphics"]
@@ -25,3 +25,6 @@ xxhash-rust = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 proptest = { workspace = true }
+
+[lints]
+workspace = true
