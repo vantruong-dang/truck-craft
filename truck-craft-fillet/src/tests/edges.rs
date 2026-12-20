@@ -575,3 +575,26 @@ fn fillet_edges_cuboid_top_and_bottom() {
     );
     let _poly = shell.robust_triangulation(0.001).to_polygon();
 }
+
+/// Two selected edges that meet at a box corner and share a face must fillet
+/// as one chain. The shared face's boundary is a cycle, so the two edges can
+/// wrap around its start; the chain wire must be rotated into chain order
+/// instead of being refused as discontinuous.
+#[test]
+fn fillet_edges_two_edges_wrapping_a_box_corner() {
+    let (mut shell, edge, _v) = build_6face_box();
+    // Edges 0 and 4 meet at vertex 0 and share the front face.
+    let ids = [edge[0].id(), edge[4].id()];
+    let opts = FilletOptions {
+        radius: RadiusSpec::Constant(0.1),
+        ..Default::default()
+    };
+    fillet_edges(&mut shell, &ids, Some(&opts)).unwrap();
+    assert_eq!(
+        shell.shell_condition(),
+        ShellCondition::Closed,
+        "a two-edge corner chain must stay watertight"
+    );
+    assert!(shell.len() >= 8, "expected >= 8 faces, got {}", shell.len());
+    let _poly = shell.robust_triangulation(0.001).to_polygon();
+}

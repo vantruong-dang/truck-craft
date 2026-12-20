@@ -599,10 +599,28 @@ pub fn fillet_edges(
                     .boundary_iters()
                     .into_iter()
                     .find_map(|boundary| {
-                        let edges = boundary
+                        let mut edges = boundary
                             .filter(|edge| chain_id_set.contains(&edge.id()))
                             .collect::<Vec<_>>();
-                        (edges.len() == resolved_edge_ids.len()).then_some(edges.into())
+                        if edges.len() != resolved_edge_ids.len() {
+                            return None;
+                        }
+                        // The boundary is a cycle: when the chain wraps around
+                        // its start, the filtered edges are in cyclic order but
+                        // not in chain order. Rotate to the first ordering that
+                        // is continuous, instead of refusing the whole chain.
+                        let len = edges.len();
+                        let continuous_from = |start: usize| {
+                            (0..len - 1).all(|k| {
+                                squared_distance(
+                                    edges[(start + k) % len].back().point(),
+                                    edges[(start + k + 1) % len].front().point(),
+                                ) <= 1.0e-8
+                            })
+                        };
+                        let start = (0..len).find(|&start| continuous_from(start))?;
+                        edges.rotate_left(start);
+                        Some(edges.into())
                     })
             else {
                 if env::var_os("MT_FILLET_DEBUG").is_some() {
