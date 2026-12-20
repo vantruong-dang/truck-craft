@@ -53,6 +53,22 @@ pub(super) fn approximate_edge_length(edge: &Edge, sample_count: usize) -> f64 {
 pub trait FilletCurve: ParametricCurve3D + BoundedCurve + ParameterDivision1D {}
 impl<C: ParametricCurve3D + BoundedCurve + ParameterDivision1D> FilletCurve for C {}
 
+/// Builds an edge whose stored curve runs from `front` to `back`.
+///
+/// `Edge::is_geometric_consistent` compares the un-oriented curve endpoints
+/// with the edge's absolute vertices, so a curve supplied in the opposite
+/// direction must be inverted before it is bound to the edge.
+pub(super) fn consistent_edge(front: &Vertex, back: &Vertex, mut curve: Curve) -> Option<Edge> {
+    let curve_front = curve.front();
+    let curve_back = curve.back();
+    let forward = curve_front.near(&front.point()) && curve_back.near(&back.point());
+    let reversed = curve_front.near(&back.point()) && curve_back.near(&front.point());
+    if !forward && reversed {
+        curve.invert();
+    }
+    Edge::try_new(front, back, curve).ok()
+}
+
 pub(super) trait NotStrictlyCut: Sized {
     fn pre_cut(&self, vertex: &Vertex, curve: Curve, t: f64) -> (Self, Self);
     fn not_strictly_cut(&self, vertex: &Vertex) -> Option<(Self, Self)>;

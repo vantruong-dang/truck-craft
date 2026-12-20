@@ -110,7 +110,7 @@ pub(super) fn cut_face_by_bezier(
         cut.1
     };
 
-    let fillet_edge = Edge::new(new_front_edge.back(), new_back_edge.front(), bezier.into());
+    let fillet_edge = consistent_edge(new_front_edge.back(), new_back_edge.front(), bezier.into())?;
     let new_boundaries = face
         .absolute_boundaries()
         .iter()
@@ -156,7 +156,7 @@ pub(super) fn create_pcurve_edge(
     let uv0 = fillet_surface.search_parameter(v0.point(), hint0, 100)?;
     let uv1 = fillet_surface.search_parameter(v1.point(), hint1, 100)?;
     let curve = ParameterCurve::new(Line(uv0.into(), uv1.into()), fillet_surface.clone());
-    Some(Edge::new(v0, v1, curve.into()))
+    consistent_edge(v0, v1, curve.into())
 }
 
 pub(super) fn create_new_side(

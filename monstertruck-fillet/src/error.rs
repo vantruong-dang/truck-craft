@@ -42,6 +42,9 @@ pub enum FilletError {
     /// The edge is too short for the requested fillet radius.
     #[error("Edge too short for fillet radius.")]
     DegenerateEdge,
+    /// No requested edge produced a valid blend; the shell was left unchanged.
+    #[error("Fillet produced no geometry change.")]
+    NoFilletApplied,
     /// Per-edge radius count does not match the number of edges.
     #[error("Per-edge radius count ({given}) does not match edge count ({expected}).")]
     PerEdgeRadiusMismatch {

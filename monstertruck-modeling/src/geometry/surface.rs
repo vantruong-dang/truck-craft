@@ -113,15 +113,42 @@ impl Transformed<Matrix4> for Surface {
     }
 }
 
+/// Sampled geometric containment for decorator curves whose carrier surface
+/// is an equivalent but differently represented form of `surface` (for
+/// example a NURBS copy of a planar face). Identity comparison cannot see
+/// that equivalence, so fall back to projecting points of the real curve.
+fn sampled_surface_includes_curve(surface: &Surface, curve: &Curve) -> bool {
+    const SAMPLES: usize = 16;
+    let (t0, t1) = curve.range_tuple();
+    let mut hint = None;
+    (0..=SAMPLES).all(|index| {
+        let t = t0 + (t1 - t0) * index as f64 / SAMPLES as f64;
+        let point = curve.evaluate(t);
+        match surface {
+            Surface::Plane(plane) => plane.search_parameter(point, None, 1).is_some(),
+            _ => {
+                let Some((u, v)) = surface.search_nearest_parameter(point, hint, 64) else {
+                    return false;
+                };
+                hint = Some((u, v));
+                surface.evaluate(u, v).near(&point)
+            }
+        }
+    })
+}
+
 impl IncludeCurve<Curve> for Surface {
     #[inline(always)]
     fn include(&self, curve: &Curve) -> bool {
-        if let Curve::ParameterCurve(curve) = curve {
-            same_surface(curve.surface().as_ref(), self)
-        } else if let Curve::IntersectionCurve(curve) = curve {
-            same_surface(curve.surface0(), self) || same_surface(curve.surface1(), self)
+        if let Curve::ParameterCurve(parameter_curve) = curve {
+            same_surface(parameter_curve.surface().as_ref(), self)
+                || sampled_surface_includes_curve(self, curve)
+        } else if let Curve::IntersectionCurve(intersection_curve) = curve {
+            same_surface(intersection_curve.surface0(), self)
+                || same_surface(intersection_curve.surface1(), self)
+                || sampled_surface_includes_curve(self, intersection_curve.leader())
         } else {
-            match self {
+            let included = match self {
                 Surface::BsplineSurface(surface) => match curve {
                     &Curve::Line(curve) => surface.include(&BsplineCurve::from(curve)),
                     Curve::BsplineCurve(curve) => surface.include(curve),
@@ -331,7 +358,8 @@ impl IncludeCurve<Curve> for Surface {
                     }
                     Curve::ParameterCurve(_) => false,
                 },
-            }
+            };
+            included || sampled_surface_includes_curve(self, curve)
         }
     }
 }

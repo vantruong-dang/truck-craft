@@ -11,6 +11,7 @@ use super::types::*;
 type Result<T> = std::result::Result<T, FilletError>;
 
 const MITER_SPANS: usize = 32;
+const MAX_MITER_SPANS: usize = 512;
 const SMOOTH_COSINE: f64 = 0.999_999;
 const MEET_TOLERANCE: f64 = 1.0e-4;
 
@@ -109,6 +110,53 @@ fn interpolate(points: Vec<Point3>) -> Option<NurbsCurve<Vector4>> {
         .map(NurbsCurve::from)
 }
 
+/// Interpolates a junction curve until it is contained in both supporting
+/// surfaces within the kernel tolerance, doubling the sample count when the
+/// cubic fit leaves the surfaces. Legacy surfaces whose endpoints already miss
+/// containment keep their historical single fit; capped refinements also return
+/// the last fit rather than introducing a new refusal for those cases.
+fn point_on_surface(surface: &NurbsSurface<Vector4>, point: Point3) -> bool {
+    surface
+        .search_parameter(point, None, 50)
+        .is_some_and(|(u, v)| surface.subs(u, v).near(&point))
+}
+
+fn fit_junction_curve(
+    surface0: &NurbsSurface<Vector4>,
+    surface1: &NurbsSurface<Vector4>,
+    shared_point: Point3,
+    side_point: Point3,
+    mut sample: impl FnMut(f64, &mut Option<(f64, f64)>) -> Option<Point3>,
+) -> Option<NurbsCurve<Vector4>> {
+    let endpoints_on_surfaces = [
+        point_on_surface(surface0, shared_point),
+        point_on_surface(surface1, shared_point),
+        point_on_surface(surface0, side_point),
+        point_on_surface(surface1, side_point),
+    ]
+    .into_iter()
+    .all(|on_surface| on_surface);
+    let mut spans = MITER_SPANS;
+    loop {
+        let mut hint = None;
+        let interior = (1..spans)
+            .map(|j| sample(j as f64 / spans as f64, &mut hint))
+            .collect::<Option<Vec<_>>>()?;
+        let points = once(shared_point)
+            .chain(interior)
+            .chain(once(side_point))
+            .collect();
+        let curve = interpolate(points)?;
+        if !endpoints_on_surfaces
+            || (surface0.include(&curve) && surface1.include(&curve))
+            || spans >= MAX_MITER_SPANS
+        {
+            return Some(curve);
+        }
+        spans *= 2;
+    }
+}
+
 fn trim(mut curve: NurbsCurve<Vector4>, t0: f64, t1: f64) -> NurbsCurve<Vector4> {
     let (low, high) = curve.range_tuple();
     if t1 < high - TOLERANCE {
@@ -171,7 +219,8 @@ fn smooth_junction(
         outgoing.curve_v(last_row).front(),
         replacements,
     )?;
-    let edge = Edge::new(&shared, &side, outgoing.curve_u(0).into());
+    let edge = consistent_edge(&shared, &side, outgoing.curve_u(0).into())
+        .ok_or_else(|| failed("smooth junction edge endpoints"))?;
     Ok(Junction {
         shared,
         side,
@@ -204,22 +253,14 @@ fn miter_junction(
     let side = cut_seam(seam, corner, side_point, replacements)?;
 
     let ((u_low, u_high), _) = incoming.range_tuple();
-    let mut hint = None;
-    let interior = (1..MITER_SPANS)
-        .map(|j| {
-            let s = j as f64 / MITER_SPANS as f64;
-            let u = u_low + (u_high - u_low) * s;
-            let guess = a0 + (a1 - a0) * s;
-            meet_along_row(incoming, u, guess, outgoing, &mut hint).map(|v| incoming.subs(u, v))
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(not_meeting)?;
-    let points = once(shared_point)
-        .chain(interior)
-        .chain(once(side.point()))
-        .collect();
-    let curve = interpolate(points).ok_or(failed("interpolate miter curve"))?;
-    let edge = Edge::new(&shared, &side, curve.into());
+    let curve = fit_junction_curve(incoming, outgoing, shared_point, side.point(), |s, hint| {
+        let u = u_low + (u_high - u_low) * s;
+        let guess = a0 + (a1 - a0) * s;
+        meet_along_row(incoming, u, guess, outgoing, hint).map(|v| incoming.subs(u, v))
+    })
+    .ok_or_else(not_meeting)?;
+    let edge = consistent_edge(&shared, &side, curve.into())
+        .ok_or_else(|| failed("miter junction edge endpoints"))?;
     Ok(Junction {
         shared,
         side,
@@ -263,22 +304,20 @@ fn end_junction(
     )?;
 
     let ((u_low, u_high), _) = surface.range_tuple();
-    let mut hint = None;
-    let interior = (1..MITER_SPANS)
-        .map(|j| {
-            let s = j as f64 / MITER_SPANS as f64;
+    let curve = fit_junction_curve(
+        surface,
+        end_surface,
+        shared.point(),
+        side.point(),
+        |s, hint| {
             let u = u_low + (u_high - u_low) * s;
             let guess = t0 + (t1 - t0) * s;
-            meet_along_row(surface, u, guess, end_surface, &mut hint).map(|v| surface.subs(u, v))
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(not_meeting)?;
-    let points = once(shared.point())
-        .chain(interior)
-        .chain(once(side.point()))
-        .collect();
-    let curve = interpolate(points).ok_or(failed("interpolate end curve"))?;
-    let edge = Edge::new(&shared, &side, curve.into());
+            meet_along_row(surface, u, guess, end_surface, hint).map(|v| surface.subs(u, v))
+        },
+    )
+    .ok_or_else(not_meeting)?;
+    let edge = consistent_edge(&shared, &side, curve.into())
+        .ok_or_else(|| failed("end junction edge endpoints"))?;
     Ok(Junction {
         shared,
         side,
@@ -321,7 +360,8 @@ fn free_end_junction(
         surface.subs(u_high, v),
         cuts,
     )?;
-    let edge = Edge::new(&shared, &side, surface.curve_u(column).into());
+    let edge = consistent_edge(&shared, &side, surface.curve_u(column).into())
+        .ok_or_else(|| failed("free end junction edge endpoints"))?;
     Ok(Junction {
         shared,
         side,
@@ -506,23 +546,25 @@ pub(super) fn fillet_chain<R: Fn(f64) -> f64>(
     let shared_edges: Vec<Edge> = (0..n)
         .map(|k| {
             let curve = segment(k, 0, |params| params.0);
-            Edge::new(
+            consistent_edge(
                 &junctions[k].shared,
                 &junctions[following(k)].shared,
                 curve.into(),
             )
+            .ok_or_else(|| failed("shared edge endpoints"))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let side_edges: Vec<Edge> = (0..n)
         .map(|k| {
             let curve = segment(k, last_row, |params| params.1);
-            Edge::new(
+            consistent_edge(
                 &junctions[k].side,
                 &junctions[following(k)].side,
                 curve.into(),
             )
+            .ok_or_else(|| failed("side edge endpoints"))
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let mut shared_replacements = EdgeReplacements::default();
     let mut side_replacements = EdgeReplacements::default();

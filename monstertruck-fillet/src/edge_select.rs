@@ -313,14 +313,7 @@ fn apply_single_edge_fillet(
         .get(&edge_id)
         .ok_or(FilletError::EdgeNotFound)?;
     if faces.len() != 2 {
-        if env::var_os("MT_FILLET_DEBUG").is_some() {
-            eprintln!(
-                "debug fillet edge {:?}: skipped non-manifold candidate ({} faces).",
-                edge_id,
-                faces.len()
-            );
-        }
-        return Ok(());
+        return Err(FilletError::NonManifoldEdge(faces.len()));
     }
 
     let face_a_idx = preferred_shared_face_idx
@@ -414,6 +407,9 @@ pub fn fillet_edges(
 ) -> Result<()> {
     let default_options = FilletOptions::default();
     let options = params.unwrap_or(&default_options);
+    if edge_ids.is_empty() {
+        return Err(FilletError::NoFilletApplied);
+    }
 
     // Validate all requested edges exist and are manifold up-front.
     {
@@ -523,15 +519,20 @@ pub fn fillet_edges(
             if let Some(resolved_eid) = resolved_eid {
                 used_ids.insert(resolved_eid);
                 resolved_pairs.push((original_eid, resolved_eid));
-            } else if env::var_os("MT_FILLET_DEBUG").is_some() {
-                eprintln!(
-                    "debug fillet chain {:?}: unresolved edge {:?}, skipping.",
-                    chain.edge_ids, original_eid
-                );
+            } else {
+                if env::var_os("MT_FILLET_DEBUG").is_some() {
+                    eprintln!(
+                        "debug fillet chain {:?}: unresolved edge {:?}.",
+                        chain.edge_ids, original_eid
+                    );
+                }
+                *shell = shell_checkpoint;
+                return Err(FilletError::NoFilletApplied);
             }
         }
         if resolved_pairs.is_empty() {
-            continue;
+            *shell = shell_checkpoint;
+            return Err(FilletError::NoFilletApplied);
         }
         let resolved_edge_ids: Vec<EdgeId> = resolved_pairs
             .iter()
@@ -544,27 +545,22 @@ pub fn fillet_edges(
 
         // Resolve face_a (shared face from grouping) and face_b from current map.
         let Some(first_eid) = resolved_edge_ids.first().copied() else {
-            continue;
+            *shell = shell_checkpoint;
+            return Err(FilletError::NoFilletApplied);
         };
         let Some(faces) = edge_face_map.get(&first_eid) else {
             if env::var_os("MT_FILLET_DEBUG").is_some() {
                 eprintln!(
-                    "debug fillet chain {:?}: missing seed edge {:?}, skipping.",
+                    "debug fillet chain {:?}: missing seed edge {:?}.",
                     chain.edge_ids, first_eid
                 );
             }
-            continue;
+            *shell = shell_checkpoint;
+            return Err(FilletError::NoFilletApplied);
         };
         if faces.len() != 2 {
-            if env::var_os("MT_FILLET_DEBUG").is_some() {
-                eprintln!(
-                    "debug fillet chain {:?}: skipped non-manifold seed edge {:?} ({} faces).",
-                    chain.edge_ids,
-                    first_eid,
-                    faces.len()
-                );
-            }
-            continue;
+            *shell = shell_checkpoint;
+            return Err(FilletError::NonManifoldEdge(faces.len()));
         }
         // face_a is the shared face from boundary-run grouping; face_b is the other.
         let face_a_idx = if faces.contains(&chain.shared_face_idx) {
@@ -589,8 +585,10 @@ pub fn fillet_edges(
 
             match apply_single_edge_fillet(shell, first_eid, Some(face_a_idx), opts) {
                 Ok(()) => {}
-                Err(FilletError::GeometryFailed { .. }) => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    *shell = shell_checkpoint;
+                    return Err(error);
+                }
             }
         } else {
             // Multi-edge chain: build a Wire from the shared face's boundary
@@ -609,11 +607,12 @@ pub fn fillet_edges(
             else {
                 if env::var_os("MT_FILLET_DEBUG").is_some() {
                     eprintln!(
-                        "debug fillet chain {:?}: failed to construct wire, skipping.",
+                        "debug fillet chain {:?}: failed to construct wire.",
                         chain.edge_ids
                     );
                 }
-                continue;
+                *shell = shell_checkpoint;
+                return Err(FilletError::NoFilletApplied);
             };
 
             let chain_opts;
@@ -715,7 +714,7 @@ pub fn fillet_edges(
                 }
                 if chain_failed {
                     *shell = shell_checkpoint;
-                    continue;
+                    return Err(FilletError::NoFilletApplied);
                 }
             }
         }
