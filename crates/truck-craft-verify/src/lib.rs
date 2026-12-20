@@ -6,8 +6,8 @@ use std::{collections::HashSet, fmt::Debug};
 
 mod geometry;
 pub use geometry::{
-    GeometryMeasurements, TriangleMesh, measure_edge_face_deviation, self_intersection_count,
-    unmatched_triangle_edge_count,
+    GeometryMeasurements, TriangleMesh, WatertightnessReport, measure_edge_face_deviation,
+    self_intersection_count, shared_edge_watertightness, unmatched_triangle_edge_count,
 };
 mod winding;
 pub use winding::{AntipodalWindingReport, antipodal_winding_report, generalized_winding_number};
@@ -562,6 +562,52 @@ mod tests {
         assert!(error.receipt.max_edge_face_deviation.unwrap_or_default() > 1.0e-2 - 1.0e-8);
         assert!(error.receipt.self_intersection_count.unwrap_or_default() > 0);
         assert_eq!(error.receipt.status, "Rejected");
+    }
+
+    #[test]
+    fn shared_edge_watertightness_separates_holes_from_t_junctions() {
+        let closed = tetrahedron_mesh();
+        let report = shared_edge_watertightness(&closed, 1.0e-9);
+        assert_eq!(report, WatertightnessReport::default());
+        assert!(report.is_watertight());
+
+        let mut hole = closed.clone();
+        hole.triangles.pop();
+        let report = shared_edge_watertightness(&hole, 1.0e-9);
+        assert_eq!(report.open_boundary_edges, 3);
+        assert_eq!(report.t_junction_cracks, 0);
+        assert!(!report.is_watertight());
+
+        // The long edge (3, 0) is split by vertex 4 on the opposite side.
+        let t_junction = TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.5, 0.0],
+                [0.0, 0.5, 1.0],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3], [0, 4, 5], [4, 3, 5]],
+        };
+        let report = shared_edge_watertightness(&t_junction, 1.0e-9);
+        assert_eq!(report.open_boundary_edges, 8);
+        assert_eq!(report.t_junction_cracks, 1);
+        assert!(!report.is_watertight());
+
+        let non_manifold = TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, -1.0, 0.0],
+            ],
+            triangles: vec![[0, 1, 2], [0, 1, 3], [0, 1, 4]],
+        };
+        let report = shared_edge_watertightness(&non_manifold, 1.0e-9);
+        assert_eq!(report.non_manifold_edges, 1);
+        assert!(!report.is_watertight());
     }
 
     #[test]

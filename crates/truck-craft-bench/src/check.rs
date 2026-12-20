@@ -1,7 +1,9 @@
 //! Shared invariant checks and solid constructors for benchmark cases.
 
 use std::result::Result;
-use truck_craft_verify::{TriangleMesh, verify_shells_with_geometry};
+use truck_craft_verify::{
+    AntipodalWindingReport, TriangleMesh, antipodal_winding_report, verify_shells_with_geometry,
+};
 
 /// Boolean tolerance used by planar cases.
 pub const PLANAR_TOL: f64 = 0.05;
@@ -12,6 +14,35 @@ pub fn cuboid(min: [f64; 3], max: [f64; 3]) -> Solid {
         Point3::new(min[0], min[1], min[2]),
         Point3::new(max[0], max[1], max[2]),
     ]))
+}
+
+/// Creates a sphere by revolving a meridian half circle around Z.
+///
+/// The revolved shell can come out inward-oriented; the tessellated signed
+/// volume decides, and every face is flipped when it is negative, so callers
+/// always get an outward-oriented solid.
+pub fn sphere(center: Point3, radius: f64, divisions: usize) -> Result<Solid, String> {
+    let north = builder::vertex(center + Vector3::unit_z() * radius);
+    let south = builder::vertex(center - Vector3::unit_z() * radius);
+    let arc: Edge = builder::circle_arc(&north, &south, Vector3::unit_x());
+    let wire: Wire = vec![arc].into();
+    let mut shell: Shell = builder::revolve_wire(
+        &wire,
+        center,
+        Vector3::unit_z(),
+        builder::SweepAngle::Closed,
+        divisions,
+    );
+    let mut solid = Solid::try_new(vec![shell.clone()])
+        .map_err(|error| format!("sphere solid is invalid: {error:?}"))?;
+    if solid.triangulation(0.01).to_polygon().volume() < 0.0 {
+        shell.iter_mut().for_each(|face| {
+            face.invert();
+        });
+        solid = Solid::try_new(vec![shell])
+            .map_err(|error| format!("inverted sphere solid is invalid: {error:?}"))?;
+    }
+    Ok(solid)
 }
 
 /// Creates a Z-aligned cylinder starting at `z0`.
@@ -151,6 +182,41 @@ pub fn verified_volume(label: &str, solid: &Solid, mesh_tolerance: f64) -> Resul
         return Err(format!("{label}: geometric consistency check failed"));
     }
     Ok(audit_solid(label, solid, mesh_tolerance)?.volume)
+}
+
+/// Tessellates a solid into the position-indexed triangle mesh used by the
+/// winding and watertightness checks.
+pub fn triangle_mesh(solid: &Solid, tolerance: f64) -> TriangleMesh {
+    let polygon = solid.triangulation(tolerance).to_polygon();
+    TriangleMesh {
+        vertices: polygon
+            .positions()
+            .iter()
+            .map(|point| [point.x, point.y, point.z])
+            .collect(),
+        triangles: polygon
+            .faces()
+            .triangle_iter()
+            .map(|triangle| triangle.map(|vertex| vertex.pos))
+            .collect(),
+    }
+}
+
+/// Runs the Antipodal winding probes on a tessellated solid.
+///
+/// Fails when the winding field is non-integer (open shell), negative
+/// (flipped shell) or larger than one (nested shells).
+pub fn audit_winding(
+    label: &str,
+    solid: &Solid,
+    tolerance: f64,
+) -> Result<AntipodalWindingReport, String> {
+    let report = antipodal_winding_report(&triangle_mesh(solid, tolerance), 0.0, 256);
+    if report.is_consistent(0.05) {
+        Ok(report)
+    } else {
+        Err(format!("{label}: Antipodal GWN check failed: {report:?}"))
+    }
 }
 
 /// Returns each edge of a shell once, in shell iteration order.

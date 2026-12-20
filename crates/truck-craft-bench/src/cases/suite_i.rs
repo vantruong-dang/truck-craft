@@ -10,7 +10,9 @@
 //! - `boolean_4sphere_singular_point`: Hybrid Boolean (SIGGRAPH 2025), slide 37.
 //! - `curved_grid_boolean_stress`: combined NURBS/curved Boolean stress.
 
-use super::super::check::{PLANAR_TOL, audit_solid, cylinder_z, describe_error};
+use super::super::check::{
+    PLANAR_TOL, audit_solid, audit_winding, cylinder_z, describe_error, sphere,
+};
 use crate::{BenchCase, Suite};
 use monstertruck_geometry::prelude::{
     BsplineSurface, GeneralSurfacePatch, InnerSpace, KnotVector, Plane, Point3, Sphere,
@@ -22,7 +24,6 @@ use monstertruck_solid::{difference, or};
 use std::f64::consts::TAU;
 use std::result::Result;
 use std::time::Instant;
-use truck_craft_verify::{TriangleMesh, antipodal_winding_report};
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {
@@ -128,50 +129,6 @@ fn rectangle_wire(origin: [f64; 3], size: f64) -> Wire {
 fn wavy_block(origin: [f64; 3], size: f64, amplitude: f64, height: f64) -> Result<Solid, String> {
     let (face, _) = wavy_face(origin, size, amplitude)?;
     Ok(builder::extrude(&face, Vector3::unit_z() * height))
-}
-
-/// Builds a sphere by revolving a meridian half circle.
-fn sphere_solid(center: Point3, radius: f64, divisions: usize) -> Result<Solid, String> {
-    let north = builder::vertex(center + Vector3::unit_z() * radius);
-    let south = builder::vertex(center - Vector3::unit_z() * radius);
-    let arc: Edge = builder::circle_arc(&north, &south, Vector3::unit_x());
-    let wire: Wire = vec![arc].into();
-    let shell: Shell = builder::revolve_wire(
-        &wire,
-        center,
-        Vector3::unit_z(),
-        builder::SweepAngle::Closed,
-        divisions,
-    );
-    Solid::try_new(vec![shell]).map_err(|error| format!("sphere solid is invalid: {error:?}"))
-}
-
-/// Tessellates a solid into a position-indexed triangle mesh.
-fn triangle_mesh(solid: &Solid, tolerance: f64) -> TriangleMesh {
-    let polygon = solid.triangulation(tolerance).to_polygon();
-    TriangleMesh {
-        vertices: polygon
-            .positions()
-            .iter()
-            .map(|point| [point.x, point.y, point.z])
-            .collect(),
-        triangles: polygon
-            .faces()
-            .triangle_iter()
-            .map(|triangle| triangle.map(|vertex| vertex.pos))
-            .collect(),
-    }
-}
-
-/// Fails when the Antipodal winding probes see a non-integer, flipped or
-/// nested field on the tessellated solid.
-fn assert_winding_consistent(label: &str, solid: &Solid, tolerance: f64) -> Result<(), String> {
-    let report = antipodal_winding_report(&triangle_mesh(solid, tolerance), 0.0, 256);
-    if report.is_consistent(0.05) {
-        Ok(())
-    } else {
-        Err(format!("{label}: Antipodal GWN check failed: {report:?}"))
-    }
 }
 
 /// Two NURBS patches that coincide on the first and last knot span while
@@ -303,7 +260,7 @@ fn boolean_boundary_crossing_trim() -> Result<(), String> {
             audit.volume
         ));
     }
-    assert_winding_consistent("boundary-crossing NURBS cut", &result, 0.01)
+    audit_winding("boundary-crossing NURBS cut", &result, 0.01).map(|_| ())
 }
 
 /// Area of a circle inside `[0, size]^2`, by midpoint integration.
@@ -345,7 +302,7 @@ fn boolean_4sphere_singular_point() -> Result<(), String> {
         .collect();
     let spheres = centers
         .iter()
-        .map(|center| sphere_solid(*center, radius, 8))
+        .map(|center| sphere(*center, radius, 8))
         .collect::<Result<Vec<_>, String>>()?;
     let mut union = spheres[0].clone();
     for sphere in &spheres[1..] {
@@ -365,7 +322,7 @@ fn boolean_4sphere_singular_point() -> Result<(), String> {
             audit.volume
         ));
     }
-    assert_winding_consistent("four-sphere singular union", &union, 0.01)
+    audit_winding("four-sphere singular union", &union, 0.01).map(|_| ())
 }
 
 /// Deterministic midpoint-grid volume of a union of equal spheres.
@@ -450,7 +407,7 @@ fn curved_grid_boolean_stress() -> Result<(), String> {
     }
     let sphere_radius = 1.5;
     for (index, (x, y)) in [(10.0, 6.0), (10.0, 14.0)].into_iter().enumerate() {
-        let cutter = sphere_solid(Point3::new(x, y, height / 2.0), sphere_radius, 8)?;
+        let cutter = sphere(Point3::new(x, y, height / 2.0), sphere_radius, 8)?;
         solid = difference(&solid, &cutter, PLANAR_TOL).map_err(|error| {
             format!(
                 "curved-grid sphere {index} failed after {:?}: {}",
@@ -476,5 +433,5 @@ fn curved_grid_boolean_stress() -> Result<(), String> {
             started.elapsed().as_secs_f64()
         ));
     }
-    assert_winding_consistent("curved-grid NURBS stress", &solid, 0.01)
+    audit_winding("curved-grid NURBS stress", &solid, 0.01).map(|_| ())
 }

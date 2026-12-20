@@ -5,7 +5,7 @@ use monstertruck_geometry::prelude::{
     SearchParameter, SurfaceParameter,
 };
 use monstertruck_topology::{EdgeId, Shell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Position-indexed triangle mesh used by the self-intersection checker.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,6 +38,103 @@ pub fn unmatched_triangle_edge_count(mesh: &TriangleMesh) -> usize {
         });
     });
     edges.values().filter(|uses| **uses != 2).count()
+}
+
+/// Shared-edge watertightness of a triangle mesh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatertightnessReport {
+    /// Edges used by exactly one triangle: a hole or an unsplit seam.
+    pub open_boundary_edges: usize,
+    /// Edges used by more than two triangles.
+    pub non_manifold_edges: usize,
+    /// Open edges with a boundary vertex strictly inside them: T-junctions.
+    pub t_junction_cracks: usize,
+}
+
+impl WatertightnessReport {
+    /// Whether the mesh has no open, non-manifold or T-junction edge.
+    pub const fn is_watertight(self) -> bool {
+        self.open_boundary_edges == 0 && self.non_manifold_edges == 0 && self.t_junction_cracks == 0
+    }
+}
+
+/// Measures shared-edge watertightness, including T-junction splits between
+/// adjacent faces.
+///
+/// A T-junction is an open edge `(a, b)` whose interior contains the endpoint
+/// of another open edge: two faces agree geometrically, but one side is
+/// tessellated with an extra vertex, so index-based adjacency reports a crack.
+/// Only open edges are tested against open-edge vertices, which keeps the cost
+/// quadratic in the boundary size instead of the whole mesh.
+///
+/// A non-finite or non-positive `tolerance` disables approximate T-junction
+/// matching (only exactly collinear vertices are reported).
+pub fn shared_edge_watertightness(mesh: &TriangleMesh, tolerance: f64) -> WatertightnessReport {
+    let mut uses = BTreeMap::<(usize, usize), usize>::new();
+    mesh.triangles.iter().for_each(|triangle| {
+        (0..3).for_each(|index| {
+            let a = triangle[index];
+            let b = triangle[(index + 1) % 3];
+            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+        });
+    });
+    let open: Vec<(usize, usize)> = uses
+        .iter()
+        .filter(|(_, uses)| **uses == 1)
+        .map(|(edge, _)| *edge)
+        .collect();
+    let non_manifold_edges = uses.values().filter(|uses| **uses > 2).count();
+    let boundary_vertices: BTreeSet<usize> = open.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    let tolerance = if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance
+    } else {
+        0.0
+    };
+    let t_junction_cracks = open
+        .iter()
+        .filter(|(a, b)| {
+            let (Some(start), Some(end)) = (mesh.vertices.get(*a), mesh.vertices.get(*b)) else {
+                return false;
+            };
+            boundary_vertices.iter().any(|vertex| {
+                vertex != a
+                    && vertex != b
+                    && mesh.vertices.get(*vertex).is_some_and(|point| {
+                        point_strictly_on_segment(*point, *start, *end, tolerance)
+                    })
+            })
+        })
+        .count();
+    WatertightnessReport {
+        open_boundary_edges: open.len(),
+        non_manifold_edges,
+        t_junction_cracks,
+    }
+}
+
+/// Whether `point` lies in the open segment `(start, end)` within `tolerance`.
+fn point_strictly_on_segment(
+    point: [f64; 3],
+    start: [f64; 3],
+    end: [f64; 3],
+    tolerance: f64,
+) -> bool {
+    let direction = subtract(end, start);
+    let length_squared = dot(direction, direction);
+    if !(length_squared.is_finite() && length_squared > 0.0) {
+        return false;
+    }
+    let parameter = dot(subtract(point, start), direction) / length_squared;
+    let margin = (tolerance / length_squared.sqrt()).min(0.25);
+    if parameter <= margin || parameter >= 1.0 - margin {
+        return false;
+    }
+    let projected = [
+        start[0] + direction[0] * parameter,
+        start[1] + direction[1] * parameter,
+        start[2] + direction[2] * parameter,
+    ];
+    normal_magnitude(subtract(point, projected)) <= tolerance
 }
 
 #[derive(Clone)]

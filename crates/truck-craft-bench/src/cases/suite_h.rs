@@ -64,6 +64,21 @@ pub fn cases() -> Vec<BenchCase> {
             shelling_curved_spline
         ),
         case!(
+            "fillet_box_3edge_unequal_radii",
+            "three-edge cube corner with unequal fillet radii (vertex blend)",
+            fillet_box_3edge_unequal_radii
+        ),
+        case!(
+            "shelling_block_with_through_hole",
+            "hollow a block with a through hole, top face removed",
+            shelling_block_with_through_hole
+        ),
+        case!(
+            "shelling_near_overflow",
+            "hollow a block with near half-height wall thickness",
+            shelling_near_overflow
+        ),
+        case!(
             "plate_grid_holes_64",
             "plate with 64 sequential holes: O(n^2) stress and timing mark",
             plate_grid_holes_64
@@ -371,6 +386,116 @@ fn shelling_curved_spline() -> Result<(), String> {
         "SKIP: shelling/thickening is unimplemented in monstertruck-solid (no shell/thicken API); \
          Builder cylinder r=8 h=20 volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 1.5 inside, \
          top face removed -> closed=true volume=1565.691 mm^3, V=4 E=6 F=5, timeline Cylinder 32.33 ms + Shell 248.21 ms"
+    ))
+}
+
+/// Fillets a cube corner with unequal radii.
+///
+/// SolidCraft 0.68.0 reference on a 100 mm cube: two top edges filleted
+/// together at r=5 and the vertical corner edge at r=10 gives
+/// volume=996813.411 mm^3, V/E/F=14/22/10 (Box 10.88 ms, TopBothR5 89.85 ms,
+/// VerticalR10 121.13 ms). Three distinct radii in one corner are not
+/// reachable through SolidCraft's single-radius fillet command either: after
+/// the first fillet the tangent chain merges the remaining top edge.
+fn fillet_box_3edge_unequal_radii() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
+    let mut shell = block
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| "unequal-radius fillet source has no shell".to_owned())?;
+    let corner = Point3::new(100.0, 100.0, 100.0);
+    let top_edges: Vec<Edge> = unique_edges(&shell)
+        .into_iter()
+        .filter(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            (a.z - 100.0).abs() < 1.0e-9
+                && (b.z - 100.0).abs() < 1.0e-9
+                && ((a - corner).magnitude() < 1.0e-9 || (b - corner).magnitude() < 1.0e-9)
+        })
+        .collect();
+    if top_edges.len() != 2 {
+        return Err(format!(
+            "expected 2 top edges at the corner, found {}",
+            top_edges.len()
+        ));
+    }
+    fillet_edges(
+        &mut shell,
+        &top_edges,
+        Some(&FilletOptions::constant(5.0)),
+    )
+    .map_err(|error| {
+        format!(
+            "unequal-radius fillet refused the two top edges at r=5 (SolidCraft 0.68.0 does this in 89.85 ms): {error}"
+        )
+    })?;
+    let vertical: Vec<Edge> = unique_edges(&shell)
+        .into_iter()
+        .filter(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            (a.x - 100.0).abs() < 1.0e-6
+                && (a.y - 100.0).abs() < 1.0e-6
+                && (b.x - 100.0).abs() < 1.0e-6
+                && (b.y - 100.0).abs() < 1.0e-6
+        })
+        .collect();
+    if vertical.is_empty() {
+        return Err(
+            "unequal-radius fillet: the vertical corner edge disappeared after the r=5 top fillets (tangent-chain merge)"
+                .to_owned(),
+        );
+    }
+    fillet_edges(
+        &mut shell,
+        &vertical,
+        Some(&FilletOptions::constant(10.0)),
+    )
+    .map_err(|error| {
+        format!(
+            "unequal-radius fillet refused the vertical edge at r=10 (SolidCraft 0.68.0 does this in 121.13 ms): {error}"
+        )
+    })?;
+    let result = Solid::try_new(vec![shell]).map_err(|error| format!("try_new: {error:?}"))?;
+    assert_valid_solid(
+        "3-edge unequal-radius fillet",
+        &result,
+        996813.411_473_705_8,
+        5.0e-3,
+        0.01,
+    )
+}
+
+/// Shelling a block that has a through hole, with the top face removed.
+///
+/// SolidCraft 0.68.0 reference on a 60 x 40 x 20 block with a 12 mm through
+/// hole and a 2 mm shell: volume=13069.168 mm^3, V/E/F=20/30/14, closed
+/// (Box 165.06 ms, Hole 81.11 ms, Shell 288.07 ms).
+fn shelling_block_with_through_hole() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [60.0, 40.0, 20.0]);
+    let drill = cylinder_z(30.0, 20.0, -1.0, 6.0, 22.0, 16)?;
+    let drilled = difference(&block, &drill, PLANAR_TOL)
+        .map_err(|error| format!("through-hole block failed: {}", describe_error(&error)))?;
+    let volume = mesh_volume(&drilled);
+    Err(format!(
+        "SKIP: shelling/thickening is unimplemented in monstertruck-solid (no shell/thicken API); \
+         Builder drilled block volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 2 inside, \
+         top face removed -> closed=true volume=13069.168 mm^3, V=20 E=30 F=14, timeline Box 165.06 ms + Hole 81.11 ms + Shell 288.07 ms"
+    ))
+}
+
+/// Shelling with a wall thickness close to half the block height.
+///
+/// SolidCraft 0.68.0 reference on a 40 x 30 x 20 block, 9.9 mm shell, top face
+/// removed: closed=true volume=21918.996 mm^3, V/E/F=16/24/11 (Box 163.08 ms,
+/// Shell 88.44 ms) with no self-intersection report.
+fn shelling_near_overflow() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]);
+    let volume = mesh_volume(&block);
+    Err(format!(
+        "SKIP: shelling/thickening is unimplemented in monstertruck-solid (no shell/thicken API); \
+         Builder block volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 9.9 inside, \
+         top face removed -> closed=true volume=21918.996 mm^3, V=16 E=24 F=11, timeline Box 163.08 ms + Shell 88.44 ms, no self-intersection"
     ))
 }
 
