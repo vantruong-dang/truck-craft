@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
 use std::hash::*;
 use std::marker::PhantomData;
 
@@ -23,7 +22,7 @@ use std::marker::PhantomData;
 /// assert_eq!(*map.entry_or_insert(3.6), 1);
 /// ```
 #[derive(Clone, Debug)]
-pub struct EntryMap<K, V, KF, VF, P, S = RandomState> {
+pub struct EntryMap<K, V, KF, VF, P, S = rustc_hash::FxBuildHasher> {
     hashmap: HashMap<K, V, S>,
     k_closure: KF,
     v_closure: VF,
