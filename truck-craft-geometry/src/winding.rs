@@ -40,8 +40,41 @@ const RAY_DIRECTIONS: [[f64; 3]; 4] = [
     [-0.529_381_726, -0.683_928_172, 0.501_928_371],
 ];
 
+/// Number of extra deterministic directions used when every fixed direction
+/// above is ambiguous. They are sampled from a Fibonacci sphere, so the order
+/// and the values are identical on every build and target.
+const FALLBACK_RAY_COUNT: usize = 16;
+
+/// Number of directions in the deterministic fallback sequence.
+const TOTAL_RAY_COUNT: usize = RAY_DIRECTIONS.len() + FALLBACK_RAY_COUNT;
+
 /// Barycentric slack below which a ray hit is treated as ambiguous.
-const HIT_SLACK: f64 = 1.0e-9;
+const HIT_SLACK: f64 = 1.0e-7;
+
+/// Relative slack for deciding that a ray runs tangent to a triangle plane.
+const TANGENT_SLACK: f64 = 1.0e-10;
+
+/// Angular slack near the antipodal pole (`-ray_direction`), where the
+/// spherical-triangle integral loses precision.
+const ANTIPODAL_SLACK: f64 = 1.0e-8;
+
+/// Returns the deterministic ray direction for `index`.
+fn ray_direction(index: usize) -> Option<[f64; 3]> {
+    if let Some(direction) = RAY_DIRECTIONS.get(index) {
+        return normalize(*direction);
+    }
+    let fallback = index.checked_sub(RAY_DIRECTIONS.len())?;
+    if fallback >= FALLBACK_RAY_COUNT {
+        return None;
+    }
+    // Fibonacci sphere with a fixed golden angle: evenly spread, deterministic
+    // and independent of platform trigonometry beyond libm's stable constants.
+    let golden_angle = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+    let z = 1.0 - 2.0 * (fallback as f64 + 0.5) / FALLBACK_RAY_COUNT as f64;
+    let radial = (1.0 - z * z).max(0.0).sqrt();
+    let theta = golden_angle * fallback as f64;
+    normalize([radial * theta.cos(), radial * theta.sin(), z])
+}
 
 /// A triangle 2-chain prepared for winding-number queries.
 ///
@@ -96,8 +129,15 @@ impl WindingMesh {
 
     /// Computes the generalized winding number at `point`.
     ///
-    /// Returns `NaN` for an empty mesh, a non-finite point, or a ray that stays
-    /// ambiguous in every fixed direction (for example a point exactly on a
+    /// A deterministic list of fixed directions is tried in order. A direction
+    /// is rejected and the next one selected when the ray grazes or runs
+    /// tangent to a triangle edge or vertex, when the ray is ill-conditioned
+    /// near the antipodal pole, or when a boundary vertex projects through the
+    /// query point. This keeps the integer part from jumping by one on meshes
+    /// with grazing contacts.
+    ///
+    /// Returns `NaN` for an empty mesh, a non-finite point, or a point that
+    /// stays ambiguous in every direction (for example a point exactly on a
     /// face).
     pub fn winding_number(&self, point: Point3) -> f64 {
         if self.triangles.is_empty()
@@ -106,39 +146,83 @@ impl WindingMesh {
             return f64::NAN;
         }
         let origin = [point.x, point.y, point.z];
-        RAY_DIRECTIONS
-            .iter()
-            .find_map(|raw| {
-                let direction = normalize(*raw)?;
-                let intersections = self.signed_intersections(origin, direction)?;
-                let antipode = [-direction[0], -direction[1], -direction[2]];
-                let area: f64 = self
-                    .boundary
-                    .iter()
-                    .filter(|(_, _, multiplicity)| *multiplicity > 0)
-                    .filter_map(|(start, end, multiplicity)| {
-                        let a =
-                            normalize(subtract(point_array(*self.vertices.get(*start)?), origin))?;
-                        let b =
-                            normalize(subtract(point_array(*self.vertices.get(*end)?), origin))?;
-                        Some(*multiplicity as f64 * spherical_triangle_area(a, b, antipode))
-                    })
-                    .sum();
-                Some(intersections as f64 + area / (4.0 * std::f64::consts::PI))
+        (0..TOTAL_RAY_COUNT)
+            .find_map(|index| {
+                let direction = ray_direction(index)?;
+                self.winding_along(origin, direction)
             })
             .unwrap_or(f64::NAN)
     }
 
-    /// Signed ray-triangle intersection count, or `None` when a hit is
-    /// ambiguous.
+    /// Evaluates the antipodal winding number for one ray direction, or
+    /// returns `None` when that direction is ambiguous or ill-conditioned.
+    fn winding_along(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<f64> {
+        let intersections = self.signed_intersections(origin, direction)?;
+        let antipode = [-direction[0], -direction[1], -direction[2]];
+        let mut area = 0.0;
+        for &(start, end, multiplicity) in &self.boundary {
+            if multiplicity <= 0 {
+                continue;
+            }
+            let start = point_array(*self.vertices.get(start)?);
+            let end = point_array(*self.vertices.get(end)?);
+            let from_start = subtract(start, origin);
+            let from_end = subtract(end, origin);
+            let start_length = dot(from_start, from_start).sqrt();
+            let end_length = dot(from_end, from_end).sqrt();
+            if !(start_length.is_finite() && end_length.is_finite()) {
+                return None;
+            }
+            // A boundary vertex at the query point has no direction on the
+            // unit sphere; near it the normalized vector has no usable
+            // precision either.
+            let vertex_slack = 1.0e-12 * (start_length.max(end_length) + 1.0);
+            if start_length <= vertex_slack || end_length <= vertex_slack {
+                return None;
+            }
+            let a = normalize(from_start)?;
+            let b = normalize(from_end)?;
+            if dot(a, antipode) >= 1.0 - ANTIPODAL_SLACK
+                || dot(b, antipode) >= 1.0 - ANTIPODAL_SLACK
+            {
+                return None;
+            }
+            let term = spherical_triangle_area(a, b, antipode);
+            if !term.is_finite() || term.abs() > std::f64::consts::PI + 1.0e-9 {
+                return None;
+            }
+            area += multiplicity as f64 * term;
+        }
+        let winding = intersections as f64 + area / (4.0 * std::f64::consts::PI);
+        (winding.is_finite() && winding.abs() < 1.0e6).then_some(winding)
+    }
+
+    /// Signed ray-triangle intersection count, or `None` when the direction
+    /// is ambiguous: a hit near a triangle edge or vertex, or a tangent ray
+    /// running in a triangle's plane.
     fn signed_intersections(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<i64> {
         self.triangles.iter().try_fold(0i64, |sum, triangle| {
             let a = point_array(*self.vertices.get(triangle[0])?);
             let b = point_array(*self.vertices.get(triangle[1])?);
             let c = point_array(*self.vertices.get(triangle[2])?);
             let normal = cross(subtract(b, a), subtract(c, a));
+            let normal_length = dot(normal, normal).sqrt();
+            if !(normal_length.is_finite() && normal_length > 0.0) {
+                return Some(sum);
+            }
+            let edge_scale = dot(subtract(b, a), subtract(b, a))
+                .sqrt()
+                .max(dot(subtract(c, a), subtract(c, a)).sqrt())
+                .max(dot(subtract(c, b), subtract(c, b)).sqrt());
             let denominator = dot(normal, direction);
-            if denominator.abs() <= f64::EPSILON {
+            if denominator.abs() <= TANGENT_SLACK * normal_length {
+                // Parallel to the triangle plane: skip a clear miss, but
+                // reject the direction when the ray starts close enough
+                // to the plane that it may run tangent across the face.
+                let plane_distance = dot(normal, subtract(a, origin)).abs() / normal_length;
+                if plane_distance <= TANGENT_SLACK * edge_scale.max(1.0) {
+                    return None;
+                }
                 return Some(sum);
             }
             let distance = dot(normal, subtract(a, origin)) / denominator;
@@ -150,11 +234,19 @@ impl WindingMesh {
                 origin[1] + direction[1] * distance,
                 origin[2] + direction[2] * distance,
             ];
-            let barycentric = barycentric_coordinates(hit, a, b, c)?;
+            let Some(barycentric) = barycentric_coordinates(hit, a, b, c) else {
+                return Some(sum);
+            };
             let inside = barycentric.iter().all(|weight| *weight > HIT_SLACK);
-            let on_boundary = barycentric.iter().all(|weight| *weight > -HIT_SLACK)
-                && barycentric.iter().any(|weight| *weight <= HIT_SLACK);
-            if on_boundary {
+            if !inside
+                && barycentric.iter().all(|weight| *weight >= -HIT_SLACK)
+                && barycentric.iter().any(|weight| *weight <= HIT_SLACK)
+            {
+                return None;
+            }
+            // Even a hit comfortably inside the triangle must not be so
+            // close to an edge that roundoff can move it to the neighbour.
+            if inside && barycentric.iter().any(|weight| *weight <= HIT_SLACK * 10.0) {
                 return None;
             }
             Some(if inside {
