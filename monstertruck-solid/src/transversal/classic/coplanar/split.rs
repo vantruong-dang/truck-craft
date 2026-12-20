@@ -159,12 +159,17 @@ pub(super) fn apply_splits<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             }
             let tail = rest.cut(t);
             let vertex = Vertex::new(point);
-            made.push(Edge::new(&from, &vertex, rest));
+            let Ok(piece) = Edge::try_new(&from, &vertex, rest.clone()) else {
+                continue;
+            };
+            made.push(piece);
             rest = tail;
             from = vertex;
         }
-        made.push(Edge::new(&from, edge.absolute_back(), rest));
-        pieces.insert(edge.id(), made);
+        if let Ok(piece) = Edge::try_new(&from, edge.absolute_back(), rest) {
+            made.push(piece);
+            pieces.insert(edge.id(), made);
+        }
     }
     if pieces.is_empty() {
         return shell.clone();

@@ -924,3 +924,216 @@ fn freeform_cubic_nurbs_boolean_stays_closed_oriented_and_nonempty() {
     let volume = assert_closed_disk_complex("free-form cubic NURBS intersection", &result, Some(2));
     assert!(volume > 0.1, "free-form NURBS intersection volume {volume}");
 }
+
+fn unique_shell_edges(shell: &Shell) -> Vec<Edge> {
+    shell.edge_iter().fold(Vec::new(), |mut edges, edge| {
+        if !edges.iter().any(|known: &Edge| known.id() == edge.id()) {
+            edges.push(edge);
+        }
+        edges
+    })
+}
+
+/// Guard for Phase C.3 fillet consistency: the closed four-edge top loop and
+/// every near-overflow radius keep exact curve/vertex order and closed shells,
+/// while the exact overflow radius fails closed instead of silently succeeding.
+#[test]
+fn fillet_consistency_and_overflow_boundary_refuse_silent_noop() {
+    let plate = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    let plate_shell = plate.boundaries()[0].clone();
+    let top_edges: Vec<Edge> = unique_shell_edges(&plate_shell)
+        .into_iter()
+        .filter(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            (a.z - 10.0).abs() < 1.0e-9 && (b.z - 10.0).abs() < 1.0e-9
+        })
+        .collect();
+    assert_eq!(top_edges.len(), 4, "expected four top edges");
+
+    let mut loop_shell = plate_shell.clone();
+    fillet_edges(
+        &mut loop_shell,
+        &top_edges,
+        Some(&FilletOptions::constant(2.0)),
+    )
+    .expect("four-edge closed top-loop fillet");
+    let looped = Solid::try_new(vec![loop_shell]).expect("closed top-loop solid");
+    assert_closed_oriented("closed top-loop fillet", &looped);
+    assert!(
+        looped.is_geometric_consistent(),
+        "closed top-loop fillet must satisfy geometric consistency"
+    );
+
+    let single_edge: Vec<Edge> = unique_shell_edges(&plate_shell)
+        .into_iter()
+        .filter(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            (a.y - 20.0).abs() < 1.0e-9
+                && (b.y - 20.0).abs() < 1.0e-9
+                && (a.z - 10.0).abs() < 1.0e-9
+                && (b.z - 10.0).abs() < 1.0e-9
+        })
+        .collect();
+    assert_eq!(single_edge.len(), 1, "expected one top edge");
+    for radius in [1.0, 9.5, 9.9, 9.99] {
+        let mut shell = plate_shell.clone();
+        fillet_edges(
+            &mut shell,
+            &single_edge,
+            Some(&FilletOptions::constant(radius)),
+        )
+        .unwrap_or_else(|error| panic!("single-edge fillet r={radius}: {error}"));
+        let solid = Solid::try_new(vec![shell]).expect("near-overflow solid");
+        assert_closed_oriented(&format!("single-edge fillet r={radius}"), &solid);
+        assert!(
+            solid.is_geometric_consistent(),
+            "single-edge fillet r={radius} must satisfy geometric consistency"
+        );
+        assert!(
+            mesh_volume(&solid) < 4000.0,
+            "single-edge fillet r={radius} must remove material"
+        );
+    }
+
+    let mut refused_shell = plate_shell.clone();
+    let face_count = refused_shell.face_iter().count();
+    let result = fillet_edges(
+        &mut refused_shell,
+        &single_edge,
+        Some(&FilletOptions::constant(10.0)),
+    );
+    assert!(
+        result.is_err(),
+        "overflow-radius fillet must fail closed, got {result:?}"
+    );
+    assert_eq!(
+        refused_shell.face_iter().count(),
+        face_count,
+        "refused fillet must leave the shell unchanged"
+    );
+}
+
+/// Guard for Phase C.3 SameVertex hardening: no degenerate vertex edge can
+/// panic through `Edge::new` in the Boolean cut/split paths, and a degenerate
+/// edge returns the typed `SameVertex` error.
+#[test]
+fn degenerate_edges_return_typed_same_vertex_without_panicking() {
+    for relative in [
+        "monstertruck-solid/src/transversal/classic/loops_store.rs",
+        "monstertruck-solid/src/transversal/classic/coplanar/arrangement.rs",
+        "monstertruck-solid/src/transversal/classic/coplanar/split.rs",
+        "monstertruck-solid/src/transversal/classic/planar_faces.rs",
+    ] {
+        let source = read_workspace(relative);
+        assert!(
+            !source.contains("Edge::new("),
+            "{relative}: cutting/splitting paths must not call panicking `Edge::new`"
+        );
+        assert!(
+            source.contains("Edge::try_new"),
+            "{relative}: cutting/splitting paths must use `Edge::try_new`"
+        );
+    }
+
+    let vertex = Vertex::new(Point3::origin());
+    let curve = Curve::Line(Line(Point3::origin(), Point3::new(1.911, 0.685, 0.491)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        monstertruck_topology::Edge::try_new(&vertex, &vertex, curve)
+    }));
+    match outcome {
+        Ok(Err(monstertruck_topology::errors::Error::SameVertex)) => {}
+        Ok(Ok(_)) => panic!("degenerate edge must be rejected as SameVertex"),
+        Ok(Err(other)) => panic!("unexpected degenerate-edge error: {other:?}"),
+        Err(_) => panic!("degenerate edge panicked instead of returning SameVertex"),
+    }
+
+    let first = cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let second = cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let union = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        monstertruck_solid::or(&first, &second, TOL)
+    }));
+    match union {
+        Ok(Ok(solid)) => assert_closed_oriented("coincident union", &solid),
+        Ok(Err(_)) => {}
+        Err(_) => panic!("coincident coplanar union panicked"),
+    }
+}
+
+/// Guard for Phase C.3 deterministic planar splitting: the FxHashSet used for
+/// Euler counting must never be iterated in topology order.
+#[test]
+fn planar_split_fxhashset_is_not_iterated() {
+    let source = read_workspace("monstertruck-solid/src/transversal/classic/planar_faces.rs");
+    assert!(
+        source.contains("use rustc_hash::FxHashSet as HashSet;"),
+        "planar_faces must use deterministic `FxHashSet as HashSet`"
+    );
+    let names = declared_collection_names(&source, "HashSet");
+    assert!(!names.is_empty(), "expected planar_faces HashSet bindings");
+    for name in names {
+        for (index, raw_line) in source.lines().enumerate() {
+            let code = strip_line_comment(raw_line);
+            let iterated = has_ident_call(code, &name, ".iter()")
+                || has_ident_call(code, &name, ".iter_mut()")
+                || has_ident_call(code, &name, ".into_iter()")
+                || has_ident_call(code, &name, ".keys()")
+                || has_ident_call(code, &name, ".values()")
+                || has_ident_call(code, &name, ".drain()")
+                || iterates_in_for(code, &name);
+            assert!(
+                !iterated,
+                "planar_faces.rs:{}: `HashSet` `{name}` is iterated; topology order must stay deterministic",
+                index + 1
+            );
+        }
+    }
+}
+
+/// Guard for Phase C.3 metric-scale tolerance: small planar-hole booleans keep
+/// closed disk-like shells with consistent geometry under `ToleranceLayers`.
+#[test]
+fn small_scale_boolean_holes_keep_tolerance_layers_and_disk_complexes() {
+    let coplanar = read_workspace("monstertruck-solid/src/transversal/classic/coplanar/mod.rs");
+    assert!(coplanar.contains("coplanar_eps: 1.0e-12 * scale,"));
+    assert!(coplanar.contains("local_tol: 1.0e-10 * scale,"));
+    for scale in [0.01, 1.0] {
+        let plate = cuboid([0.0, 0.0, 0.0], [80.0 * scale, 50.0 * scale, 2.0 * scale]);
+        let hole = cylinder_z(
+            40.0 * scale,
+            25.0 * scale,
+            -0.1 * scale,
+            0.4 * scale,
+            2.2 * scale,
+            8,
+        );
+        let solid = monstertruck_solid::difference(&plate, &hole, 0.05 * scale)
+            .unwrap_or_else(|error| panic!("scale {scale}: difference failed: {error}"));
+        assert_closed_disk_complex(&format!("scaled hole scale {scale}"), &solid, None);
+        assert!(
+            solid.is_geometric_consistent(),
+            "scale {scale}: boolean output must keep geometric consistency"
+        );
+        let block = cuboid([0.0, 0.0, 0.0], [10.0 * scale, 10.0 * scale, 10.0 * scale]);
+        let stack = cuboid(
+            [2.5 * scale, 2.5 * scale, 10.0 * scale],
+            [7.5 * scale, 7.5 * scale, 15.0 * scale],
+        );
+        let union = monstertruck_solid::or(&block, &stack, 0.05 * scale)
+            .unwrap_or_else(|error| panic!("scale {scale}: coplanar union failed: {error}"));
+        let volume = assert_closed_disk_complex(
+            &format!("scaled coplanar stack scale {scale}"),
+            &union,
+            Some(2),
+        );
+        assert_volume(
+            &format!("scaled coplanar stack scale {scale}"),
+            volume,
+            1125.0 * scale * scale * scale,
+            1.0e-3,
+        );
+        assert!(
+            union.is_geometric_consistent(),
+            "scale {scale}: coplanar union must keep geometric consistency"
+        );
+    }
+}

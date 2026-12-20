@@ -105,7 +105,9 @@ pub(super) fn divide<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             let (front, back) = (edge.absolute_front().point(), edge.absolute_back().point());
             let from = vertex_of(&mut vertices, front, None, tol);
             let to = vertex_of(&mut vertices, back, None, tol);
-            let made = Edge::new(&vertices[from], &vertices[to], curve);
+            let Ok(made) = Edge::try_new(&vertices[from], &vertices[to], curve) else {
+                continue;
+            };
             halves.push(HalfEdge {
                 edge: made.clone(),
                 from,

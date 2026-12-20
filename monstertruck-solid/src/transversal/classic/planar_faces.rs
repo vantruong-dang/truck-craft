@@ -69,7 +69,7 @@ fn edge_points<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     frame: &Frame2,
     tol: f64,
 ) -> Vec<Point2> {
-    let curve = edge.curve();
+    let curve = edge.oriented_curve();
     let (_, points) = curve.parameter_division(curve.range_tuple(), tol);
     points.into_iter().map(|p| frame.flat(p)).collect()
 }
@@ -102,6 +102,16 @@ fn segment_distance(p: Point2, a: Point2, b: Point2) -> f64 {
 /// True when two open segments cross at an interior point (not merely share
 /// an endpoint).
 fn segments_cross(a0: Point2, a1: Point2, b0: Point2, b1: Point2) -> bool {
+    segments_cross_clearance(a0, a1, b0, b1, 0.0)
+}
+
+fn segments_cross_clearance(
+    a0: Point2,
+    a1: Point2,
+    b0: Point2,
+    b1: Point2,
+    clearance: f64,
+) -> bool {
     let da = a1 - a0;
     let db = b1 - b0;
     let denom = cross2(da, db);
@@ -112,7 +122,15 @@ fn segments_cross(a0: Point2, a1: Point2, b0: Point2, b1: Point2) -> bool {
     let w = b0 - a0;
     let s = cross2(w, db) / denom;
     let t = cross2(w, da) / denom;
-    s > 1.0e-9 && s < 1.0 - 1.0e-9 && t > 1.0e-9 && t < 1.0 - 1.0e-9
+    if s > 1.0e-9 && s < 1.0 - 1.0e-9 && t > 1.0e-9 && t < 1.0 - 1.0e-9 {
+        let point = a0 + da * s;
+        point.distance(a0) > clearance
+            && point.distance(a1) > clearance
+            && point.distance(b0) > clearance
+            && point.distance(b1) > clearance
+    } else {
+        false
+    }
 }
 
 fn point_in_polygon(polygon: &[Point2], point: Point2) -> bool {
@@ -158,7 +176,225 @@ fn seam_edge<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         None::<ParameterCurve<BoundaryCurve2D, S>>,
         None::<ParameterCurve<BoundaryCurve2D, S>>,
     );
-    Some(Edge::new(front, back, curve.into()))
+    Edge::try_new(front, back, curve.into()).ok()
+}
+
+fn point_uv<S: ShapeOpsSurface>(surface: &S, point: Point3) -> Option<Point2> {
+    surface
+        .search_parameter(point, None, 100)
+        .or_else(|| surface.search_nearest_parameter(point, None, 100))
+        .map(Point2::from)
+}
+
+fn wrap_period(delta: f64, period: f64) -> f64 {
+    let mut value = delta % period;
+    if value > period * 0.5 {
+        value -= period;
+    } else if value < -period * 0.5 {
+        value += period;
+    }
+    value
+}
+
+fn loop_wraps_period<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    wire: &Wire<Point3, C>,
+    surface: &S,
+    periodic_u: bool,
+    period: f64,
+) -> Option<bool> {
+    let mut previous: Option<f64> = None;
+    let mut total = 0.0;
+    for edge in wire.edge_iter() {
+        let curve = edge.oriented_curve();
+        let (t0, t1) = curve.range_tuple();
+        for index in 0..=8 {
+            let t = t0 + (t1 - t0) * index as f64 / 8.0;
+            let uv = point_uv(surface, curve.subs(t))?;
+            let value = if periodic_u { uv.x } else { uv.y };
+            if let Some(previous) = previous {
+                total += wrap_period(value - previous, period);
+            }
+            previous = Some(value);
+        }
+    }
+    Some((total.abs() - period).abs() <= period * 0.25)
+}
+
+fn surface_seam_edge<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    surface: &S,
+    from: &Vertex<Point3>,
+    to: &Vertex<Point3>,
+    uv_from: Point2,
+    uv_to: Point2,
+    periodic: Option<(bool, f64)>,
+) -> Option<Edge<Point3, C>> {
+    let mut uv_to = uv_to;
+    if let Some((periodic_u, period)) = periodic {
+        if periodic_u {
+            uv_to.x = uv_from.x + wrap_period(uv_to.x - uv_from.x, period);
+        } else {
+            uv_to.y = uv_from.y + wrap_period(uv_to.y - uv_from.y, period);
+        }
+    }
+    let curve = C::try_from(ParameterCurve::new(Line(uv_from, uv_to), surface.clone())).ok()?;
+    Edge::try_new(from, to, curve).ok()
+}
+
+#[derive(Clone, Copy)]
+struct TubeSeamPair {
+    outer: usize,
+    hole: usize,
+}
+
+fn split_periodic_tube_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    face: &Face<Point3, C, S>,
+    wires: &[Wire<Point3, C>],
+    surface: &S,
+    tol: f64,
+) -> Option<Vec<Face<Point3, C, S>>> {
+    if wires.len() != 2 {
+        return None;
+    }
+    let periodic = surface
+        .period_u()
+        .map(|period| (true, period))
+        .or_else(|| surface.period_v().map(|period| (false, period)))?;
+    let (periodic_u, period) = periodic;
+    if period <= 0.0 || !period.is_finite() {
+        return None;
+    }
+    let loops: Vec<Vec<Edge<Point3, C>>> = wires
+        .iter()
+        .map(|wire| wire.iter().cloned().collect())
+        .collect();
+    if loops
+        .iter()
+        .any(|edges| edges.len() < 2 || !valid_cycle(edges))
+    {
+        return None;
+    }
+    if !loop_wraps_period::<C, S>(&wires[0], surface, periodic_u, period)?
+        || !loop_wraps_period::<C, S>(&wires[1], surface, periodic_u, period)?
+    {
+        return None;
+    }
+    let uvs: Vec<Vec<Point2>> = loops
+        .iter()
+        .map(|edges| {
+            edges
+                .iter()
+                .map(|edge| point_uv(surface, edge.front().point()))
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let periodic_coord = |uv: Point2| if periodic_u { uv.x } else { uv.y };
+    let other_coord = |uv: Point2| if periodic_u { uv.y } else { uv.x };
+    let uvs_ref = &uvs;
+    let candidates: Vec<(usize, usize, f64)> = (0..loops[0].len())
+        .flat_map(|i| {
+            (0..loops[1].len()).filter_map(move |j| {
+                let a = uvs_ref[0][i];
+                let b = uvs_ref[1][j];
+                let other_delta = (other_coord(a) - other_coord(b)).abs();
+                if other_delta <= tol {
+                    return None;
+                }
+                let delta = wrap_period(periodic_coord(a) - periodic_coord(b), period).abs();
+                Some((i, j, delta))
+            })
+        })
+        .collect();
+    let mut best: Option<(TubeSeamPair, TubeSeamPair, f64)> = None;
+    for &(i0, j0, score0) in &candidates {
+        for &(i1, j1, score1) in &candidates {
+            if i0 == i1 || j0 == j1 {
+                continue;
+            }
+            let sep = wrap_period(
+                periodic_coord(uvs[0][i0]) - periodic_coord(uvs[0][i1]),
+                period,
+            )
+            .abs();
+            if sep < period * 0.05 {
+                continue;
+            }
+            let score = score0 + score1 - sep;
+            if best.is_none_or(|(_, _, known)| score < known) {
+                best = Some((
+                    TubeSeamPair {
+                        outer: i0,
+                        hole: j0,
+                    },
+                    TubeSeamPair {
+                        outer: i1,
+                        hole: j1,
+                    },
+                    score,
+                ));
+            }
+        }
+    }
+    let (
+        TubeSeamPair {
+            outer: i0,
+            hole: j0,
+        },
+        TubeSeamPair {
+            outer: i1,
+            hole: j1,
+        },
+        _,
+    ) = best?;
+    let seam_a = surface_seam_edge::<C, S>(
+        surface,
+        loops[0][i0].front(),
+        loops[1][j0].front(),
+        uvs[0][i0],
+        uvs[1][j0],
+        Some((periodic_u, period)),
+    )?;
+    let seam_b = surface_seam_edge::<C, S>(
+        surface,
+        loops[0][i1].front(),
+        loops[1][j1].front(),
+        uvs[0][i1],
+        uvs[1][j1],
+        Some((periodic_u, period)),
+    )?;
+    let cycle_a = arc(&loops[0], i0, i1)
+        .into_iter()
+        .chain(std::iter::once(seam_b.clone()))
+        .chain(arc(&loops[1], j1, j0))
+        .chain(std::iter::once(seam_a.inverse()))
+        .collect::<Vec<_>>();
+    let cycle_b = arc(&loops[0], i1, i0)
+        .into_iter()
+        .chain(std::iter::once(seam_a))
+        .chain(arc(&loops[1], j0, j1))
+        .chain(std::iter::once(seam_b.inverse()))
+        .collect::<Vec<_>>();
+    if !valid_cycle(&cycle_a) || !valid_cycle(&cycle_b) {
+        return None;
+    }
+    let surface = face.surface();
+    Some(vec![
+        region_face(
+            Region {
+                outer: cycle_a,
+                holes: Vec::new(),
+            },
+            surface.clone(),
+            face.orientation(),
+        ),
+        region_face(
+            Region {
+                outer: cycle_b,
+                holes: Vec::new(),
+            },
+            surface,
+            face.orientation(),
+        ),
+    ])
 }
 
 fn arc<C: Clone>(edges: &[Edge<Point3, C>], start: usize, end: usize) -> Vec<Edge<Point3, C>> {
@@ -230,7 +466,7 @@ fn choose_seams<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         }
         boundary_segments_list
             .iter()
-            .all(|&(a, b)| !segments_cross(s0, s1, a, b))
+            .all(|&(a, b)| !segments_cross_clearance(s0, s1, a, b, tol * 4.0))
     };
     for oi in 0..outer_points.len() {
         for oj in 0..outer_points.len() {
@@ -268,8 +504,9 @@ fn split_region<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     if !valid_cycle(&region.outer) || region.holes.iter().any(|hole| !valid_cycle(hole)) {
         return None;
     }
-    let hole_index = 0;
-    let (oi, oj, hi, hj) = choose_seams(&region, hole_index, frame, tol)?;
+    let (hole_index, (oi, oj, hi, hj)) = (0..region.holes.len()).find_map(|hole_index| {
+        choose_seams(&region, hole_index, frame, tol).map(|seams| (hole_index, seams))
+    })?;
     let hole = &region.holes[hole_index];
     let seam_a = seam_edge::<C, S>(region.outer[oi].front(), hole[hi].front(), surface)?;
     let seam_b = seam_edge::<C, S>(region.outer[oj].front(), hole[hj].front(), surface)?;
@@ -356,10 +593,12 @@ fn region_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     face
 }
 
-/// Splits every planar face with inner boundary wires into disk-like faces.
+/// Splits faces with inner boundary wires into disk-like faces.
 ///
-/// The split keeps the exact boundary curves and shared edge identities so
-/// topology verification sees ordinary disk cells without geometric drift.
+/// Planar faces are divided in an in-plane frame; periodic tube faces are split
+/// along two surface-parameter seams. The split keeps the exact boundary curves
+/// and shared edge identities so topology verification sees ordinary disk cells
+/// without geometric drift.
 pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell: Shell<Point3, C, S>,
 ) -> ClassicResult<Shell<Point3, C, S>> {
@@ -383,13 +622,6 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             out.push(face);
             continue;
         }
-        let Some(AnalyticSurfaceKind::Plane(plane)) =
-            face.with_surface(|surface| surface.try_into_analytic_surface_kind())
-        else {
-            out.push(face);
-            continue;
-        };
-        let surface = face.surface();
         let face_bounds: BoundingBox<Point3> =
             face.vertex_iter().map(|vertex| vertex.point()).collect();
         let face_scale = if face_bounds.is_empty() {
@@ -400,6 +632,19 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         // Scale the collision sampling tolerance with the face size.
         // Large planar holes would otherwise emit thousands of segments.
         let tol = (PLANAR_SPLIT_TOLERANCE * face_scale).max(PLANAR_SPLIT_TOLERANCE);
+        let plane = face.with_surface(|surface| match surface.try_into_analytic_surface_kind() {
+            Some(AnalyticSurfaceKind::Plane(plane)) => Some(plane),
+            _ => None,
+        });
+        let Some(plane) = plane else {
+            let surface = face.surface();
+            match split_periodic_tube_face(&face, &wires, &surface, tol) {
+                Some(faces) => out.extend(faces),
+                None => out.push(face),
+            }
+            continue;
+        };
+        let surface = face.surface();
         let frame = Frame2::from_normal(plane.origin(), plane.normal());
         let cycles: Vec<Vec<Edge<Point3, C>>> = wires
             .iter()
@@ -424,7 +669,7 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             }
         }
         let outer = cycles[outer_index].clone();
-        let holes = cycles
+        let holes: Vec<Vec<Edge<Point3, C>>> = cycles
             .into_iter()
             .enumerate()
             .filter(|(index, _)| *index != outer_index)

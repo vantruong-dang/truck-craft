@@ -268,30 +268,49 @@ impl<P: Copy, C: Clone> Loops<P, C> {
         new_vertex: &Vertex<P>,
         emap: &mut HashMap<EdgeId<C>, Edge<P, C>>,
     ) {
-        self.iter_mut()
-            .flat_map(|wire| wire.iter_mut())
-            .for_each(|edge| {
-                let mut new_edge = if edge.absolute_front() == old_vertex {
-                    emap.entry(edge.id()).or_insert_with(|| {
-                        Edge::new(new_vertex, edge.absolute_back(), edge.curve())
-                    })
-                } else if edge.absolute_back() == old_vertex {
-                    emap.entry(edge.id()).or_insert_with(|| {
-                        Edge::new(edge.absolute_front(), new_vertex, edge.curve())
-                    })
-                } else {
-                    return;
+        self.iter_mut().for_each(|wire| {
+            let mut rebuilt = Wire::with_capacity(wire.len());
+            let old_wire = std::mem::take(&mut **wire);
+            for edge in old_wire {
+                let front_is_old = edge.absolute_front() == old_vertex;
+                let back_is_old = edge.absolute_back() == old_vertex;
+                if !front_is_old && !back_is_old {
+                    rebuilt.push_back(edge);
+                    continue;
                 }
-                .clone();
+                let edge_id = edge.id();
+                let last_use = edge.count() == 1;
+                let mut new_edge = match emap.get(&edge_id) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let candidate = if front_is_old {
+                            Edge::try_new(new_vertex, edge.absolute_back(), edge.curve()).ok()
+                        } else {
+                            Edge::try_new(edge.absolute_front(), new_vertex, edge.curve()).ok()
+                        };
+                        let Some(candidate) = candidate else {
+                            if last_use {
+                                emap.remove(&edge_id);
+                            }
+                            // A collapsed edge no longer separates two distinct vertices.
+                            continue;
+                        };
+                        emap.insert(edge_id, candidate.clone());
+                        candidate
+                    }
+                };
                 if !edge.orientation() {
                     new_edge.invert();
                 }
                 // Remove the edge from the HashMap when it is no longer there because Id reassignment will occur.
-                if edge.count() == 1 {
-                    emap.remove(&edge.id());
+                if last_use {
+                    emap.remove(&edge_id);
                 }
-                *edge = new_edge;
-            })
+                rebuilt.push_back(new_edge);
+            }
+            **wire = rebuilt;
+        });
+        self.retain(|wire| !wire.is_empty());
     }
 
     fn swap_edge_into_wire(&mut self, edge_id: EdgeId<C>, new_wire: &Wire<P, C>) {
@@ -668,7 +687,7 @@ where
     (projected.distance(q) <= TOLERANCE.max(1.0e-7)).then_some((q, t, parameter))
 }
 
-fn create_independent_loop<P, C, D>(mut poly_curve0: C) -> Wire<P, D>
+fn create_independent_loop<P, C, D>(mut poly_curve0: C) -> Option<Wire<P, D>>
 where
     C: Cut<Point = P>,
     D: From<C>,
@@ -678,9 +697,9 @@ where
     let poly_curve1 = poly_curve0.cut(t);
     let v0 = Vertex::new(poly_curve0.front());
     let v1 = Vertex::new(poly_curve1.front());
-    let edge0 = Edge::new(&v0, &v1, poly_curve0.into());
-    let edge1 = Edge::new(&v1, &v0, poly_curve1.into());
-    wire![edge0, edge1]
+    let edge0 = Edge::try_new(&v0, &v1, poly_curve0.into()).ok()?;
+    let edge1 = Edge::try_new(&v1, &v0, poly_curve1.into()).ok()?;
+    Some(wire![edge0, edge1])
 }
 
 #[allow(dead_code)]
@@ -1207,14 +1226,14 @@ where
                 (false, false) => (status.not(), status),
             };
             if polyline.front().near(&polyline.back()) {
-                let poly_wire = create_independent_loop(polyline);
+                let poly_wire = create_independent_loop(polyline)?;
                 poly_loops_store0[face_index0]
                     .add_independent_loop(BoundaryWire::new(poly_wire.clone(), status0));
                 poly_loops_store1[face_index1]
                     .add_independent_loop(BoundaryWire::new(poly_wire, status1));
                 let geom_curve =
                     super::analytic_curves::curve_from_intersection(intersection_curve)?;
-                let geom_wire = create_independent_loop(geom_curve);
+                let geom_wire = create_independent_loop(geom_curve)?;
                 geom_loops_store0[face_index0]
                     .add_independent_loop(BoundaryWire::new(geom_wire.clone(), status0));
                 geom_loops_store1[face_index1]
@@ -1410,13 +1429,17 @@ where
                 *leader.last_mut().unwrap() = gv1.point();
             }
             let geom_curve = super::analytic_curves::curve_from_intersection(intersection_curve)?;
-            let gedge = Edge::new(&gv0, &gv1, geom_curve);
+            let Ok(gedge) = Edge::try_new(&gv0, &gv1, geom_curve) else {
+                continue;
+            };
             if is_analytic {
                 geom_loops_store0[face_index0].add_edge(gedge.clone(), status0);
                 geom_loops_store1[face_index1].add_edge(gedge, status1);
             } else {
                 let (pv0, pv1) = pv.expect("marching curve stores polygon vertices");
-                let pedge = Edge::new(&pv0, &pv1, polyline);
+                let Ok(pedge) = Edge::try_new(&pv0, &pv1, polyline) else {
+                    continue;
+                };
                 poly_loops_store0[face_index0].add_edge(pedge.clone(), status0);
                 geom_loops_store0[face_index0].add_edge(gedge.clone(), status0);
                 poly_loops_store1[face_index1].add_edge(pedge, status1);
