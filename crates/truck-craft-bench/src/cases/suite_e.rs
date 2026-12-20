@@ -2,8 +2,8 @@
 
 use super::super::check::{PLANAR_TOL, assert_valid_solid, cuboid, describe_error};
 use crate::{BenchCase, Suite};
-use monstertruck_solid::or;
 use std::result::Result;
+use truck_craft_solid::or;
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {

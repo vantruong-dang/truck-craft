@@ -1,9 +1,9 @@
 use crate::OracleRecord;
 use crate::step_load::load_step_bodies;
-use monstertruck_meshing::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use truck_craft_meshing::prelude::*;
 use truck_craft_verify::{TriangleMesh, antipodal_winding_report};
 
 /// Relative volume limit for agreeing with the SolidCraft reference.
@@ -161,7 +161,7 @@ fn antipodal_winding(step: &str) -> OracleRecord {
 
 /// Tessellates every solid body into one position-indexed triangle mesh.
 fn merged_triangle_mesh(
-    solids: &[monstertruck_modeling::Solid],
+    solids: &[truck_craft_modeling::Solid],
     tolerance: f64,
 ) -> Result<TriangleMesh, String> {
     let mut mesh = TriangleMesh::default();

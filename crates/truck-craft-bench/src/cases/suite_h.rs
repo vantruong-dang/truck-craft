@@ -4,20 +4,20 @@
 //! their current support: `VertexBlendUnsupported` is reported as a real `FAIL`
 //! (three edges meeting at one vertex needs a vertex blend, which the fillet
 //! backend does not implement), and shelling/thickening is reported as `SKIP`
-//! (`unimplemented`) because `monstertruck-solid` has no shell/thicken backend
+//! (`unimplemented`) because `truck-craft-solid` has no shell/thicken backend
 //! yet. Nothing here pretends to pass.
 use super::super::check::{
     PLANAR_TOL, assert_valid_solid, audit_solid, cuboid, cylinder_z, describe_error, unique_edges,
 };
 use crate::{BenchCase, Suite};
-use monstertruck_geometry::prelude::{InnerSpace, Point3, Vector3};
-use monstertruck_meshing::prelude::*;
-use monstertruck_modeling::*;
-use monstertruck_solid::{difference, or};
 use std::f64::consts::PI;
 use std::panic::AssertUnwindSafe;
 use std::result::Result;
 use std::time::Instant;
+use truck_craft_geometry::prelude::{InnerSpace, Point3, Vector3};
+use truck_craft_meshing::prelude::*;
+use truck_craft_modeling::*;
+use truck_craft_solid::{difference, or};
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {
@@ -364,14 +364,14 @@ fn fillet_steinmetz_tee() -> Result<(), String> {
     Err(format!("tee fillet refused: {}", attempts.join("; ")))
 }
 
-/// Shelling a closed box by removing one face. `monstertruck-solid` has no
+/// Shelling a closed box by removing one face. `truck-craft-solid` has no
 /// shell/thicken backend yet, so this reports `SKIP (unimplemented)` honestly
 /// with the SolidCraft reference measurement.
 fn shelling_box_hollow() -> Result<(), String> {
     let box_solid = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
     let volume = mesh_volume(&box_solid);
     Err(format!(
-        "SKIP: shelling/thickening is unimplemented in monstertruck-solid (no shell/thicken API); \
+        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
          Builder box 20x20x10 volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 1.5 inside, \
          top face removed -> closed=true volume=1543.5 mm^3, V=16 E=24 F=11, timeline Box 10.29 ms + Shell 103.71 ms"
     ))
@@ -383,7 +383,7 @@ fn shelling_curved_spline() -> Result<(), String> {
     let block = cylinder_z(0.0, 0.0, 0.0, 8.0, 20.0, 8)?;
     let volume = mesh_volume(&block);
     Err(format!(
-        "SKIP: shelling/thickening is unimplemented in monstertruck-solid (no shell/thicken API); \
+        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
          Builder cylinder r=8 h=20 volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 1.5 inside, \
          top face removed -> closed=true volume=1565.691 mm^3, V=4 E=6 F=5, timeline Cylinder 32.33 ms + Shell 248.21 ms"
     ))
@@ -478,7 +478,7 @@ fn shelling_block_with_through_hole() -> Result<(), String> {
         .map_err(|error| format!("through-hole block failed: {}", describe_error(&error)))?;
     let volume = mesh_volume(&drilled);
     Err(format!(
-        "SKIP: shelling/thickening is unimplemented in monstertruck-solid (no shell/thicken API); \
+        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
          Builder drilled block volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 2 inside, \
          top face removed -> closed=true volume=13069.168 mm^3, V=20 E=30 F=14, timeline Box 165.06 ms + Hole 81.11 ms + Shell 288.07 ms"
     ))
@@ -493,7 +493,7 @@ fn shelling_near_overflow() -> Result<(), String> {
     let block = cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]);
     let volume = mesh_volume(&block);
     Err(format!(
-        "SKIP: shelling/thickening is unimplemented in monstertruck-solid (no shell/thicken API); \
+        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
          Builder block volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 9.9 inside, \
          top face removed -> closed=true volume=21918.996 mm^3, V=16 E=24 F=11, timeline Box 163.08 ms + Shell 88.44 ms, no self-intersection"
     ))

@@ -14,16 +14,16 @@ use super::super::check::{
     PLANAR_TOL, audit_solid, audit_winding, cylinder_z, describe_error, sphere,
 };
 use crate::{BenchCase, Suite};
-use monstertruck_geometry::prelude::{
-    BsplineSurface, GeneralSurfacePatch, InnerSpace, KnotVector, Plane, Point3, Sphere,
-    SsiSurfaceSource, SurfaceDomain, Vector3, Vector4, intersect_surface_patches,
-};
-use monstertruck_meshing::prelude::*;
-use monstertruck_modeling::*;
-use monstertruck_solid::{difference, or};
 use std::f64::consts::TAU;
 use std::result::Result;
 use std::time::Instant;
+use truck_craft_geometry::prelude::{
+    BsplineSurface, GeneralSurfacePatch, InnerSpace, KnotVector, Plane, Point3, Sphere,
+    SsiSurfaceSource, SurfaceDomain, Vector3, Vector4, intersect_surface_patches,
+};
+use truck_craft_meshing::prelude::*;
+use truck_craft_modeling::*;
+use truck_craft_solid::{difference, or};
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {

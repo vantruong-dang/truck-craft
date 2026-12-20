@@ -10,13 +10,13 @@ use super::super::check::{
     PLANAR_TOL, audit_solid, audit_winding, cuboid, cylinder_z, describe_error, sphere,
 };
 use crate::{BenchCase, Suite};
-use monstertruck_geometry::prelude::{Point3, Vector3};
-use monstertruck_meshing::prelude::*;
-use monstertruck_modeling::*;
-use monstertruck_solid::{and, difference, or};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::result::Result;
+use truck_craft_geometry::prelude::{Point3, Vector3};
+use truck_craft_meshing::prelude::*;
+use truck_craft_modeling::*;
+use truck_craft_solid::{and, difference, or};
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {

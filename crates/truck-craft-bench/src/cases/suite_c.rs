@@ -3,12 +3,11 @@
 use super::super::check::{PLANAR_TOL, assert_valid_solid, cuboid, cylinder_z, describe_error};
 use crate::BenchCase;
 use crate::Suite;
-use monstertruck_modeling::{
-    BoundedCurve, FilletOptions, InnerSpace, ParametricCurve, Vector3, fillet_edges,
-};
-use monstertruck_solid::{difference, or};
 use std::f64::consts::PI;
 use std::result::Result;
+use truck_craft_modeling::{
+    BoundedCurve, FilletOptions, InnerSpace, ParametricCurve, Vector3, fillet_edges,
+};
 use truck_craft_solid::{difference, or};
 
 /// Returns all Suite C cases.
@@ -249,8 +248,8 @@ fn fillet_constant_radius_circularity() -> Result<(), String> {
 }
 
 fn circular_arc_radial_deviation(
-    edge: &monstertruck_modeling::Edge,
-    axis_origin: monstertruck_modeling::Point3,
+    edge: &truck_craft_modeling::Edge,
+    axis_origin: truck_craft_modeling::Point3,
     axis: Vector3,
     radius: f64,
 ) -> Option<f64> {

@@ -1,15 +1,15 @@
 //! Direct `analytic_ssi` scoring for supported canonical corpus surface pairs.
 
 use crate::SsiCaseRecord;
-use monstertruck_geometry::{
+use serde_json::Value;
+use std::{fs, path::Path};
+use truck_craft_geometry::{
     analytic_ssi::{
         AnalyticIntersection, CanonicalSurface, Cone, Cylinder, IntersectionBranch, Torus,
         intersect_canonical,
     },
     prelude::{InnerSpace, MetricSpace, Plane, Point3, Sphere, Vector3},
 };
-use serde_json::Value;
-use std::{fs, path::Path};
 
 pub(super) fn run() -> Vec<SsiCaseRecord> {
     let data = Path::new(env!("CARGO_MANIFEST_DIR"))

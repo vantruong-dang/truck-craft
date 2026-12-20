@@ -1,8 +1,8 @@
 //! Small topology checks with explicit limits and machine-readable receipts.
 
-use monstertruck_topology::{Shell as TopologyShell, shell::ShellCondition};
 use serde::Serialize;
 use std::{collections::HashSet, fmt::Debug};
+use truck_craft_topology::{Shell as TopologyShell, shell::ShellCondition};
 
 mod geometry;
 pub use geometry::{
@@ -253,21 +253,21 @@ pub fn verify_shells<P: Debug, C: Debug, S: Debug>(
 /// inside a trimmed face domain. Triangle pairs sharing a topological or
 /// tolerance-coincident vertex are excluded as expected boundary adjacency.
 pub fn verify_shells_with_geometry<C, S>(
-    shells: &[TopologyShell<monstertruck_geometry::prelude::Point3, C, S>],
+    shells: &[TopologyShell<truck_craft_geometry::prelude::Point3, C, S>],
     mesh: &TriangleMesh,
     tolerance: f64,
 ) -> Result<VerificationReceipt, VerifyError>
 where
-    C: monstertruck_geometry::prelude::BoundedCurve<Point = monstertruck_geometry::prelude::Point3>
-        + monstertruck_geometry::prelude::ParametricCurve<
-            Point = monstertruck_geometry::prelude::Point3,
+    C: truck_craft_geometry::prelude::BoundedCurve<Point = truck_craft_geometry::prelude::Point3>
+        + truck_craft_geometry::prelude::ParametricCurve<
+            Point = truck_craft_geometry::prelude::Point3,
         > + Clone
         + Debug,
-    S: monstertruck_geometry::prelude::ParametricSurface<
-            Point = monstertruck_geometry::prelude::Point3,
-        > + monstertruck_geometry::prelude::SearchParameter<
-            monstertruck_geometry::prelude::SurfaceParameter,
-            Point = monstertruck_geometry::prelude::Point3,
+    S: truck_craft_geometry::prelude::ParametricSurface<
+            Point = truck_craft_geometry::prelude::Point3,
+        > + truck_craft_geometry::prelude::SearchParameter<
+            truck_craft_geometry::prelude::SurfaceParameter,
+            Point = truck_craft_geometry::prelude::Point3,
         > + Clone
         + Debug,
 {
@@ -349,8 +349,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use monstertruck_geometry::prelude::{Line, Plane, Point3};
-    use monstertruck_topology::{Edge, Face, Vertex, wire};
+    use truck_craft_geometry::prelude::{Line, Plane, Point3};
+    use truck_craft_topology::{Edge, Face, Vertex, wire};
 
     fn tetrahedron() -> TopologyShell<(), (), ()> {
         let vertices = Vertex::from_points([(); 4]);

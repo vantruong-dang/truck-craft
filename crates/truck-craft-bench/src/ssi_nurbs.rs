@@ -1,7 +1,8 @@
-//! Independent Red-Team scoring adapter for `monstertruck_geometry::nurbs_ssi`.
+//! Independent Red-Team scoring adapter for `truck_craft_geometry::nurbs_ssi`.
 
 use crate::SsiCaseRecord;
-use monstertruck_geometry::{
+use serde_json::Value;
+use truck_craft_geometry::{
     nurbs_ssi::{
         GeneralSurfacePatch, NurbsIntersection, SsiSurfaceSource, SurfaceDomain,
         intersect_surface_patches,
@@ -11,9 +12,8 @@ use monstertruck_geometry::{
         Point3, Sphere, Torus, Vector3, Vector4,
     },
 };
-use serde_json::Value;
 
-/// Scores one SSI corpus case through `monstertruck_geometry::nurbs_ssi`.
+/// Scores one SSI corpus case through `truck_craft_geometry::nurbs_ssi`.
 pub(super) fn score_case(id: &str, family: &str, case: &Value) -> SsiCaseRecord {
     let Some(surfaces) = case.get("surfaces").and_then(Value::as_array) else {
         return record(

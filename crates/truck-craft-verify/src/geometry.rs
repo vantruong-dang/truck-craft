@@ -1,11 +1,11 @@
 //! Deterministic geometric checks over sampled B-rep curves and triangle meshes.
 
-use monstertruck_geometry::prelude::{
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use truck_craft_geometry::prelude::{
     BoundedCurve, InnerSpace, MetricSpace, ParametricCurve, ParametricSurface, Point3,
     SearchParameter, SurfaceParameter,
 };
-use monstertruck_topology::{EdgeId, Shell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use truck_craft_topology::{EdgeId, Shell};
 
 /// Position-indexed triangle mesh used by the self-intersection checker.
 #[derive(Clone, Debug, Default, PartialEq)]
