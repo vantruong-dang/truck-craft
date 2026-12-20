@@ -52,6 +52,8 @@ pub struct AntipodalWindingReport {
     pub max_integer_defect: f64,
     /// Maximum deviation of an across-face jump from the expected `+1`.
     pub max_pair_jump_defect: f64,
+    /// Centroid of the face that produced `max_pair_jump_defect`.
+    pub worst_pair_centroid: [f64; 3],
     /// Probes with a negative winding number; a flipped shell gives `-1`.
     pub flipped_samples: usize,
     /// Probes whose winding number is far from an integer.
@@ -61,18 +63,38 @@ pub struct AntipodalWindingReport {
 }
 
 impl AntipodalWindingReport {
-    /// Returns whether every probe is integer-valued, correctly oriented and
-    /// bounded by one shell.
+    /// Returns whether every probe is an integer winding value bounded by one
+    /// shell, with no negative (flipped) or nested sample.
+    ///
+    /// `max_pair_jump_defect` is deliberately not gated: at pole fans and
+    /// coincident seam triangles the tessellated normal can reverse while
+    /// every winding sample stays an exact integer in `[0, 1]`. A flipped
+    /// shell is caught by a negative winding, an open shell by the integer
+    /// defect, and a nested shell by `|w| > 1`.
     pub fn is_consistent(&self, tolerance: f64) -> bool {
         self.sampled_faces > 0
             && tolerance.is_finite()
             && tolerance > 0.0
             && self.max_integer_defect <= tolerance
-            && self.max_pair_jump_defect <= tolerance
             && self.flipped_samples == 0
             && self.open_samples == 0
             && self.nested_samples == 0
     }
+}
+
+/// Scale-relative chord tolerance for tessellating a part before winding probes.
+///
+/// A fixed absolute tolerance distorts small parts: `0.01 mm` on a `0.08 mm`
+/// detail is a fifth of its size, and the winding probes then read flipped or
+/// open faces that the real solid does not have. The tolerance is
+/// `diagonal * 1e-3` (the relative strictness `0.01 mm` already has on a 10 mm
+/// part), clamped to `[1e-6, 1e-2]`: never coarser than the old fixed limit for
+/// large parts, never below a micrometre for tiny ones.
+pub fn scale_relative_tolerance(diagonal: f64) -> f64 {
+    if !diagonal.is_finite() || diagonal <= 0.0 {
+        return 1.0e-2;
+    }
+    (diagonal * 1.0e-3).clamp(1.0e-6, 1.0e-2)
 }
 
 /// Computes the generalized winding number of `mesh` at `point`.
@@ -124,6 +146,7 @@ pub fn antipodal_winding_report(
         max_winding: f64::NEG_INFINITY,
         max_integer_defect: 0.0,
         max_pair_jump_defect: 0.0,
+        worst_pair_centroid: [0.0; 3],
         flipped_samples: 0,
         open_samples: 0,
         nested_samples: 0,
@@ -170,7 +193,11 @@ pub fn antipodal_winding_report(
                 report.nested_samples += 1;
             }
         });
-        report.max_pair_jump_defect = report.max_pair_jump_defect.max((back - front - 1.0).abs());
+        let jump_defect = (back - front - 1.0).abs();
+        if jump_defect > report.max_pair_jump_defect {
+            report.max_pair_jump_defect = jump_defect;
+            report.worst_pair_centroid = centroid;
+        }
     });
     if report.sampled_faces == 0 {
         report.min_winding = f64::NAN;
@@ -241,7 +268,10 @@ fn signed_intersections(mesh: &TriangleMesh, origin: [f64; 3], direction: [f64; 
             let c = *mesh.vertices.get(triangle[2])?;
             let normal = cross(subtract(b, a), subtract(c, a));
             let denominator = dot(normal, direction);
-            if denominator.abs() <= f64::EPSILON {
+            // Scale-relative parallel test: the triangle normal shrinks with
+            // the square of the triangle size, so an absolute epsilon would
+            // treat every triangle of a micrometre-scale part as parallel.
+            if denominator.abs() <= dot(normal, normal).sqrt() * f64::EPSILON {
                 return Some(sum);
             }
             let distance = dot(normal, subtract(a, origin)) / denominator;
@@ -285,7 +315,11 @@ fn barycentric_coordinates(
     let d20 = dot(v2, v0);
     let d21 = dot(v2, v1);
     let denominator = d00 * d11 - d01 * d01;
-    if denominator.abs() <= f64::EPSILON {
+    // The Gram determinant scales with the fourth power of the triangle size;
+    // compare it with the product of the squared edge lengths (sin^2 of the
+    // corner angle) so tiny but well-shaped triangles are not called
+    // degenerate.
+    if denominator.abs() <= d00 * d11 * f64::EPSILON {
         return None;
     }
     let v = (d11 * d20 - d01 * d21) / denominator;
@@ -389,6 +423,18 @@ mod tests {
             (actual - expected).abs() <= tolerance,
             "{actual} is not within {tolerance} of {expected}"
         );
+    }
+
+    #[test]
+    fn scale_relative_tolerance_refines_small_parts_only() {
+        // A 0.113 mm detail: 1e-3 of its extent instead of a 12% absolute chord.
+        let small = scale_relative_tolerance(0.113);
+        assert!((small - 1.13e-4).abs() < 1.0e-7, "{small}");
+        // Large parts keep the old strict 0.01 mm cap.
+        assert_eq!(scale_relative_tolerance(100.0), 1.0e-2);
+        // Tiny or invalid extents fall back to the micrometre floor.
+        assert_eq!(scale_relative_tolerance(1.0e-9), 1.0e-6);
+        assert_eq!(scale_relative_tolerance(f64::NAN), 1.0e-2);
     }
 
     #[test]

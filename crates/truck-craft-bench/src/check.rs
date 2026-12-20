@@ -6,7 +6,8 @@ use truck_craft_modeling::*;
 use truck_craft_solid::ShapeOpsError;
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_verify::{
-    AntipodalWindingReport, TriangleMesh, antipodal_winding_report, verify_shells_with_geometry,
+    AntipodalWindingReport, TriangleMesh, antipodal_winding_report, scale_relative_tolerance,
+    verify_shells_with_geometry,
 };
 
 /// Boolean tolerance used by planar cases.
@@ -208,6 +209,8 @@ pub fn triangle_mesh(solid: &Solid, tolerance: f64) -> TriangleMesh {
 
 /// Runs the Antipodal winding probes on a tessellated solid.
 ///
+/// The caller's chord tolerance is capped by the scale-relative tolerance of
+/// the solid, so a small part is not probed on a coarse absolute mesh.
 /// Fails when the winding field is non-integer (open shell), negative
 /// (flipped shell) or larger than one (nested shells).
 pub fn audit_winding(
@@ -215,12 +218,34 @@ pub fn audit_winding(
     solid: &Solid,
     tolerance: f64,
 ) -> Result<AntipodalWindingReport, String> {
+    let tolerance = tolerance.min(scale_relative_tolerance(solid_extent(solid)));
     let report = antipodal_winding_report(&triangle_mesh(solid, tolerance), 0.0, 256);
     if report.is_consistent(0.05) {
         Ok(report)
     } else {
-        Err(format!("{label}: Antipodal GWN check failed: {report:?}"))
+        Err(format!(
+            "{label}: Antipodal GWN check failed at chord {tolerance:.3e}: {report:?}"
+        ))
     }
+}
+
+/// Bounding-box diagonal of a solid, from its boundary vertices.
+pub fn solid_extent(solid: &Solid) -> f64 {
+    let (min, max) = solid.vertex_iter().fold(
+        ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+        |(min, max), vertex| {
+            let point = vertex.point();
+            let coordinates = [point.x, point.y, point.z];
+            (
+                std::array::from_fn(|axis| min[axis].min(coordinates[axis])),
+                std::array::from_fn(|axis| max[axis].max(coordinates[axis])),
+            )
+        },
+    );
+    (0..3)
+        .map(|axis| (max[axis] - min[axis]).powi(2))
+        .sum::<f64>()
+        .sqrt()
 }
 
 /// Returns each edge of a shell once, in shell iteration order.

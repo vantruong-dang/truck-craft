@@ -127,13 +127,18 @@ fn antipodal_winding(step: &str) -> OracleRecord {
             );
         }
     };
-    let mesh = match merged_triangle_mesh(&solids, 0.01) {
+    let diagonal = solids
+        .iter()
+        .map(crate::check::solid_extent)
+        .fold(0.0_f64, f64::max);
+    let tolerance = truck_craft_verify::scale_relative_tolerance(diagonal);
+    let mesh = match merged_triangle_mesh(&solids, tolerance) {
         Ok(mesh) => mesh,
         Err(error) => return failed("antipodal-gwn", step, &error),
     };
     let report = antipodal_winding_report(&mesh, 0.0, 256);
     let detail = format!(
-        "Antipodal GWN on re-imported STEP: triangles={}, sampled_faces={}, min_w={:.6}, max_w={:.6}, integer_defect={:.3e}, pair_jump_defect={:.3e}, flipped={}, open={}, nested={}",
+        "Antipodal GWN on re-imported STEP at scale-relative chord {tolerance:.3e} mm (extent {diagonal:.3e} mm): triangles={}, sampled_faces={}, min_w={:.6}, max_w={:.6}, integer_defect={:.3e}, pair_jump_defect={:.3e}, flipped={}, open={}, nested={}",
         mesh.triangles.len(),
         report.sampled_faces,
         report.min_winding,
