@@ -1424,3 +1424,149 @@ fn classic_retry_uses_winding_numbers_and_stays_fail_closed() {
         "component validity must stay one shared definition"
     );
 }
+
+/// Curved NURBS block cut by four cylinders and two spheres must remove all
+/// six tools, not silently return the block for any tool.
+#[test]
+fn curved_grid_stress_removes_every_tool() {
+    use std::f64::consts::TAU;
+    use truck_craft_geometry::prelude::{BsplineSurface, KnotVector, Vector3};
+
+    fn wavy_block() -> Solid {
+        let count = 6usize;
+        let degree = 3usize;
+        let mut knots = vec![0.0; degree + 1];
+        (1..count - degree).for_each(|index| {
+            knots.push(index as f64 / (count - degree) as f64);
+        });
+        knots.extend(std::iter::repeat_n(1.0, degree + 1));
+        let knots = KnotVector::from(knots);
+        let rows = (0..count)
+            .map(|row| {
+                (0..count)
+                    .map(|column| {
+                        let u = row as f64 / 5.0;
+                        let v = column as f64 / 5.0;
+                        Point3::new(20.0 * u, 20.0 * v, 0.6 * (TAU * u).sin() * (TAU * v).sin())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let surface = BsplineSurface::try_new((knots.clone(), knots), rows).expect("wavy surface");
+        let vertices = builder::vertices([
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(20.0, 0.0, 0.0),
+            Point3::new(20.0, 20.0, 0.0),
+            Point3::new(0.0, 20.0, 0.0),
+        ]);
+        let wire = wire![
+            builder::line(&vertices[0], &vertices[1]),
+            builder::line(&vertices[1], &vertices[2]),
+            builder::line(&vertices[2], &vertices[3]),
+            builder::line(&vertices[3], &vertices[0]),
+        ];
+        let face = Face::new(vec![wire], surface.into());
+        builder::extrude(&face, Vector3::unit_z() * 12.0)
+    }
+
+    fn drill(x: f64, y: f64) -> Solid {
+        let origin = Point3::new(x, y, -1.0);
+        let rim = primitive::circle(Point3::new(x + 1.2, y, -1.0), origin, Vector3::unit_z(), 16);
+        let base = builder::try_attach_plane(&[rim]).expect("cap");
+        builder::extrude(&base, Vector3::unit_z() * 14.0)
+    }
+
+    fn ball(x: f64, y: f64, z: f64, radius: f64) -> Solid {
+        let center = Point3::new(x, y, z);
+        let north = builder::vertex(center + Vector3::unit_z() * radius);
+        let south = builder::vertex(center - Vector3::unit_z() * radius);
+        let arc: Edge = builder::circle_arc(&north, &south, Vector3::unit_x());
+        let wire: Wire = vec![arc].into();
+        let mut shell: Shell = builder::revolve_wire(
+            &wire,
+            center,
+            Vector3::unit_z(),
+            builder::SweepAngle::Closed,
+            8,
+        );
+        let mut solid = Solid::try_new(vec![shell.clone()]).expect("sphere");
+        if solid.triangulation(0.01).to_polygon().volume() < 0.0 {
+            shell.iter_mut().for_each(|face| {
+                face.invert();
+            });
+            solid = Solid::try_new(vec![shell]).expect("sphere");
+        }
+        solid
+    }
+
+    let mut solid = wavy_block();
+    for (x, y) in [(4.0, 4.0), (16.0, 4.0), (4.0, 16.0), (16.0, 16.0)] {
+        solid = truck_craft_solid::difference(&solid, &drill(x, y), TOL)
+            .expect("cylinder difference must not be a silent no-op");
+    }
+    for (x, y) in [(10.0, 6.0), (10.0, 14.0)] {
+        solid = truck_craft_solid::difference(&solid, &ball(x, y, 6.0, 1.5), TOL)
+            .expect("sphere difference must not be a silent no-op");
+    }
+    for shell in solid.boundaries() {
+        assert_eq!(shell.shell_condition(), ShellCondition::Closed);
+    }
+    let volume = solid.triangulation(0.01).to_polygon().volume();
+    let expected =
+        20.0 * 20.0 * 12.0 - 4.0 * PI * 1.2 * 1.2 * 12.0 - 2.0 * (4.0 / 3.0 * PI * 1.5_f64.powi(3));
+    assert!(
+        (volume - expected).abs() <= 0.02 * expected,
+        "volume {volume}, expected {expected}"
+    );
+}
+
+/// Cutting a revolved spherical dome flat must keep the analytic spherical
+/// carrier and produce a closed solid (not `no boundary shells`).
+#[test]
+fn cut_spherical_dome_roof_keeps_spherical_carrier() {
+    use truck_craft_geometry::prelude::{AnalyticSurfaceKind, TryIntoAnalyticSurfaceKind};
+    let radius = 20.0;
+    let north = builder::vertex(Point3::new(0.0, 0.0, radius));
+    let south = builder::vertex(Point3::new(0.0, 0.0, -radius));
+    let arc: Edge = builder::circle_arc(&north, &south, Vector3::unit_x());
+    let wire: Wire = vec![arc].into();
+    let mut shell: Shell = builder::revolve_wire(
+        &wire,
+        Point3::origin(),
+        Vector3::unit_z(),
+        builder::SweepAngle::Closed,
+        12,
+    );
+    let mut ball = Solid::try_new(vec![shell.clone()]).expect("sphere");
+    if ball.triangulation(0.01).to_polygon().volume() < 0.0 {
+        shell.iter_mut().for_each(|face| {
+            face.invert();
+        });
+        ball = Solid::try_new(vec![shell]).expect("sphere");
+    }
+    let slab = cuboid(
+        [-radius - 1.0, -radius - 1.0, 10.0],
+        [radius + 1.0, radius + 1.0, radius + 1.0],
+    );
+    let dome = truck_craft_solid::and(&ball, &slab, TOL).expect("dome roof cut");
+    assert_eq!(
+        dome.boundaries()[0].shell_condition(),
+        ShellCondition::Closed
+    );
+    let spherical = dome
+        .face_iter()
+        .filter(|face| {
+            matches!(
+                face.surface().try_into_analytic_surface_kind(),
+                Some(AnalyticSurfaceKind::SphericalRevolution(_))
+            )
+        })
+        .count();
+    assert!(spherical >= 1, "analytic spherical carrier was lost");
+    let volume = dome.triangulation(0.01).to_polygon().volume();
+    let expected = PI * 10.0 * 10.0 * (3.0 * radius - 10.0) / 3.0;
+    assert!(
+        (volume - expected).abs() <= 0.005 * expected,
+        "volume {volume}"
+    );
+}

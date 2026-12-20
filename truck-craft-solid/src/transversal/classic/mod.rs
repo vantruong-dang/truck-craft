@@ -96,6 +96,111 @@ fn winding_mesh_of(
     Some(WindingMesh::new(&vertices, &triangles))
 }
 
+/// Signed volume of a solid measured from its own tessellation.
+fn solid_signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    solid: &Solid<Point3, C, S>,
+    tol: f64,
+) -> f64 {
+    solid
+        .boundaries()
+        .iter()
+        .map(|shell| shell.triangulation(tol).to_polygon().volume())
+        .sum()
+}
+
+/// Winding mesh of a whole solid, welding bit-identical vertices so shared
+/// edges cancel across faces.
+fn solid_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    solid: &Solid<Point3, C, S>,
+    tol: f64,
+) -> Option<WindingMesh> {
+    let triangulated = solid.triangulation(tol);
+    let mut vertices: Vec<Point3> = Vec::new();
+    let mut lookup = std::collections::BTreeMap::<[u64; 3], usize>::new();
+    let mut triangles: Vec<[usize; 3]> = Vec::new();
+    for shell in triangulated.boundaries() {
+        for face in shell.face_iter() {
+            let mesh = face.surface()?;
+            let local: Vec<usize> = mesh
+                .positions()
+                .iter()
+                .map(|point| {
+                    let key = [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()];
+                    *lookup.entry(key).or_insert_with(|| {
+                        vertices.push(*point);
+                        vertices.len() - 1
+                    })
+                })
+                .collect();
+            let flip = !face.orientation();
+            for triangle in mesh.faces().triangle_iter() {
+                let [a, b, c] = triangle.map(|vertex| local[vertex.pos]);
+                triangles.push(if flip { [a, c, b] } else { [a, b, c] });
+            }
+        }
+    }
+    Some(WindingMesh::new(&vertices, &triangles))
+}
+
+/// Whether a no-op difference really did miss material that the tool covers.
+///
+/// Only called when the result's volume is indistinguishable from the base
+/// solid's. It probes a point just inside each triangle of the tool: if one of
+/// those points also lies inside the base solid, the tool overlaps material
+/// and an unchanged result is a silent no-op, not a legitimate empty cut.
+fn difference_tool_overlaps_material<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    base: &Solid<Point3, C, S>,
+    tool: &Solid<Point3, C, S>,
+    tol: f64,
+) -> bool {
+    let (Some(base_mesh), Some(tool_mesh)) =
+        (solid_winding_mesh(base, tol), solid_winding_mesh(tool, tol))
+    else {
+        return false;
+    };
+    let triangulated = tool.triangulation(tol);
+    let mut vertices: Vec<Point3> = Vec::new();
+    for shell in triangulated.boundaries() {
+        for face in shell.face_iter() {
+            if let Some(mesh) = face.surface() {
+                vertices.extend_from_slice(mesh.positions());
+            }
+        }
+    }
+    let bounds: BoundingBox<Point3> = vertices.iter().copied().collect();
+    if bounds.is_empty() {
+        return false;
+    }
+    let delta = (bounds.diameter() * 1.0e-4).max(1.0e-9);
+    for shell in triangulated.boundaries() {
+        for face in shell.face_iter() {
+            let Some(mesh) = face.surface() else {
+                continue;
+            };
+            let flip = !face.orientation();
+            for triangle in mesh.faces().triangle_iter() {
+                let [a, b, c] = triangle.map(|vertex| mesh.positions()[vertex.pos]);
+                let normal = (b - a).cross(c - a) * if flip { -1.0 } else { 1.0 };
+                let length = normal.magnitude();
+                if length <= 0.0 {
+                    continue;
+                }
+                let normal = normal / length;
+                let centroid = Point3::from_vec((a.to_vec() + b.to_vec() + c.to_vec()) / 3.0);
+                for probe in [centroid - normal * delta, centroid + normal * delta] {
+                    if tool_mesh.winding_number(probe).abs() < 0.5 {
+                        continue;
+                    }
+                    if base_mesh.winding_number(probe).abs() >= 0.5 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Split one pair of shells into `[and_shell, or_shell]` (0.3.2 verbatim): build
 /// intersection loops, divide faces, classify each divided face as `and`/`or`,
 /// then ray-cast the remaining `unknown` faces against the other shell.
@@ -202,16 +307,20 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                     })
                     .map(|[a, b, c]| Point3::from_vec((a.to_vec() + b.to_vec() + c.to_vec()) / 3.0))
             };
-            if geometric_only {
-                coplanar::inner_point(face, tol)
-                    .or_else(from_mesh)
-                    .or_else(|| divide_face::face_interior_point(face, tol))
-                    .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
+            // Probe the face interior, never a boundary vertex: a vertex sits
+            // on the shared surface where ray/winding classification is
+            // ambiguous and can put two faces of one closed component on
+            // opposite sides of the other solid.
+            let interior = if flat || geometric_only {
+                coplanar::inner_point(face, tol).or_else(from_mesh)
             } else {
-                flat.then(|| coplanar::inner_point(face, tol).or_else(from_mesh))
-                    .flatten()
-                    .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
-            }
+                None
+            };
+            interior
+                .or_else(|| divide_face::face_interior_point(face, tol))
+                .or_else(|| coplanar::inner_point(face, tol))
+                .or_else(from_mesh)
+                .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
         };
         // An inverted operand has negative signed volume even when not flat.
         // Its winding count must be shifted for the inside test.
@@ -424,10 +533,23 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let boundaries0 = solid0.boundaries();
     let boundaries1 = solid1.boundaries();
     if boundaries0.len() > 1 || boundaries1.len() > 1 {
+        // An inverted operand is the complement of its original solid, which
+        // is how `difference` drives `and` (`and(solid0, !solid1)`). A boundary
+        // component of `solid0` that does not touch the other operand therefore
+        // still bounds the result: it is the untouched material of an outer
+        // body, or an interior cavity the tool never reached. Dropping it
+        // silently loses that body or replaces one cavity with another.
+        let operand1_is_complement = solid1
+            .boundaries()
+            .iter()
+            .map(|shell| shell.triangulation(tol).to_polygon().volume())
+            .sum::<f64>()
+            < 0.0;
         let mut combined = Vec::new();
         for shell0 in boundaries0.iter() {
             let bounds0: BoundingBox<Point3> =
                 shell0.vertex_iter().map(|vertex| vertex.point()).collect();
+            let mut touched = false;
             for shell1 in boundaries1.iter() {
                 let bounds1: BoundingBox<Point3> =
                     shell1.vertex_iter().map(|vertex| vertex.point()).collect();
@@ -435,12 +557,16 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 if bounds_disjoint(&bounds0, &bounds1, margin) {
                     continue;
                 }
+                touched = true;
                 let part = process_one_pair_with_retry(shell0, shell1, tol, true, operation)?;
                 if part.face_iter().next().is_none() {
                     continue;
                 }
                 let solid = finalize(operation, part)?;
                 combined.extend(solid.into_boundaries());
+            }
+            if !touched && operand1_is_complement {
+                combined.push(shell0.clone());
             }
         }
         if combined.is_empty() {
@@ -503,7 +629,21 @@ pub(crate) fn difference<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 ) -> ClassicResult<Solid<Point3, C, S>> {
     let mut neg = solid1.clone();
     neg.not();
-    and(solid0, &neg, tol)
+    let result = and(solid0, &neg, tol)?;
+    let base_volume = solid_signed_volume(solid0, tol);
+    let tool_volume = solid_signed_volume(solid1, tol);
+    let result_volume = solid_signed_volume(&result, tol);
+    let unchanged = (result_volume - base_volume).abs()
+        <= 1.0e-7 * base_volume.abs().max(tool_volume.abs()).max(1.0e-12);
+    if unchanged
+        && tool_volume.abs() > 1.0e-12
+        && difference_tool_overlaps_material(solid0, solid1, tol)
+    {
+        return Err(ShapeOpsError::NoEffectiveIntersection {
+            operation: "difference",
+        });
+    }
+    Ok(result)
 }
 
 /// Symmetric difference (XOR): the region inside exactly one solid (classic backend).

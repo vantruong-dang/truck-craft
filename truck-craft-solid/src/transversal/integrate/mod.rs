@@ -187,6 +187,15 @@ pub enum ShapeOpsError {
         /// Boolean operation name.
         operation: &'static str,
     },
+    /// The tool overlaps the base solid's material, but the operation returned
+    /// the base solid unchanged without producing a valid intersection.
+    #[error(
+        "`{operation}` found no valid intersection curves although the operands overlap; refusing an unchanged input as a silent no-op."
+    )]
+    NoEffectiveIntersection {
+        /// Boolean operation name.
+        operation: &'static str,
+    },
     /// The generated shell is topologically invalid.
     #[error("invalid output shell for `{operation}`: {source}.")]
     InvalidOutputShell {

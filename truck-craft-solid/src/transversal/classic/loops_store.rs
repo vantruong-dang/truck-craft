@@ -1235,8 +1235,8 @@ where
             let status = if is_analytic {
                 let (t0, t1) = intersection_curve.range_tuple();
                 let t = (t0 + t1) * 0.5;
-                let point = intersection_curve.leader().evaluate(t);
-                let derivative = intersection_curve.leader().derivative(t);
+                let point = intersection_curve.evaluate(t);
+                let derivative = intersection_curve.derivative(t);
                 let positive = super::analytic_curves::curve_normal_side(
                     point,
                     derivative,
