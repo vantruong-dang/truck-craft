@@ -106,7 +106,20 @@ pub fn audit_solid(label: &str, solid: &Solid, mesh_tolerance: f64) -> Result<So
             .collect(),
     };
     verify_shells_with_geometry(solid.boundaries(), &triangle_mesh, mesh_tolerance)
-        .map_err(|error| format!("{label}: TCB geometric verification failed: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "{label}: TCB geometric verification failed: {error} (max_edge_face_deviation={:.3e}, max_vertex_edge_deviation={:.3e}, self_intersection_count={})",
+                error
+                    .receipt
+                    .max_edge_face_deviation
+                    .unwrap_or(f64::INFINITY),
+                error
+                    .receipt
+                    .max_vertex_edge_deviation
+                    .unwrap_or(f64::INFINITY),
+                error.receipt.self_intersection_count.unwrap_or(usize::MAX)
+            )
+        })?;
     for (index, shell) in solid.boundaries().iter().enumerate() {
         let condition = shell.shell_condition();
         if condition != ShellCondition::Closed {
