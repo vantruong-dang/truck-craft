@@ -92,7 +92,7 @@ fn main() -> std::process::ExitCode {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let records = run_suites_isolated(if suites.is_empty() {
+    let mut records = run_suites_isolated(if suites.is_empty() {
         &[
             Suite::A,
             Suite::B,
@@ -102,12 +102,13 @@ fn main() -> std::process::ExitCode {
             Suite::F,
             Suite::G,
             Suite::H,
+            Suite::I,
         ]
     } else {
         &suites
     });
     #[cfg(target_arch = "wasm32")]
-    let records = if suites.is_empty() {
+    let mut records = if suites.is_empty() {
         run_all()
     } else {
         run_suites(&suites)
@@ -144,6 +145,9 @@ fn main() -> std::process::ExitCode {
     } else {
         Vec::new()
     };
+    if oracle_requested {
+        apply_external_volume_gate(&mut records, &oracles);
+    }
     let ssi_corpus = if ssi_requested {
         run_ssi_corpus()
     } else {
@@ -196,6 +200,52 @@ fn main() -> std::process::ExitCode {
     } else {
         std::process::ExitCode::SUCCESS
     }
+}
+
+fn apply_external_volume_gate(
+    records: &mut [truck_craft_bench::CaseRecord],
+    oracles: &[truck_craft_bench::OracleRecord],
+) {
+    records
+        .iter_mut()
+        .filter(|record| record.suite == Suite::G && record.outcome == Outcome::Pass)
+        .for_each(|record| {
+            let Some(token) = record.id.strip_prefix("g/") else {
+                return;
+            };
+            let expected = format!("roundtrip_{token}.step").to_ascii_lowercase();
+            let matching: Vec<_> = oracles
+                .iter()
+                .filter(|oracle| {
+                    oracle.input.as_deref().is_some_and(|input| {
+                        std::path::Path::new(input)
+                            .file_name()
+                            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&expected))
+                    })
+                })
+                .collect();
+            if matching.is_empty() {
+                return;
+            }
+            let positive_volume = matching.iter().any(|oracle| {
+                oracle.outcome == "pass"
+                    && oracle
+                        .volume
+                        .is_some_and(|volume| volume.is_finite() && volume > 0.0)
+            });
+            let attempted = matching.iter().any(|oracle| oracle.outcome != "skip");
+            if !positive_volume && attempted {
+                let summary = matching
+                    .iter()
+                    .map(|oracle| format!("{}={}", oracle.oracle, oracle.outcome))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                record.outcome = Outcome::Fail;
+                record.detail = format!(
+                    "external-oracle gate: no oracle read a positive finite volume from {expected} ({summary}); TCB alone is not sufficient"
+                );
+            }
+        });
 }
 
 fn print_ssi_summary(records: &[SsiCaseRecord]) {
@@ -266,7 +316,7 @@ fn discover_roundtrip_steps() -> Vec<String> {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G|H ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]...\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H|I ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]...\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\

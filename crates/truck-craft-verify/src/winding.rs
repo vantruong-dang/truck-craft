@@ -1,0 +1,462 @@
+//! 3D generalized winding numbers with the Antipodal method.
+//!
+//! For a point `p` the winding number is
+//!
+//! ```text
+//! w(p) = chi(x0) + 1/(4 pi) * sum over directed boundary edges (a, b)
+//!        of SignedSphericalTriangleArea(A, B, x1)
+//! ```
+//!
+//! where `x0` is an arbitrary unit ray direction, `x1 = -x0`, `A` and `B`
+//! are `a` and `b` projected onto the unit sphere around `p`, and
+//! `chi(x0)` is the signed number of intersections of the ray `p + t x0`,
+//! `t > 0`, with the mesh (positive when the ray and the triangle normal
+//! point the same way). This is the mesh form of the Antipodal method from
+//! Martens, Trettner and Bessmeltsev, "The Antipodal Method: Fast, Accurate,
+//! and Robust 3D Generalized Winding Numbers", ACM TOG 45(4), 2026.
+//!
+//! The implementation is pure `f64` arithmetic with deterministic
+//! `BTreeMap` iteration, so it runs unchanged on `wasm32`.
+
+use crate::TriangleMesh;
+use std::collections::BTreeMap;
+
+/// Deterministic ray directions tried in order.
+///
+/// A ray that grazes a mesh edge or vertex is ambiguous (both adjacent
+/// triangles would see the hit), so the query retries with the next
+/// direction. The constants are fixed so results are reproducible.
+const RAY_DIRECTIONS: [[f64; 3]; 4] = [
+    [0.234_567_891, 0.543_219_876, 0.789_123_456],
+    [-0.361_718_283, 0.829_382_091, 0.182_736_455],
+    [0.617_283_945, -0.271_828_183, 0.738_291_827],
+    [-0.529_381_726, -0.683_928_172, 0.501_928_371],
+];
+
+/// Barycentric slack below which a ray hit is treated as ambiguous.
+const HIT_SLACK: f64 = 1.0e-9;
+
+/// Winding numbers within this distance of an integer are treated as exact.
+const INTEGER_TOLERANCE: f64 = 0.05;
+
+/// Report from antipodal winding probes on sampled mesh faces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AntipodalWindingReport {
+    /// Number of faces that produced two finite probes.
+    pub sampled_faces: usize,
+    /// Minimum winding number over every probe.
+    pub min_winding: f64,
+    /// Maximum winding number over every probe.
+    pub max_winding: f64,
+    /// Maximum distance of a probe winding number to the nearest integer.
+    pub max_integer_defect: f64,
+    /// Maximum deviation of an across-face jump from the expected `+1`.
+    pub max_pair_jump_defect: f64,
+    /// Probes with a negative winding number; a flipped shell gives `-1`.
+    pub flipped_samples: usize,
+    /// Probes whose winding number is far from an integer.
+    pub open_samples: usize,
+    /// Probes with `|w| > 1`, i.e. self-nested or overlapping shells.
+    pub nested_samples: usize,
+}
+
+impl AntipodalWindingReport {
+    /// Returns whether every probe is integer-valued, correctly oriented and
+    /// bounded by one shell.
+    pub fn is_consistent(&self, tolerance: f64) -> bool {
+        self.sampled_faces > 0
+            && tolerance.is_finite()
+            && tolerance > 0.0
+            && self.max_integer_defect <= tolerance
+            && self.max_pair_jump_defect <= tolerance
+            && self.flipped_samples == 0
+            && self.open_samples == 0
+            && self.nested_samples == 0
+    }
+}
+
+/// Computes the generalized winding number of `mesh` at `point`.
+///
+/// Returns `NaN` for an empty mesh, a non-finite point, or a ray that stays
+/// ambiguous in every fixed direction (for example a point exactly on a face).
+/// The cost is `O(triangles)`.
+pub fn generalized_winding_number(mesh: &TriangleMesh, point: [f64; 3]) -> f64 {
+    let boundary = boundary_edges(mesh);
+    winding_at(mesh, &boundary, point)
+}
+
+/// Probes both sides of sampled faces along their normals and reports the
+/// winding-number consistency of the mesh.
+///
+/// `max_faces` bounds the work: faces are sampled with a deterministic stride.
+/// `delta` is the offset along the face normal; a non-positive or non-finite
+/// value falls back to `1e-3` times the bounding-box diagonal.
+pub fn antipodal_winding_report(
+    mesh: &TriangleMesh,
+    delta: f64,
+    max_faces: usize,
+) -> AntipodalWindingReport {
+    let diagonal = mesh.vertices.iter().fold(
+        ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+        |(min, max), p| {
+            (
+                std::array::from_fn(|axis| min[axis].min(p[axis])),
+                std::array::from_fn(|axis| max[axis].max(p[axis])),
+            )
+        },
+    );
+    let span = (0..3)
+        .map(|axis| diagonal.1[axis] - diagonal.0[axis])
+        .fold(0.0_f64, f64::max);
+    let delta = if delta.is_finite() && delta > 0.0 {
+        delta
+    } else if span.is_finite() && span > 0.0 {
+        span * 1.0e-3
+    } else {
+        1.0e-3
+    };
+    let boundary = boundary_edges(mesh);
+    let face_count = mesh.triangles.len();
+    let stride = face_count.div_ceil(max_faces.max(1)).max(1);
+    let mut report = AntipodalWindingReport {
+        sampled_faces: 0,
+        min_winding: f64::INFINITY,
+        max_winding: f64::NEG_INFINITY,
+        max_integer_defect: 0.0,
+        max_pair_jump_defect: 0.0,
+        flipped_samples: 0,
+        open_samples: 0,
+        nested_samples: 0,
+    };
+    (0..face_count).step_by(stride).for_each(|index| {
+        let Some((centroid, normal)) = face_frame(mesh, index) else {
+            return;
+        };
+        let back = winding_at(
+            mesh,
+            &boundary,
+            [
+                centroid[0] - normal[0] * delta,
+                centroid[1] - normal[1] * delta,
+                centroid[2] - normal[2] * delta,
+            ],
+        );
+        let front = winding_at(
+            mesh,
+            &boundary,
+            [
+                centroid[0] + normal[0] * delta,
+                centroid[1] + normal[1] * delta,
+                centroid[2] + normal[2] * delta,
+            ],
+        );
+        if !back.is_finite() || !front.is_finite() {
+            report.open_samples += 1;
+            return;
+        }
+        report.sampled_faces += 1;
+        [back, front].into_iter().for_each(|winding| {
+            report.min_winding = report.min_winding.min(winding);
+            report.max_winding = report.max_winding.max(winding);
+            let defect = (winding - winding.round()).abs();
+            report.max_integer_defect = report.max_integer_defect.max(defect);
+            if defect > INTEGER_TOLERANCE {
+                report.open_samples += 1;
+            }
+            if winding < -0.5 {
+                report.flipped_samples += 1;
+            }
+            if winding.abs() > 1.0 + INTEGER_TOLERANCE {
+                report.nested_samples += 1;
+            }
+        });
+        report.max_pair_jump_defect = report.max_pair_jump_defect.max((back - front - 1.0).abs());
+    });
+    if report.sampled_faces == 0 {
+        report.min_winding = f64::NAN;
+        report.max_winding = f64::NAN;
+    }
+    report
+}
+
+/// One directed boundary edge with its net multiplicity.
+type BoundaryEdge = (usize, usize, i64);
+
+/// Signed intersection count plus the boundary line integral.
+fn winding_at(mesh: &TriangleMesh, boundary: &[BoundaryEdge], point: [f64; 3]) -> f64 {
+    if mesh.triangles.is_empty() || !point.iter().all(|coordinate| coordinate.is_finite()) {
+        return f64::NAN;
+    }
+    RAY_DIRECTIONS
+        .iter()
+        .find_map(|raw| {
+            let direction = normalize(*raw)?;
+            let intersections = signed_intersections(mesh, point, direction)?;
+            let antipode = [-direction[0], -direction[1], -direction[2]];
+            let area: f64 = boundary
+                .iter()
+                .filter(|(_, _, multiplicity)| *multiplicity > 0)
+                .filter_map(|(start, end, multiplicity)| {
+                    let a = normalize(subtract(*mesh.vertices.get(*start)?, point))?;
+                    let b = normalize(subtract(*mesh.vertices.get(*end)?, point))?;
+                    Some(*multiplicity as f64 * spherical_triangle_area(a, b, antipode))
+                })
+                .sum();
+            Some(intersections as f64 + area / (4.0 * std::f64::consts::PI))
+        })
+        .unwrap_or(f64::NAN)
+}
+
+/// Net directed boundary of the triangle 2-chain.
+///
+/// Edges shared by two consistently oriented triangles cancel; the remainder
+/// is the boundary that the boundary integral runs over. An inconsistently
+/// oriented closed mesh therefore exposes its mismatched edges, which is what
+/// lets the winding number stay fractional there.
+fn boundary_edges(mesh: &TriangleMesh) -> Vec<BoundaryEdge> {
+    let mut directed = BTreeMap::<(usize, usize), i64>::new();
+    mesh.triangles.iter().for_each(|triangle| {
+        (0..3).for_each(|index| {
+            *directed
+                .entry((triangle[index], triangle[(index + 1) % 3]))
+                .or_default() += 1;
+        });
+    });
+    directed
+        .iter()
+        .filter_map(|(&(start, end), &count)| {
+            let reverse = directed.get(&(end, start)).copied().unwrap_or(0);
+            (count - reverse > 0).then_some((start, end, count - reverse))
+        })
+        .collect()
+}
+
+/// Signed ray-mesh intersection count, or `None` when a hit is ambiguous.
+fn signed_intersections(mesh: &TriangleMesh, origin: [f64; 3], direction: [f64; 3]) -> Option<i64> {
+    mesh.triangles
+        .iter()
+        .try_fold(0i64, |sum, triangle| {
+            let a = *mesh.vertices.get(triangle[0])?;
+            let b = *mesh.vertices.get(triangle[1])?;
+            let c = *mesh.vertices.get(triangle[2])?;
+            let normal = cross(subtract(b, a), subtract(c, a));
+            let denominator = dot(normal, direction);
+            if denominator.abs() <= f64::EPSILON {
+                return Some(sum);
+            }
+            let distance = dot(normal, subtract(a, origin)) / denominator;
+            if !(distance.is_finite() && distance > 1.0e-9) {
+                return Some(sum);
+            }
+            let hit = [
+                origin[0] + direction[0] * distance,
+                origin[1] + direction[1] * distance,
+                origin[2] + direction[2] * distance,
+            ];
+            let barycentric = barycentric_coordinates(hit, a, b, c)?;
+            let inside = barycentric.iter().all(|weight| *weight > HIT_SLACK);
+            let on_boundary = barycentric.iter().all(|weight| *weight > -HIT_SLACK)
+                && barycentric.iter().any(|weight| *weight <= HIT_SLACK);
+            if on_boundary {
+                return None;
+            }
+            Some(if inside {
+                sum + if denominator > 0.0 { 1 } else { -1 }
+            } else {
+                sum
+            })
+        })
+        .map(Some)?
+}
+
+/// Barycentric coordinates of `point` in triangle `(a, b, c)`.
+fn barycentric_coordinates(
+    point: [f64; 3],
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+) -> Option<[f64; 3]> {
+    let v0 = subtract(b, a);
+    let v1 = subtract(c, a);
+    let v2 = subtract(point, a);
+    let d00 = dot(v0, v0);
+    let d01 = dot(v0, v1);
+    let d11 = dot(v1, v1);
+    let d20 = dot(v2, v0);
+    let d21 = dot(v2, v1);
+    let denominator = d00 * d11 - d01 * d01;
+    if denominator.abs() <= f64::EPSILON {
+        return None;
+    }
+    let v = (d11 * d20 - d01 * d21) / denominator;
+    let w = (d00 * d21 - d01 * d20) / denominator;
+    Some([1.0 - v - w, v, w])
+}
+
+/// Signed area of the spherical triangle with unit-vector vertices.
+///
+/// This is the Van Oosterom--Strackee formula used by the Antipodal method.
+fn spherical_triangle_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let numerator = dot(a, cross(b, c));
+    let denominator = 1.0 + dot(a, b) + dot(a, c) + dot(b, c);
+    2.0 * numerator.atan2(denominator)
+}
+
+fn face_frame(mesh: &TriangleMesh, index: usize) -> Option<([f64; 3], [f64; 3])> {
+    let triangle = *mesh.triangles.get(index)?;
+    let a = *mesh.vertices.get(triangle[0])?;
+    let b = *mesh.vertices.get(triangle[1])?;
+    let c = *mesh.vertices.get(triangle[2])?;
+    let normal = normalize(cross(subtract(b, a), subtract(c, a)))?;
+    Some((
+        [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ],
+        normal,
+    ))
+}
+
+fn normalize(vector: [f64; 3]) -> Option<[f64; 3]> {
+    let length = dot(vector, vector).sqrt();
+    (length.is_finite() && length > 0.0)
+        .then(|| [vector[0] / length, vector[1] / length, vector[2] / length])
+}
+
+fn subtract(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
+    [left[0] - right[0], left[1] - right[1], left[2] - right[2]]
+}
+
+fn dot(left: [f64; 3], right: [f64; 3]) -> f64 {
+    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
+}
+
+fn cross(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
+    [
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tetrahedron() -> TriangleMesh {
+        TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+        }
+    }
+
+    fn reversed(mesh: &TriangleMesh) -> TriangleMesh {
+        TriangleMesh {
+            vertices: mesh.vertices.clone(),
+            triangles: mesh
+                .triangles
+                .iter()
+                .map(|triangle| [triangle[0], triangle[2], triangle[1]])
+                .collect(),
+        }
+    }
+
+    fn nested(inner_scale: f64) -> TriangleMesh {
+        let outer = tetrahedron();
+        let center = [0.25, 0.25, 0.25];
+        let offset = outer.vertices.len();
+        let mut mesh = outer.clone();
+        mesh.vertices.extend(outer.vertices.iter().map(|point| {
+            std::array::from_fn(|axis| center[axis] + inner_scale * (point[axis] - center[axis]))
+        }));
+        mesh.triangles.extend(
+            outer
+                .triangles
+                .iter()
+                .map(|[a, b, c]| [a + offset, b + offset, c + offset]),
+        );
+        mesh
+    }
+
+    fn assert_near(actual: f64, expected: f64, tolerance: f64) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{actual} is not within {tolerance} of {expected}"
+        );
+    }
+
+    #[test]
+    fn valid_tetrahedron_has_unit_winding_inside_and_zero_outside() {
+        let mesh = tetrahedron();
+        assert_near(
+            generalized_winding_number(&mesh, [0.25, 0.25, 0.25]),
+            1.0,
+            1.0e-12,
+        );
+        assert_near(
+            generalized_winding_number(&mesh, [5.0, 5.0, 5.0]),
+            0.0,
+            1.0e-12,
+        );
+        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
+        assert!(report.is_consistent(0.05), "{report:?}");
+        assert_eq!(report.flipped_samples, 0);
+        assert_eq!(report.open_samples, 0);
+        assert_eq!(report.nested_samples, 0);
+        assert_near(report.min_winding, 0.0, 1.0e-12);
+        assert_near(report.max_winding, 1.0, 1.0e-12);
+    }
+
+    #[test]
+    fn flipped_shell_reports_negative_winding() {
+        let mesh = reversed(&tetrahedron());
+        assert_near(
+            generalized_winding_number(&mesh, [0.25, 0.25, 0.25]),
+            -1.0,
+            1.0e-12,
+        );
+        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
+        assert!(report.flipped_samples > 0, "{report:?}");
+        assert!(report.min_winding < -0.5, "{report:?}");
+        assert!(!report.is_consistent(0.05));
+    }
+
+    #[test]
+    fn open_shell_is_flagged_by_non_integer_winding() {
+        let mut mesh = tetrahedron();
+        mesh.triangles.pop();
+        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
+        assert!(report.open_samples > 0, "{report:?}");
+        assert!(report.max_integer_defect > 0.05, "{report:?}");
+        assert!(!report.is_consistent(0.05));
+    }
+
+    #[test]
+    fn single_inverted_face_is_flagged() {
+        let mut mesh = tetrahedron();
+        mesh.triangles[3].swap(1, 2);
+        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
+        assert!(report.max_integer_defect > 0.05, "{report:?}");
+        assert!(!report.is_consistent(0.05));
+    }
+
+    #[test]
+    fn nested_shells_exceed_unit_winding() {
+        let mesh = nested(0.5);
+        assert_near(
+            generalized_winding_number(&mesh, [0.25, 0.25, 0.25]),
+            2.0,
+            1.0e-12,
+        );
+        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
+        assert!(report.nested_samples > 0, "{report:?}");
+        assert!(report.max_winding > 1.5, "{report:?}");
+        assert!(!report.is_consistent(0.05));
+    }
+}

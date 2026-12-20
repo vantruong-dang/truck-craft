@@ -39,7 +39,11 @@ paths on Windows). `solidcraft-cli eval` checks STEP import and measurement;
 both first and second order. The second-order volume uses eight linear
 subtetrahedra per quadratic tetrahedron as an approximation.
 Missing tools or inputs are reported as `skip`, and the oracle measurements are
-not silently treated as agreement with Builder expectations.
+not silently treated as agreement with Builder expectations. `--oracles` also
+re-imports every exported STEP and runs the Antipodal generalized winding
+number probes. A Suite G case that passes the in-process TCB but whose exported
+STEP is rejected by every oracle is downgraded to `FAIL`: TCB alone is not
+sufficient.
 
 Fetch the optional SSI corpus with `scripts/fetch-ssi-corpus.ps1`. It is stored
 under the already gitignored `truck-craft-bench/corpus/ssi-corpus` directory;
@@ -63,7 +67,9 @@ Pass those file paths with `--oracle-step` to run the external tools too.
 | D | STEP save/parse/reload, punched-cube STEP round-trip, invalid-tolerance fail-closed gate, repeated-union determinism. |
 | E | 3--10 sequential overlapping box unions and overlap slivers from `1e-2` to `1e-6` mm at `tol=0.05`. |
 | F | 12 deterministic three-axis box perturbations from fixed `0x5eed0001..0x5eed000c` LCG seeds. |
-| G | Four ABC Dataset STEP files (`abc-0000`, `0006`, `0008`, `0035`) parsed from the configured local corpus. |
+| G | Four ABC Dataset STEP files (`abc-0000`, `0006`, `0008`, `0035`) parsed from the configured local corpus, plus Boolean/fillet round-trips. |
+| H | Multi-edge fillet, shelling/thickening and scale stress. |
+| I | Research adversarial NURBS overlap and curved Boolean probes. |
 
 Every `Ok` solid is checked for non-empty closed oriented shells, geometric
 consistency, non-empty triangulation, finite volume and a volume bound. The

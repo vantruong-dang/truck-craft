@@ -509,6 +509,7 @@ fn record(
         actual_branches,
         max_truth_deviation,
         coverage_tolerance,
+        max_pcurve_gap: None,
         detail,
     }
 }

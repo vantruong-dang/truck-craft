@@ -1,6 +1,6 @@
 //! Baseline and regression benchmark harness for `truck-craft`.
 //!
-//! The harness groups cases into eight suites:
+//! The harness groups cases into nine suites:
 //!
 //! - `A` -- coplanar and small-hole regressions.
 //! - `B` -- analytic and curved SSI cases.
@@ -10,6 +10,7 @@
 //! - `F` -- deterministic perturbation fuzzing.
 //! - `G` -- real-world STEP ingestion.
 //! - `H` -- multi-edge fillet, shelling/thickening and scale stress.
+//! - `I` -- research-derived NURBS overlap and curved Boolean probes.
 //!
 //! Every case returns `Ok(())` only after the `Ok` result has passed the
 //! invariant checks in [`check::assert_valid_solid`] and the expected volume
@@ -50,6 +51,8 @@ pub enum Suite {
     G,
     /// Multi-edge fillet, shelling/thickening and scale stress cases.
     H,
+    /// Research-derived NURBS overlap and curved Boolean probes.
+    I,
 }
 
 impl Suite {
@@ -64,6 +67,7 @@ impl Suite {
             Self::F => "F",
             Self::G => "G",
             Self::H => "H",
+            Self::I => "I",
         }
     }
 
@@ -78,6 +82,7 @@ impl Suite {
             Self::F => "Deterministic perturbation fuzzing",
             Self::G => "Real-world STEP ingestion",
             Self::H => "Multi-edge fillet, shelling/thickening and scale stress",
+            Self::I => "Research adversarial NURBS and curved Boolean probes",
         }
     }
 
@@ -92,6 +97,7 @@ impl Suite {
             "F" => Some(Self::F),
             "G" => Some(Self::G),
             "H" => Some(Self::H),
+            "I" => Some(Self::I),
             _ => None,
         }
     }
@@ -184,6 +190,8 @@ pub struct SsiCaseRecord {
     pub max_truth_deviation: Option<f64>,
     /// Corpus coverage tolerance.
     pub coverage_tolerance: Option<f64>,
+    /// Maximum 3D disagreement between paired surface evaluations at SSI UV samples.
+    pub max_pcurve_gap: Option<f64>,
     /// Explanation or unsupported geometry reason.
     pub detail: String,
 }
@@ -199,6 +207,7 @@ pub fn all_cases() -> Vec<BenchCase> {
     cases.extend(cases::suite_f::cases());
     cases.extend(cases::suite_g::cases());
     cases.extend(cases::suite_h::cases());
+    cases.extend(cases::suite_i::cases());
     cases
 }
 
@@ -415,6 +424,7 @@ pub fn run_all() -> Vec<CaseRecord> {
         Suite::F,
         Suite::G,
         Suite::H,
+        Suite::I,
     ])
 }
 
@@ -509,6 +519,7 @@ pub fn summary_report(records: &[CaseRecord]) -> String {
         Suite::F,
         Suite::G,
         Suite::H,
+        Suite::I,
     ] {
         if !records.iter().any(|record| record.suite == suite) {
             continue;

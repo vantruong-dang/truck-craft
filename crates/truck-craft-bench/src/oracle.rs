@@ -1,20 +1,191 @@
 use crate::OracleRecord;
+use crate::step_load::load_step_bodies;
+use monstertruck_meshing::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use truck_craft_verify::{TriangleMesh, antipodal_winding_report};
+
+/// Relative volume limit for agreeing with the SolidCraft reference.
+const AGREEMENT_LIMIT: f64 = 1.0e-3;
+
+/// Wider limit under which monotone order-2 Gmsh convergence is a
+/// discretization warning instead of a failure.
+const DISCRETIZATION_LIMIT: f64 = 2.5e-3;
+
+/// Gmsh curvature-adaptive mesh sizing (elements per `2 pi` curvature radius).
+const CURVATURE_ELEMENTS: usize = 12;
 
 pub(super) fn run(step_files: &[String]) -> Vec<OracleRecord> {
     step_files
         .iter()
         .flat_map(|step| {
-            let mut solidcraft_record = solidcraft(step);
-            let mut gmsh_linear_record = gmsh(step, 1);
-            let mut gmsh_order2_record = gmsh(step, 2);
-            compare_volumes(&mut solidcraft_record, &mut gmsh_linear_record);
-            compare_volumes(&mut solidcraft_record, &mut gmsh_order2_record);
-            [solidcraft_record, gmsh_linear_record, gmsh_order2_record]
+            let solidcraft_record = solidcraft(step);
+            let mut gmsh_linear_record = gmsh(step, 1, false);
+            let mut gmsh_order2_record = gmsh(step, 2, false);
+            compare_volumes(&solidcraft_record, &mut gmsh_linear_record, "linear");
+            compare_volumes(&solidcraft_record, &mut gmsh_order2_record, "order-2");
+            if let (Some(reference), Some(linear), Some(order2)) = (
+                solidcraft_record.volume,
+                gmsh_linear_record.volume,
+                gmsh_order2_record.volume,
+            ) {
+                let linear_delta = relative_delta(reference, linear);
+                let order2_delta = relative_delta(reference, order2);
+                if order2_delta > AGREEMENT_LIMIT && order2_delta >= linear_delta {
+                    // Curved faces need curvature-driven sizing before the
+                    // order-2 result can be classified as discretization.
+                    let refined = gmsh(step, 2, true);
+                    if let Some(refined_volume) = refined.volume
+                        && relative_delta(reference, refined_volume) < order2_delta
+                    {
+                        gmsh_order2_record = refined;
+                        gmsh_order2_record
+                            .detail
+                            .push_str("; curvature-adaptive retry improved the order-2 volume");
+                        compare_volumes(&solidcraft_record, &mut gmsh_order2_record, "order-2");
+                    }
+                }
+                classify_gmsh(
+                    reference,
+                    linear_delta,
+                    gmsh_order2_record
+                        .volume
+                        .map(|v| relative_delta(reference, v)),
+                    &mut gmsh_linear_record,
+                    &mut gmsh_order2_record,
+                );
+            }
+            let winding_record = antipodal_winding(step);
+            [
+                solidcraft_record,
+                gmsh_linear_record,
+                gmsh_order2_record,
+                winding_record,
+            ]
         })
         .collect()
+}
+
+fn relative_delta(reference: f64, sample: f64) -> f64 {
+    (reference - sample).abs() / reference.abs().max(sample.abs()).max(f64::MIN_POSITIVE)
+}
+
+/// Classifies Gmsh volumes as agreement, curved-surface discretization
+/// warning, or failure without touching the SolidCraft outcome.
+fn classify_gmsh(
+    reference: f64,
+    linear_delta: f64,
+    order2_delta: Option<f64>,
+    linear_record: &mut OracleRecord,
+    order2_record: &mut OracleRecord,
+) {
+    let Some(order2_delta) = order2_delta else {
+        order2_record.outcome = "fail".to_owned();
+        order2_record
+            .detail
+            .insert_str(0, "[NO_TETRAHEDRAL_VOLUME] ");
+        return;
+    };
+    if order2_delta <= AGREEMENT_LIMIT {
+        order2_record.detail.push_str(&format!(
+            "; [AGREE] order-2 relative_delta={order2_delta:.3e} <= {AGREEMENT_LIMIT:.3e}"
+        ));
+    } else if order2_delta < linear_delta && order2_delta <= DISCRETIZATION_LIMIT {
+        order2_record.outcome = "warning".to_owned();
+        order2_record.detail.push_str(&format!(
+            "; [DISCRETIZATION] curved-surface warning: order-2 relative_delta={order2_delta:.3e} improves on linear {linear_delta:.3e} and stays <= {DISCRETIZATION_LIMIT:.3e} (SolidCraft={reference:.9} mm^3)"
+        ));
+    } else {
+        order2_record.outcome = "fail".to_owned();
+        order2_record.detail.push_str(&format!(
+            "; [DISCRETIZATION_DELTA] order-2 relative_delta={order2_delta:.3e} is not monotone convergence from linear {linear_delta:.3e}"
+        ));
+    }
+    if linear_delta > AGREEMENT_LIMIT {
+        linear_record.detail.push_str(&format!(
+            "; [DISCRETIZATION] linear relative_delta={linear_delta:.3e} > {AGREEMENT_LIMIT:.3e}"
+        ));
+    }
+}
+
+/// Re-imports the exported STEP and runs the Antipodal generalized winding
+/// number probes on its tessellation. This is an independent check of the
+/// written file, not of the in-memory Builder solid.
+fn antipodal_winding(step: &str) -> OracleRecord {
+    let input = Path::new(step);
+    if !input.is_file() {
+        return skipped("antipodal-gwn", step, "STEP input file does not exist");
+    }
+    let solids = match load_step_bodies(input) {
+        Ok(solids) => solids,
+        Err(error) => {
+            return failed(
+                "antipodal-gwn",
+                step,
+                &format!("[BROKEN_STEP] STEP re-import failed: {error}"),
+            );
+        }
+    };
+    let mesh = match merged_triangle_mesh(&solids, 0.01) {
+        Ok(mesh) => mesh,
+        Err(error) => return failed("antipodal-gwn", step, &error),
+    };
+    let report = antipodal_winding_report(&mesh, 0.0, 256);
+    let detail = format!(
+        "Antipodal GWN on re-imported STEP: triangles={}, sampled_faces={}, min_w={:.6}, max_w={:.6}, integer_defect={:.3e}, pair_jump_defect={:.3e}, flipped={}, open={}, nested={}",
+        mesh.triangles.len(),
+        report.sampled_faces,
+        report.min_winding,
+        report.max_winding,
+        report.max_integer_defect,
+        report.max_pair_jump_defect,
+        report.flipped_samples,
+        report.open_samples,
+        report.nested_samples,
+    );
+    OracleRecord {
+        oracle: "antipodal-gwn".to_owned(),
+        input: Some(step.to_owned()),
+        outcome: if report.is_consistent(0.05) {
+            "pass"
+        } else {
+            "fail"
+        }
+        .to_owned(),
+        detail,
+        volume: None,
+        watertight: None,
+    }
+}
+
+/// Tessellates every solid body into one position-indexed triangle mesh.
+fn merged_triangle_mesh(
+    solids: &[monstertruck_modeling::Solid],
+    tolerance: f64,
+) -> Result<TriangleMesh, String> {
+    let mut mesh = TriangleMesh::default();
+    for solid in solids {
+        let polygon = solid.triangulation(tolerance).to_polygon();
+        let offset = mesh.vertices.len();
+        mesh.vertices.extend(
+            polygon
+                .positions()
+                .iter()
+                .map(|point| [point.x, point.y, point.z]),
+        );
+        mesh.triangles.extend(
+            polygon
+                .faces()
+                .triangle_iter()
+                .map(|triangle| triangle.map(|vertex| vertex.pos + offset)),
+        );
+    }
+    if mesh.triangles.is_empty() {
+        Err("[BROKEN_STEP] re-imported STEP tessellated to no triangles".to_owned())
+    } else {
+        Ok(mesh)
+    }
 }
 
 fn solidcraft(step: &str) -> OracleRecord {
@@ -51,7 +222,11 @@ fn solidcraft(step: &str) -> OracleRecord {
                 oracle: "solidcraft-cli".to_owned(),
                 input: Some(step.to_owned()),
                 outcome: if watertight { "pass" } else { "fail" }.to_owned(),
-                detail: format!("STEP import/eval; closed={watertight}; {detail}"),
+                detail: if watertight {
+                    format!("STEP import/eval; closed=true; {detail}")
+                } else {
+                    format!("[BROKEN_SOLID] STEP import/eval; closed=false (open shell); {detail}")
+                },
                 volume: Some(volume),
                 watertight: Some(watertight),
             },
@@ -59,7 +234,7 @@ fn solidcraft(step: &str) -> OracleRecord {
                 oracle: "solidcraft-cli".to_owned(),
                 input: Some(step.to_owned()),
                 outcome: "fail".to_owned(),
-                detail: error,
+                detail: format!("[BROKEN_SOLID] {error}"),
                 volume: None,
                 watertight: None,
             },
@@ -84,7 +259,7 @@ fn solidcraft(step: &str) -> OracleRecord {
     }
 }
 
-fn gmsh(step: &str, order: u8) -> OracleRecord {
+fn gmsh(step: &str, order: u8, curvature_adaptive: bool) -> OracleRecord {
     let input = Path::new(step);
     if !input.is_file() {
         return skipped("wsl-gmsh", step, "STEP input file does not exist");
@@ -117,10 +292,16 @@ fn gmsh(step: &str, order: u8) -> OracleRecord {
         "wsl-gmsh-linear"
     };
     let order_flag = if order == 2 { " -order 2" } else { "" };
+    let sizing_flag = if curvature_adaptive {
+        format!(" -setnumber Mesh.MeshSizeFromCurvature {CURVATURE_ELEMENTS}")
+    } else {
+        String::new()
+    };
     let command = format!(
-        "OMP_NUM_THREADS=4 gmsh {} -3 -format msh2 -o {} -v 0{}",
+        "OMP_NUM_THREADS=4 gmsh {} -3 -format msh2 -o {} -v 0{}{}",
         bash_quote(&input),
         bash_quote(&mesh_linux),
+        sizing_flag,
         order_flag
     );
     let output = Command::new(wsl).args(["bash", "-lc", &command]).output();
@@ -141,7 +322,7 @@ fn gmsh(step: &str, order: u8) -> OracleRecord {
                     oracle: oracle_name.to_owned(),
                     input: Some(step.to_owned()),
                     outcome: "fail".to_owned(),
-                    detail: error,
+                    detail: format!("[NO_TETRAHEDRAL_VOLUME] {error}"),
                     volume: None,
                     watertight: None,
                 },
@@ -160,7 +341,7 @@ fn gmsh(step: &str, order: u8) -> OracleRecord {
             input: Some(step.to_owned()),
             outcome: "fail".to_owned(),
             detail: format!(
-                "exit {}; {}",
+                "[GMSH_MESHING_FAILED] exit {}; {}",
                 output.status,
                 truncate(&String::from_utf8_lossy(&output.stderr), 400)
             ),
@@ -281,27 +462,34 @@ fn tetra_volume(mesh: &str) -> Result<f64, String> {
         .take(element_count)
         .filter_map(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
-            matches!(fields.get(1)?.parse::<usize>().ok()?, 4 | 11).then_some(fields)
+            if fields.len() < 2 {
+                return None;
+            }
+            let element_type = fields[1].parse::<usize>().ok()?;
+            matches!(element_type, 4 | 11).then_some(fields)
         })
         .try_fold(0.0, |sum, fields| {
-            let element_type: usize = fields
-                .get(1)
-                .ok_or("MSH element type is missing")?
+            if fields.len() < 3 {
+                return Err("MSH element row is incomplete".to_owned());
+            }
+            let element_type: usize = fields[1]
                 .parse()
-                .map_err(|_| "MSH element type is invalid")?;
-            let tag_count: usize = fields
-                .get(2)
-                .ok_or("MSH tetrahedron tags are missing")?
+                .map_err(|_| "MSH element type is invalid".to_owned())?;
+            let tag_count: usize = fields[2]
                 .parse()
-                .map_err(|_| "MSH tetrahedron tag count is invalid")?;
+                .map_err(|_| "MSH tetrahedron tag count is invalid".to_owned())?;
             let first_node = 3 + tag_count;
             let node_count = if element_type == 11 { 10 } else { 4 };
-            let ids: Vec<usize> = fields
-                .get(first_node..first_node + node_count)
-                .ok_or("MSH tetrahedron connectivity is incomplete")?
+            if fields.len() < first_node + node_count {
+                return Err("MSH tetrahedron connectivity is incomplete".to_owned());
+            }
+            let ids: Vec<usize> = fields[first_node..first_node + node_count]
                 .iter()
-                .map(|id| id.parse().map_err(|_| "MSH tetrahedron node ID is invalid"))
-                .collect::<Result<_, _>>()?;
+                .map(|id| {
+                    id.parse()
+                        .map_err(|_| "MSH tetrahedron node ID is invalid".to_owned())
+                })
+                .collect::<Result<_, String>>()?;
             let coordinates: Vec<_> = ids
                 .iter()
                 .map(|id| {
@@ -313,18 +501,10 @@ fn tetra_volume(mesh: &str) -> Result<f64, String> {
                 .collect::<Result<_, _>>()?;
             let volume = if element_type == 4 {
                 tetra_linear_volume(
-                    *coordinates
-                        .first()
-                        .ok_or("MSH tetrahedron is missing node 1")?,
-                    *coordinates
-                        .get(1)
-                        .ok_or("MSH tetrahedron is missing node 2")?,
-                    *coordinates
-                        .get(2)
-                        .ok_or("MSH tetrahedron is missing node 3")?,
-                    *coordinates
-                        .get(3)
-                        .ok_or("MSH tetrahedron is missing node 4")?,
+                    coordinates[0],
+                    coordinates[1],
+                    coordinates[2],
+                    coordinates[3],
                 )
             } else {
                 tetra_quadratic_volume(&coordinates)?
@@ -406,25 +586,23 @@ fn parse_solidcraft_report(report: &str) -> Result<(f64, bool, String), String> 
     ))
 }
 
-fn compare_volumes(solidcraft: &mut OracleRecord, gmsh: &mut OracleRecord) {
+fn compare_volumes(solidcraft: &OracleRecord, gmsh: &mut OracleRecord, order: &str) {
     if let (Some(solidcraft_volume), Some(gmsh_volume)) = (solidcraft.volume, gmsh.volume) {
-        let relative_delta = (solidcraft_volume - gmsh_volume).abs()
-            / solidcraft_volume
-                .abs()
-                .max(gmsh_volume.abs())
-                .max(f64::MIN_POSITIVE);
-        let agrees = relative_delta <= 1.0e-3;
-        let result = if agrees { "agree" } else { "DISAGREE" };
+        let relative_delta = relative_delta(solidcraft_volume, gmsh_volume);
+        let agrees = relative_delta <= AGREEMENT_LIMIT;
+        let result = if agrees {
+            "agree"
+        } else {
+            "DISCRETIZATION_DELTA"
+        };
         let note = format!(
-            "volume comparison: SolidCraft={solidcraft_volume:.9} mm^3, Gmsh={gmsh_volume:.9} mm^3, relative_delta={relative_delta:.3e} ({result}; limit 1.000e-3)"
+            "{order} mesh volume comparison: SolidCraft={solidcraft_volume:.9} mm^3, Gmsh={gmsh_volume:.9} mm^3, relative_delta={relative_delta:.3e} ({result}; strict limit {AGREEMENT_LIMIT:.3e}); SolidCraft outcome retained independently"
         );
-        solidcraft.detail.push_str("; ");
-        solidcraft.detail.push_str(&note);
         gmsh.detail.push_str("; ");
         gmsh.detail.push_str(&note);
         if !agrees {
-            solidcraft.outcome = "fail".to_owned();
-            gmsh.outcome = "fail".to_owned();
+            gmsh.detail
+                .push_str("; requires order comparison before classification");
         }
     }
 }
