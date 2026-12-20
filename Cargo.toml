@@ -2,24 +2,24 @@
 resolver = "2"
 members = [
     "example-pages-generator",
-    "monstertruck",
-    "monstertruck-assembly",
-    "monstertruck-core",
-    "monstertruck-derive",
-    "monstertruck-fillet",
-    "monstertruck-geometry",
-    "monstertruck-healing",
-    "monstertruck-io",
-    "monstertruck-traits",
-    "monstertruck-wasm",
-    "monstertruck-meshing",
-    "monstertruck-modeling",
-    "monstertruck-gpu",
-    "monstertruck-mesh",
-    "monstertruck-render",
-    "monstertruck-solid",
-    "monstertruck-step",
-    "monstertruck-topology",
+    "truck-craft",
+    "truck-craft-assembly",
+    "truck-craft-core",
+    "truck-craft-derive",
+    "truck-craft-fillet",
+    "truck-craft-geometry",
+    "truck-craft-healing",
+    "truck-craft-io",
+    "truck-craft-traits",
+    "truck-craft-wasm",
+    "truck-craft-meshing",
+    "truck-craft-modeling",
+    "truck-craft-gpu",
+    "truck-craft-mesh",
+    "truck-craft-render",
+    "truck-craft-solid",
+    "truck-craft-step",
+    "truck-craft-topology",
     "truck-craft-bench",
 ]
 
@@ -85,24 +85,24 @@ wgpu = "29"
 winit = "0.30"
 
 # Internal crates
-monstertruck-assembly = { version = "0.4.3", path = "monstertruck-assembly" }
-monstertruck-core = { version = "0.4.3", path = "monstertruck-core" }
-monstertruck-derive = { version = "0.4.3", path = "monstertruck-derive" }
-monstertruck-fillet = { version = "0.4.3", path = "monstertruck-fillet" }
-monstertruck-geometry = { version = "0.4.3", path = "monstertruck-geometry" }
-monstertruck-healing = { version = "0.4.3", path = "monstertruck-healing" }
+truck-craft-assembly = { version = "0.4.3", path = "truck-craft-assembly" }
+truck-craft-core = { version = "0.4.3", path = "truck-craft-core" }
+truck-craft-derive = { version = "0.4.3", path = "truck-craft-derive" }
+truck-craft-fillet = { version = "0.4.3", path = "truck-craft-fillet" }
+truck-craft-geometry = { version = "0.4.3", path = "truck-craft-geometry" }
+truck-craft-healing = { version = "0.4.3", path = "truck-craft-healing" }
 # `default-features = false` here so each consumer names the formats it wants;
 # a workspace-inherited dependency cannot have this overridden downstream.
-monstertruck-io = { version = "0.4.3", path = "monstertruck-io", default-features = false }
-monstertruck-mesh = { version = "0.4.3", path = "monstertruck-mesh" }
-monstertruck-meshing = { version = "0.4.3", path = "monstertruck-meshing" }
-monstertruck-modeling = { version = "0.4.3", path = "monstertruck-modeling" }
-monstertruck-gpu = { version = "0.4.3", path = "monstertruck-gpu" }
-monstertruck-render = { version = "0.4.3", path = "monstertruck-render" }
-monstertruck-solid = { version = "0.4.3", path = "monstertruck-solid" }
-monstertruck-step = { version = "0.4.3", path = "monstertruck-step" }
-monstertruck-topology = { version = "0.4.3", path = "monstertruck-topology" }
-monstertruck-traits = { version = "0.4.3", path = "monstertruck-traits" }
+truck-craft-io = { version = "0.4.3", path = "truck-craft-io", default-features = false }
+truck-craft-mesh = { version = "0.4.3", path = "truck-craft-mesh" }
+truck-craft-meshing = { version = "0.4.3", path = "truck-craft-meshing" }
+truck-craft-modeling = { version = "0.4.3", path = "truck-craft-modeling" }
+truck-craft-gpu = { version = "0.4.3", path = "truck-craft-gpu" }
+truck-craft-render = { version = "0.4.3", path = "truck-craft-render" }
+truck-craft-solid = { version = "0.4.3", path = "truck-craft-solid" }
+truck-craft-step = { version = "0.4.3", path = "truck-craft-step" }
+truck-craft-topology = { version = "0.4.3", path = "truck-craft-topology" }
+truck-craft-traits = { version = "0.4.3", path = "truck-craft-traits" }
 
 
 # Build scripts and proc-macro crates otherwise compile with full debug info,
@@ -114,5 +114,5 @@ monstertruck-traits = { version = "0.4.3", path = "monstertruck-traits" }
 [profile.dev.build-override]
 debug = false
 
-[profile.release.package.monstertruck-wasm]
+[profile.release.package.truck-craft-wasm]
 opt-level = "z"

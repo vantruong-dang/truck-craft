@@ -5,7 +5,7 @@ Cargo.lock
 # proptest writes them so "everyone who runs the test benefits from these
 # saved cases", and ignoring them means a real counterexample stays on one
 # machine, where it looks like flakiness to everyone else. That is exactly
-# what happened with nurbscurve concat_positive_test. monstertruck-private
+# what happened with nurbscurve concat_positive_test. truck-craft-private
 # tracks them already; this aligns.
 
 .bin/
@@ -28,10 +28,10 @@ node_modules/
 /.DS_store
 
 # Sketch crate is deferred upstream-sync work; agents stage it here but
-# it does not ship in `monstertruck` releases yet. Keep it untracked so
-# wildcard `git add monstertruck-*/Cargo.toml` invocations don't sweep
+# it does not ship in `truck-craft` releases yet. Keep it untracked so
+# wildcard `git add truck-craft-*/Cargo.toml` invocations don't sweep
 # its manifest in by accident.
-/monstertruck-sketch
+/truck-craft-sketch
 
 # External benchmark corpora are fetched into this directory and never committed.
 /truck-craft-bench/corpus/

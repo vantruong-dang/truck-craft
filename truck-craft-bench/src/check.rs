@@ -1,10 +1,10 @@
 //! Shared invariant checks and solid constructors for benchmark cases.
 
-use monstertruck_meshing::prelude::*;
-use monstertruck_modeling::*;
-use monstertruck_solid::ShapeOpsError;
-use monstertruck_topology::shell::ShellCondition;
 use std::result::Result;
+use truck_craft_meshing::prelude::*;
+use truck_craft_modeling::*;
+use truck_craft_solid::ShapeOpsError;
+use truck_craft_topology::shell::ShellCondition;
 
 /// Boolean tolerance used by planar cases.
 pub const PLANAR_TOL: f64 = 0.05;

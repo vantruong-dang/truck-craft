@@ -7,11 +7,11 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-monstertruck-io = { workspace = true, features = ["step"] }
-monstertruck-meshing = { workspace = true }
-monstertruck-modeling = { workspace = true }
-monstertruck-solid = { workspace = true }
-monstertruck-topology = { workspace = true }
+truck-craft-io = { workspace = true, features = ["step"] }
+truck-craft-meshing = { workspace = true }
+truck-craft-modeling = { workspace = true }
+truck-craft-solid = { workspace = true }
+truck-craft-topology = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

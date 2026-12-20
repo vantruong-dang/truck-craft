@@ -3,10 +3,10 @@
 use super::super::check::{PLANAR_TOL, assert_valid_solid, cuboid, cylinder_z, describe_error};
 use crate::BenchCase;
 use crate::Suite;
-use monstertruck_modeling::*;
-use monstertruck_solid::{difference, or};
 use std::f64::consts::PI;
 use std::result::Result;
+use truck_craft_modeling::*;
+use truck_craft_solid::{difference, or};
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {

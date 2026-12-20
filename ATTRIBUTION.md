@@ -1,10 +1,15 @@
 # Attribution
 
-`truck-craft` is an Apache-2.0 fork of
+`truck-craft` ([`vantruong-dang/truck-craft`](https://github.com/vantruong-dang/truck-craft))
+is an Apache-2.0 fork of
 [`monstertruck`](https://github.com/virtualritz/monstertruck), which in turn is
 a fork of [`truck`](https://github.com/ricosjp/truck). The upstream `LICENSE`
 and attribution history are kept in this repository. Changes made by
 `truck-craft` are recorded in the repository history.
+
+Fork lineage: `ricosjp/truck` -> `virtualritz/monstertruck` -> `vantruong-dang/truck-craft`.
+
+The workspace crates were renamed from `monstertruck-*` to `truck-craft-*` (directories, package names and Rust module paths). Upstream copyright lines in the source files are left untouched; this rename is recorded here as required by section 4(b) of the Apache License, Version 2.0.
 
 ## Upstream lineage
 
@@ -46,7 +51,7 @@ otherwise and carries the required attribution and licence notice.
 | [PR #31 on `v0l/monstertruck`](https://github.com/virtualritz/monstertruck/pull/31) | Apache-2.0 (contribution to an Apache-2.0 repository) | Reference for coplanar and small-hole regression scenarios. Attribution to the author `v0l` is kept when cases are ported or adapted. |
 
 The Antipodal generalized winding number in
-`monstertruck-geometry/src/winding.rs` follows the published mathematics of
+`truck-craft-geometry/src/winding.rs` follows the published mathematics of
 Martens, Trettner and Bessmeltsev, "The Antipodal Method: Fast, Accurate, and
 Robust 3D Generalized Winding Numbers", ACM Transactions on Graphics 45(4),
 2026. Only the mathematical formulation was used; the implementation is

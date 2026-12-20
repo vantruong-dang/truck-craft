@@ -4,12 +4,11 @@
 //! `cargo bench -p truck-craft-bench --bench kernel`
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use monstertruck_meshing::prelude::*;
-use monstertruck_modeling::*;
-use monstertruck_solid::{and, difference, or};
 use std::f64::consts::PI;
 use std::hint::black_box;
 use truck_craft_bench::check::{cuboid, cylinder_z};
+use truck_craft_meshing::prelude::*;
+use truck_craft_solid::{and, difference, or};
 
 const TOL: f64 = 0.05;
 

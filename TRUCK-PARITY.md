@@ -29,35 +29,35 @@ has diverged beyond upstream.
 
 | Upstream | `monstertruck` |
 |---|---|
-| `truck-base` | `monstertruck-core` |
-| `truck-geotrait` | `monstertruck-traits` |
-| `truck-geometry` | `monstertruck-geometry` |
-| `truck-topology` | `monstertruck-topology` |
-| `truck-polymesh` | `monstertruck-mesh` |
-| `truck-meshalgo` | `monstertruck-meshing` |
-| `truck-modeling` | `monstertruck-modeling` |
-| `truck-shapeops` | `monstertruck-solid` |
-| `truck-stepio` | `monstertruck-step` |
-| `truck-platform` | `monstertruck-gpu` |
-| `truck-rendimpl` | `monstertruck-render` |
-| `truck-assembly` | `monstertruck-assembly` |
-| `truck-js` | `monstertruck-wasm` |
-| `truck-drafting` | `monstertruck-sketch` (only if it ever lands) |
+| `truck-base` | `truck-craft-core` |
+| `truck-geotrait` | `truck-craft-traits` |
+| `truck-geometry` | `truck-craft-geometry` |
+| `truck-topology` | `truck-craft-topology` |
+| `truck-polymesh` | `truck-craft-mesh` |
+| `truck-meshalgo` | `truck-craft-meshing` |
+| `truck-modeling` | `truck-craft-modeling` |
+| `truck-shapeops` | `truck-craft-solid` |
+| `truck-stepio` | `truck-craft-step` |
+| `truck-platform` | `truck-craft-gpu` |
+| `truck-rendimpl` | `truck-craft-render` |
+| `truck-assembly` | `truck-craft-assembly` |
+| `truck-js` | `truck-craft-wasm` |
+| `truck-drafting` | `truck-craft-sketch` (only if it ever lands) |
 
-## `monstertruck-core` (`truck-base`)
+## `truck-craft-core` (`truck-base`)
 
 - ported -- `SurfaceDerivatives` combinatorial/absolute derivatives (`absolute_derivatives`, `combinatorial_derivative(s)`), backing offset geometry.
 - skip -- reduce `MAX_DER_ORDER` from `31` to `10` (`fix-max-ders`): no evidence it is justified; kept at `31`.
 - skip -- `better-hash` casting generic scalars through `f64` via `ToPrimitive`: conflicts with our precision/generic-number direction.
 
-## `monstertruck-traits` (`truck-geotrait`)
+## `truck-craft-traits` (`truck-geotrait`)
 
 - ported -- surface-division recursion guard (`MAX_PARAMETER_DIVISION_RECURSION`) and independent `hash2` jitter channels (partial `7b1f4171`).
 - ahead -- parameter-space markers renamed `D1` -> `CurveParameter`, `D2` -> `SurfaceParameter` (deprecated aliases kept).
 - ahead -- scalar-generic `v2` trait family (no upstream equivalent).
 - skip -- `fix-geotrait-tests`: test modernization against upstream's trait surface only.
 
-## `monstertruck-geometry` (`truck-geometry`)
+## `truck-craft-geometry` (`truck-geometry`)
 
 - ported -- `BasisWindow` active-window B-spline basis evaluation (`77e25635`), reimplemented with `SmallVec` and our naming; `BsplineCurve`/`BsplineSurface` evaluate only active control points.
 - ported -- offset geometry (`9031e6dd`): `OffsetCurve`, `OffsetSurface`, `NormalOffsetField`, `CurveScalarFunction`, `SurfaceScalarFunction` (renamed from upstream's `Offset`/`NormalField`/`ScalarFunctionD*`).
@@ -68,34 +68,34 @@ has diverged beyond upstream.
 - ahead -- `KnotVec` -> `KnotVector`, `BSpline*` -> `Bspline*` spelling.
 - ported -- sphere coordinate-singularity guards (pole `0/0`, `point == center`, `acos` clamp) -- `monstertruck`-only hardening, no upstream equivalent.
 
-## `monstertruck-topology` (`truck-topology`)
+## `truck-craft-topology` (`truck-topology`)
 
 - already-landed -- `BoundingBox::is_empty` checks every dimension (`fix-empty-bounding-box`).
 - already-landed -- non-intersecting bounding boxes report no intersection (`0cae5bc5`).
 - ahead -- `CompressedShell`/`CompressedSolid` stable-ID plumbing and `Face::try_new` returning `Result`.
 
-## `monstertruck-mesh` (`truck-polymesh`)
+## `truck-craft-mesh` (`truck-polymesh`)
 
 - ported -- ASCII STL writes `solid ` with a trailing space before the optional name (`6c135abc`).
 - already-landed -- binary STL uses `read_exact` (`stl-binary-read_exact`, `f43020bf`).
 
-## `monstertruck-meshing` (`truck-meshalgo`)
+## `truck-craft-meshing` (`truck-meshalgo`)
 
 - ahead -- triangulation/tessellation heavily rewritten (CDT trim-constraint handling, conic meshing fixes); diverged from upstream.
 - ported -- offset-surface tessellation fix folded into our tessellation path (`7b1f4171` meshing portion).
 
-## `monstertruck-modeling` (`truck-modeling`)
+## `truck-craft-modeling` (`truck-modeling`)
 
 - ported -- tangent-constraint circular arcs (`993e156c`): `CircularArcConstraint::{ThroughPoint, StartTangent}`, `try_circle_arc_by_start_tangent` (renamed from upstream `ArcConstraint::{Transit, Tangent}`/`circle_arc_by_tangent0`).
 
-## `monstertruck-solid` (`truck-shapeops`)
+## `truck-craft-solid` (`truck-shapeops`)
 
 - ahead -- robust boolean ops return `Result<Solid, ShapeOpsError>` (`and`/`or`/`difference`/`symmetric_difference`).
 - reverted -- upstream's `700138cb`-equivalent boolean rewrite (multi-ray voting, healing capper, greedy assignment search): regressed `punched_cube`/`adjacent_cubes_or`; we run the upstream-derived single-ray algorithm wrapped in our `Result` layer. See [`truck-sync.md`](truck-sync.md).
 - ahead -- `strip_seam_edges` healing pass splits STEP seam wires (one edge twice, opposite orientations) into simple wires; no upstream equivalent.
 - reference-only -- fillet branches (`simple-fillet-with-side`, `fix-fillet-estimation`): mine tests/numerical fixes only; do not resurrect old fillet architecture.
 
-## `monstertruck-step` (`truck-stepio`)
+## `truck-craft-step` (`truck-stepio`)
 
 - ahead -- `src/in` -> `src/load`, `src/out` -> `src/save`; `LoadError` thiserror enum; `Table::from_step` returns `Result`.
 - ported -- revolved-line-to-cylinder surface conversion fix (`524f5f53`), adapted to `RevolutionSurface` naming.
@@ -103,25 +103,25 @@ has diverged beyond upstream.
 - ported -- assembly STEP output as `save/assembly.rs` (`213-assy-step-output`/`0394eb43`/`82114a04`): `StepDesign`, `MatrixAsAxis`, renamed `PartAttrs` -> `PartAttributes`, `DisplayByStep` -> `StepFormat`.
 - ahead -- `preview-step-face` diagnostic example for visual debugging of meshing/trim bugs (see [AGENTS.md](AGENTS.md)).
 
-## `monstertruck-assembly` (`truck-assembly`)
+## `truck-craft-assembly` (`truck-assembly`)
 
 - ported -- `Default` impls for `NodeEntity`/`EdgeEntity`, `Dag::map`/`par_map` lifetimes -- foundation for assembly STEP output.
 - ahead -- `Node`/`Edge` `attrs()` -> `attributes()` (deprecated aliases kept).
 
-## `monstertruck-gpu` (`truck-platform`)/`monstertruck-render` (`truck-rendimpl`)
+## `truck-craft-gpu` (`truck-platform`)/`truck-craft-render` (`truck-rendimpl`)
 
-- ahead -- `truck-platform` renamed to `monstertruck-gpu`; edition 2024, `wgpu` 28.
+- ahead -- `truck-platform` renamed to `truck-craft-gpu`; edition 2024, `wgpu` 28.
 - skip -- `remove-render-object-by-id` (`79d2bc60`/`329af874`): GPU/render API churn, not kernel correctness.
 - skip -- `fix-example-pages-on-mac` (`31dc0e7c`): example/render maintenance.
 
-## `monstertruck-wasm` (`truck-js`)
+## `truck-craft-wasm` (`truck-js`)
 
 - ahead -- renamed; consumes the renamed kernel crates.
 
-## `monstertruck-sketch` (`truck-drafting`) -- not integrated
+## `truck-craft-sketch` (`truck-drafting`) -- not integrated
 
 - deferred -- entire crate. Useful 2D-construction reference, not public-API quality yet (panicking wrappers, ambiguous arc-constraint names, scale-dependent arc-length integration, broad prelude re-exports). Upstream keeps expanding it (`line_line`, `arc_arc`, `line_arc_line` in `6b2e59b4`; multi-edge connectors).
-- mine-only -- tangent circular arc construction (already pulled into `monstertruck-modeling`); fillet/chamfer tests as future acceptance tests once the crate's API is cleaned up.
+- mine-only -- tangent circular arc construction (already pulled into `truck-craft-modeling`); fillet/chamfer tests as future acceptance tests once the crate's API is cleaned up.
 - See [`truck-sync.md`](truck-sync.md) for the full naming/robustness cleanup checklist required before integration.
 
 ## Routinely skipped upstream commit classes

@@ -55,13 +55,13 @@ Reference:
 
 ```bash
 # Run tests (this also builds everything)
-cargo test -p monstertruck-geometry --lib
+cargo test -p truck-craft-geometry --lib
 
 # Run all core tests
 just test-cpu
 
 # Run a specific test
-cargo test -p monstertruck-geometry test_name
+cargo test -p truck-craft-geometry test_name
 
 # Format code
 cargo fmt --all
@@ -133,7 +133,7 @@ cargo clippy --all-targets -- -W warnings
 
 When a STEP face is suspected of tessellating wrong but the failure is
 not obvious from the test output, render the face to a diagnostic
-image with `monstertruck-step/examples/preview-step-face.rs`:
+image with `truck-craft-step/examples/preview-step-face.rs`:
 
 ```bash
 cargo run --example preview-step-face -- resources/step/abc-0008.step \

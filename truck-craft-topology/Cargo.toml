@@ -1,0 +1,31 @@
+[package]
+name = "truck-craft-topology"
+version = "0.4.3"
+authors = ["Yoshinori Tanimura <tanimura@ricos.co.jp>", "Moritz Moeller <virtualritz@protonmail.com>"]
+edition = "2024"
+description = "Topological data structures: vertices, edges, wires, faces, shells, and solids"
+homepage = "https://github.com/virtualritz/monstertruck"
+repository = "https://github.com/virtualritz/monstertruck"
+license = "Apache-2.0"
+
+keywords = ["truck", "graphics"]
+categories = ["graphics"]
+
+[features]
+default = ["rclite"]
+nightly = ["parking_lot/nightly"]
+rkyv = ["dep:rkyv", "truck-craft-core/rkyv"]
+
+[dependencies]
+parking_lot = { workspace = true }
+rayon = { workspace = true }
+rclite = { workspace = true, optional = true }
+rkyv = { workspace = true, optional = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+truck-craft-core = { workspace = true }
+truck-craft-traits = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }

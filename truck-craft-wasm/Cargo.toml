@@ -1,0 +1,28 @@
+[package]
+name = "truck-craft-wasm"
+version = "0.4.3"
+authors = ["Yoshinori Tanimura <tanimura@ricos.co.jp>", "Moritz Moeller <virtualritz@protonmail.com>"]
+edition = "2024"
+description = "WebAssembly/JavaScript bindings"
+homepage = "https://github.com/virtualritz/monstertruck"
+repository = "https://github.com/virtualritz/monstertruck"
+license = "Apache-2.0"
+
+keywords = ["truck", "graphics"]
+categories = ["graphics"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+derive_more = { workspace = true }
+gloo = { workspace = true }
+js-sys = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }
+
+truck-craft-meshing = { workspace = true }
+truck-craft-modeling = { workspace = true, features = ["fillet"] }
+truck-craft-solid = { workspace = true }
+truck-craft-io = { workspace = true, features = ["step"] }
+truck-craft-topology = { workspace = true }

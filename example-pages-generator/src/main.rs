@@ -54,9 +54,9 @@ fn main() {
             "--examples",
             "--release",
             "-p",
-            "monstertruck-gpu",
+            "truck-craft-gpu",
             "-p",
-            "monstertruck-render",
+            "truck-craft-render",
         ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

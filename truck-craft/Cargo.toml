@@ -1,0 +1,60 @@
+[package]
+name = "truck-craft"
+version = "0.4.3"
+edition = "2024"
+description = "A Rust CAD kernel – B-rep modeling, NURBS, meshing, and GPU rendering."
+license = "Apache-2.0"
+homepage = "https://github.com/virtualritz/monstertruck"
+repository = "https://github.com/virtualritz/monstertruck"
+readme = "README.md"
+keywords = ["cad", "brep", "nurbs", "mesh", "geometry"]
+categories = ["graphics", "mathematics", "science"]
+
+[features]
+default = ["modeling", "meshing"]
+full = ["modeling", "meshing", "solid", "assembly", "step", "render", "derive"]
+
+traits = ["truck-craft-traits"]
+derive = ["truck-craft-derive"]
+geometry = ["traits", "truck-craft-geometry"]
+topology = ["truck-craft-topology"]
+mesh = ["traits", "truck-craft-mesh"]
+modeling = ["geometry", "topology", "truck-craft-modeling"]
+meshing = ["mesh", "modeling", "truck-craft-meshing"]
+solid = [
+    "meshing",
+    "truck-craft-solid",
+    "truck-craft-fillet",
+    "truck-craft-healing",
+    "truck-craft-modeling/fillet",
+]
+assembly = ["truck-craft-assembly"]
+step = ["modeling", "dep:truck-craft-io", "truck-craft-io/step"]
+gpu = ["truck-craft-gpu"]
+render = ["gpu", "mesh", "meshing", "truck-craft-render"]
+rkyv = ["truck-craft-core/rkyv", "truck-craft-topology?/rkyv"]
+
+[dependencies]
+truck-craft-core = { workspace = true }
+truck-craft-assembly = { workspace = true, optional = true }
+truck-craft-derive = { workspace = true, optional = true }
+truck-craft-fillet = { workspace = true, optional = true }
+truck-craft-geometry = { workspace = true, optional = true }
+truck-craft-healing = { workspace = true, optional = true }
+truck-craft-gpu = { workspace = true, optional = true }
+truck-craft-mesh = { workspace = true, optional = true }
+truck-craft-meshing = { workspace = true, optional = true }
+truck-craft-modeling = { workspace = true, optional = true }
+truck-craft-render = { workspace = true, optional = true }
+truck-craft-solid = { workspace = true, optional = true }
+truck-craft-io = { workspace = true, optional = true }
+truck-craft-topology = { workspace = true, optional = true }
+truck-craft-traits = { workspace = true, optional = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+truck-craft-modeling = { workspace = true, features = ["fillet"] }
+truck-craft-solid = { workspace = true }
+truck-craft-io = { workspace = true, features = ["step"] }
+truck-craft-topology = { workspace = true }
+serde_json = { workspace = true }

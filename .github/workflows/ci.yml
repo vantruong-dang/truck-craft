@@ -73,7 +73,7 @@ jobs:
       - run: just test-doc
 
   meshing-features:
-    name: monstertruck-meshing feature subsets
+    name: truck-craft-meshing feature subsets
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

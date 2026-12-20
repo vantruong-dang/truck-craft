@@ -3,7 +3,7 @@
 This file carries two lineages, kept apart on purpose.
 
 Sections numbered plainly (`0.4.0`, `0.3.3`) are **monstertruck's own releases**,
-newest first. All `monstertruck-*` crates share one version number and are
+newest first. All `truck-craft-*` crates share one version number and are
 released together.
 
 Sections prefixed `truck` are **inherited from the upstream project** at the fork
@@ -16,40 +16,40 @@ monstertruck 0.4.0.
 
 ### Added
 
-- **`monstertruck-geometry`: Antipodal generalized winding numbers.**
+- **`truck-craft-geometry`: Antipodal generalized winding numbers.**
   `WindingMesh` / `generalized_winding_number` compute the 3D GWN from the
   signed ray count plus the spherical boundary integral (Martens, Trettner and
   Bessmeltsev, ACM TOG 2026), in deterministic `f64` that runs on `wasm32`.
-- **`monstertruck-solid` / `monstertruck-healing`: winding-number
+- **`truck-craft-solid` / `truck-craft-healing`: winding-number
   classification and orientation repair.** The classic boolean retries a
   non-closing pair with the first operand's loop hints cleared and accepts the
   retry only when every component is a valid boundary; `orient_shell_gwn`
   restores the global outward orientation of an open or inverted shell.
-- **`monstertruck-geometry` / `monstertruck-modeling`: leader-following
+- **`truck-craft-geometry` / `truck-craft-modeling`: leader-following
   intersection-curve division.** Absorbs PR #29: `thin_division` drops points
   within `tol / 2` of the chord, exact polyline leaders are followed, and rough
   leaders keep the exact division fallback.
-- **`monstertruck-solid`: `and_normalized`, `or_normalized`,
+- **`truck-craft-solid`: `and_normalized`, `or_normalized`,
   `difference_normalized`.** Absorbs PR #31: scale both operands, retry across a
   tolerance ladder, and accept only a plausible output volume.
-- **`monstertruck-solid`: coplanar boolean imprinting.** Absorbs PR #31: the
+- **`truck-craft-solid`: coplanar boolean imprinting.** Absorbs PR #31: the
   classic pipeline pre-splits coplanar faces, removes overlapping pieces from
   classification, classifies degenerate loops by surface area, places holes by
   an interior probe point, and uses 5-ray classification with orientation and
   inverted-shell handling.
-- **`monstertruck-meshing`: collision culling gap and on-plane interference
+- **`truck-craft-meshing`: collision culling gap and on-plane interference
   tracing.** Absorbs PR #31: bounding boxes use a `1e-12 * max_diagonal` gap
   and interference extraction traces rows lying within a few ulps of a plane.
 
 ### Fixed
 
-- **`monstertruck-geometry`: cutting just below a knot.** Absorbs PR #32: curve
+- **`truck-craft-geometry`: cutting just below a knot.** Absorbs PR #32: curve
   and surface-U cuts within tolerance of the next knot snap to that knot,
   keeping the maximum knot multiplicity valid.
-- **`monstertruck-fillet`: shared-topology chain blending.** Absorbs PR #30:
+- **`truck-craft-fillet`: shared-topology chain blending.** Absorbs PR #30:
   blended chains close across tangent, mitred and open ends, and chain corner
   curves use chord-length interpolation.
-- **`monstertruck-modeling`: exact fillet end edges.** Converting a fillet
+- **`truck-craft-modeling`: exact fillet end edges.** Converting a fillet
   intersection curve back to the modeling `Curve` now preserves the exact
   parameter-curve leader and both supporting NURBS surfaces instead of
   resampling the edge into a degree-1 polyline. Constant-radius fillet end
@@ -58,7 +58,7 @@ monstertruck 0.4.0.
 
 ### Breaking
 
-- **`monstertruck-fillet`: `FilletError::VertexBlendUnsupported`.** Three or
+- **`truck-craft-fillet`: `FilletError::VertexBlendUnsupported`.** Three or
   more selected fillet edges meeting at one vertex now return this variant
   instead of building a shell that cannot close. `FilletError` is not
   `#[non_exhaustive]`, so exhaustive matches need the new arm.
@@ -92,7 +92,7 @@ monstertruck 0.4.0.
 
 ### Added
 
-- **`monstertruck-healing`: conservative naked-edge welding.**
+- **`truck-craft-healing`: conservative naked-edge welding.**
   `snap_naked_edges` welds singly used edge pairs from distinct faces whose end
   vertices correspond and whose curves are proven to stay within the tolerance.
   A pair becomes one shared edge and its matching vertices merge; face order,
@@ -103,7 +103,7 @@ monstertruck 0.4.0.
   agreement is a certified bound from each curve's exact homogeneous B-spline
   form, not a sample.
 
-- **`monstertruck-io`: the cadmpeg bridge is ported to 0.6.11, for STEP and
+- **`truck-craft-io`: the cadmpeg bridge is ported to 0.6.11, for STEP and
   IGES.** The port covers the 0.6 product structure and assembly instancing (a
   body is emitted once per placed occurrence, at its world placement), decoder
   losses on a successful decode (`Import::losses`, with the report's provenance),
@@ -116,11 +116,11 @@ monstertruck 0.4.0.
 
 ### Fixed
 
-- **`monstertruck-io`: two silent orientation defects.** A face whose sense is
+- **`truck-craft-io`: two silent orientation defects.** A face whose sense is
   reversed now has its stored boundary reversed with it, so it no longer reaches
   the kernel wound against its own normal; a negative-determinant placement
   flips every face flag, so mirrored bodies are no longer inside out.
-- **`monstertruck-io`: malformed placements, open edges and closed circles.**
+- **`truck-craft-io`: malformed placements, open edges and closed circles.**
   A singular placement is refused by name instead of panicking downstream; an
   open edge whose converted curve misses its vertices is refused rather than
   handed out; and a closed circular edge converts as an exact four-arc rational
@@ -134,14 +134,14 @@ monstertruck 0.4.0.
 
 ### Added
 
-- **`monstertruck-geometry`: least-squares B-spline fitting.**
+- **`truck-craft-geometry`: least-squares B-spline fitting.**
   `BsplineCurve::least_square(knot_vec, degree, &[(t, point), ..])` and
   `BsplineSurface::least_square((uknots, vknots), (udeg, vdeg), &[((u, v), p), ..])`
   fit more samples than control points, where `try_interpolate` only passes
   through every point. Both solve the banded normal equations, and both refuse
   with `Error::GaussianEliminationFailure` when a span (or a patch of the control
   grid) carries no sample, since its control point is then unconstrained.
-- **`monstertruck-io`: reading IGES converts, instead of refusing.**
+- **`truck-craft-io`: reading IGES converts, instead of refusing.**
   `cadmpeg::to_bodies` returned `Error::Unimplemented` at 0.4.0; the decoder and
   the API were in place but the intermediate representation never reached a B-rep.
   It now does, behind the `iges` feature.
@@ -169,7 +169,7 @@ monstertruck 0.4.0.
 
 ### Fixed
 
-- **`monstertruck-meshing`: a trim closed in space no longer folds its face.**
+- **`truck-craft-meshing`: a trim closed in space no longer folds its face.**
   A trim that is closed in space but open in parameter space -- a cylinder's
   circle, `u` from 0 to 2π -- matches its start point with both ends. The
   aligned-trim boundary projected each edge use's first point with no hint, and
@@ -182,7 +182,7 @@ monstertruck 0.4.0.
 
 ### Breaking
 
-- **`monstertruck-healing`: the exact-only closed-edge/face split is gone.**
+- **`truck-craft-healing`: the exact-only closed-edge/face split is gone.**
   `RobustSplitClosedEdgesAndFaces::robust_split_closed_edges_and_faces` takes
   over the shorter name as
   `SplitClosedEdgesAndFaces::split_closed_edges_and_faces`. The two differed only
@@ -190,16 +190,16 @@ monstertruck 0.4.0.
   miss, so the face was silently NOT split: callers got an unhealed shell back
   with no error. Imported CAD routinely carries points a hair off their surface,
   which is exactly when that missed and exactly the input the pass exists for.
-- **`monstertruck-io`: `to_solids` is deprecated in favour of `to_bodies`**,
+- **`truck-craft-io`: `to_solids` is deprecated in favour of `to_bodies`**,
   which returns `Vec<ImportedBody>` where a body is a `Solid` or a `Sheet`.
   Measured against cadmpeg 0.4: STEP yields solids, IGES yields sheets and wires.
   A `Vec<CompressedSolid>` cannot carry most IGES files, so the old signature
   would have returned an empty list for files full of geometry. Wire bodies now
   produce `Error::UnsupportedBodyKind`, named rather than dropped.
-- **`monstertruck-step` is deprecated.** Every exchange format now lives in
-  `monstertruck-io` behind one feature per format, so a caller reaches them all
-  through a single dependency. `monstertruck-step` remains as a re-export, so an
-  existing `monstertruck-step = "0.3"` requirement keeps resolving.
+- **`truck-craft-step` is deprecated.** Every exchange format now lives in
+  `truck-craft-io` behind one feature per format, so a caller reaches them all
+  through a single dependency. `truck-craft-step` remains as a re-export, so an
+  existing `truck-craft-step = "0.3"` requirement keeps resolving.
 
 ### Added
 
@@ -242,7 +242,7 @@ monstertruck 0.4.0.
   compression feature removes it from the lockfile entirely. Gating the `vtk`
   feature off by default had hidden the advisory from the default feature set but
   not from anyone who enabled the feature. Ported from upstream truck.
-- **Randomised tests are deterministic.** Eight trials in `monstertruck-traits`,
+- **Randomised tests are deterministic.** Eight trials in `truck-craft-traits`,
   and the three test helpers it exports to other crates, drew from the global
   generator and asserted success on most attempts. Every run was a coin flip.
   With the sample fixed, the thresholds were slack and are now measured exactly.
@@ -265,21 +265,21 @@ monstertruck 0.4.0.
 Released without a changelog entry at the time; recorded here from the work it
 carried.
 
-- **READMEs are now generated from crate docs by `cargo rdme`**, verified in CI. The crate-level `//!` docs are the single source of truth; attribution and license lines sit outside the `cargo-rdme` markers and are preserved. New `just readme` regenerates, `just readme-check` verifies, and `ci` runs the check. This turned four rotted README examples into compiled doctests and fixed them: `monstertruck-topology` called the removed `Vertex::news`, `monstertruck-step` imported the pre-rename `monstertruck_step::in` module, `monstertruck-traits` was missing a `BoundedCurve` bound, and `monstertruck-solid` bound a `Result` to `Option` while demonstrating a cube union in the one configuration that fails. `monstertruck-fillet` and `monstertruck-healing` gained the READMEs they were missing.
+- **READMEs are now generated from crate docs by `cargo rdme`**, verified in CI. The crate-level `//!` docs are the single source of truth; attribution and license lines sit outside the `cargo-rdme` markers and are preserved. New `just readme` regenerates, `just readme-check` verifies, and `ci` runs the check. This turned four rotted README examples into compiled doctests and fixed them: `truck-craft-topology` called the removed `Vertex::news`, `truck-craft-step` imported the pre-rename `truck_craft_step::in` module, `truck-craft-traits` was missing a `BoundedCurve` bound, and `truck-craft-solid` bound a `Result` to `Option` while demonstrating a cube union in the one configuration that fails. `truck-craft-fillet` and `truck-craft-healing` gained the READMEs they were missing.
 - Removed the `readme-generator` crate. It shelled out to `cargo readme`, which is no longer installed, and truncated each `README.md` *before* invoking it -- running it would have blanked 11 READMEs and then panicked.
 - **Naming: `row_curve`/`column_curve` are now `curve_u`/`curve_v`.** The row/column vocabulary was crossed with respect to the parameter that actually varies -- the *row* curve varies `u`, the *column* curve varies `v` -- which had already produced four mislabeled doc comments in the crates themselves. The index parameters are now `index_v`/`index_u`, naming what gets pinned rather than what varies. The upstream `truck` spellings remain as `#[deprecated]` forwarders.
 - **Naming: `u_*`/`v_*` accessors are now `*_u`/`*_v`.** The convention across these crates is `<property>_<direction>` -- `derivative_u`, `knot_vector_u`, `cut_u`, `add_knot_u`, `remove_knot_u` -- but a handful of accessors used the prefix form, including two on the same trait as `derivative_u`. `ParametricSurface::u_period`/`v_period` are now `period_u`/`period_v`, and `Plane::u_axis`/`v_axis` are now `axis_u`/`axis_v`. The old names remain as `#[deprecated]` forwarders, so callers keep compiling; only code that *implements* `ParametricSurface` by hand must move to the new method names. The scalar-generic `v2` trait family already used the postfix form, so this also removes the divergence between the two families.
-- **New crate `monstertruck-healing`**: the shape-healing passes for solids imported from other CAD systems move out of `monstertruck-solid` into their own crate (`split_closed_edges`, `split_closed_faces`, `split_pass_through_edges`, `split_seam_faces`, `strip_seam_edges`). They are post-CSG and kernel-independent, so they no longer belong inside a boolean kernel.
-- **New crate `monstertruck-fillet`**: rolling-ball fillet and chamfer operations on shell edges move out of `monstertruck-solid` for the same reason. `monstertruck-modeling`'s `fillet` feature now re-exports it; the `monstertruck` facade exposes it as `monstertruck::fillet` under the `solid` feature.
-- `monstertruck-solid` is now the boolean kernel and nothing else, and is fully self-contained: it carries the truck-derived polyline-marching pipeline as its default backend (`marching-ssi`, on by default) and no heavy linear-algebra or interval-arithmetic dependencies.
-- Under `monstertruck-solid` `--no-default-features` no boolean backend is compiled; the boolean entry points return a typed `ShapeOpsError::NoBackend` instead of panicking. An external SSI backend exporting the same surface can stand in for the whole `solid` module.
-- **`monstertruck-traits`**: `parameter_division` is now bounded. New `parameter_division_with_budget`, `try_parameter_division`, `BudgetedDivision` and the typed `DivisionTruncated` outcome replace the previously unbounded recursion, which could subdivide without limit on surfaces whose closed-form inverse was discarded. Also new: `division_work`/`division_totals`/`division_max_cells` counters for measuring subdivision cost.
-- **`monstertruck-step` load path**: new `from_step_bytes` entry point; a new structured load report (`load::report`) that names what a file lost and why instead of dropping it silently; UV-domain clamping for STEP surfaces with placeholder parameter ranges; analytic routing for `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE` and trimmed surfaces of revolution onto closed-form geometry rather than a rational B-spline degrade.
+- **New crate `truck-craft-healing`**: the shape-healing passes for solids imported from other CAD systems move out of `truck-craft-solid` into their own crate (`split_closed_edges`, `split_closed_faces`, `split_pass_through_edges`, `split_seam_faces`, `strip_seam_edges`). They are post-CSG and kernel-independent, so they no longer belong inside a boolean kernel.
+- **New crate `truck-craft-fillet`**: rolling-ball fillet and chamfer operations on shell edges move out of `truck-craft-solid` for the same reason. `truck-craft-modeling`'s `fillet` feature now re-exports it; the `monstertruck` facade exposes it as `monstertruck::fillet` under the `solid` feature.
+- `truck-craft-solid` is now the boolean kernel and nothing else, and is fully self-contained: it carries the truck-derived polyline-marching pipeline as its default backend (`marching-ssi`, on by default) and no heavy linear-algebra or interval-arithmetic dependencies.
+- Under `truck-craft-solid` `--no-default-features` no boolean backend is compiled; the boolean entry points return a typed `ShapeOpsError::NoBackend` instead of panicking. An external SSI backend exporting the same surface can stand in for the whole `solid` module.
+- **`truck-craft-traits`**: `parameter_division` is now bounded. New `parameter_division_with_budget`, `try_parameter_division`, `BudgetedDivision` and the typed `DivisionTruncated` outcome replace the previously unbounded recursion, which could subdivide without limit on surfaces whose closed-form inverse was discarded. Also new: `division_work`/`division_totals`/`division_max_cells` counters for measuring subdivision cost.
+- **`truck-craft-step` load path**: new `from_step_bytes` entry point; a new structured load report (`load::report`) that names what a file lost and why instead of dropping it silently; UV-domain clamping for STEP surfaces with placeholder parameter ranges; analytic routing for `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE` and trimmed surfaces of revolution onto closed-form geometry rather than a rational B-spline degrade.
 - Fixed: `SURFACE_OF_LINEAR_EXTRUSION` conversion built a **transposed** control net.
-- Fixed: STEP loads could produce shells whose faces did not share an orientation, which made a divergence-theorem volume come out negative. `monstertruck-healing` gains a signed-volume oracle over the in-repo analytic fixtures.
+- Fixed: STEP loads could produce shells whose faces did not share an orientation, which made a divergence-theorem volume come out negative. `truck-craft-healing` gains a signed-volume oracle over the in-repo analytic fixtures.
 - Fixed: the surface projector no longer returns a non-finite `(u, v)`, and no longer queries placeholder parameter domains that cannot answer.
 - Fixed: a fixed `1e-6` tolerance in surface footpoint search was rejecting footpoints the caller had certified exact.
-- **`monstertruck-meshing`**: tessellation gains a strict mode and structured face-drop diagnostics, so a dropped face becomes a typed refusal or a logged warning instead of a silently smaller mesh. Adds a `log` dependency (a zero-cost facade when no logger is installed).
+- **`truck-craft-meshing`**: tessellation gains a strict mode and structured face-drop diagnostics, so a dropped face becomes a typed refusal or a logged warning instead of a silently smaller mesh. Adds a `log` dependency (a zero-cost facade when no logger is installed).
 - Empty-parameter-polyline and degenerate-torus inputs now return typed outcomes instead of panicking.
 
 ## Inherited from truck: unreleased upstream at the fork
@@ -291,11 +291,11 @@ These entries came with the fork and were never part of a monstertruck release.
 - Make the STEP length unit and `distance_accuracy_value` configurable via `StepMeasurementContext`.
 - In the README, we clarified that the subtitle is the origin of the name "truck," and changed all instances of the term in the main text to `truck`.
 - Get more precise part attributions from `Product` and `NextAssemblyUsageOccurrence`.
-- Add the variable `division` to `monstertruck_modeling::builder::rsweep`.
+- Add the variable `division` to `truck_craft_modeling::builder::rsweep`.
 - Renew DAG structure.
 - Fix spell and replace `Fn` to `FnMut`.
 - Read assembly from step file.
-- Implement assembly structure handler `monstertruck-assembly`.
+- Implement assembly structure handler `truck-craft-assembly`.
 - Downgrade `cargo` for `cargo doc`. cf: https://github.com/rust-lang/rust/issues/148431
 - Update docker container and `Makefile.toml` for `gpu-test`.
 - Update docker container `gpu-test`
@@ -329,7 +329,7 @@ These entries came with the fork and were never part of a monstertruck release.
 - Create `CYLINDRICAL_SURFACE` by `builder::rsweep`.
 - Step output for specified revoluted surface.
 - Remove `println` for debugging.
-- Generalize `monstertruck_modeling::builder` for apply step parsed geometries.
+- Generalize `truck_craft_modeling::builder` for apply step parsed geometries.
 - Review of the specifications for `IntersectionCurve`.
 - Fix STEP header description.
 - Fix some typos.
@@ -341,9 +341,9 @@ These entries came with the fork and were never part of a monstertruck release.
 - Implement abstract newton method.
 - Minor correction of `double_projection`.
 - Update algorithm of `double_projection`.
-- More improve of `monstertruck_traits::algo::surface::search_parameter`.
-- Simplify `monstertruck_traits::algo::surface::search_parameter`.
-- Add the macro `monstertruck_topology::prelude!`.
+- More improve of `truck_craft_traits::algo::surface::search_parameter`.
+- Simplify `truck_craft_traits::algo::surface::search_parameter`.
+- Add the macro `truck_craft_topology::prelude!`.
 
 ### Latest `cargo upgrade`
 
@@ -353,7 +353,7 @@ These entries came with the fork and were never part of a monstertruck release.
 
 ### Additional APIs
 
-- `monstertruck_step::in` has been released!
+- `truck_craft_step::in` has been released!
   - Parse some geometries: B-spline, NURBS, elementary geometries, and so on.
   - Parse topologies: shell and solid.
   - JS wrappers.
@@ -368,9 +368,9 @@ These entries came with the fork and were never part of a monstertruck release.
 
 - Add "periodic" identifier to `ParametricCurve` and `ParametricSurface`.
 - Remove the `Invertible` constraint from tessellating traits.
-- Features has been set up to use each module in `monstertruck-meshing` separately.
+- Features has been set up to use each module in `truck-craft-meshing` separately.
 - Non-bounded parameter ranges has been supported. Updates `ParametricXXX` and `BoundedXXX`.
-- Derive macros in `monstertruck-derive` are supported for cases with generics.
+- Derive macros in `truck-craft-derive` are supported for cases with generics.
 - Implement `SearchNearestParameter` for `Processor`.
 - Expanded coverage of tessellation API.
   - Enabled meshing when the boundary is not closed in the parameter space.
@@ -390,8 +390,8 @@ These entries came with the fork and were never part of a monstertruck release.
 ### Internal Improvements
 
 - Replace `Mutex` and `Arc` more faster and compact mem.
-- Refactor and renew test for `monstertruck_modeling::geom_impl` by `proptest`.
-- Add tests for traits in `monstertruck_modeling::topo_traits`.
+- Refactor and renew test for `truck_craft_modeling::geom_impl` by `proptest`.
+- Add tests for traits in `truck_craft_modeling::topo_traits`.
 - Implementation for closed surface tessellation.
 - Implelment `AsRef`, `Borrow`, and `Extend` for `Wire` and `Shell`.
 
@@ -400,7 +400,7 @@ These entries came with the fork and were never part of a monstertruck release.
 - Changed some naming conventions to Rust standards.
   - Make some struct naming canonical. ex: NURBSCurve -> NurbsCurve.
   - Remove `get_` prefix from `Vertex::get_point`, `Edge::get_curve`, and `Face::get_surface`.
-- Put `monstertruck_geometry::prelude` for resolve multiple re-export.
+- Put `truck_craft_geometry::prelude` for resolve multiple re-export.
 - Tutorial for v0.6 series has been released.
 
 ## truck v0.5
@@ -447,15 +447,15 @@ These entries came with the fork and were never part of a monstertruck release.
 - Add an example with several boundaries.
 - Updates `wgpu` to `v0.14`
 - Updates `spade` to `v2`.
-- Change the profile of `monstertruck-wasm` and remove dependencies to `wee_alloc`.
+- Change the profile of `truck-craft-wasm` and remove dependencies to `wee_alloc`.
 
 ## truck v0.4
 
-- The first version of `monstertruck-step` has been released! One can output shapes modeled by `monstertruck-modeling`.
+- The first version of `truck-craft-step` has been released! One can output shapes modeled by `truck-craft-modeling`.
 - WGSL utility `math.wgsl` has been released! One can calculate invert matrices and rotation matrices.
-- The processing related to linear algebra has been isolated from `monstertruck-core` to [`matext4cgmath`](https://crates.io/crates/matext4cgmath).
-- New mesh filter `Subdivision::loop_subdivision` was implemented in `monstertruck-meshing`!
-- In `monstertruck-traits`, the trait `ParametricCurve` is decomposed into `ParametricCurve` and `BoundedCurve`.
+- The processing related to linear algebra has been isolated from `truck-craft-core` to [`matext4cgmath`](https://crates.io/crates/matext4cgmath).
+- New mesh filter `Subdivision::loop_subdivision` was implemented in `truck-craft-meshing`!
+- In `truck-craft-traits`, the trait `ParametricCurve` is decomposed into `ParametricCurve` and `BoundedCurve`.
 - The method `swap_vertex` has been added to `WireFrameInstance`.
 - Geometric traits has been derived to `Box`.
 - Some specified geometries has been added for STEP I/O
@@ -466,90 +466,90 @@ These entries came with the fork and were never part of a monstertruck release.
 ## truck v0.3
 
 - Specified surface for STEP I/O and modeling revolved sphere and cone.
-  - In `monstertruck-core`, the trait `Surface` is decomposed into `ParametricSurface`, `BoundedSurface`, `IncludeCurve` and `Invertible`.
-  - In `monstertruck-geometry`, specified surface, `Plane` and `Sphere`, and some decorators are prepared.
-- STL handling module `stl` in `monstertruck-mesh`.
-- In `monstertruck-render`, wireframe for polygon.
+  - In `truck-craft-core`, the trait `Surface` is decomposed into `ParametricSurface`, `BoundedSurface`, `IncludeCurve` and `Invertible`.
+  - In `truck-craft-geometry`, specified surface, `Plane` and `Sphere`, and some decorators are prepared.
+- STL handling module `stl` in `truck-craft-mesh`.
+- In `truck-craft-render`, wireframe for polygon.
   - Abort traits `Shape` and `Polygon`, and add new traits `IntoInstance` and `TryIntoInstance`.
 - Applied wgpu v0.11 and made all shaders WGSL, including shaders for test. Now, all dependence on cmake has been removed!
   - The sample code `glsl-sandbox` becomes `wgsl-sandbox`. You can easily experience WGSL shading.
-- Split `monstertruck-core::geom_trait` into `monstertruck-traits` and added some algorithms `algo`. Some methods in curves and surfaces were standardized.
-- Added a new crate `monstertruck-meshing`. Moved the polygon processing algorithm from polymesh to meshalgo.
+- Split `truck-craft-core::geom_trait` into `truck-craft-traits` and added some algorithms `algo`. Some methods in curves and surfaces were standardized.
+- Added a new crate `truck-craft-meshing`. Moved the polygon processing algorithm from polymesh to meshalgo.
 - Added a new CAD meshing algorithm. Meshing trimmed surfaces. The same edge is made into the same polyline. A solid is made into a closed polygon.
 - Added some meshing algorithms, including mesh collision.
-- `ShapeInstance` has been removed. Tessellation should be done in advance by `monstertruck-meshing` when drawing the modeled shape.
+- `ShapeInstance` has been removed. Tessellation should be done in advance by `truck-craft-meshing` when drawing the modeled shape.
 - `BSplineCurve<Point3>` was made to be `ParametricCurve3D`. Conflicts related to methods `subs` have been resolved.
-- Added a new crate `monstertruck-solid`, which provides solid boolean operator functions: `and` and `or`.
-- Added a new crate `monstertruck-wasm`, which provides wasm bindings of CAD APIs. (not released to crates.io)
+- Added a new crate `truck-craft-solid`, which provides solid boolean operator functions: `and` and `or`.
+- Added a new crate `truck-craft-wasm`, which provides wasm bindings of CAD APIs. (not released to crates.io)
 
 ## truck v0.2
 
 ### v0.2.1
 
-- a small behavior change: [`NormalFilters::add_smooth_normals`](https://docs.rs/monstertruck-mesh/0.2.1/monstertruck_mesh/prelude/trait.NormalFilters.html#tymethod.add_smooth_normals).
-- fix a bug: [`Splitting::into_components`](https://docs.rs/monstertruck-mesh/0.2.1/monstertruck_mesh/prelude/trait.Splitting.html#tymethod.into_components).
-- an internal change: [`RenderID::gen`](https://docs.rs/monstertruck-gpu/0.2.1/monstertruck_gpu/struct.RenderID.html#method.gen).
+- a small behavior change: [`NormalFilters::add_smooth_normals`](https://docs.rs/truck-craft-mesh/0.2.1/truck_craft_mesh/prelude/trait.NormalFilters.html#tymethod.add_smooth_normals).
+- fix a bug: [`Splitting::into_components`](https://docs.rs/truck-craft-mesh/0.2.1/truck_craft_mesh/prelude/trait.Splitting.html#tymethod.into_components).
+- an internal change: [`RenderID::gen`](https://docs.rs/truck-craft-gpu/0.2.1/truck_craft_gpu/struct.RenderID.html#method.gen).
 
 ### v0.2.0
 
-- made `monstertruck-mesh` stable (well-tested and safety)
-  - The member variables of [`PolygonMesh`](https://docs.rs/monstertruck-mesh/0.2.0/monstertruck_mesh/struct.PolygonMesh.html) becomes private.
-    - Destructive changes to the mesh are provided by [`PolygonMeshEditor`](https://docs.rs/monstertruck-mesh/0.2.0/monstertruck_mesh/polygon_mesh/struct.PolygonMeshEditor.html), which checks the regularity of the mesh at dropped time.
+- made `truck-craft-mesh` stable (well-tested and safety)
+  - The member variables of [`PolygonMesh`](https://docs.rs/truck-craft-mesh/0.2.0/truck_craft_mesh/struct.PolygonMesh.html) becomes private.
+    - Destructive changes to the mesh are provided by [`PolygonMeshEditor`](https://docs.rs/truck-craft-mesh/0.2.0/truck_craft_mesh/polygon_mesh/struct.PolygonMeshEditor.html), which checks the regularity of the mesh at dropped time.
   - Mesh handling algorithms are now a public API.
     - The hidden structure `MeshHandler` was abolished and algorithms are managed as traits.
-    - You can use them by importing [`monstertruck_mesh::prelude::*`](https://docs.rs/monstertruck-mesh/0.2.0/monstertruck_mesh/prelude/index.html).
-- improved `monstertruck-render` for higher performance and better usability
+    - You can use them by importing [`truck_craft_mesh::prelude::*`](https://docs.rs/truck-craft-mesh/0.2.0/truck_craft_mesh/prelude/index.html).
+- improved `truck-craft-render` for higher performance and better usability
   - Wire frame rendering for shapes are now available.
-    - One can create [`WireFrameInstance`](https://docs.rs/monstertruck-render/0.2.0/monstertruck_render/struct.WireFrameInstance.html) by [`InstanceCreator::create_wire_frame_instance`](https://docs.rs/monstertruck-render/0.2.0/monstertruck_render/struct.InstanceCreator.html#method.create_wire_frame_instance).
+    - One can create [`WireFrameInstance`](https://docs.rs/truck-craft-render/0.2.0/truck_craft_render/struct.WireFrameInstance.html) by [`InstanceCreator::create_wire_frame_instance`](https://docs.rs/truck-craft-render/0.2.0/truck_craft_render/struct.InstanceCreator.html#method.create_wire_frame_instance).
     - Try to run `cargo run --example wireframe`.
-  - [`InstanceDescriptor`](https://docs.rs/monstertruck-render/0.1.5/monstertruck_render/struct.InstanceDescriptor.html) is separated into [`PolygonInstanceDescriptor`](https://docs.rs/monstertruck-render/0.2.0/monstertruck_render/struct.PolygonInstanceDescriptor.html) and [`ShapeInstanceDescriptor`](https://docs.rs/monstertruck-render/0.2.0/monstertruck_render/struct.ShapeInstanceDescriptor.html).
+  - [`InstanceDescriptor`](https://docs.rs/truck-craft-render/0.1.5/truck_craft_render/struct.InstanceDescriptor.html) is separated into [`PolygonInstanceDescriptor`](https://docs.rs/truck-craft-render/0.2.0/truck_craft_render/struct.PolygonInstanceDescriptor.html) and [`ShapeInstanceDescriptor`](https://docs.rs/truck-craft-render/0.2.0/truck_craft_render/struct.ShapeInstanceDescriptor.html).
     - One can specify the precision of meshing faces by `ShapeInstanceDescriptor::mesh_precision`.
-    - The old `InstanceDescriptor` is renamed to [`InstanceState`](https://docs.rs/monstertruck-render/0.2.0/monstertruck_render/struct.InstanceState.html).
-    - The descriptor for wire frames is [`WireFrameInstanceDescriptor`](https://docs.rs/monstertruck-render/0.2.0/monstertruck_render/struct.WireFrameInstanceDescriptor.html).
-  - added [`InstanceCreator`](https://docs.rs/monstertruck-render/0.2.0/monstertruck_render/struct.InstanceCreator.html) for generating instances.
+    - The old `InstanceDescriptor` is renamed to [`InstanceState`](https://docs.rs/truck-craft-render/0.2.0/truck_craft_render/struct.InstanceState.html).
+    - The descriptor for wire frames is [`WireFrameInstanceDescriptor`](https://docs.rs/truck-craft-render/0.2.0/truck_craft_render/struct.WireFrameInstanceDescriptor.html).
+  - added [`InstanceCreator`](https://docs.rs/truck-craft-render/0.2.0/truck_craft_render/struct.InstanceCreator.html) for generating instances.
     - `InstanceCreator` has pre-compiled shader modules as member variables.
-    - [`CreateInstance`](https://docs.rs/monstertruck-render/0.1.5/monstertruck_render/trait.CreateInstance.html) for `Scene` is abolished.
-    - `InstanceCreator` is created by [`Scene::instance_creator`](https://docs.rs/monstertruck-render/0.2.0/monstertruck_render/trait.CreatorCreator.html#tymethod.instance_creator).
+    - [`CreateInstance`](https://docs.rs/truck-craft-render/0.1.5/truck_craft_render/trait.CreateInstance.html) for `Scene` is abolished.
+    - `InstanceCreator` is created by [`Scene::instance_creator`](https://docs.rs/truck-craft-render/0.2.0/truck_craft_render/trait.CreatorCreator.html#tymethod.instance_creator).
   - Face-wise rendering of shape is abolished.
     - Now, `ShapeInstance` is one `Rendered` struct.
-    - [`RenderFace`](https://docs.rs/monstertruck-render/0.1.5/monstertruck_render/struct.RenderFace.html) was abolished.
+    - [`RenderFace`](https://docs.rs/truck-craft-render/0.1.5/truck_craft_render/struct.RenderFace.html) was abolished.
   - abolished implementations `Clone` for `*Instance`. Use `*Instance::clone_instance`.
   - The texture of `InstanceState` was changed `wgpu::Texture` from `image::DynamicImage`.  
-    One can generate `Texture` from `DynamicImage` by [`InstanceCreator::create_texture`](https://docs.rs/monstertruck-render/0.2.0/monstertruck_render/struct.InstanceCreator.html#method.create_texture).
-- added inherit methods of `monstertruck_geometry::NURBSSurface` from `BSplineSurface`.
-- added a feature `serde` to `cgmath` at `monstertruck-core`.
-  - remove the explicit dependency to `cgmath` from `monstertruck-mesh`.
+    One can generate `Texture` from `DynamicImage` by [`InstanceCreator::create_texture`](https://docs.rs/truck-craft-render/0.2.0/truck_craft_render/struct.InstanceCreator.html#method.create_texture).
+- added inherit methods of `truck_craft_geometry::NURBSSurface` from `BSplineSurface`.
+- added a feature `serde` to `cgmath` at `truck-craft-core`.
+  - remove the explicit dependency to `cgmath` from `truck-craft-mesh`.
   - plans to add `nalgebra` as an alternative backend (unreleased in this version).
-- abolished [`monstertruck_gpu::RenderID::default`](https://docs.rs/monstertruck-gpu/0.1.0/monstertruck_gpu/struct.RenderID.html#impl-Default) and added [`RenderID::gen`](https://docs.rs/monstertruck-gpu/0.2.0/monstertruck_gpu/struct.RenderID.html#method.gen).
-- added [`Error`](https://docs.rs/monstertruck-modeling/0.2.1/monstertruck_modeling/errors/enum.Error.html) to `monstertruck_modeling`.
-- made [`monstertruck_topology::CompressedShell`](https://docs.rs/monstertruck-topology/0.2.0/monstertruck_topology/struct.CompressedShell.html) public API and added [`monstertruck_topology::CompressedSolid`](https://docs.rs/monstertruck-topology/0.2.0/monstertruck_topology/struct.CompressedSolid.html).
+- abolished [`truck_craft_gpu::RenderID::default`](https://docs.rs/truck-craft-gpu/0.1.0/truck_craft_gpu/struct.RenderID.html#impl-Default) and added [`RenderID::gen`](https://docs.rs/truck-craft-gpu/0.2.0/truck_craft_gpu/struct.RenderID.html#method.gen).
+- added [`Error`](https://docs.rs/truck-craft-modeling/0.2.1/truck_craft_modeling/errors/enum.Error.html) to `truck_craft_modeling`.
+- made [`truck_craft_topology::CompressedShell`](https://docs.rs/truck-craft-topology/0.2.0/truck_craft_topology/struct.CompressedShell.html) public API and added [`truck_craft_topology::CompressedSolid`](https://docs.rs/truck-craft-topology/0.2.0/truck_craft_topology/struct.CompressedSolid.html).
 
 ## truck v0.1
 
 ### v0.1.5
 
-- changed a behavior of [`monstertruck_topology::try_add_boundary`](https://docs.rs/monstertruck-topology/0.1.1/monstertruck_topology/struct.Face.html#method.try_add_boundary) and [`monstertruck_topology::add_boundary`](https://docs.rs/monstertruck-topology/0.1.1/monstertruck_topology/struct.Face.html#method.add_boundary).
+- changed a behavior of [`truck_craft_topology::try_add_boundary`](https://docs.rs/truck-craft-topology/0.1.1/truck_craft_topology/struct.Face.html#method.try_add_boundary) and [`truck_craft_topology::add_boundary`](https://docs.rs/truck-craft-topology/0.1.1/truck_craft_topology/struct.Face.html#method.add_boundary).
   - flip the boundary over when adding a boundary to a face with a flipped orientation
   - renew the id of the face which was added boundary
 
 ### v0.1.4
 
-- add a method: `monstertruck_render::*Instance::clone_instance`
+- add a method: `truck_craft_render::*Instance::clone_instance`
 - `Clone::clone for *Instance` is deprecated, and will be abolished in v0.2.
 
 ### v0.1.3
 
 - fixed two bugs
-  - [`monstertruck_modeling::builder::homotopy`](https://docs.rs/monstertruck-modeling/0.1.3/monstertruck_modeling/builder/fn.homotopy.html), the vertices were in the wrong order.
-  - [`monstertruck_modeling::Mapped for Shell`](https://docs.rs/monstertruck-modeling/0.1.3/monstertruck_modeling/topo_traits/trait.Mapped.html#impl-Mapped%3CP%2C%20C%2C%20S%3E-for-Shell%3CP%2C%20C%2C%20S%3E), the orientation of surface was wrong.
+  - [`truck_craft_modeling::builder::homotopy`](https://docs.rs/truck-craft-modeling/0.1.3/truck_craft_modeling/builder/fn.homotopy.html), the vertices were in the wrong order.
+  - [`truck_craft_modeling::Mapped for Shell`](https://docs.rs/truck-craft-modeling/0.1.3/truck_craft_modeling/topo_traits/trait.Mapped.html#impl-Mapped%3CP%2C%20C%2C%20S%3E-for-Shell%3CP%2C%20C%2C%20S%3E), the orientation of surface was wrong.
 
 ### v0.1.2
 
-- fixed a bug: [`monstertruck_modeling::builder::try_attach_plane`](https://docs.rs/monstertruck-modeling/0.1.2/monstertruck_modeling/builder/fn.try_attach_plane.html), the orientation of plane was incorrect.
+- fixed a bug: [`truck_craft_modeling::builder::try_attach_plane`](https://docs.rs/truck-craft-modeling/0.1.2/truck_craft_modeling/builder/fn.try_attach_plane.html), the orientation of plane was incorrect.
 
 ### v0.1.1
 
-- fixed a bug: [`monstertruck_modeling::builder::rsweep`](https://docs.rs/monstertruck-modeling/0.1.1/monstertruck_modeling/builder/fn.rsweep.html), the boundary was incorrect.
+- fixed a bug: [`truck_craft_modeling::builder::rsweep`](https://docs.rs/truck-craft-modeling/0.1.1/truck_craft_modeling/builder/fn.rsweep.html), the boundary was incorrect.
 
 ### v0.1.0
 

@@ -1,0 +1,17 @@
+[package]
+name = "truck-craft-assembly"
+version = "0.4.3"
+authors = ["Moritz Moeller <virtualritz@protonmail.com>"]
+edition = "2024"
+description = "Assembly data structures using a directed acyclic graph (DAG)"
+homepage = "https://github.com/virtualritz/monstertruck"
+repository = "https://github.com/virtualritz/monstertruck"
+license = "Apache-2.0"
+
+[dependencies]
+rayon = { workspace = true }
+truck-craft-core = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+proptest = { workspace = true, features = ["attr-macro"] }

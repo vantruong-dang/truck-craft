@@ -27,7 +27,7 @@ The incoming work falls into four categories:
 
 Recommended immediate direction:
 
-- Do **not** integrate `truck-drafting` as `monstertruck-sketch` yet unless we explicitly want an experimental crate.
+- Do **not** integrate `truck-drafting` as `truck-craft-sketch` yet unless we explicitly want an experimental crate.
 - Port only small, audited fixes first.
 - Promote `BasisWindow` to an explicit performance task.
 - Keep fillet, offset, assembly STEP, and sketching as separate design projects.
@@ -48,25 +48,25 @@ Use this mapping when reading upstream commits:
 
 | Upstream crate | Monstertruck crate |
 |----------------|--------------------|
-| `truck-base` | `monstertruck-core` |
-| `truck-geotrait` | `monstertruck-traits` |
-| `truck-geometry` | `monstertruck-geometry` |
-| `truck-topology` | `monstertruck-topology` |
-| `truck-polymesh` | `monstertruck-mesh` |
-| `truck-meshalgo` | `monstertruck-meshing` |
-| `truck-modeling` | `monstertruck-modeling` |
-| `truck-shapeops` | `monstertruck-solid` |
-| `truck-stepio` | `monstertruck-step` |
-| `truck-platform` | `monstertruck-gpu` |
-| `truck-rendimpl` | `monstertruck-render` |
-| `truck-assembly` | `monstertruck-assembly` |
-| `truck-js` | `monstertruck-wasm` |
-| `truck-drafting` | `monstertruck-sketch`, if it ever lands. |
+| `truck-base` | `truck-craft-core` |
+| `truck-geotrait` | `truck-craft-traits` |
+| `truck-geometry` | `truck-craft-geometry` |
+| `truck-topology` | `truck-craft-topology` |
+| `truck-polymesh` | `truck-craft-mesh` |
+| `truck-meshalgo` | `truck-craft-meshing` |
+| `truck-modeling` | `truck-craft-modeling` |
+| `truck-shapeops` | `truck-craft-solid` |
+| `truck-stepio` | `truck-craft-step` |
+| `truck-platform` | `truck-craft-gpu` |
+| `truck-rendimpl` | `truck-craft-render` |
+| `truck-assembly` | `truck-craft-assembly` |
+| `truck-js` | `truck-craft-wasm` |
+| `truck-drafting` | `truck-craft-sketch`, if it ever lands. |
 
 STEP path mapping:
 
-- `truck-stepio/src/in` -> `monstertruck-step/src/load`.
-- `truck-stepio/src/out` -> `monstertruck-step/src/save`.
+- `truck-stepio/src/in` -> `truck-craft-step/src/load`.
+- `truck-stepio/src/out` -> `truck-craft-step/src/save`.
 
 Geometry naming mapping:
 
@@ -80,12 +80,12 @@ Geometry naming mapping:
 
 Our v0.3.0 prep changed something in every renamed crate since the merge base:
 
-- `derivatives.rs` was renamed/reworked in `monstertruck-core`.
-- `rbf_surface` -> `rolling_ball_fillet` and `af_surface` -> `approximate_fillet_surface` in `monstertruck-geometry`.
-- Public trait methods were removed or renamed in `monstertruck-traits`.
-- `step/{in,out}` -> `step/{load,save}` plus substantial STEP conic/trim fixes in `monstertruck-step`.
-- `monstertruck-meshing` triangulation was heavily rewritten.
-- Directory renames `truck-*` -> `monstertruck-*` defeat git's rename detection across many files.
+- `derivatives.rs` was renamed/reworked in `truck-craft-core`.
+- `rbf_surface` -> `rolling_ball_fillet` and `af_surface` -> `approximate_fillet_surface` in `truck-craft-geometry`.
+- Public trait methods were removed or renamed in `truck-craft-traits`.
+- `step/{in,out}` -> `step/{load,save}` plus substantial STEP conic/trim fixes in `truck-craft-step`.
+- `truck-craft-meshing` triangulation was heavily rewritten.
+- Directory renames `truck-*` -> `truck-craft-*` defeat git's rename detection across many files.
 
 A direct cherry-pick will either fail mechanically or, worse, apply old concepts into renamed code where the semantic assumptions no longer hold.
 
@@ -102,7 +102,7 @@ A direct cherry-pick will either fail mechanically or, worse, apply old concepts
 | `213-assy-step-output` | Defer as its own project. | Complementary, but large enough to deserve a save/assembly design. |
 | `curve2d-to_same_geometry` | Port early. | Local STEP/modeling correctness improvement. |
 | `fix-rotated-curve-step` | Port early. | Local STEP correctness improvement. |
-| `stl-binary-read_exact` | Already landed. | Current `monstertruck-mesh` already uses `read_exact`. |
+| `stl-binary-read_exact` | Already landed. | Current `truck-craft-mesh` already uses `read_exact`. |
 | `space-after-solid` | Optional small port. | Low risk, low value; improves ASCII STL compatibility. |
 | `offset-geoemtries` | Defer as its own project. | Potentially useful but large, misspelled, and entangled with derivatives/fillets. |
 | `better-hash` | Do not port as-is. | Converts generic scalars through `f64` via `ToPrimitive`; conflicts with precision/generic-number direction. |
@@ -131,7 +131,7 @@ Before any code ports:
 
 Target:
 
-- `monstertruck-io/src/step/load/step_geometry/geom_impls/`.
+- `truck-craft-io/src/step/load/step_geometry/geom_impls/`.
 
 Why:
 
@@ -148,7 +148,7 @@ Porting notes:
 
 Target:
 
-- `monstertruck-io/src/step/load/step_geometry/geom_impls/`.
+- `truck-craft-io/src/step/load/step_geometry/geom_impls/`.
 
 Why:
 
@@ -165,7 +165,7 @@ Porting notes:
 
 Target:
 
-- `monstertruck-mesh/src/stl.rs`.
+- `truck-craft-mesh/src/stl.rs`.
 
 Why:
 
@@ -181,7 +181,7 @@ Porting notes:
 
 Targets:
 
-- `monstertruck-traits/src/algo/surface/mod.rs`.
+- `truck-craft-traits/src/algo/surface/mod.rs`.
 - Possibly related derivative code only if required by tests.
 
 Why:
@@ -262,8 +262,8 @@ Functional notes:
 
 Target:
 
-- `monstertruck-modeling` first.
-- `monstertruck-sketch` can reuse it later if sketch lands.
+- `truck-craft-modeling` first.
+- `truck-craft-sketch` can reuse it later if sketch lands.
 
 ## Phase 4 -- Assembly STEP output
 
@@ -277,14 +277,14 @@ Verdict:
 
 Why:
 
-- Current `monstertruck-step/src/save` has geometry and topology save modules, but no assembly save module.
-- Assembly STEP output is useful but touches `monstertruck-assembly`, `monstertruck-step`, wasm/examples/tests.
+- Current `truck-craft-step/src/save` has geometry and topology save modules, but no assembly save module.
+- Assembly STEP output is useful but touches `truck-craft-assembly`, `truck-craft-step`, wasm/examples/tests.
 
 Design requirements before porting:
 
-- Add `monstertruck-io/src/step/save/assembly/`.
+- Add `truck-craft-io/src/step/save/assembly/`.
 - Use `assembly` in new names, not `assy`.
-- Keep existing `monstertruck-assembly::assy` module only for compatibility; do not spread the abbreviation.
+- Keep existing `truck-craft-assembly::assy` module only for compatibility; do not spread the abbreviation.
 - Avoid upstream's broad generic display machinery if a smaller API can cover current `monstertruck` shapes.
 - Add round-trip or structural STEP-output tests.
 
@@ -337,7 +337,7 @@ Use upstream only as reference:
 - Do not resurrect `rbf_surface` module structure.
 - Do not block boolean work on this.
 
-## `truck-drafting`/potential `monstertruck-sketch` assessment
+## `truck-drafting`/potential `truck-craft-sketch` assessment
 
 Verdict:
 
@@ -362,9 +362,9 @@ The core idea is sound: a small 2D construction layer over topology and geometry
 
 Crate/module naming:
 
-- `truck-drafting` -> `monstertruck-sketch`.
-- `truck_drafting` -> `monstertruck_sketch`.
-- `draw` -> `sketch` or `builder`. Prefer `builder` if matching `monstertruck-modeling`; prefer `draw` only if this is intentionally user-facing drafting syntax.
+- `truck-drafting` -> `truck-craft-sketch`.
+- `truck_drafting` -> `truck_craft_sketch`.
+- `draw` -> `sketch` or `builder`. Prefer `builder` if matching `truck-craft-modeling`; prefer `draw` only if this is intentionally user-facing drafting syntax.
 - `geom_impls.rs` -> `construction.rs` or `algorithms.rs`.
 - `corner.rs` can stay if it only contains corner treatments; otherwise split into `fillet.rs` and `chamfer.rs`.
 
@@ -395,7 +395,7 @@ Docs wording:
 - Replace "inter control points" with "interior control points".
 - All comments must end in periods.
 - First references to types in docs need links per repo policy.
-- Examples must use `monstertruck_sketch`, not `truck_drafting`.
+- Examples must use `truck_craft_sketch`, not `truck_drafting`.
 
 ### Functional concerns before integration
 
@@ -428,7 +428,7 @@ Docs wording:
 
 5. Generic curve enum overlap.
 
-   `geometry.rs` defines a new 2D `Curve` enum that overlaps with existing modeling/geometry curve concepts. Before landing, decide whether sketch owns its own curve enum or reuses/re-exports existing `monstertruck-modeling` 2D curves.
+   `geometry.rs` defines a new 2D `Curve` enum that overlaps with existing modeling/geometry curve concepts. Before landing, decide whether sketch owns its own curve enum or reuses/re-exports existing `truck-craft-modeling` 2D curves.
 
 6. Fillet/chamfer semantics on wires.
 
@@ -454,7 +454,7 @@ Docs wording:
 
    Recommendation:
 
-   - Avoid broad prelude re-exports in `monstertruck-sketch`.
+   - Avoid broad prelude re-exports in `truck-craft-sketch`.
    - Provide a small `prelude` module instead.
    - Re-export only essential geometry/topology aliases.
 
@@ -463,7 +463,7 @@ Docs wording:
 Use this landing sequence:
 
 1. Copy upstream `truck-drafting` into a temporary branch only.
-2. Rename crate and imports to `monstertruck-sketch`.
+2. Rename crate and imports to `truck-craft-sketch`.
 3. Apply naming cleanup before adding it to the workspace.
 4. Add a narrow `prelude`.
 5. Make panicking wrappers an explicit API decision.
@@ -474,8 +474,8 @@ Use this landing sequence:
 
 Keep a note in this file and mine only these parts:
 
-- Tangent circular arc construction into `monstertruck-modeling`.
-- Specific fillet/chamfer tests as future `monstertruck-sketch` acceptance tests.
+- Tangent circular arc construction into `truck-craft-modeling`.
+- Specific fillet/chamfer tests as future `truck-craft-sketch` acceptance tests.
 - Connector algorithms only after their tolerance/scaling behavior is redesigned.
 
 ## Recommended order
@@ -485,10 +485,10 @@ Keep a note in this file and mine only these parts:
 3. Port the safe subset of `7b1f4171` surface-division recursion/hash fix.
 4. Optionally port `6c135abc` ASCII STL header compatibility.
 5. Design and port active B-spline basis windows with current names and `SmallVec`.
-6. Port tangent circular arcs into `monstertruck-modeling` with cleaned names.
+6. Port tangent circular arcs into `truck-craft-modeling` with cleaned names.
 7. Reassess assembly STEP output.
 8. Reassess offset geometry.
-9. Reassess `monstertruck-sketch`; do not make it public until the API cleanup above is done.
+9. Reassess `truck-craft-sketch`; do not make it public until the API cleanup above is done.
 
 ## Notes for future syncs
 
@@ -498,7 +498,7 @@ Keep a note in this file and mine only these parts:
 - Do not advance the merge-base in this file until audited ports land.
 - Treat drafting, fillet, offset, and assembly as independent projects, not as part of routine upstream sync.
 
-## Resolved: `monstertruck-solid` boolean-op regressions
+## Resolved: `truck-craft-solid` boolean-op regressions
 
 **Status: fixed 2026-05-15.** All four previously failing tests now pass:
 
@@ -511,13 +511,13 @@ Keep a note in this file and mine only these parts:
 
 Three files were reverted to their `700138cb~1` content, then forward-ported with the `D1`/`D2` -> `CurveParameter`/`SurfaceParameter` renames and (in `divide_face/mod.rs`) the `Face::try_new`-returns-`Result` API update:
 
-- `monstertruck-solid/src/transversal/integrate/mod.rs`
-- `monstertruck-solid/src/transversal/loops_store/mod.rs`
-- `monstertruck-solid/src/transversal/divide_face/mod.rs`
+- `truck-craft-solid/src/transversal/integrate/mod.rs`
+- `truck-craft-solid/src/transversal/loops_store/mod.rs`
+- `truck-craft-solid/src/transversal/divide_face/mod.rs`
 
 The public `and`, `or`, `difference`, `symmetric_difference` keep their `Result<Solid<...>, ShapeOpsError>` signatures via a thin wrapper in `integrate/mod.rs` that maps the internal `Option`-returning algorithm into a `Result` + runs `Solid::try_new` for the final manifold check. `ShapeOpsError` was simplified to three variants: `InvalidTolerance`, `Internal { operation }`, `InvalidOutputShell { operation, source }`.
 
-For `healing::tests::step_import` (which fails at parent too -- pre-dates `700138cb`), a new `monstertruck-solid/src/healing/strip_seam_edges.rs` pass runs *after* `split_closed_faces`. When a wire visits the same edge index twice with opposite orientations -- the canonical STEP seam pattern for cylinders and cones -- the pass cuts the wire at the seam edge and emits two simple wires on the same face. STEP fixtures `occt-cylinder.step`, `occt-cone.step`, and `abc-0008.step` all go through cleanly.
+For `healing::tests::step_import` (which fails at parent too -- pre-dates `700138cb`), a new `truck-craft-solid/src/healing/strip_seam_edges.rs` pass runs *after* `split_closed_faces`. When a wire visits the same edge index twice with opposite orientations -- the canonical STEP seam pattern for cylinders and cones -- the pass cuts the wire at the seam edge and emits two simple wires on the same face. STEP fixtures `occt-cylinder.step`, `occt-cone.step`, and `abc-0008.step` all go through cleanly.
 
 ### Test-value updates
 
@@ -530,7 +530,7 @@ Volume (`2.0`) and bounding box (`(0,0,0)` -> `(1.5,1.5,2.0)`) assertions are un
 
 ### Original failure log (pre-fix, kept for historical reference)
 
-`cargo test -p monstertruck-solid --tests` fails four tests at HEAD as of 2026-05-15. All four predate the current session's work and trace back to commit `700138cb` ("feat: robust boolean ops (Result API), meta-crate feature gates, workspace fixes", 2026-03-03), which rewrote `monstertruck-solid/src/transversal/integrate/mod.rs` from a ~140-line passthrough into the current ~690-line algorithm (`process_one_pair_of_shells`, `try_cap_shell_with_existing_surfaces`, `try_build_solid` with `ShellCondition::Closed` validation).
+`cargo test -p truck-craft-solid --tests` fails four tests at HEAD as of 2026-05-15. All four predate the current session's work and trace back to commit `700138cb` ("feat: robust boolean ops (Result API), meta-crate feature gates, workspace fixes", 2026-03-03), which rewrote `truck-craft-solid/src/transversal/integrate/mod.rs` from a ~140-line passthrough into the current ~690-line algorithm (`process_one_pair_of_shells`, `try_cap_shell_with_existing_surfaces`, `try_build_solid` with `ShellCondition::Closed` validation).
 
 Failing tests, grouped by symptom:
 
@@ -541,11 +541,11 @@ Failing tests, grouped by symptom:
 2. `transversal::integrate::tests::adjacent_cubes_or`
    - Two stacked unit cubes; `or` returns a shell whose triangulated center of gravity is `[0.75, 0.75, 1.125]` instead of `[0.75, 0.75, 1.25]`. Volume + bounding box checks pass, so the boolean is producing a topologically reasonable shell but with a half-stair near `z = 1`. Looks like one face on the shared midplane is being kept (or dropped) by `and_or_unknown` when it should be the other way around.
 3. `healing::tests::step_import`
-   - Imports a series of bundled STEP samples; first failure is `NotSimpleWire` on one of `occt-cylinder.step`, `occt-cone.step`, `abc-0006.step`, `abc-0008.step`. Independent of the boolean-op rewrite -- this is in `monstertruck-solid/src/healing`.
+   - Imports a series of bundled STEP samples; first failure is `NotSimpleWire` on one of `occt-cylinder.step`, `occt-cone.step`, `abc-0006.step`, `abc-0008.step`. Independent of the boolean-op rewrite -- this is in `truck-craft-solid/src/healing`.
 
 ### Bisect result (2026-05-15)
 
-Confirmed by checking out `700138cb~1` in a worktree and re-running the same tests with a stubbed `fillet/tests.rs` (the stub is needed because `monstertruck-solid` tests do not compile at that commit for unrelated orphan-rule/`Result` alias reasons fixed in later commits):
+Confirmed by checking out `700138cb~1` in a worktree and re-running the same tests with a stubbed `fillet/tests.rs` (the stub is needed because `truck-craft-solid` tests do not compile at that commit for unrelated orphan-rule/`Result` alias reasons fixed in later commits):
 
 - `transversal::integrate::tests::punched_cube` -- **passes**.
 - `transversal::integrate::tests::adjacent_cubes_or` -- **passes**.
@@ -567,10 +567,10 @@ The hangs suggest the new `loops_store` rewrite produces intersection-curve outp
 The remaining options, in increasing scope:
 
 1. **Wholesale revert** of `integrate/mod.rs`, `loops_store/mod.rs`, and `divide_face/mod.rs` to the `700138cb~1` content, then forward-port the two later commits' `D1`/`D2` -> `CurveParameter`/`SurfaceParameter` and `attrs` -> `attributes` renames. Wraps the resulting `Option<Solid>` returns in `Result<Solid, ShapeOpsError>` at the `and`/`or`/`difference`/`symmetric_difference` boundary so the public API stays stable. Cost: forfeits the multi-point voting, healing capper, detailed diagnostics, and search loop introduced by `700138cb`.
-2. **Pair-debug** the new code path with `MT_BOOL_DEBUG_BOUNDARY=1 MT_BOOL_DEBUG_COUNTS=1 MT_BOOL_DEBUG_CAP=1 cargo test -p monstertruck-solid -- punched_cube --nocapture` and step through the `loops_store` rewrite to find the intersection-curve mis-stitching that drops the cap face. Cost: substantial domain-specific time; likely days, not minutes.
+2. **Pair-debug** the new code path with `MT_BOOL_DEBUG_BOUNDARY=1 MT_BOOL_DEBUG_COUNTS=1 MT_BOOL_DEBUG_CAP=1 cargo test -p truck-craft-solid -- punched_cube --nocapture` and step through the `loops_store` rewrite to find the intersection-curve mis-stitching that drops the cap face. Cost: substantial domain-specific time; likely days, not minutes.
 3. **Accept the regression** and gate the four tests with `#[ignore]` + a doc-comment explaining the bisect (not recommended -- silences the only regression signal we have).
 
-If the AND/OR signature can change back to `Option<Solid>`, option 1 collapses to a near-mechanical "git revert these three files + apply the two rename commits". `solid::and`, `solid::or`, `solid::difference`, and `solid::symmetric_difference` are the only public entry points and the call sites in `monstertruck-solid/examples` already `.unwrap()` the result.
+If the AND/OR signature can change back to `Option<Solid>`, option 1 collapses to a near-mechanical "git revert these three files + apply the two rename commits". `solid::and`, `solid::or`, `solid::difference`, and `solid::symmetric_difference` are the only public entry points and the call sites in `truck-craft-solid/examples` already `.unwrap()` the result.
 
 `step_import` is unrelated; investigate separately by splitting the test by fixture (`occt-cylinder.step`, `occt-cone.step`, `abc-0006.step`, `abc-0008.step`) and checking whether the failure is in the parser (`load::Table::from_step`) or in `healing::split_closed_face`.
 

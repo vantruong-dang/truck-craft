@@ -6,10 +6,10 @@ use super::super::check::{
 };
 use crate::BenchCase;
 use crate::Suite;
-use monstertruck_modeling::*;
-use monstertruck_solid::{and, or};
 use std::f64::consts::PI;
 use std::result::Result;
+use truck_craft_modeling::*;
+use truck_craft_solid::{and, or};
 
 /// Returns all Suite B cases.
 pub fn cases() -> Vec<BenchCase> {

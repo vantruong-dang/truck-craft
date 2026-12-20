@@ -1,0 +1,42 @@
+[package]
+name = "truck-craft-modeling"
+version = "0.4.3"
+authors = ["Yoshinori Tanimura <tanimura@ricos.co.jp>", "Moritz Moeller <virtualritz@protonmail.com>"]
+edition = "2024"
+description = "Integrated geometric and topological modeling algorithms"
+homepage = "https://github.com/virtualritz/monstertruck"
+repository = "https://github.com/virtualritz/monstertruck"
+license = "Apache-2.0"
+
+keywords = ["truck", "graphics"]
+categories = ["graphics"]
+
+[features]
+default = []
+fillet = ["truck-craft-fillet"]
+font = ["dep:ttf-parser"]
+
+[dependencies]
+derive_more = { workspace = true }
+itertools = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+truck-craft-core = { workspace = true }
+truck-craft-geometry = { workspace = true }
+truck-craft-traits = { workspace = true, features = ["derive"] }
+truck-craft-mesh = { workspace = true }
+truck-craft-fillet = { workspace = true, optional = true }
+truck-craft-topology = { workspace = true }
+rayon = { workspace = true }
+ttf-parser = { workspace = true, optional = true }
+# `web_time::Instant` is `std::time::Instant` on native and falls back to the
+# browser performance clock on wasm32, where `std::time::Instant::now()` panics.
+web-time = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+proptest = { workspace = true }
+serde_json = { workspace = true }
+truck-craft-core = { workspace = true }
+truck-craft-topology = { workspace = true }

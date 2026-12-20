@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# publish.sh -- Publish all monstertruck crates to crates.io in dependency order.
+# publish.sh -- Publish all truck-craft crates to crates.io in dependency order.
 #
 # Usage:
 #   ./scripts/publish.sh          # Dry-run (default)
@@ -17,25 +17,25 @@ fi
 
 # Topological order (leaves first, dependents later).
 #
-# `monstertruck-solid` precedes `monstertruck-modeling` because modeling
+# `truck-craft-solid` precedes `truck-craft-modeling` because modeling
 # has `solid` as an optional real dependency (the `fillet` feature), while
 # solid only references modeling as a dev-dependency.
 CRATES=(
-    monstertruck-core
-    monstertruck-derive
-    monstertruck-assembly
-    monstertruck-traits
-    monstertruck-gpu
-    monstertruck-mesh
-    monstertruck-geometry
-    monstertruck-topology
-    monstertruck-meshing
-    monstertruck-solid
-    monstertruck-modeling
-    monstertruck-step
-    monstertruck-render
-    monstertruck-wasm
-    monstertruck
+    truck-craft-core
+    truck-craft-derive
+    truck-craft-assembly
+    truck-craft-traits
+    truck-craft-gpu
+    truck-craft-mesh
+    truck-craft-geometry
+    truck-craft-topology
+    truck-craft-meshing
+    truck-craft-solid
+    truck-craft-modeling
+    truck-craft-step
+    truck-craft-render
+    truck-craft-wasm
+    truck-craft
 )
 
 # Seconds to wait between publishes for crates.io index propagation.
