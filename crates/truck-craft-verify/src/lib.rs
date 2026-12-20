@@ -10,7 +10,10 @@ pub use geometry::{
     self_intersection_count, shared_edge_watertightness, unmatched_triangle_edge_count,
 };
 mod winding;
-pub use winding::{AntipodalWindingReport, antipodal_winding_report, generalized_winding_number};
+pub use winding::{
+    AntipodalWindingReport, antipodal_winding_report, generalized_winding_number,
+    scale_relative_tolerance,
+};
 
 /// One measured verification check.
 #[derive(Clone, Debug, PartialEq, Serialize)]
