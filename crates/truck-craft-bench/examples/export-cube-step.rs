@@ -1,16 +1,16 @@
 //! Writes a unit-cube STEP model for external oracle checks.
 
-use monstertruck_io::step::save::{CompleteStepDisplay, StepHeaderDescriptor, StepModel};
-use monstertruck_modeling::{BoundingBox, Point3, primitive};
 use std::error::Error;
 use std::path::PathBuf;
+use truck_craft_io::step::save::{CompleteStepDisplay, StepHeaderDescriptor, StepModel};
+use truck_craft_modeling::{BoundingBox, Point3, primitive};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let output = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
         .ok_or("usage: export-cube-step <output.step>")?;
-    let cube: monstertruck_modeling::Solid = primitive::cuboid(BoundingBox::from_iter([
+    let cube: truck_craft_modeling::Solid = primitive::cuboid(BoundingBox::from_iter([
         Point3::new(0.0, 0.0, 0.0),
         Point3::new(1.0, 1.0, 1.0),
     ]));

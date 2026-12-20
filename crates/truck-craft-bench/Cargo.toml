@@ -8,13 +8,13 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-monstertruck-io = { workspace = true, features = ["step"] }
-monstertruck-geometry = { workspace = true }
-monstertruck-healing = { workspace = true }
-monstertruck-meshing = { workspace = true }
-monstertruck-modeling = { workspace = true, features = ["fillet"] }
-monstertruck-solid = { workspace = true }
-monstertruck-topology = { workspace = true }
+truck-craft-io = { workspace = true, features = ["step"] }
+truck-craft-geometry = { workspace = true }
+truck-craft-healing = { workspace = true }
+truck-craft-meshing = { workspace = true }
+truck-craft-modeling = { workspace = true, features = ["fillet"] }
+truck-craft-solid = { workspace = true }
+truck-craft-topology = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 truck-craft-verify = { workspace = true }

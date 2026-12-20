@@ -7,8 +7,8 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-monstertruck-topology = { workspace = true }
-monstertruck-geometry = { workspace = true }
+truck-craft-topology = { workspace = true }
+truck-craft-geometry = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]

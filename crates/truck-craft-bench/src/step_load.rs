@@ -3,15 +3,15 @@
 //! The kernel's `Solid::new` demands closed, oriented shells. STEP files coming
 //! from other CAD systems routinely arrive short of faces or with inward-facing
 //! orientation, so every load goes through the healing path
-//! [`monstertruck_healing::extract_healed_trimmed_solid`] and is mapped back to
-//! `monstertruck_modeling` geometry. Any face class the loader or the mapping
+//! [`truck_craft_healing::extract_healed_trimmed_solid`] and is mapped back to
+//! `truck_craft_modeling` geometry. Any face class the loader or the mapping
 //! cannot represent yields an explicit `SKIP`/`FAIL` -- never a silent pass.
 
-use monstertruck_io::step::load::{
+use truck_craft_io::step::load::{
     Table,
     step_geometry::{Curve3D, Surface as StepSurface},
 };
-use monstertruck_modeling::*;
+use truck_craft_modeling::*;
 
 /// Healing tolerances tried per body, from the coarsest common CAD gap down.
 const HEALING_TOLERANCES: [f64; 4] = [1.0e-4, 1.0e-3, 1.0e-5, 1.0e-6];
@@ -35,7 +35,7 @@ pub fn load_step_bodies(path: &std::path::Path) -> std::result::Result<Vec<Solid
         let mut healed = None;
         let mut last_error = String::new();
         for tolerance in HEALING_TOLERANCES {
-            match monstertruck_healing::extract_healed_trimmed_solid(csolid.clone(), tolerance) {
+            match truck_craft_healing::extract_healed_trimmed_solid(csolid.clone(), tolerance) {
                 Ok(trimmed) => {
                     healed = Some(trimmed);
                     break;
@@ -102,7 +102,7 @@ mod tests {
         for shell in solid.boundaries() {
             assert_eq!(
                 shell.shell_condition(),
-                monstertruck_topology::shell::ShellCondition::Closed
+                truck_craft_topology::shell::ShellCondition::Closed
             );
         }
     }

@@ -1,6 +1,10 @@
 //! Shared invariant checks and solid constructors for benchmark cases.
 
 use std::result::Result;
+use truck_craft_meshing::prelude::*;
+use truck_craft_modeling::*;
+use truck_craft_solid::ShapeOpsError;
+use truck_craft_topology::shell::ShellCondition;
 use truck_craft_verify::{
     AntipodalWindingReport, TriangleMesh, antipodal_winding_report, verify_shells_with_geometry,
 };
