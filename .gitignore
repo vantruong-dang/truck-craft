@@ -35,3 +35,6 @@ node_modules/
 
 # External benchmark corpora are fetched into this directory and never committed.
 /truck-craft-bench/corpus/
+
+# Local research papers and notes: read for the mathematics, never committed.
+/research/
