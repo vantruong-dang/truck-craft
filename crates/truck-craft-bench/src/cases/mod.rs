@@ -9,3 +9,4 @@ pub mod suite_f;
 pub mod suite_g;
 pub mod suite_h;
 pub mod suite_i;
+pub mod suite_m;

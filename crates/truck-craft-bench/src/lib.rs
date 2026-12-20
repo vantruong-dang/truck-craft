@@ -1,6 +1,6 @@
 //! Baseline and regression benchmark harness for `truck-craft`.
 //!
-//! The harness groups cases into nine suites:
+//! The harness groups cases into ten suites:
 //!
 //! - `A` -- coplanar and small-hole regressions.
 //! - `B` -- analytic and curved SSI cases.
@@ -11,6 +11,7 @@
 //! - `G` -- real-world STEP ingestion.
 //! - `H` -- multi-edge fillet, shelling/thickening and scale stress.
 //! - `I` -- research-derived NURBS overlap and curved Boolean probes.
+//! - `M` -- MassingCraft architectural massing cases.
 //!
 //! Every case returns `Ok(())` only after the `Ok` result has passed the
 //! invariant checks in [`check::assert_valid_solid`] and the expected volume
@@ -53,6 +54,8 @@ pub enum Suite {
     H,
     /// Research-derived NURBS overlap and curved Boolean probes.
     I,
+    /// MassingCraft architectural massing cases.
+    M,
 }
 
 impl Suite {
@@ -68,6 +71,7 @@ impl Suite {
             Self::G => "G",
             Self::H => "H",
             Self::I => "I",
+            Self::M => "M",
         }
     }
 
@@ -83,6 +87,7 @@ impl Suite {
             Self::G => "Real-world STEP ingestion",
             Self::H => "Multi-edge fillet, shelling/thickening and scale stress",
             Self::I => "Research adversarial NURBS and curved Boolean probes",
+            Self::M => "MassingCraft architectural massing",
         }
     }
 
@@ -98,6 +103,7 @@ impl Suite {
             "G" => Some(Self::G),
             "H" => Some(Self::H),
             "I" => Some(Self::I),
+            "M" => Some(Self::M),
             _ => None,
         }
     }
@@ -208,6 +214,7 @@ pub fn all_cases() -> Vec<BenchCase> {
     cases.extend(cases::suite_g::cases());
     cases.extend(cases::suite_h::cases());
     cases.extend(cases::suite_i::cases());
+    cases.extend(cases::suite_m::cases());
     cases
 }
 
@@ -425,6 +432,7 @@ pub fn run_all() -> Vec<CaseRecord> {
         Suite::G,
         Suite::H,
         Suite::I,
+        Suite::M,
     ])
 }
 
@@ -520,6 +528,7 @@ pub fn summary_report(records: &[CaseRecord]) -> String {
         Suite::G,
         Suite::H,
         Suite::I,
+        Suite::M,
     ] {
         if !records.iter().any(|record| record.suite == suite) {
             continue;

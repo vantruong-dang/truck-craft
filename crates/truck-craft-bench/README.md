@@ -70,6 +70,7 @@ Pass those file paths with `--oracle-step` to run the external tools too.
 | G | Four ABC Dataset STEP files (`abc-0000`, `0006`, `0008`, `0035`) parsed from the configured local corpus, plus Boolean/fillet round-trips. |
 | H | Multi-edge fillet, shelling/thickening and scale stress. |
 | I | Research adversarial NURBS overlap and curved Boolean probes. |
+| M | MassingCraft architectural massing: stepped tower, flat-cut dome roof, B-spline loft with a lift core. |
 
 Every `Ok` solid is checked for non-empty closed oriented shells, geometric
 consistency, non-empty triangulation, finite volume and a volume bound. The
