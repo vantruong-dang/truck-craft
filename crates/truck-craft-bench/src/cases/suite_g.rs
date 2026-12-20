@@ -192,7 +192,7 @@ fn abc_boolean_cut(name: &str, use_box: bool) -> Result<(), String> {
             errors.join("; ")
         ));
     };
-    let export = write_step(&format!("g_{name}_boolean_cut"), &result);
+    let export = write_step(&format!("{}_boolean_cut", step_token(name)), &result);
     let audit = audit_solid(&format!("{name} boolean cut"), &result, 0.01).map_err(|error| {
         format!(
             "{error} (shells={}, mesh_volume={:.9e}, source_volume={:.9e}, {})",
@@ -255,7 +255,7 @@ fn step_fillet_multi_edge_roundtrip() -> Result<(), String> {
     let filleted = Solid::try_new(vec![shell]).map_err(|error| format!("try_new: {error:?}"))?;
     let expected = 4000.0 - 4.0 * 20.0 * radius * radius * (1.0 - std::f64::consts::PI / 4.0);
     let audit = audit_solid("plate multi-edge fillet", &filleted, 0.01)?;
-    let export_note = write_step("g_step_fillet_multi_edge_roundtrip", &filleted)
+    let export_note = write_step("step_fillet_multi_edge_roundtrip", &filleted)
         .and_then(|path| {
             let reloaded = load_step_bodies(&path)?;
             let reloaded_volume = reloaded
@@ -337,7 +337,7 @@ fn abc_fillet_roundtrip(name: &str) -> Result<(), String> {
     })?;
     let filleted = Solid::try_new(vec![shell]).map_err(|error| format!("try_new: {error:?}"))?;
     let volume = mesh_volume(&filleted);
-    let exported = write_step(&format!("g_{name}_fillet_roundtrip"), &filleted)?;
+    let exported = write_step(&format!("{}_fillet_roundtrip", step_token(name)), &filleted)?;
     let reloaded = load_step_bodies(&exported)?;
     let reloaded_volume = reloaded.first().map(mesh_volume).unwrap_or(0.0);
     if volume >= original_volume {
@@ -365,6 +365,11 @@ fn abc_fillet_roundtrip(name: &str) -> Result<(), String> {
 
 fn mesh_volume(solid: &Solid) -> f64 {
     solid.triangulation(0.01).to_polygon().volume()
+}
+
+/// Turns a STEP fixture file name into the case-id token used for exports.
+fn step_token(name: &str) -> String {
+    name.trim_end_matches(".step").replace('-', "_")
 }
 
 fn write_step(name: &str, solid: &Solid) -> Result<PathBuf, String> {

@@ -399,10 +399,13 @@ fn compare_truth(
         (None, _) => expected_points.is_empty() && segments.is_empty(),
         _ => false,
     };
-    let passed = topology_matches && geometry_matches && all_finite;
+    let pcurve_gap = measure_pcurve_gap(patch_a, patch_b, &result);
+    let pcurve_matches =
+        pcurve_gap.is_finite() && tolerance.is_some_and(|value| pcurve_gap <= value);
+    let passed = topology_matches && geometry_matches && all_finite && pcurve_matches;
     let detail = if passed {
         format!(
-            "nurbs_ssi match; exp=({},cl={},sg={},iso={}) got=({},cl={},sg={},iso={}); coinc={}; surf_res={max_surface_residual:.3e}; uv_ovf={max_uv_overflow:.3e}",
+            "nurbs_ssi match; exp=({},cl={},sg={},iso={}) got=({},cl={},sg={},iso={}); coinc={}; surf_res={max_surface_residual:.3e}; pcurve_gap={pcurve_gap:.3e}; uv_ovf={max_uv_overflow:.3e}",
             branches.len(),
             expected_closed,
             expected_singular,
@@ -415,7 +418,7 @@ fn compare_truth(
         )
     } else {
         format!(
-            "topology_match={topology_matches}; geometry_match={geometry_matches}; all_finite={all_finite}; exp=({},cl={},sg={},iso={}) got=({},cl={},sg={},iso={}); coinc={}; surf_res={max_surface_residual:.3e}; uv_ovf={max_uv_overflow:.3e}",
+            "topology_match={topology_matches}; geometry_match={geometry_matches}; pcurve_match={pcurve_matches}; all_finite={all_finite}; exp=({},cl={},sg={},iso={}) got=({},cl={},sg={},iso={}); coinc={}; surf_res={max_surface_residual:.3e}; pcurve_gap={pcurve_gap:.3e}; uv_ovf={max_uv_overflow:.3e}",
             branches.len(),
             expected_closed,
             expected_singular,
@@ -427,7 +430,7 @@ fn compare_truth(
             result.has_coincident_region,
         )
     };
-    record(
+    let mut scored = record(
         id,
         family,
         if passed { "pass" } else { "fail" },
@@ -438,7 +441,43 @@ fn compare_truth(
             tolerance,
         ),
         detail,
-    )
+    );
+    scored.max_pcurve_gap = pcurve_gap.is_finite().then_some(pcurve_gap);
+    scored
+}
+
+fn measure_pcurve_gap(
+    patch_a: &GeneralSurfacePatch,
+    patch_b: &GeneralSurfacePatch,
+    result: &NurbsIntersection,
+) -> f64 {
+    let branch_gaps = result.branches.iter().flat_map(|branch| {
+        branch
+            .uv_a
+            .iter()
+            .zip(&branch.uv_b)
+            .filter_map(|(&uv_a, &uv_b)| {
+                Some(
+                    eval_patch_checked(patch_a, uv_a)?.distance(eval_patch_checked(patch_b, uv_b)?),
+                )
+            })
+    });
+    let singular_gaps = result.singular_points.iter().filter_map(|entry| {
+        Some(
+            eval_patch_checked(patch_a, entry.uv_a)?
+                .distance(eval_patch_checked(patch_b, entry.uv_b)?),
+        )
+    });
+    let isolated_gaps = result.isolated_points.iter().filter_map(|entry| {
+        Some(
+            eval_patch_checked(patch_a, entry.uv_a)?
+                .distance(eval_patch_checked(patch_b, entry.uv_b)?),
+        )
+    });
+    branch_gaps
+        .chain(singular_gaps)
+        .chain(isolated_gaps)
+        .fold(0.0_f64, f64::max)
 }
 
 fn measure_sample_residuals(
@@ -632,6 +671,7 @@ fn record(
         actual_branches,
         max_truth_deviation,
         coverage_tolerance,
+        max_pcurve_gap: None,
         detail,
     }
 }

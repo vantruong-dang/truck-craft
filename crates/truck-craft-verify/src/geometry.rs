@@ -5,7 +5,7 @@ use monstertruck_geometry::prelude::{
     SearchParameter, SurfaceParameter,
 };
 use monstertruck_topology::{EdgeId, Shell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Position-indexed triangle mesh used by the self-intersection checker.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -25,6 +25,19 @@ pub struct GeometryMeasurements {
     pub max_vertex_edge_deviation: f64,
     /// Number of intersecting triangle pairs without shared vertices.
     pub self_intersection_count: usize,
+}
+
+/// Counts triangle-mesh edges that do not have exactly two incident triangles.
+pub fn unmatched_triangle_edge_count(mesh: &TriangleMesh) -> usize {
+    let mut edges = BTreeMap::<(usize, usize), usize>::new();
+    mesh.triangles.iter().for_each(|triangle| {
+        (0..3).for_each(|index| {
+            let a = triangle[index];
+            let b = triangle[(index + 1) % 3];
+            *edges.entry((a.min(b), a.max(b))).or_default() += 1;
+        });
+    });
+    edges.values().filter(|uses| **uses != 2).count()
 }
 
 #[derive(Clone)]

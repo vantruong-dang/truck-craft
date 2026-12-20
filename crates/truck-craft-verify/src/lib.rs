@@ -7,7 +7,10 @@ use std::{collections::HashSet, fmt::Debug};
 mod geometry;
 pub use geometry::{
     GeometryMeasurements, TriangleMesh, measure_edge_face_deviation, self_intersection_count,
+    unmatched_triangle_edge_count,
 };
+mod winding;
+pub use winding::{AntipodalWindingReport, antipodal_winding_report, generalized_winding_number};
 
 /// One measured verification check.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -616,6 +619,12 @@ mod tests {
             })
             .collect();
         assert_eq!(self_intersection_count(&cube, 1.0e-8), 0);
+        assert_eq!(unmatched_triangle_edge_count(&cube), 0);
+        let open = TriangleMesh {
+            vertices: cube.vertices.clone(),
+            triangles: cube.triangles[..11].to_vec(),
+        };
+        assert!(unmatched_triangle_edge_count(&open) > 0);
         assert_eq!(
             self_intersection_count(
                 &TriangleMesh {
