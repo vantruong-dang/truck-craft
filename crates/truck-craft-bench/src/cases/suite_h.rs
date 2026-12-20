@@ -79,6 +79,21 @@ pub fn cases() -> Vec<BenchCase> {
             shelling_near_overflow
         ),
         case!(
+            "fillet_pyramid_apex_4edge_vertex",
+            "square pyramid apex with four converging edges: four-edge vertex blend",
+            fillet_pyramid_apex_4edge_vertex
+        ),
+        case!(
+            "shelling_sharp_corner_overflow",
+            "hollow a sharp-cornered block past the offset self-intersection limit",
+            shelling_sharp_corner_overflow
+        ),
+        case!(
+            "shelling_nurbs_curved",
+            "hollow a curved NURBS block",
+            shelling_nurbs_curved
+        ),
+        case!(
             "plate_grid_holes_64",
             "plate with 64 sequential holes: O(n^2) stress and timing mark",
             plate_grid_holes_64
@@ -534,6 +549,126 @@ fn plate_grid_holes_64() -> Result<(), String> {
     let polygon_area = 0.5 * division as f64 * radius * radius * (2.0 * PI / division as f64).sin();
     let expected = 80.0 * 50.0 * 2.0 - 64.0 * polygon_area * 2.0;
     assert_valid_solid("64-hole plate", &solid, expected, 5.0e-3, 0.001)
+}
+
+/// Fillets the four lateral edges that meet at the apex of a square pyramid.
+///
+/// Four edges at one vertex is the D.2 vertex-blend case the current backend
+/// rejects; an `Ok` result is still audited against the pyramid volume.
+fn fillet_pyramid_apex_4edge_vertex() -> Result<(), String> {
+    let corners = Vertex::from_points([
+        Point3::new(-5.0, -5.0, 0.0),
+        Point3::new(5.0, -5.0, 0.0),
+        Point3::new(5.0, 5.0, 0.0),
+        Point3::new(-5.0, 5.0, 0.0),
+    ]);
+    let apex = builder::vertex(Point3::new(0.0, 0.0, 10.0));
+    let base_edges: Vec<Edge> = (0..4)
+        .map(|index| builder::line(&corners[index], &corners[(index + 1) % 4]))
+        .collect();
+    let lateral_edges: Vec<Edge> = (0..4)
+        .map(|index| builder::line(&corners[index], &apex))
+        .collect();
+    let mut faces: Vec<Face> = (0..4)
+        .map(|index| {
+            let wire: Wire = wire![
+                base_edges[index].clone(),
+                lateral_edges[(index + 1) % 4].clone(),
+                lateral_edges[index].inverse(),
+            ];
+            let plane = Plane::new(
+                corners[index].point(),
+                corners[(index + 1) % 4].point(),
+                apex.point(),
+            );
+            Face::new(vec![wire], plane.into())
+        })
+        .collect();
+    let base_wire: Wire = wire![
+        base_edges[0].clone(),
+        base_edges[1].clone(),
+        base_edges[2].clone(),
+        base_edges[3].clone(),
+    ];
+    let mut base = Face::new(
+        vec![base_wire],
+        Plane::new(corners[0].point(), corners[1].point(), corners[2].point()).into(),
+    );
+    base.invert();
+    faces.push(base);
+    let pyramid = Solid::try_new(vec![faces.into()])
+        .map_err(|error| format!("square pyramid is invalid: {error:?}"))?;
+    let shell = pyramid
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| "square pyramid has no shell".to_owned())?;
+    let apex_point = apex.point();
+    let apex_edges: Vec<Edge> = unique_edges(&shell)
+        .into_iter()
+        .filter(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            (a - apex_point).magnitude() < 1.0e-9 || (b - apex_point).magnitude() < 1.0e-9
+        })
+        .collect();
+    if apex_edges.len() != 4 {
+        return Err(format!(
+            "expected 4 edges at the pyramid apex, found {}",
+            apex_edges.len()
+        ));
+    }
+    let mut shell = shell;
+    match fillet_edges(&mut shell, &apex_edges, Some(&FilletOptions::constant(1.0))) {
+        Ok(()) => {
+            let result =
+                Solid::try_new(vec![shell]).map_err(|error| format!("try_new: {error:?}"))?;
+            let audit = audit_solid("four-edge pyramid apex fillet", &result, 0.01)?;
+            let original = 100.0 * 10.0 / 3.0;
+            if audit.volume >= original || audit.volume <= 0.5 * original {
+                Err(format!(
+                    "four-edge pyramid apex fillet: volume {:.6}, expected between {:.3} and {original:.3}",
+                    audit.volume,
+                    0.5 * original
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) => Err(format!(
+            "FAIL (vertex blend unsupported): 4-edge pyramid apex fillet refused: {error}"
+        )),
+    }
+}
+
+/// Shelling a sharp-cornered block where the inward offset runs out of room.
+///
+/// SolidCraft 0.68.0 reference on a 40 x 30 x 20 block, top face removed:
+/// thickness 14.9 mm gives closed=true volume=23989.596 mm^3, V/E/F=16/24/11;
+/// thickness 15.1 mm is refused fail-closed with "the wall may be too thick:
+/// no room for a cavity could be shown inside the body".
+fn shelling_sharp_corner_overflow() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]);
+    let volume = mesh_volume(&block);
+    Err(format!(
+        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
+         Builder block volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: 14.9 mm wall -> closed=true volume=23989.596 mm^3, V=16 E=24 F=11; \
+         15.1 mm wall -> fail-closed (\"the wall may be too thick: no room for a cavity could be shown inside the body\")"
+    ))
+}
+
+/// Shelling a curved NURBS block.
+///
+/// SolidCraft 0.68.0 documents that shelling refuses bodies with lofted or
+/// swept faces ("offset: only bodies with planes, cylinders, cones, spheres and
+/// tori"), so the expected reference behaviour here is an explicit refusal.
+fn shelling_nurbs_curved() -> Result<(), String> {
+    let block = crate::cases::suite_i::wavy_block([0.0, 0.0, 0.0], 20.0, 0.5, 10.0)?;
+    let volume = mesh_volume(&block);
+    Err(format!(
+        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
+         Builder NURBS block volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell refuses lofted/swept faces \
+         (\"offset: only bodies with planes, cylinders, cones, spheres and tori\"), so the expected outcome is an explicit refusal"
+    ))
 }
 
 fn mesh_volume(solid: &Solid) -> f64 {

@@ -438,6 +438,63 @@ mod tests {
     }
 
     #[test]
+    fn winding_stays_integral_across_ten_orders_of_scale() {
+        let base = tetrahedron();
+        let mut scale = 1.0e-5;
+        while scale <= 1.0e5 {
+            let mesh = TriangleMesh {
+                vertices: base
+                    .vertices
+                    .iter()
+                    .map(|point| point.map(|coordinate| coordinate * scale))
+                    .collect(),
+                triangles: base.triangles.clone(),
+            };
+            let inside = [0.25 * scale, 0.25 * scale, 0.25 * scale];
+            let outside = [5.0 * scale, 5.0 * scale, 5.0 * scale];
+            let inside_winding = generalized_winding_number(&mesh, inside);
+            let outside_winding = generalized_winding_number(&mesh, outside);
+            assert!(
+                (inside_winding - 1.0).abs() < 0.05,
+                "scale {scale:e}: inside winding {inside_winding}"
+            );
+            assert!(
+                outside_winding.abs() < 0.05,
+                "scale {scale:e}: outside winding {outside_winding}"
+            );
+            // A point just off a face, an edge and a vertex, plus the
+            // antipode of the interior point: finite and never outside the
+            // [0, 1] range of one shell (an integer sign flip would show).
+            let face_probe = [scale / 3.0, scale / 3.0, scale / 3.0 + 1.0e-3 * scale];
+            let edge_probe = [0.5 * scale, 0.5 * scale, 1.0e-3 * scale];
+            let vertex_probe = [scale * 1.001, 1.0e-3 * scale, 1.0e-3 * scale];
+            let antipode = [-inside[0], -inside[1], -inside[2]];
+            for probe in [face_probe, edge_probe, vertex_probe, antipode] {
+                let winding = generalized_winding_number(&mesh, probe);
+                assert!(
+                    winding.is_finite(),
+                    "scale {scale:e}: probe {probe:?} is not finite"
+                );
+                assert!(
+                    (-0.05..=1.05).contains(&winding),
+                    "scale {scale:e}: probe {probe:?} flipped to {winding}"
+                );
+            }
+            // Crossing the face must not reverse the winding order.
+            let inward = generalized_winding_number(
+                &mesh,
+                [scale / 3.0, scale / 3.0, scale / 3.0 - 1.0e-3 * scale],
+            );
+            let outward = generalized_winding_number(&mesh, face_probe);
+            assert!(
+                inward + 0.05 >= outward,
+                "scale {scale:e}: winding reverses across a face ({inward} < {outward})"
+            );
+            scale *= 10.0;
+        }
+    }
+
+    #[test]
     fn valid_tetrahedron_has_unit_winding_inside_and_zero_outside() {
         let mesh = tetrahedron();
         assert_near(

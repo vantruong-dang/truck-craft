@@ -593,6 +593,44 @@ mod tests {
     }
 
     #[test]
+    fn repeated_booleans_are_bit_exact() {
+        let base = check::cuboid([0.0; 3], [10.0; 3]);
+        let tool = check::cuboid([5.0, 5.0, -1.0], [15.0, 15.0, 5.0]);
+        let run = || {
+            let result = truck_craft_solid::or(&base, &tool, check::PLANAR_TOL).expect("union");
+            let audit = check::audit_solid("determinism", &result, 0.01).expect("audit");
+            let faces = result.face_iter().count();
+            let mut edges: Vec<[u64; 6]> = result
+                .boundaries()
+                .iter()
+                .flat_map(|shell| shell.edge_iter())
+                .map(|edge| {
+                    let (a, b) = (edge.front().point(), edge.back().point());
+                    [
+                        a.x.to_bits(),
+                        a.y.to_bits(),
+                        a.z.to_bits(),
+                        b.x.to_bits(),
+                        b.y.to_bits(),
+                        b.z.to_bits(),
+                    ]
+                })
+                .collect();
+            edges.sort_unstable();
+            edges.dedup();
+            (audit.volume.to_bits(), faces, edges)
+        };
+        let reference = run();
+        (0..4).for_each(|_| {
+            assert_eq!(
+                run(),
+                reference,
+                "boolean result is not deterministic across repeats"
+            )
+        });
+    }
+
+    #[test]
     fn classify_separates_skip_from_fail() {
         assert_eq!(classify(Ok(())), (Outcome::Pass, String::new()));
         assert_eq!(
