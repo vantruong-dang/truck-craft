@@ -11,7 +11,7 @@
 //! - `curved_grid_boolean_stress`: combined NURBS/curved Boolean stress.
 
 use super::super::check::{
-    PLANAR_TOL, audit_solid, audit_winding, cylinder_z, describe_error, sphere,
+    PLANAR_TOL, audit_solid, audit_winding, cylinder_z, describe_error, sphere, triangle_mesh,
 };
 use crate::{BenchCase, Suite};
 use std::f64::consts::TAU;
@@ -24,6 +24,9 @@ use truck_craft_geometry::prelude::{
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::{difference, or};
+use truck_craft_verify::{
+    antipodal_winding_report, self_intersection_count, shared_edge_watertightness,
+};
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {
@@ -63,6 +66,21 @@ pub fn cases() -> Vec<BenchCase> {
             "curved_grid_boolean_stress",
             "four cylinders and two spheres subtracted from a wavy NURBS block",
             curved_grid_boolean_stress
+        ),
+        case!(
+            "tess_near_touching_boundaries",
+            "JCDE tessellation: two hole boundaries 0.01 mm apart on one face",
+            tess_near_touching_boundaries
+        ),
+        case!(
+            "tess_endpoint_tangent_opposite_curvature",
+            "JCDE tessellation: shared endpoints with near-equal tangent and opposite curvature",
+            tess_endpoint_tangent_opposite_curvature
+        ),
+        case!(
+            "tess_non_monotone_boundary",
+            "JCDE tessellation: boundary curve whose parameter is not monotone",
+            tess_non_monotone_boundary
         ),
     ]
 }
@@ -126,7 +144,12 @@ fn rectangle_wire(origin: [f64; 3], size: f64) -> Wire {
 
 /// Extrudes a wavy face; the result has identical wavy caps `height` apart, so
 /// its volume is exactly `size^2 * height`.
-fn wavy_block(origin: [f64; 3], size: f64, amplitude: f64, height: f64) -> Result<Solid, String> {
+pub(crate) fn wavy_block(
+    origin: [f64; 3],
+    size: f64,
+    amplitude: f64,
+    height: f64,
+) -> Result<Solid, String> {
     let (face, _) = wavy_face(origin, size, amplitude)?;
     Ok(builder::extrude(&face, Vector3::unit_z() * height))
 }
@@ -434,4 +457,170 @@ fn curved_grid_boolean_stress() -> Result<(), String> {
         ));
     }
     audit_winding("curved-grid NURBS stress", &solid, 0.01).map(|_| ())
+}
+
+/// Runs the `SI == 0` tessellation gate on one solid.
+fn tessellation_gate(label: &str, solid: &Solid, chord: f64) -> Result<(), String> {
+    let mesh = triangle_mesh(solid, chord);
+    let intersections = self_intersection_count(&mesh, chord);
+    if intersections == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label}: tessellation has {intersections} self-intersecting triangle pairs at chord {chord} (watertightness {:?})",
+            shared_edge_watertightness(&mesh, chord)
+        ))
+    }
+}
+
+/// JCDE 2025/2026 case: a plate whose two hole boundaries nearly touch.
+fn tess_near_touching_boundaries() -> Result<(), String> {
+    let outer = rectangle_wire([0.0, 0.0, 0.0], 10.0);
+    let hole = |center: f64| -> Wire {
+        primitive::circle(
+            Point3::new(center + 1.0, 5.0, 0.0),
+            Point3::new(center, 5.0, 0.0),
+            Vector3::unit_z(),
+            24,
+        )
+        .inverse()
+    };
+    let face = Face::new(
+        vec![outer, hole(4.0), hole(6.01)],
+        Plane::new(
+            Point3::origin(),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        )
+        .into(),
+    );
+    let solid: Solid = builder::extrude(&face, Vector3::unit_z() * 2.0);
+    tessellation_gate("near-touching hole boundaries", &solid, 0.002)
+}
+
+/// JCDE 2025/2026 case: two arcs share their endpoints, with nearly equal
+/// tangents there but curvature of opposite sign.
+fn tess_endpoint_tangent_opposite_curvature() -> Result<(), String> {
+    let start = builder::vertex(Point3::new(0.0, 0.0, 0.0));
+    let end = builder::vertex(Point3::new(10.0, 0.0, 0.0));
+    let upper: Edge = builder::circle_arc(&start, &end, Point3::new(5.0, 2.0, 0.0));
+    let lower: Edge = builder::circle_arc(&end, &start, Point3::new(5.0, 1.0, 0.0));
+    let wire: Wire = wire![upper, lower];
+    let face = builder::try_attach_plane(&[wire])
+        .map_err(|error| format!("endpoint-tangent crescent was rejected: {error:?}"))?;
+    let solid: Solid = builder::extrude(&face, Vector3::unit_z());
+    tessellation_gate("endpoint-tangent crescent", &solid, 0.005)
+}
+
+/// JCDE 2025/2026 case: a boundary B-spline whose parameter is not monotone.
+fn tess_non_monotone_boundary() -> Result<(), String> {
+    let start = builder::vertex(Point3::new(0.0, 0.0, 0.0));
+    let end = builder::vertex(Point3::new(10.0, 0.0, 0.0));
+    let wiggly: Edge = builder::bezier(
+        &start,
+        &end,
+        vec![Point3::new(8.0, 3.0, 0.0), Point3::new(3.0, -3.0, 0.0)],
+    );
+    let back: Edge = builder::line(&end, &start);
+    let wire: Wire = wire![wiggly, back];
+    let face = Face::new(
+        vec![wire],
+        Plane::new(
+            Point3::origin(),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        )
+        .into(),
+    );
+    let solid: Solid = builder::extrude(&face, Vector3::unit_z());
+    tessellation_gate("non-monotone boundary", &solid, 0.01)
+}
+
+/// Runs the curved-grid scaling probe for the `--scaling` CLI switch.
+///
+/// Each row separates the Boolean cost (kernel SSI, classification and shell
+/// assembly), the TCB audit (tessellation included) and the Antipodal GWN
+/// probes. The split between SSI, classification and shell construction is
+/// internal to the kernel and not observable from this harness.
+pub fn scaling_table() -> String {
+    let mut table = String::from(
+        "| N | tools | Boolean ms | TCB+tessellation ms | Antipodal GWN ms | total ms | faces | outcome |\n| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n",
+    );
+    for grid in [2usize, 4, 8] {
+        let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scaling_row(grid)))
+            .unwrap_or_else(|_| format!("| {grid} | - | - | - | - | - | - | panicked |\n"));
+        table.push_str(&row);
+    }
+    table
+}
+
+fn scaling_row(n: usize) -> String {
+    let started = Instant::now();
+    let size = 20.0;
+    let height = 12.0;
+    let mut solid = match wavy_block([0.0, 0.0, 0.0], size, 0.6, height) {
+        Ok(solid) => solid,
+        Err(error) => {
+            return format!("| {n} | 0 | - | - | - | - | - | build failed: {error} |\n");
+        }
+    };
+    let boolean_started = Instant::now();
+    let side = ((n as f64).sqrt().ceil() as usize).max(1);
+    let mut tools = 0;
+    'grid: for i in 0..side {
+        for j in 0..side {
+            if tools == n {
+                break 'grid;
+            }
+            let x = 4.0 + (size - 8.0) * i as f64 / (side.saturating_sub(1)).max(1) as f64;
+            let y = 4.0 + (size - 8.0) * j as f64 / (side.saturating_sub(1)).max(1) as f64;
+            let drill = match cylinder_z(x, y, -1.0, 1.0, height + 2.0, 16) {
+                Ok(drill) => drill,
+                Err(error) => {
+                    return format!(
+                        "| {n} | {tools} | - | - | - | - | - | drill failed: {error} |\n"
+                    );
+                }
+            };
+            match difference(&solid, &drill, PLANAR_TOL) {
+                Ok(next) => {
+                    solid = next;
+                    tools += 1;
+                }
+                Err(error) => {
+                    let boolean_ms = boolean_started.elapsed().as_secs_f64() * 1000.0;
+                    return format!(
+                        "| {n} | {tools} | {boolean_ms:.1} | - | - | - | - | boolean failed: {} |\n",
+                        describe_error(&error)
+                    );
+                }
+            }
+        }
+    }
+    let boolean_ms = boolean_started.elapsed().as_secs_f64() * 1000.0;
+    let audit_started = Instant::now();
+    let audit = match audit_solid(&format!("scaling N={n}"), &solid, 0.01) {
+        Ok(audit) => audit,
+        Err(error) => {
+            return format!(
+                "| {n} | {tools} | {boolean_ms:.1} | - | - | - | - | audit failed: {error} |\n"
+            );
+        }
+    };
+    let faces = solid.face_iter().count();
+    let audit_ms = audit_started.elapsed().as_secs_f64() * 1000.0;
+    let mesh = triangle_mesh(&solid, 0.01);
+    let gwn_started = Instant::now();
+    let report = antipodal_winding_report(&mesh, 0.0, 256);
+    let gwn_ms = gwn_started.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    format!(
+        "| {n} | {tools} | {boolean_ms:.1} | {audit_ms:.1} | {gwn_ms:.1} | {total_ms:.1} | {faces} | volume {:.3}, GWN {} |\n",
+        audit.volume,
+        if report.is_consistent(0.05) {
+            "consistent"
+        } else {
+            "INCONSISTENT"
+        }
+    )
 }

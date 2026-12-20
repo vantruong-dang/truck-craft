@@ -33,3 +33,6 @@ harness = false
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = { workspace = true }
 tempfile = { version = "3", optional = true }
+
+[lints]
+workspace = true
