@@ -147,6 +147,29 @@ where
         .map(|point| surface.evaluate(point.x, point.y))
 }
 
+/// Point-in-polygon test that also tries the periodic images of `point`.
+///
+/// Different boundary wires of the same face can be unwrapped onto different
+/// branches of a periodic parameter domain (`u = -pi/2` versus `u = 3 pi/2`),
+/// so a probe taken from one wire may miss the polygon of another by exactly
+/// one period.
+fn include_periodic(
+    poly: &PolylineCurve<Point2>,
+    point: Point2,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+) -> bool {
+    let shifts = |period: Option<f64>| match period {
+        Some(period) => vec![-period, 0.0, period],
+        None => vec![0.0],
+    };
+    shifts(period_u).into_iter().any(|du| {
+        shifts(period_v)
+            .into_iter()
+            .any(|dv| poly.include(Point2::new(point.x + du, point.y + dv)))
+    })
+}
+
 fn beside(poly: &PolylineCurve<Point2>) -> Point2 {
     poly.windows(2)
         .map(|pair| (pair[0], pair[1] - pair[0]))
@@ -197,11 +220,15 @@ where
         }
         Some(())
     })?;
+    let (period_u, period_v) = (surface_ref.period_u(), surface_ref.period_v());
     negative_wires.into_iter().try_for_each(|chunk| {
         let pt = beside(&chunk.poly);
         let chunk_area = chunk.poly.area();
         let containing: Vec<usize> = (0..pre_faces.len())
-            .filter(|&i| !pre_faces[i].is_empty() && pre_faces[i][0].poly.include(pt))
+            .filter(|&i| {
+                !pre_faces[i].is_empty()
+                    && include_periodic(&pre_faces[i][0].poly, pt, period_u, period_v)
+            })
             .collect();
         let is_inverse = |i: usize| negligible(pre_faces[i][0].poly.area() + chunk_area, pt);
         let parent = containing
