@@ -1570,3 +1570,31 @@ fn cut_spherical_dome_roof_keeps_spherical_carrier() {
         "volume {volume}"
     );
 }
+
+/// Subtracting a box that crosses the Z cylinder seam used to leave the
+/// output shell `Oriented` instead of `Closed` once short SSI branches were
+/// sampled past their 3D trim bounds (`af20dcd4` regression, caught by
+/// `c/cylinder_cross_seam`). The seam must stay closed and the removed
+/// volume must match the closed-form chord integral.
+#[test]
+fn cylinder_seam_subtraction_stays_closed_and_keeps_volume() {
+    let cylinder = cylinder_z(0.0, 0.0, 0.0, 5.0, 10.0, 8);
+    let tool = cuboid([0.0, -2.0, 3.0], [10.0, 2.0, 7.0]);
+    let half_chord_integral = 2.0 * 21.0_f64.sqrt() + 25.0 * 0.4_f64.asin();
+    let removed = 4.0 * half_chord_integral;
+    let expected = PI * 25.0 * 10.0 - removed;
+    let result = truck_craft_solid::difference(&cylinder, &tool, TOL)
+        .expect("cylinder seam cut must not fail");
+    for shell in result.boundaries() {
+        assert_eq!(
+            shell.shell_condition(),
+            ShellCondition::Closed,
+            "the box cut crosses the cylinder seam, the output must close"
+        );
+    }
+    let volume = result.triangulation(0.01).to_polygon().volume();
+    assert!(
+        (volume - expected).abs() <= 5.0e-3 * expected,
+        "cylinder seam cut volume {volume}, expected {expected}"
+    );
+}

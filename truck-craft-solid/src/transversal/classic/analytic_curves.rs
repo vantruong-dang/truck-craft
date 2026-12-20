@@ -591,10 +591,45 @@ where
     )
 }
 
+fn clip_segment_to_bounds(
+    start: Point3,
+    end: Point3,
+    min: Point3,
+    max: Point3,
+    epsilon: f64,
+) -> Option<(Point3, Point3)> {
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let direction = end - start;
+    for axis in 0..3 {
+        let origin = start[axis];
+        let delta = direction[axis];
+        let lo = min[axis] - epsilon;
+        let hi = max[axis] + epsilon;
+        if delta.abs() <= f64::EPSILON {
+            if origin < lo || origin > hi {
+                return None;
+            }
+            continue;
+        }
+        let mut a = (lo - origin) / delta;
+        let mut b = (hi - origin) / delta;
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        t0 = t0.max(a);
+        t1 = t1.min(b);
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some((start + direction * t0, start + direction * t1))
+}
+
 fn branch_samples(
     branch: &IntersectionBranch,
-    _trim0: &FaceTrim,
-    _trim1: &FaceTrim,
+    trim0: &FaceTrim,
+    trim1: &FaceTrim,
 ) -> Option<(Vec<Point3>, bool)> {
     if branch.closed {
         return Some((branch.points.clone(), true));
@@ -606,14 +641,27 @@ fn branch_samples(
     if branch.points.len() < 2 {
         return Some((vec![p0], false));
     }
-    // The 3D bounding boxes of the two trims are boundary-edge bounds, not
-    // face bounds, so clipping the segment to them would discard valid
-    // intersections on a bulging curved face. Sample the whole segment and
-    // let the parameter-space containment test trim it.
+    let margin0 = 1.0e-4 * (1.0 + trim0.bounds.diameter());
+    let margin1 = 1.0e-4 * (1.0 + trim1.bounds.diameter());
+    let min = Point3::new(
+        trim0.bounds.min().x.max(trim1.bounds.min().x) - margin0.min(margin1),
+        trim0.bounds.min().y.max(trim1.bounds.min().y) - margin0.min(margin1),
+        trim0.bounds.min().z.max(trim1.bounds.min().z) - margin0.min(margin1),
+    );
+    let max = Point3::new(
+        trim0.bounds.max().x.min(trim1.bounds.max().x) + margin0.min(margin1),
+        trim0.bounds.max().y.min(trim1.bounds.max().y) + margin0.min(margin1),
+        trim0.bounds.max().z.min(trim1.bounds.max().z) + margin0.min(margin1),
+    );
+    if (0..3).any(|axis| min[axis] > max[axis]) {
+        return Some((Vec::new(), false));
+    }
+    let (a, b) =
+        clip_segment_to_bounds(p0, p1, min, max, 1.0e-7 * (1.0 + max.to_vec().magnitude()))?;
     let mut points = Vec::with_capacity(OPEN_LINE_SAMPLES);
     for index in 0..=OPEN_LINE_SAMPLES {
         let t = index as f64 / OPEN_LINE_SAMPLES as f64;
-        points.push(p0 + (p1 - p0) * t);
+        points.push(a + (b - a) * t);
     }
     Some((points, false))
 }
