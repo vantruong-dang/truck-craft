@@ -9,7 +9,7 @@ Forked from [`virtualritz/monstertruck`](https://github.com/virtualritz/monstert
 - **Exact Analytic & NURBS SSI:** Dedicated analytic solvers (`Plane`, `Cylinder`, `Sphere`, `Cone`, `Torus`) paired with a subdivision-based NURBS intersection engine (`truck-craft-geometry::nurbs_ssi`). Passes **119/119** cases on `jyviko/ssi-corpus` (49 analytic + 70 NURBS/`y23_*`) with a maximum pcurve-to-3D gap of `1.182e-10 mm`.
 - **Antipodal 3D Generalized Winding Numbers:** Pure-Rust `f64`, `wasm32`-safe winding-number engine (`truck-craft-geometry::winding`) powering global shell orientation repair (`truck-craft-healing::orient_shell_gwn`) and fail-closed geometric retry in solid Booleans.
 - **Fail-Closed & Deterministic:** All Boolean and fillet operations return typed `Result` errors rather than silent no-ops; topological ordering avoids hash-iteration non-determinism across runs and targets.
-- **Rust 1.100.1 Workspace:** Standardized `[workspace.lints]` with `unsafe_code = "deny"`, MSRV `1.100.1`, and executable `architecture_guards` enforcing determinism, recursion bounds, and 8 MiB stack safety.
+- **Rust 1.100.1 Workspace:** Standardized `[workspace.lints]` with `unsafe_code = "forbid"`, MSRV `1.100.1`, and executable `architecture_guards` enforcing determinism, recursion bounds, and 8 MiB stack safety.
 - **Verified by Multi-Oracle Benchmarks:** Independently audited against `SolidCraft 0.68.0`, `Gmsh`, and Antipodal GWN (`77/82` executed = **93.9%** on Suites A–H; **100%** on Suites A–F).
 
 ## Crate Architecture

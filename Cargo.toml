@@ -54,11 +54,11 @@ license = "Apache-2.0"
 repository = "https://github.com/vantruong-dang/truck-craft"
 
 # Opted into by every workspace member with `[lints] workspace = true`.
-# `unsafe` is denied by default; a crate that genuinely needs it must add a
-# local `#[allow(unsafe_code)]` with a `SAFETY:` comment, which keeps the
-# exception visible in review instead of hidden behind a crate-wide allow.
+# `unsafe` is forbidden in the kernel: `forbid` cannot be overridden by a
+# local `#[allow(unsafe_code)]`, so any future exception needs a deliberate
+# change to this workspace setting, visible in review.
 [workspace.lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
