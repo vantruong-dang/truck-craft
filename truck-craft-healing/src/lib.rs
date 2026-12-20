@@ -48,7 +48,7 @@ mod naked_edge_weld;
 pub use naked_edge_weld::{SkipReason, SnapError, SnapReport, snap_naked_edges};
 
 mod winding_orientation;
-pub use winding_orientation::{WindingOrientation, orient_shell_gwn};
+pub use winding_orientation::{WindingOrientation, orient_shell_gwn, orient_trimmed_shell_gwn};
 
 mod split_closed_edges;
 use split_closed_edges::{split_closed_edges, split_closed_edges_trimmed};
@@ -1026,11 +1026,13 @@ where
         + SnapCurveEndpoints
         + TryFrom<ParameterCurve<Line<Point2>, S>>
         + ExactParameterBoundary2D<S, BoundaryCurve = T>
-        + Clone,
+        + Clone
+        + truck_craft_meshing::tessellation::PolylineableCurve,
     S: ParametricSurface3D
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>
-        + Clone,
+        + Clone
+        + truck_craft_meshing::tessellation::MeshableSurface,
     T: ParametricCurve3D<Point = Point3>
         + BoundedCurve<Point = Point3>
         + SearchNearestParameter<CurveParameter, Point = Point3>
@@ -1056,7 +1058,10 @@ where
         solid
             .into_boundaries()
             .into_iter()
-            .map(|shell| normalize_trimmed_shell_orientation(shell).0)
+            .map(|shell| {
+                let (shell, _) = normalize_trimmed_shell_orientation(shell);
+                orient_trimmed_shell_gwn(shell, tol).0
+            })
             .collect(),
     )
 }
