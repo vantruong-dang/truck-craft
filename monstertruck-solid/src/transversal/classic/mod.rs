@@ -66,6 +66,36 @@ fn bounds_disjoint(a: &BoundingBox<Point3>, b: &BoundingBox<Point3>, margin: f64
     })
 }
 
+/// Builds a winding-number mesh from a polygonal shell, welding vertices that
+/// are bit-identical so shared edges cancel in the boundary integral.
+fn winding_mesh_of(
+    shell: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+) -> Option<WindingMesh> {
+    let mut vertices: Vec<Point3> = Vec::new();
+    let mut lookup = std::collections::BTreeMap::<[u64; 3], usize>::new();
+    let mut triangles: Vec<[usize; 3]> = Vec::new();
+    for face in shell.face_iter() {
+        let mesh = face.surface()?;
+        let local: Vec<usize> = mesh
+            .positions()
+            .iter()
+            .map(|point| {
+                let key = [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()];
+                *lookup.entry(key).or_insert_with(|| {
+                    vertices.push(*point);
+                    vertices.len() - 1
+                })
+            })
+            .collect();
+        let flip = !face.orientation();
+        for triangle in mesh.faces().triangle_iter() {
+            let [a, b, c] = triangle.map(|vertex| local[vertex.pos]);
+            triangles.push(if flip { [a, c, b] } else { [a, b, c] });
+        }
+    }
+    Some(WindingMesh::new(&vertices, &triangles))
+}
+
 /// Split one pair of shells into `[and_shell, or_shell]` (0.3.2 verbatim): build
 /// intersection loops, divide faces, classify each divided face as `and`/`or`,
 /// then ray-cast the remaining `unknown` faces against the other shell.
@@ -74,6 +104,23 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell1: &Shell<Point3, C, S>,
     tol: f64,
     keep_and: bool,
+) -> Option<Shell<Point3, C, S>> {
+    process_one_pair_of_shells_classified(shell0, shell1, tol, keep_and, false)
+}
+
+/// [`process_one_pair_of_shells`] with control over the loop-status hints.
+///
+/// With `geometric_only`, the first operand's loops are reset to `Unknown`,
+/// its faces are divided regardless, and each region is classified by its
+/// winding number against the second operand instead of by the local
+/// `and`/`or` side hint. The caller uses this to recover a pair whose
+/// status-guided split does not close.
+fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    shell0: &Shell<Point3, C, S>,
+    shell1: &Shell<Point3, C, S>,
+    tol: f64,
+    keep_and: bool,
+    geometric_only: bool,
 ) -> Option<Shell<Point3, C, S>> {
     if tol <= 0.0 {
         return None;
@@ -92,7 +139,7 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let mut poly_shell0 = (!skip_polygon_shells).then(|| shell0.triangulation(tol));
     let mut poly_shell1 = (!skip_polygon_shells).then(|| shell1.triangulation(tol));
     let loops_store::LoopsStoreQuadruple {
-        geom_loops_store0: loops_store0,
+        geom_loops_store0: mut loops_store0,
         geom_loops_store1: loops_store1,
         ..
     } = loops_store::create_loops_stores(
@@ -103,15 +150,20 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         flat.then_some(layers.coplanar_eps),
         tol,
     )?;
-    let cls0 = divide_face::divide_faces(shell0, &loops_store0, tol);
+    if geometric_only {
+        loops_store0.clear_status();
+    }
+    let cls0 = divide_face::divide_faces(shell0, &loops_store0, tol, geometric_only);
     let mut cls0 = cls0?;
-    let cls1 = divide_face::divide_faces(shell1, &loops_store1, tol);
+    let cls1 = divide_face::divide_faces(shell1, &loops_store1, tol, false);
     let mut cls1 = cls1?;
     let (taken0, taken1) = match &imprinted {
         Some(found) => (cls0.take(&found.overlap0), cls1.take(&found.overlap1)),
         None => (Vec::new(), Vec::new()),
     };
-    cls0.integrate_by_component();
+    if !geometric_only {
+        cls0.integrate_by_component();
+    }
     cls1.integrate_by_component();
     let [mut and0, mut or0, unknown0] = cls0.and_or_unknown();
     let [mut and1, mut or1, unknown1] = cls1.and_or_unknown();
@@ -150,9 +202,16 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                     })
                     .map(|[a, b, c]| Point3::from_vec((a.to_vec() + b.to_vec() + c.to_vec()) / 3.0))
             };
-            flat.then(|| coplanar::inner_point(face, tol).or_else(from_mesh))
-                .flatten()
-                .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
+            if geometric_only {
+                coplanar::inner_point(face, tol)
+                    .or_else(from_mesh)
+                    .or_else(|| divide_face::face_interior_point(face, tol))
+                    .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
+            } else {
+                flat.then(|| coplanar::inner_point(face, tol).or_else(from_mesh))
+                    .flatten()
+                    .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
+            }
         };
         // An inverted operand has negative signed volume even when not flat.
         // Its winding count must be shifted for the inside test.
@@ -160,6 +219,15 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             isize::from(poly.to_polygon().volume() < 0.0)
         };
         let (shift0, shift1) = (inverted(poly_shell0), inverted(poly_shell1));
+        // The winding-number classifier is reserved for the geometric retry:
+        // the status-guided path keeps the historic ray cast, whose behaviour
+        // on grazing contacts is locked by existing regression guards.
+        let winding0 = geometric_only
+            .then(|| winding_mesh_of(poly_shell0))
+            .flatten();
+        let winding1 = geometric_only
+            .then(|| winding_mesh_of(poly_shell1))
+            .flatten();
         unknown0.into_iter().try_for_each(|face| {
             // Far-feature fast path: an untouched face whose mesh bounds are
             // disjoint from the other operand cannot lie inside it, so it has the
@@ -176,29 +244,35 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 return Some(());
             }
             let pt = probe(&face);
-            let rays = if flat { 5 } else { 1 };
-            let mut inside = 0;
-            for k in 0..rays {
-                let dir = hash::take_one_unit(
-                    pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
-                );
-                let count = poly_shell1.iter().try_fold(0, |count, face| {
-                    let poly = face.surface()?;
-                    let crossed = poly.signed_crossing_faces(pt, dir);
-                    Some(
-                        count
-                            + if face.orientation() {
-                                crossed
-                            } else {
-                                -crossed
-                            },
-                    )
-                })?;
-                if count + shift1 >= 1 {
-                    inside += 1;
+            let inside = match &winding1 {
+                Some(winding) => winding.winding_number(pt) + shift1 as f64 >= 0.5,
+                None => {
+                    let rays = if flat { 5 } else { 1 };
+                    let mut inside = 0;
+                    for k in 0..rays {
+                        let dir = hash::take_one_unit(
+                            pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
+                        );
+                        let count = poly_shell1.iter().try_fold(0, |count, face| {
+                            let poly = face.surface()?;
+                            let crossed = poly.signed_crossing_faces(pt, dir);
+                            Some(
+                                count
+                                    + if face.orientation() {
+                                        crossed
+                                    } else {
+                                        -crossed
+                                    },
+                            )
+                        })?;
+                        if count + shift1 >= 1 {
+                            inside += 1;
+                        }
+                    }
+                    inside * 2 > rays
                 }
-            }
-            if inside * 2 > rays {
+            };
+            if inside {
                 and0.push(face);
             } else {
                 or0.push(face);
@@ -218,29 +292,35 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 return Some(());
             }
             let pt = probe(&face);
-            let rays = if flat { 5 } else { 1 };
-            let mut inside = 0;
-            for k in 0..rays {
-                let dir = hash::take_one_unit(
-                    pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
-                );
-                let count = poly_shell0.iter().try_fold(0, |count, face| {
-                    let poly = face.surface()?;
-                    let crossed = poly.signed_crossing_faces(pt, dir);
-                    Some(
-                        count
-                            + if face.orientation() {
-                                crossed
-                            } else {
-                                -crossed
-                            },
-                    )
-                })?;
-                if count + shift0 >= 1 {
-                    inside += 1;
+            let inside = match &winding0 {
+                Some(winding) => winding.winding_number(pt) + shift0 as f64 >= 0.5,
+                None => {
+                    let rays = if flat { 5 } else { 1 };
+                    let mut inside = 0;
+                    for k in 0..rays {
+                        let dir = hash::take_one_unit(
+                            pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
+                        );
+                        let count = poly_shell0.iter().try_fold(0, |count, face| {
+                            let poly = face.surface()?;
+                            let crossed = poly.signed_crossing_faces(pt, dir);
+                            Some(
+                                count
+                                    + if face.orientation() {
+                                        crossed
+                                    } else {
+                                        -crossed
+                                    },
+                            )
+                        })?;
+                        if count + shift0 >= 1 {
+                            inside += 1;
+                        }
+                    }
+                    inside * 2 > rays
                 }
-            }
-            if inside * 2 > rays {
+            };
+            if inside {
                 and1.push(face);
             } else {
                 or1.push(face);
@@ -273,6 +353,41 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         true => Some(coplanar::sew(&shell, layers.local_tol)?),
         false => Some(shell),
     }
+}
+
+/// Whether every connected component of `shell` is a valid solid boundary.
+fn shell_components_are_valid<C, S>(shell: &Shell<Point3, C, S>) -> bool {
+    let components = shell.connected_components();
+    !components.is_empty()
+        && components
+            .iter()
+            .all(|component| component.check_solid_boundary().is_ok())
+}
+
+/// [`process_one_pair_of_shells`] with a geometric-retry fallback.
+///
+/// The status-guided split of a face can produce regions whose boundary does
+/// not close. Retry with the first operand's loop hints cleared, so each of its
+/// regions is classified by winding number against the second operand, and
+/// keep the retry only when it is valid: the original result still wins
+/// otherwise, so the caller sees the same typed failure as before.
+fn process_one_pair_with_retry<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    shell0: &Shell<Point3, C, S>,
+    shell1: &Shell<Point3, C, S>,
+    tol: f64,
+    keep_and: bool,
+    operation: &'static str,
+) -> ClassicResult<Shell<Point3, C, S>> {
+    let part = process_one_pair_of_shells(shell0, shell1, tol, keep_and)
+        .ok_or(ShapeOpsError::EmptyOutputShell { operation })?;
+    if shell_components_are_valid(&part) {
+        return Ok(part);
+    }
+    let retry = process_one_pair_of_shells_classified(shell0, shell1, tol, keep_and, true);
+    Ok(match retry {
+        Some(retry) if shell_components_are_valid(&retry) => retry,
+        _ => part,
+    })
 }
 
 fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -320,8 +435,7 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 if bounds_disjoint(&bounds0, &bounds1, margin) {
                     continue;
                 }
-                let part = process_one_pair_of_shells(shell0, shell1, tol, true)
-                    .ok_or(ShapeOpsError::EmptyOutputShell { operation })?;
+                let part = process_one_pair_with_retry(shell0, shell1, tol, true, operation)?;
                 if part.face_iter().next().is_none() {
                     continue;
                 }
@@ -336,8 +450,7 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source });
     }
     let pair = |a: &Shell<Point3, C, S>, b: &Shell<Point3, C, S>| {
-        process_one_pair_of_shells(a, b, tol, true)
-            .ok_or(ShapeOpsError::EmptyOutputShell { operation })
+        process_one_pair_with_retry(a, b, tol, true, operation)
     };
     let mut iter0 = boundaries0.iter();
     let mut iter1 = boundaries1.iter();

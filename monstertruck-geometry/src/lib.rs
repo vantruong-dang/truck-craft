@@ -69,6 +69,8 @@ mod analytic_surface;
 mod content_hash_impls;
 /// Subdivision-based topology-guaranteed NURBS surface/surface intersection.
 pub mod nurbs_ssi;
+/// Generalized winding numbers with the Antipodal method.
+pub mod winding;
 
 /// Trait for extracting an exact polynomial B-spline surface representation.
 mod bspline_conversion;
@@ -103,4 +105,5 @@ pub mod prelude {
     pub use parameter_boundary::BoundaryCurve2D;
     pub use specifieds::*;
     pub use t_spline::*;
+    pub use winding::{WindingMesh, generalized_winding_number};
 }

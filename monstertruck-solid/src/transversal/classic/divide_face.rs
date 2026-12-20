@@ -90,6 +90,63 @@ where
     Some(PolylineCurve(vec))
 }
 
+/// An interior point of `face` in world coordinates, computed in its
+/// parameter domain: a point inside the largest wire's polygon and outside
+/// every other wire's polygon.
+///
+/// This is the probe the ray/winding classification needs for a face that has
+/// been divided: such a face has a fresh id, so no triangulation is cached for
+/// it, and a boundary vertex would be exactly on the surface being tested.
+pub(super) fn face_interior_point<C, S>(face: &Face<Point3, C, S>, tol: f64) -> Option<Point3>
+where
+    C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3> + ParameterBoundary2D<S>,
+    S: Clone + ParametricSurface3D + SearchParameter<SurfaceParameter, Point = Point3>,
+{
+    let surface = face.surface();
+    let mut map = HashMap::default();
+    let polygons: Vec<(PolylineCurve<Point2>, f64)> = face
+        .boundaries()
+        .iter()
+        .filter_map(|wire| {
+            let poly = create_parameter_boundary(&surface, wire, &mut map, tol)?;
+            let area = poly.area();
+            Some((poly, area))
+        })
+        .collect();
+    let (outer_index, (outer, outer_area)) = polygons
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.1.abs().total_cmp(&b.1.1.abs()))?;
+    let side = if *outer_area >= 0.0 { 1.0 } else { -1.0 };
+    let inside = |point: Point2| {
+        outer.include(point)
+            && polygons
+                .iter()
+                .enumerate()
+                .all(|(index, (poly, _))| index == outer_index || !poly.include(point))
+    };
+    let (sum_x, sum_y, count) = outer.iter().fold((0.0, 0.0, 0usize), |acc, point| {
+        (acc.0 + point.x, acc.1 + point.y, acc.2 + 1)
+    });
+    let centroid = Point2::new(sum_x / count as f64, sum_y / count as f64);
+    if inside(centroid) {
+        return Some(surface.evaluate(centroid.x, centroid.y));
+    }
+    outer
+        .windows(2)
+        .flat_map(|pair| {
+            let along = pair[1] - pair[0];
+            let length = along.magnitude();
+            let normal = Vector2::new(-along.y, along.x) / length.max(f64::MIN_POSITIVE) * side;
+            let middle = pair[0] + along * 0.5;
+            [0.5, 0.25, 0.1, 0.05]
+                .into_iter()
+                .map(move |fraction| middle + normal * (length * fraction))
+        })
+        .find(|point| inside(*point))
+        .map(|point| surface.evaluate(point.x, point.y))
+}
+
 fn beside(poly: &PolylineCurve<Point2>) -> Point2 {
     poly.windows(2)
         .map(|pair| (pair[0], pair[1] - pair[0]))
@@ -195,6 +252,7 @@ pub(super) fn divide_faces<C, S>(
     shell: &Shell<Point3, C, S>,
     loops_store: &LoopsStore<Point3, C>,
     tol: f64,
+    force_division: bool,
 ) -> Option<FacesClassification<Point3, C, S>>
 where
     C: BoundedCurve<Point = Point3>
@@ -210,13 +268,20 @@ where
 {
     let mut res = FacesClassification::<Point3, C, S>::default();
     let divide = |(face, loops): (&Face<Point3, C, S>, &Loops<Point3, C>)| -> Option<Vec<FaceWithShapesOpStatus<C, S>>> {
-        if loops
-            .iter()
-            .all(|wire| wire.status() == ShapesOpStatus::Unknown)
+        if !force_division
+            && loops
+                .iter()
+                .all(|wire| wire.status() == ShapesOpStatus::Unknown)
         {
             Some(vec![(face.clone(), ShapesOpStatus::Unknown)])
         } else {
-            divide_one_face(face, loops, tol)
+            match divide_one_face(face, loops, tol) {
+                Some(divided) => Some(divided),
+                // A face that cannot be split keeps its whole boundary and is
+                // classified by winding number instead of aborting the pair.
+                None if force_division => Some(vec![(face.clone(), ShapesOpStatus::Unknown)]),
+                None => None,
+            }
         }
     };
     let pairs: Vec<_> = shell.iter().zip(loops_store.iter()).collect();

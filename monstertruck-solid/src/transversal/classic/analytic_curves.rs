@@ -478,7 +478,7 @@ where
                 .iter()
                 .take_while(|entry| entry.0 == wrapping[start].0 && entry.1 == wrapping[start].1)
                 .count();
-        for pair in wrapping[start..end].chunks_exact(2) {
+        for pair in wrapping[start..end].as_chunks::<2>().0 {
             if let Some(polygon) = band_polygon(&pair[0].2, &pair[1].2, pair[0].0, pair[0].1) {
                 ready_loops.push(polygon);
             }

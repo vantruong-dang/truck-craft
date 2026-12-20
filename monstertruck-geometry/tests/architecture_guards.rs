@@ -531,3 +531,104 @@ fn coincident_plane_patches_still_flag_coincident_region() {
         "coincident region emits no branch"
     );
 }
+
+fn antipodal_tetrahedron() -> (Vec<Point3>, Vec<[usize; 3]>) {
+    (
+        vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(0.0, 0.0, 1.0),
+        ],
+        vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+    )
+}
+
+fn antipodal_torus(
+    rings: usize,
+    segments: usize,
+    major: f64,
+    minor: f64,
+) -> (Vec<Point3>, Vec<[usize; 3]>) {
+    let vertices: Vec<Point3> = (0..rings)
+        .flat_map(|i| {
+            (0..segments).map(move |j| {
+                let u = std::f64::consts::TAU * i as f64 / rings as f64;
+                let v = std::f64::consts::TAU * j as f64 / segments as f64;
+                Point3::new(
+                    (major + minor * v.cos()) * u.cos(),
+                    (major + minor * v.cos()) * u.sin(),
+                    minor * v.sin(),
+                )
+            })
+        })
+        .collect();
+    let index = |i: usize, j: usize| (i % rings) * segments + (j % segments);
+    let triangles = (0..rings)
+        .flat_map(|i| {
+            (0..segments).flat_map(move |j| {
+                let (a, b, c, d) = (
+                    index(i, j),
+                    index(i + 1, j),
+                    index(i + 1, j + 1),
+                    index(i, j + 1),
+                );
+                [[a, b, d], [b, c, d]]
+            })
+        })
+        .collect();
+    (vertices, triangles)
+}
+
+/// Guard for the Antipodal generalized winding number that the solid
+/// classifier and the healing orientation repair rely on: a closed outward
+/// shell gives `+1` inside and `0` outside, a flipped shell gives `-1`, an
+/// open shell stays fractional instead of flipping to an integer, and a
+/// curved torus mesh stays integer-valued inside its tube and zero in the
+/// hole.
+#[test]
+fn antipodal_winding_numbers_are_signed_on_closed_flipped_open_and_curved_shells() {
+    let (vertices, triangles) = antipodal_tetrahedron();
+    let closed = WindingMesh::new(&vertices, &triangles);
+    let inside = Point3::new(0.25, 0.25, 0.25);
+    assert!(
+        (closed.winding_number(inside) - 1.0).abs() <= 1.0e-12,
+        "closed tetrahedron inside winding {}",
+        closed.winding_number(inside)
+    );
+    assert!(
+        closed.winding_number(Point3::new(5.0, 5.0, 5.0)).abs() <= 1.0e-12,
+        "closed tetrahedron outside winding must be zero"
+    );
+
+    let flipped: Vec<[usize; 3]> = triangles
+        .iter()
+        .map(|triangle| [triangle[0], triangle[2], triangle[1]])
+        .collect();
+    let flipped = WindingMesh::new(&vertices, &flipped);
+    assert!(
+        (flipped.winding_number(inside) + 1.0).abs() <= 1.0e-12,
+        "flipped tetrahedron inside winding must be -1, got {}",
+        flipped.winding_number(inside)
+    );
+
+    let open = WindingMesh::new(&vertices, &triangles[1..]);
+    let open_winding = open.winding_number(inside);
+    assert!(
+        open_winding.is_finite() && open_winding > 0.0 && open_winding < 1.0,
+        "open shell winding {open_winding} must stay fractional"
+    );
+
+    let (torus_vertices, torus_triangles) = antipodal_torus(24, 16, 1.0, 0.4);
+    let torus = WindingMesh::new(&torus_vertices, &torus_triangles);
+    let tube = torus.winding_number(Point3::new(1.0, 0.0, 0.0));
+    assert!(
+        (tube.abs() - 1.0).abs() <= 1.0e-9,
+        "curved torus tube winding must be an integer, got {tube}"
+    );
+    let hole = torus.winding_number(Point3::origin());
+    assert!(
+        hole.abs() <= 1.0e-9,
+        "curved torus hole winding must be zero, got {hole}"
+    );
+}

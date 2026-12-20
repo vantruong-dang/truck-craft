@@ -48,6 +48,9 @@ impl<S, F> SP<S> for F where F: Fn(&S, Point3, Option<(f64, f64)>) -> Option<(f6
 mod naked_edge_weld;
 pub use naked_edge_weld::{SkipReason, SnapError, SnapReport, snap_naked_edges};
 
+mod winding_orientation;
+pub use winding_orientation::{WindingOrientation, orient_shell_gwn};
+
 mod split_closed_edges;
 use split_closed_edges::{split_closed_edges, split_closed_edges_trimmed};
 

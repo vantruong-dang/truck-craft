@@ -16,6 +16,15 @@ monstertruck 0.4.0.
 
 ### Added
 
+- **`monstertruck-geometry`: Antipodal generalized winding numbers.**
+  `WindingMesh` / `generalized_winding_number` compute the 3D GWN from the
+  signed ray count plus the spherical boundary integral (Martens, Trettner and
+  Bessmeltsev, ACM TOG 2026), in deterministic `f64` that runs on `wasm32`.
+- **`monstertruck-solid` / `monstertruck-healing`: winding-number
+  classification and orientation repair.** The classic boolean retries a
+  non-closing pair with the first operand's loop hints cleared and accepts the
+  retry only when every component is a valid boundary; `orient_shell_gwn`
+  restores the global outward orientation of an open or inverted shell.
 - **`monstertruck-geometry` / `monstertruck-modeling`: leader-following
   intersection-curve division.** Absorbs PR #29: `thin_division` drops points
   within `tol / 2` of the chord, exact polyline leaders are followed, and rough

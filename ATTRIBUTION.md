@@ -44,3 +44,10 @@ otherwise and carries the required attribution and licence notice.
 | [`jyviko/ssi-corpus`](https://github.com/jyviko/ssi-corpus) | MIT OR Apache-2.0; the 25 `y23_*` cases are CC-BY from Yang, Jia & Yan (2023) | Optional external SSI corpus, fetched into a gitignored directory. Attribution for the `y23_*` cases is retained when fetched. |
 | [`MitCad`](https://github.com/mitcad/Mitcad) | Application/model: MIT. OCCT patches: LGPL-2.1 | Clean-room reference only: the architecture notes are read for edge-case specifications. No code from the `geometry/` layer, OCCT patches or vcpkg ports is copied. |
 | [PR #31 on `v0l/monstertruck`](https://github.com/virtualritz/monstertruck/pull/31) | Apache-2.0 (contribution to an Apache-2.0 repository) | Reference for coplanar and small-hole regression scenarios. Attribution to the author `v0l` is kept when cases are ported or adapted. |
+
+The Antipodal generalized winding number in
+`monstertruck-geometry/src/winding.rs` follows the published mathematics of
+Martens, Trettner and Bessmeltsev, "The Antipodal Method: Fast, Accurate, and
+Robust 3D Generalized Winding Numbers", ACM Transactions on Graphics 45(4),
+2026. Only the mathematical formulation was used; the implementation is
+original Rust.

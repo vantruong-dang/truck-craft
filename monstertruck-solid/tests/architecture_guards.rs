@@ -1137,3 +1137,45 @@ fn small_scale_boolean_holes_keep_tolerance_layers_and_disk_complexes() {
         );
     }
 }
+
+/// Guard for the winding-number retry in the classic pipeline: the normal
+/// path keeps the historic ray cast, the geometric retry classifies the first
+/// operand with `WindingMesh`, and the retry is accepted only when every
+/// component is a valid solid boundary -- otherwise the original typed error
+/// still wins.
+#[test]
+fn classic_retry_uses_winding_numbers_and_stays_fail_closed() {
+    let classic = read_workspace("monstertruck-solid/src/transversal/classic/mod.rs");
+    assert!(
+        classic.contains("geometric_only")
+            && classic.contains(".then(|| winding_mesh_of(poly_shell0))")
+            && classic.contains(".then(|| winding_mesh_of(poly_shell1))"),
+        "the retry, and only the retry, must classify with the winding mesh"
+    );
+    assert!(
+        classic.contains("fn process_one_pair_with_retry"),
+        "the classic pipeline must route pairs through the retry wrapper"
+    );
+    let start = classic
+        .find("fn process_one_pair_with_retry")
+        .expect("retry wrapper");
+    let tail = &classic[start..];
+    let end = tail.find("\nfn finalize").unwrap_or(tail.len());
+    let retry = &tail[..end];
+    assert!(
+        retry.contains("if shell_components_are_valid(&part)"),
+        "a valid status-guided result must be returned without retrying"
+    );
+    assert!(
+        retry.contains("shell_components_are_valid(&retry)"),
+        "the geometric retry must be validated before it is accepted"
+    );
+    assert!(
+        retry.contains("_ => part,"),
+        "an invalid retry must fall back to the original part, not a guess"
+    );
+    assert!(
+        classic.contains("fn shell_components_are_valid"),
+        "component validity must stay one shared definition"
+    );
+}

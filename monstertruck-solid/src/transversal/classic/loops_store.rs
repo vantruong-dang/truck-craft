@@ -56,6 +56,10 @@ impl<P, C> BoundaryWire<P, C> {
             status: self.status.not(),
         }
     }
+    #[inline(always)]
+    pub(super) fn clear_status(&mut self) {
+        self.status = ShapesOpStatus::Unknown;
+    }
 }
 
 impl ShapesOpStatus {
@@ -416,6 +420,14 @@ impl<P: Copy, C: Clone> Loops<P, C> {
 }
 
 impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
+    /// Drops the `and`/`or` hint of every loop so the divided faces fall back
+    /// to geometric classification. Used when the status-guided split yields a
+    /// shell that is not closed.
+    pub(super) fn clear_status(&mut self) {
+        self.iter_mut()
+            .for_each(|loops| loops.iter_mut().for_each(|wire| wire.clear_status()));
+    }
+
     #[inline(always)]
     fn change_vertex(
         &mut self,
