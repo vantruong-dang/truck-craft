@@ -231,19 +231,37 @@ fn orthonormal_basis(axis: Vector3) -> (Vector3, Vector3) {
 
 fn cylinder_from_extrusion(extrusion: &HomogeneousExtrusionSurface) -> Option<Cylinder> {
     let (t0, t1) = extrusion.curve_range;
-    let parameters = [0.0, 0.25, 0.5, 0.75, 1.0].map(|fraction| t0 + (t1 - t0) * fraction);
-    let samples: Vec<Point3> = parameters
-        .into_iter()
-        .map(|t| homogeneous_to_point(extrusion.curve.subs(t)))
+    let samples: Vec<Point3> = (0..=16)
+        .map(|index| {
+            let fraction = index as f64 / 16.0;
+            homogeneous_to_point(extrusion.curve.subs(t0 + (t1 - t0) * fraction))
+        })
         .collect::<Option<Vec<_>>>()?;
+    // A closed full-circle extrusion has coincident endpoints, so pick the
+    // farthest sample as the second point and the most off-line sample as the
+    // third instead of assuming fixed parameters.
     let p0 = samples[0];
-    let p1 = samples[2];
-    let p2 = samples[4];
+    let p1 = samples
+        .iter()
+        .copied()
+        .max_by(|lhs, rhs| lhs.distance2(p0).total_cmp(&rhs.distance2(p0)))
+        .filter(|point| point.distance2(p0) > 0.0)?;
+    let chord = p1 - p0;
+    let p2 = samples
+        .iter()
+        .copied()
+        .max_by(|lhs, rhs| {
+            let lhs_area = chord.cross(*lhs - p0).magnitude2();
+            let rhs_area = chord.cross(*rhs - p0).magnitude2();
+            lhs_area.total_cmp(&rhs_area)
+        })
+        .filter(|point| chord.cross(*point - p0).magnitude2() > 0.0)?;
     let a = p1 - p0;
     let b = p2 - p0;
     let normal = a.cross(b);
     let normal2 = normal.magnitude2();
-    if normal2 <= f64::EPSILON {
+    let chord2 = a.magnitude2() * b.magnitude2();
+    if normal2 <= 1.0e-20 * chord2 {
         return None;
     }
     let center = p0

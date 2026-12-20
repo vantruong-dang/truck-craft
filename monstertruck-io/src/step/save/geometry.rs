@@ -601,13 +601,58 @@ impl StepLength for ModelingCurve2D {
 
 impl StepCurve for ModelingCurve2D {}
 
+/// Builds a 3-D B-spline curve for a face-local parameter curve.
+///
+/// A `ParameterCurve` only exists in a surface's parameter domain, so STEP
+/// cannot use it as `SURFACE_CURVE.curve_3d` (the `PCURVE` entity would make
+/// strict readers reject the face). Approximate its image on the carrier
+/// surface with a cubic C1 B-spline, whose control points are shared by
+/// `StepFormat` and `StepLength` so the entity count stays exact.
+fn parameter_curve_as_step_bspline(
+    curve: &ParameterCurve<ModelingCurve2D, Box<ModelingSurface>>,
+) -> BsplineCurve<Point3> {
+    let range = curve.range_tuple();
+    let samples = 17usize;
+    let points: Vec<Point3> = (0..=samples)
+        .map(|index| {
+            let t = range.0 + (range.1 - range.0) * index as f64 / samples as f64;
+            curve.evaluate(t)
+        })
+        .collect();
+    let min = points.iter().fold(
+        Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+        |acc, p| Point3::new(acc.x.min(p.x), acc.y.min(p.y), acc.z.min(p.z)),
+    );
+    let max = points.iter().fold(
+        Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+        |acc, p| Point3::new(acc.x.max(p.x), acc.y.max(p.y), acc.z.max(p.z)),
+    );
+    let scale = (max - min).magnitude().max(1.0e-9);
+    let p_tol = scale * 1.0e-7;
+    let d_tol = scale * 1.0e-5;
+    if let Some(bspline) = BsplineCurve::cubic_approximation(curve, range, p_tol, d_tol, 14) {
+        return bspline;
+    }
+    let denom = samples as f64;
+    let knot_vec = KnotVector::from(
+        std::iter::once(0.0)
+            .chain((0..=samples).map(|index| index as f64 / denom))
+            .chain(std::iter::once(1.0))
+            .collect::<Vec<_>>(),
+    );
+    BsplineCurve::new(knot_vec, points)
+}
+
 impl StepFormat for ModelingCurve {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
         match self {
             ModelingCurve::Line(x) => StepFormat::fmt(x, idx, f),
             ModelingCurve::BsplineCurve(x) => StepFormat::fmt(x, idx, f),
             ModelingCurve::NurbsCurve(x) => StepFormat::fmt(x, idx, f),
-            ModelingCurve::ParameterCurve(x) => StepFormat::fmt(x, idx, f),
+            ModelingCurve::ParameterCurve(x) => {
+                let bspline = parameter_curve_as_step_bspline(x);
+                StepFormat::fmt(&bspline, idx, f)
+            }
             ModelingCurve::IntersectionCurve(x) => StepFormat::fmt(x, idx, f),
         }
     }
@@ -619,7 +664,7 @@ impl StepLength for ModelingCurve {
             ModelingCurve::Line(_) => Line::<Point3>::LENGTH,
             ModelingCurve::BsplineCurve(x) => x.step_length(),
             ModelingCurve::NurbsCurve(x) => x.step_length(),
-            ModelingCurve::ParameterCurve(x) => x.step_length(),
+            ModelingCurve::ParameterCurve(x) => parameter_curve_as_step_bspline(x).step_length(),
             ModelingCurve::IntersectionCurve(x) => x.step_length(),
         }
     }
@@ -974,6 +1019,87 @@ impl StepFormat for CylindricalSurfaceData {
 }
 impl_const_step_length!(CylindricalSurfaceData, 5);
 
+/// Placement of a STEP `CONICAL_SURFACE`, expressed in world coordinates.
+struct ConicalSurfaceData {
+    location: Point3,
+    axis: Vector3,
+    ref_direction: Vector3,
+    radius: f64,
+    semi_angle: f64,
+}
+
+impl StepFormat for ConicalSurfaceData {
+    fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
+        let position_idx = idx + 1;
+        let location_idx = idx + 2;
+        let axis_idx = idx + 3;
+        let ref_direction_idx = idx + 4;
+        let radius = FloatDisplay(self.radius);
+        let semi_angle = FloatDisplay(self.semi_angle);
+        f.write_fmt(format_args!(
+            "#{idx} = CONICAL_SURFACE('', #{position_idx}, {radius}, {semi_angle});
+#{position_idx} = AXIS2_PLACEMENT_3D('', #{location_idx}, #{axis_idx}, #{ref_direction_idx});\n"
+        ))?;
+        StepFormat::fmt(&self.location, location_idx, f)?;
+        StepFormat::fmt(&VectorAsDirection(self.axis), axis_idx, f)?;
+        StepFormat::fmt(&VectorAsDirection(self.ref_direction), ref_direction_idx, f)
+    }
+}
+impl_const_step_length!(ConicalSurfaceData, 5);
+
+/// Recognizes a right circular cone expressed as a surface of revolution of a
+/// straight profile line oblique to the revolution axis, returning its STEP
+/// `CONICAL_SURFACE` placement in world coordinates. A profile parallel to the
+/// axis is a cylinder and is handled by the cylinder detector; a profile
+/// perpendicular to the axis is a planar disk. Returns `None` for anything else.
+fn conical_surface_from_revolution(
+    surface: &Processor<RevolutionSurface<ModelingCurve>, Matrix4>,
+) -> Option<ConicalSurfaceData> {
+    let ModelingCurve::Line(profile) = surface.entity().entity_curve() else {
+        return None;
+    };
+    let transform = surface.transform();
+    let (_, scale, _) = transform.iwasawa_decomposition()?;
+    let scale0 = scale[0][0];
+    if scale0 <= 0.0 || !scale0.near(&scale[1][1]) || !scale0.near(&scale[2][2]) {
+        return None;
+    }
+    let revolution = surface.entity();
+    let axis = transform.transform_vector(revolution.axis()).normalize();
+    let origin = transform.transform_point(revolution.origin());
+    let p0 = transform.transform_point(profile.0);
+    let p1 = transform.transform_point(profile.1);
+    let offset = p0 - origin;
+    let axial = axis * offset.dot(axis);
+    let foot = origin + axial;
+    let radial = p0 - foot;
+    if radial.so_small() {
+        return None;
+    }
+    let radius = radial.magnitude();
+    let ref_direction = radial / radius;
+    let direction = p1 - p0;
+    let axial_step = direction.dot(axis);
+    if axial_step <= 0.0 || direction.so_small() {
+        return None;
+    }
+    let radial_step = direction.dot(ref_direction);
+    if radial_step.abs() <= axial_step.abs() * 1.0e-12 {
+        return None;
+    }
+    let semi_angle = f64::atan2(radial_step, axial_step);
+    if !(-std::f64::consts::FRAC_PI_2..std::f64::consts::FRAC_PI_2).contains(&semi_angle) {
+        return None;
+    }
+    Some(ConicalSurfaceData {
+        location: foot,
+        axis,
+        ref_direction,
+        radius,
+        semi_angle,
+    })
+}
+
 /// Recognizes a right circular cylinder expressed as a surface of revolution of
 /// a straight profile line parallel to the revolution axis, returning its STEP
 /// `CYLINDRICAL_SURFACE` placement in world coordinates. Returns `None` for any
@@ -1022,6 +1148,8 @@ impl StepFormat for ModelingSurface {
             ModelingSurface::RevolutionSurface(x) => {
                 if let Some(cylinder) = cylindrical_surface_from_revolution(x) {
                     StepFormat::fmt(&cylinder, idx, f)
+                } else if let Some(cone) = conical_surface_from_revolution(x) {
+                    StepFormat::fmt(&cone, idx, f)
                 } else if let Some(bsp) = x.try_into_homogeneous_bspline_surface() {
                     let nurbs = NurbsSurface::new(bsp);
                     StepFormat::fmt(&nurbs, idx, f)
@@ -1061,6 +1189,8 @@ impl StepLength for ModelingSurface {
             ModelingSurface::RevolutionSurface(x) => {
                 if cylindrical_surface_from_revolution(x).is_some() {
                     CylindricalSurfaceData::LENGTH
+                } else if conical_surface_from_revolution(x).is_some() {
+                    ConicalSurfaceData::LENGTH
                 } else if let Some(bsp) = x.try_into_homogeneous_bspline_surface() {
                     NurbsSurface::new(bsp).step_length()
                 } else {

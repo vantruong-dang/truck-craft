@@ -317,13 +317,19 @@ where
 {
     fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> {
         let profile = self.entity_curve().try_into_homogeneous_bspline_curve()?;
-        spherical_revolution_from_profile(
-            profile,
+        let revolution_range = finite_range(self.try_range_tuple().1)?;
+        if let Some(sphere) = spherical_revolution_from_profile(
+            profile.clone(),
             self.origin(),
             self.axis(),
-            finite_range(self.try_range_tuple().1)?,
-        )
-        .map(AnalyticSurfaceKind::SphericalRevolution)
+            revolution_range,
+        ) {
+            return Some(AnalyticSurfaceKind::SphericalRevolution(sphere));
+        }
+        // A profile line parallel to the axis revolves into a right circular
+        // cylinder; its homogeneous net is an extrusion of the orbit circle.
+        let revolved = self.try_into_homogeneous_bspline_surface()?;
+        NurbsSurface::new(revolved).try_into_analytic_surface_kind()
     }
 }
 
@@ -391,11 +397,13 @@ fn transform_analytic_surface_kind(
         AnalyticSurfaceKind::Plane(plane) => {
             Some(AnalyticSurfaceKind::Plane(plane.transformed(transform)))
         }
-        AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => orientation.then(|| {
-            AnalyticSurfaceKind::HomogeneousExtrusion(transform_homogeneous_extrusion(
-                extrusion, transform,
-            ))
-        }),
+        AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => {
+            let mut extrusion = transform_homogeneous_extrusion(extrusion, transform);
+            if !orientation {
+                std::mem::swap(&mut extrusion.curve_axis, &mut extrusion.extrusion_axis);
+            }
+            Some(AnalyticSurfaceKind::HomogeneousExtrusion(extrusion))
+        }
         AnalyticSurfaceKind::SphericalRevolution(sphere) => orientation
             .then(|| transform_spherical_revolution(sphere, transform))
             .flatten()

@@ -21,11 +21,66 @@ type ClippedCurve<S> = (Polyline, IntersectionCurve<Polyline, S, S>);
 const BOUNDARY_CHORD_TOLERANCE: f64 = 2.0e-5;
 const OPEN_LINE_SAMPLES: usize = 256;
 
+fn wrapping_period(
+    polygon: &[Point2],
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+) -> Option<(usize, f64)> {
+    let first = *polygon.first()?;
+    let last = *polygon.last()?;
+    [(0usize, period_u), (1usize, period_v)]
+        .into_iter()
+        .find_map(|(axis, period)| {
+            let period = period?;
+            let ratio = (last[axis] - first[axis]) / period;
+            (ratio.abs() >= 0.5 && (ratio - ratio.round()).abs() <= 1.0e-4)
+                .then_some((axis, period))
+        })
+}
+
+fn band_polygon(
+    polygon0: &[Point2],
+    polygon1: &[Point2],
+    axis: usize,
+    period: f64,
+) -> Option<Vec<Point2>> {
+    let mut first_boundary = polygon0.to_vec();
+    let mut second_boundary = polygon1.to_vec();
+    let first_delta = first_boundary.last()?[axis] - first_boundary.first()?[axis];
+    let mut second_delta = second_boundary.last()?[axis] - second_boundary.first()?[axis];
+    if first_delta.abs() < 0.5 * period || second_delta.abs() < 0.5 * period {
+        return None;
+    }
+    if first_delta * second_delta > 0.0 {
+        second_boundary.reverse();
+        second_delta = -second_delta;
+    }
+    if (first_delta + second_delta).abs() > 0.25 * period {
+        return None;
+    }
+    let shift =
+        ((first_boundary.last()?[axis] - second_boundary.first()?[axis]) / period).round() * period;
+    second_boundary
+        .iter_mut()
+        .for_each(|point| point[axis] += shift);
+    if (second_boundary.last()?[axis] - first_boundary.first()?[axis]).abs() > 0.25 * period {
+        return None;
+    }
+    first_boundary.extend(second_boundary);
+    Some(first_boundary)
+}
+
+fn within_parameter_tolerance(distance: Vector2, tol: Point2) -> bool {
+    let x = distance.x / tol.x.max(1.0e-300);
+    let y = distance.y / tol.y.max(1.0e-300);
+    x * x + y * y <= 1.0
+}
+
 fn point_in_polygon(
     polygons: &[Vec<Point2>],
     bounds: &[(Point2, Point2)],
     parameter: Point2,
-    tol: f64,
+    tol: Point2,
     period_u: Option<f64>,
     period_v: Option<f64>,
 ) -> bool {
@@ -33,10 +88,10 @@ fn point_in_polygon(
     for (polygon, (min, max)) in polygons.iter().zip(bounds.iter()) {
         let center = Point2::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5);
         let point = shift_to_near(parameter, center, period_u, period_v);
-        if point.x < min.x - tol
-            || point.x > max.x + tol
-            || point.y < min.y - tol
-            || point.y > max.y + tol
+        if point.x < min.x - tol.x
+            || point.x > max.x + tol.x
+            || point.y < min.y - tol.y
+            || point.y > max.y + tol.y
         {
             continue;
         }
@@ -49,7 +104,7 @@ fn point_in_polygon(
             let b = polygon[(i + 1) % n];
             let ab = b - a;
             let t = ((point - a).dot(ab) / ab.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
-            if (a + ab * t).distance(point) <= tol {
+            if within_parameter_tolerance(a + ab * t - point, tol) {
                 return true;
             }
             if (a.y > point.y) != (b.y > point.y) {
@@ -73,7 +128,7 @@ pub(super) struct FaceTrim {
     loop_bounds: Vec<(Point2, Point2)>,
     edge_bounds: Vec<(Point3, Point3)>,
     bounds: BoundingBox<Point3>,
-    param_tol: f64,
+    param_tol: Point2,
     period_u: Option<f64>,
     period_v: Option<f64>,
     fast: Option<FastMap>,
@@ -326,61 +381,13 @@ where
     } else {
         (BOUNDARY_CHORD_TOLERANCE * edge_endpoints.diameter().max(1.0e-6)).max(TOLERANCE)
     };
-    let mut param_min = Point2::new(f64::INFINITY, f64::INFINITY);
-    let mut param_max = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut ready_loops: Vec<Vec<Point2>> = Vec::new();
+    let mut wrapping: Vec<(usize, f64, Vec<Point2>, f64)> = Vec::new();
     for wire in face.boundaries() {
         let mut polygon: Vec<Point2> = Vec::new();
         let mut hint: Option<(f64, f64)> = None;
         let mut previous: Option<Point2> = None;
         for edge in wire.edge_iter() {
-            if let Some(mut exact) = allow_exact_boundaries
-                .then(|| edge.with_curve(|curve| curve.parameter_boundary_2d(surface, chord_tol)))
-                .flatten()
-                .filter(|points| points.len() >= 2)
-            {
-                let mut edge_min = None;
-                let mut edge_max = None;
-                for &parameter in &exact {
-                    let point = surface.evaluate(parameter.x, parameter.y);
-                    bounds.push(point);
-                    match &mut edge_min {
-                        None => edge_min = Some(point),
-                        Some(min) => {
-                            min.x = min.x.min(point.x);
-                            min.y = min.y.min(point.y);
-                            min.z = min.z.min(point.z);
-                        }
-                    }
-                    match &mut edge_max {
-                        None => edge_max = Some(point),
-                        Some(max) => {
-                            max.x = max.x.max(point.x);
-                            max.y = max.y.max(point.y);
-                            max.z = max.z.max(point.z);
-                        }
-                    }
-                }
-                if let (Some(min), Some(max)) = (edge_min, edge_max) {
-                    edge_bounds.push((min, max));
-                }
-                if !edge.orientation() {
-                    exact.reverse();
-                }
-                let skip = usize::from(!polygon.is_empty());
-                for raw in exact.into_iter().skip(skip) {
-                    let parameter = previous.map_or(raw, |reference| {
-                        shift_to_near(raw, reference, period_u, period_v)
-                    });
-                    previous = Some(parameter);
-                    hint = Some((parameter.x, parameter.y));
-                    param_min.x = param_min.x.min(parameter.x);
-                    param_min.y = param_min.y.min(parameter.y);
-                    param_max.x = param_max.x.max(parameter.x);
-                    param_max.y = param_max.y.max(parameter.y);
-                    polygon.push(parameter);
-                }
-                continue;
-            }
             let mut points = edge.with_curve(|curve| {
                 let mut points = curve.parameter_division(curve.range_tuple(), chord_tol).1;
                 if points.len() < 2 {
@@ -401,13 +408,32 @@ where
                     max.z = max.z.max(point.z);
                 }
                 edge_bounds.push((min, max));
+                points.iter().for_each(|&point| bounds.push(point));
+            }
+            let exact = allow_exact_boundaries
+                .then(|| edge.with_curve(|curve| curve.parameter_boundary_2d(surface, chord_tol)))
+                .flatten()
+                .filter(|points| points.len() >= 2);
+            if let Some(mut exact) = exact {
+                if !edge.orientation() {
+                    exact.reverse();
+                }
+                let skip = usize::from(!polygon.is_empty());
+                for raw in exact.into_iter().skip(skip) {
+                    let parameter = previous.map_or(raw, |reference| {
+                        shift_to_near(raw, reference, period_u, period_v)
+                    });
+                    previous = Some(parameter);
+                    hint = Some((parameter.x, parameter.y));
+                    polygon.push(parameter);
+                }
+                continue;
             }
             if !edge.orientation() {
                 points.reverse();
             }
             let skip = usize::from(!polygon.is_empty());
             for point in points.into_iter().skip(skip) {
-                bounds.push(point);
                 let raw =
                     point_parameter_fast(surface, fast.as_ref(), point, hint, TOLERANCE * 10.0)?;
                 let parameter = previous.map_or(raw, |reference| {
@@ -415,35 +441,68 @@ where
                 });
                 previous = Some(parameter);
                 hint = Some((parameter.x, parameter.y));
-                param_min.x = param_min.x.min(parameter.x);
-                param_min.y = param_min.y.min(parameter.y);
-                param_max.x = param_max.x.max(parameter.x);
-                param_max.y = param_max.y.max(parameter.y);
                 polygon.push(parameter);
             }
         }
-        if polygon.len() >= 3 {
-            if polygon
-                .first()
-                .zip(polygon.last())
-                .is_some_and(|(a, b)| a.distance(*b) < 1.0e-12)
-            {
-                polygon.pop();
-            }
-            if polygon.len() >= 3 {
-                let min = polygon
-                    .iter()
-                    .fold(Point2::new(f64::INFINITY, f64::INFINITY), |min, p| {
-                        Point2::new(min.x.min(p.x), min.y.min(p.y))
-                    });
-                let max = polygon.iter().fold(
-                    Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-                    |max, p| Point2::new(max.x.max(p.x), max.y.max(p.y)),
-                );
-                loops.push(polygon);
-                loop_bounds.push((min, max));
+        if polygon.len() >= 2 {
+            if let Some((axis, period)) = wrapping_period(&polygon, period_u, period_v) {
+                let other = 1 - axis;
+                let center =
+                    polygon.iter().map(|point| point[other]).sum::<f64>() / polygon.len() as f64;
+                wrapping.push((axis, period, polygon, center));
+            } else {
+                if polygon.len() >= 3
+                    && polygon
+                        .first()
+                        .zip(polygon.last())
+                        .is_some_and(|(a, b)| a.distance(*b) < 1.0e-12)
+                {
+                    polygon.pop();
+                }
+                if polygon.len() >= 3 {
+                    ready_loops.push(polygon);
+                }
             }
         }
+    }
+    wrapping.sort_by(|lhs, rhs| {
+        lhs.0
+            .cmp(&rhs.0)
+            .then(lhs.3.total_cmp(&rhs.3))
+            .then(lhs.1.total_cmp(&rhs.1))
+    });
+    let mut start = 0;
+    while start < wrapping.len() {
+        let end = start
+            + wrapping[start..]
+                .iter()
+                .take_while(|entry| entry.0 == wrapping[start].0 && entry.1 == wrapping[start].1)
+                .count();
+        for pair in wrapping[start..end].chunks_exact(2) {
+            if let Some(polygon) = band_polygon(&pair[0].2, &pair[1].2, pair[0].0, pair[0].1) {
+                ready_loops.push(polygon);
+            }
+        }
+        start = end;
+    }
+    let mut param_min = Point2::new(f64::INFINITY, f64::INFINITY);
+    let mut param_max = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for polygon in ready_loops {
+        let min = polygon
+            .iter()
+            .fold(Point2::new(f64::INFINITY, f64::INFINITY), |min, p| {
+                Point2::new(min.x.min(p.x), min.y.min(p.y))
+            });
+        let max = polygon.iter().fold(
+            Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+            |max, p| Point2::new(max.x.max(p.x), max.y.max(p.y)),
+        );
+        param_min.x = param_min.x.min(min.x);
+        param_min.y = param_min.y.min(min.y);
+        param_max.x = param_max.x.max(max.x);
+        param_max.y = param_max.y.max(max.y);
+        loops.push(polygon);
+        loop_bounds.push((min, max));
     }
     if loops.is_empty() || bounds.is_empty() {
         return None;
@@ -452,9 +511,41 @@ where
         .abs()
         .max((param_max.y - param_min.y).abs())
         .max(1.0e-6);
-    let param_tol = (chord_tol * 8.0 * param_span / bounds.diameter().max(1.0e-12))
+    let fallback_tol = (chord_tol * 8.0 * param_span / bounds.diameter().max(1.0e-12))
         .max(param_span * 1.0e-10)
         .max(1.0e-12);
+    let mut scale_u = Vec::new();
+    let mut scale_v = Vec::new();
+    for polygon in &loops {
+        for &parameter in polygon {
+            let du = surface.derivative_u(parameter.x, parameter.y).magnitude();
+            let dv = surface.derivative_v(parameter.x, parameter.y).magnitude();
+            if du.is_finite() && du > 1.0e-15 {
+                scale_u.push(du);
+            }
+            if dv.is_finite() && dv > 1.0e-15 {
+                scale_v.push(dv);
+            }
+        }
+    }
+    let median = |values: &mut Vec<f64>| -> Option<f64> {
+        if values.is_empty() {
+            return None;
+        }
+        values.sort_by(|lhs, rhs| lhs.total_cmp(rhs));
+        Some(values[values.len() / 2])
+    };
+    let world_tol = chord_tol * 4.0;
+    let param_tol = Point2::new(
+        median(&mut scale_u)
+            .map(|scale| world_tol / scale)
+            .unwrap_or(fallback_tol)
+            .max(1.0e-12),
+        median(&mut scale_v)
+            .map(|scale| world_tol / scale)
+            .unwrap_or(fallback_tol)
+            .max(1.0e-12),
+    );
     Some(FaceTrim {
         loops,
         loop_bounds,
@@ -986,10 +1077,10 @@ where
         .any(|(polygon, (min, max))| {
             let center = Point2::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5);
             let parameter = shift_to_near(parameter, center, trim.period_u, trim.period_v);
-            if parameter.x < min.x - tol
-                || parameter.x > max.x + tol
-                || parameter.y < min.y - tol
-                || parameter.y > max.y + tol
+            if parameter.x < min.x - tol.x
+                || parameter.x > max.x + tol.x
+                || parameter.y < min.y - tol.y
+                || parameter.y > max.y + tol.y
             {
                 return false;
             }
@@ -999,7 +1090,7 @@ where
                 let b = polygon[(i + 1) % n];
                 let ab = b - a;
                 let t = ((parameter - a).dot(ab) / ab.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
-                (a + ab * t).distance(parameter) <= tol
+                within_parameter_tolerance(a + ab * t - parameter, tol)
             })
         })
 }

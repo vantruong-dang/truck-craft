@@ -76,6 +76,26 @@ fn tri_to_seg(tri: [Point3; 3], unit: Vector3) -> (f64, f64) {
     (f64::min(f64::min(a, b), c), f64::max(f64::max(a, b), c))
 }
 
+// WHAT: relative area degeneracy and inside test for a triangle at any scale.
+// WHY: the fixed absolute `TOLERANCE` (1e-6) treats every small triangle as
+// degenerate, hiding intersections on millimetre-and-smaller models.
+fn triangle_normal(ab: Vector3, ca: Vector3) -> Option<Vector3> {
+    let nor = ab.cross(ca);
+    let scale = ab.magnitude() * ca.magnitude();
+    (scale > 0.0 && nor.magnitude() > 1.0e-12 * scale).then_some(nor)
+}
+
+fn point_in_triangle(nor: Vector3, tri: [Point3; 3], point: Point3) -> bool {
+    let ab = tri[1] - tri[0];
+    let bc = tri[2] - tri[1];
+    let ca = tri[0] - tri[2];
+    let tol = 1.0e-12 * nor.magnitude2();
+    f64::signum(ab.cross(nor).dot(point - tri[0]) + tol)
+        + f64::signum(bc.cross(nor).dot(point - tri[1]) + tol)
+        + f64::signum(ca.cross(nor).dot(point - tri[2]) + tol)
+        >= 2.0
+}
+
 fn sorted_endpoints<I, J>(iter0: I, iter1: J, unit: Vector3) -> Vec<EndPoint>
 where
     I: IntoIterator<Item = [Point3; 3]>,
@@ -84,13 +104,13 @@ where
     let mut res: Vec<EndPoint> = iter0
         .into_iter()
         .enumerate()
-        .filter(|(_, tri)| !(tri[1] - tri[0]).cross(tri[2] - tri[0]).so_small())
+        .filter(|(_, tri)| triangle_normal(tri[1] - tri[0], tri[0] - tri[2]).is_some())
         .flat_map(|(i, tri)| EndPoint::from_seg(tri_to_seg(tri, unit), 0, i))
         .chain(
             iter1
                 .into_iter()
                 .enumerate()
-                .filter(|(_, tri)| !(tri[1] - tri[0]).cross(tri[2] - tri[0]).so_small())
+                .filter(|(_, tri)| triangle_normal(tri[1] - tri[0], tri[0] - tri[2]).is_some())
                 .flat_map(|(i, tri)| EndPoint::from_seg(tri_to_seg(tri, unit), 1, i)),
         )
         .collect();
@@ -143,12 +163,8 @@ fn disjoint_bdbs(tri0: [Point3; 3], tri1: [Point3; 3]) -> bool {
 
 fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3]) -> Option<Point3> {
     let ab = tri[1] - tri[0];
-    let bc = tri[2] - tri[1];
     let ca = tri[0] - tri[2];
-    let nor = ab.cross(ca);
-    if nor.so_small() {
-        return None;
-    }
+    let nor = triangle_normal(ab, ca)?;
     let ap = seg[0] - tri[0];
     let aq = seg[1] - tri[0];
     let dotapnor = ap.dot(nor);
@@ -157,25 +173,13 @@ fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3]) -> Option<Point3> {
         return None;
     }
     let h = seg[0] + dotapnor / (dotapnor - dotaqnor) * (seg[1] - seg[0]);
-    if f64::signum(ab.cross(nor).dot(h - tri[0]) + TOLERANCE2)
-        + f64::signum(bc.cross(nor).dot(h - tri[1]) + TOLERANCE2)
-        + f64::signum(ca.cross(nor).dot(h - tri[2]) + TOLERANCE2)
-        >= 2.0
-    {
-        Some(h)
-    } else {
-        None
-    }
+    point_in_triangle(nor, tri, h).then_some(h)
 }
 
 fn cross_seg_triangle(seg: [Point3; 2], tri: [Point3; 3]) -> Option<Point3> {
     let ab = tri[1] - tri[0];
-    let bc = tri[2] - tri[1];
     let ca = tri[0] - tri[2];
-    let nor = ab.cross(ca);
-    if nor.so_small() {
-        return None;
-    }
+    let nor = triangle_normal(ab, ca)?;
     let ap = seg[0] - tri[0];
     let aq = seg[1] - tri[0];
     let scale = nor.magnitude() * ap.magnitude().max(aq.magnitude()).max(f64::MIN_POSITIVE);
@@ -185,17 +189,13 @@ fn cross_seg_triangle(seg: [Point3; 2], tri: [Point3; 3]) -> Option<Point3> {
     if side(dotapnor) == side(dotaqnor) {
         return None;
     }
-    let t = (dotapnor / (dotapnor - dotaqnor)).clamp(0.0, 1.0);
-    let h = seg[0] + t * (seg[1] - seg[0]);
-    if f64::signum(ab.cross(nor).dot(h - tri[0]) + TOLERANCE2)
-        + f64::signum(bc.cross(nor).dot(h - tri[1]) + TOLERANCE2)
-        + f64::signum(ca.cross(nor).dot(h - tri[2]) + TOLERANCE2)
-        >= 2.0
-    {
-        Some(h)
-    } else {
-        None
+    let denominator = dotapnor - dotaqnor;
+    if denominator.abs() <= f64::MIN_POSITIVE {
+        return None;
     }
+    let t = (dotapnor / denominator).clamp(0.0, 1.0);
+    let h = seg[0] + t * (seg[1] - seg[0]);
+    point_in_triangle(nor, tri, h).then_some(h)
 }
 
 fn triangles_meet(

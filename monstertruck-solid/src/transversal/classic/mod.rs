@@ -306,12 +306,41 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     tol: f64,
 ) -> ClassicResult<Solid<Point3, C, S>> {
     let operation = "and";
+    let boundaries0 = solid0.boundaries();
+    let boundaries1 = solid1.boundaries();
+    if boundaries0.len() > 1 || boundaries1.len() > 1 {
+        let mut combined = Vec::new();
+        for shell0 in boundaries0.iter() {
+            let bounds0: BoundingBox<Point3> =
+                shell0.vertex_iter().map(|vertex| vertex.point()).collect();
+            for shell1 in boundaries1.iter() {
+                let bounds1: BoundingBox<Point3> =
+                    shell1.vertex_iter().map(|vertex| vertex.point()).collect();
+                let margin = (bounds0.diameter() + bounds1.diameter()) * 1.0e-6 + tol;
+                if bounds_disjoint(&bounds0, &bounds1, margin) {
+                    continue;
+                }
+                let part = process_one_pair_of_shells(shell0, shell1, tol, true)
+                    .ok_or(ShapeOpsError::EmptyOutputShell { operation })?;
+                if part.face_iter().next().is_none() {
+                    continue;
+                }
+                let solid = finalize(operation, part)?;
+                combined.extend(solid.into_boundaries());
+            }
+        }
+        if combined.is_empty() {
+            return Err(ShapeOpsError::EmptyOutputShell { operation });
+        }
+        return Solid::try_new(combined)
+            .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source });
+    }
     let pair = |a: &Shell<Point3, C, S>, b: &Shell<Point3, C, S>| {
         process_one_pair_of_shells(a, b, tol, true)
             .ok_or(ShapeOpsError::EmptyOutputShell { operation })
     };
-    let mut iter0 = solid0.boundaries().iter();
-    let mut iter1 = solid1.boundaries().iter();
+    let mut iter0 = boundaries0.iter();
+    let mut iter1 = boundaries1.iter();
     // SAFETY: `Solid::try_new` rejects solids with no boundary shells.
     let shell0 = iter0.next().unwrap();
     // SAFETY: `Solid::try_new` rejects solids with no boundary shells.

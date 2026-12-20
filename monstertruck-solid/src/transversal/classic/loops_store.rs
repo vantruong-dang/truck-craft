@@ -173,9 +173,19 @@ impl ParameterKind {
         } else if t1.near(&t) {
             Some(ParameterKind::Back)
         } else if t0 < t && t < t1 {
-            Some(ParameterKind::Inner(t))
+            let span = t1 - t0;
+            (!span.so_small()).then(|| ParameterKind::Inner((t - t0) / span))
         } else {
             None
+        }
+    }
+
+    fn inner_fraction(t: f64, (t0, t1): (f64, f64)) -> f64 {
+        let span = t1 - t0;
+        if span.so_small() {
+            0.0
+        } else {
+            (t - t0) / span
         }
     }
 }
@@ -452,9 +462,11 @@ impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
                     .clone();
                 self.change_vertex(&old_vertex, v, emap);
             }
-            ParameterKind::Inner(t) => {
+            ParameterKind::Inner(fraction) => {
                 let edge = self[loops_index][wire_index][edge_index].absolute_clone();
                 let edge_id = edge.id();
+                let (t0, t1) = edge.curve().range_tuple();
+                let t = t0 + (t1 - t0) * fraction;
                 let (edge0, edge1) = edge.cut_with_parameter(v, t)?;
                 let new_wire: Wire<_, _> = vec![edge0, edge1].into();
                 self.swap_edge_into_wire(edge_id, &new_wire);
@@ -545,7 +557,7 @@ impl<C: Clone> LoopsStore<Point3, C> {
             } else if projected.distance(back) <= TOLERANCE {
                 ParameterKind::Back
             } else {
-                ParameterKind::Inner(t)
+                ParameterKind::Inner(ParameterKind::inner_fraction(t, curve.range_tuple()))
             };
             if let Some(canonical) = self.add_geom_vertex(
                 (loops_index, wire_index, edge_index),
@@ -574,6 +586,14 @@ impl<C: Clone> LoopsStore<Point3, C> {
             + SearchNearestParameter<CurveParameter, Point = Point3>,
         S: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
     {
+        let valid = self.get(loops_index).is_some_and(|loops| {
+            loops
+                .get(wire_index)
+                .is_some_and(|wire| edge_index < wire.len())
+        });
+        if !valid {
+            return None;
+        }
         match kind {
             ParameterKind::Front => {
                 let old_vertex = self[loops_index][wire_index][edge_index]
@@ -589,8 +609,10 @@ impl<C: Clone> LoopsStore<Point3, C> {
                 v.set_point(old_vertex.point());
                 Some(old_vertex)
             }
-            ParameterKind::Inner(t_hint) => {
+            ParameterKind::Inner(fraction) => {
                 let curve = self[loops_index][wire_index][edge_index].curve();
+                let (curve_t0, curve_t1) = curve.range_tuple();
+                let t_hint = curve_t0 + (curve_t1 - curve_t0) * fraction;
                 let (pt, t, _) = curve_surface_projection(
                     &curve,
                     Some(t_hint),
