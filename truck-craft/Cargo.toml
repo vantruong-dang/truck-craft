@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["cad", "brep", "nurbs", "mesh", "geometry"]
 categories = ["graphics", "mathematics", "science"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["modeling", "meshing"]
 full = ["modeling", "meshing", "solid", "assembly", "step", "derive"]

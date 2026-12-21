@@ -16,7 +16,7 @@ the surface area it needs.
 
 ```toml
 [dependencies]
-truck-craft = { version = "0.3", features = ["full"] }
+truck-craft = { version = "0.1", features = ["full"] }
 ```
 
 ## Architecture
@@ -98,7 +98,7 @@ default `modeling` + `meshing` set:
 
 ```toml
 [dependencies]
-truck-craft = { version = "0.4", features = ["solid", "step"] }
+truck-craft = { version = "0.1", features = ["solid", "step"] }
 ```
 
 ```rust

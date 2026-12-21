@@ -7,7 +7,12 @@
 #
 # Crates are published in topological order so that each crate's
 # dependencies are already available on crates.io when it's published.
-# On 429 rate-limit responses, the script waits and retries automatically.
+#
+# The script is resumable: a crate/version already present on crates.io is
+# skipped, so re-running after a partial publish continues where it stopped.
+# For brand-new crates, crates.io allows a burst of 5 new crates and then at
+# most 1 new crate per 10 minutes; the script paces new-crate uploads and
+# waits/retries on HTTP 429 as well.
 set -euo pipefail
 
 DRY_RUN=true
@@ -40,39 +45,96 @@ CRATES=(
     truck-craft
 )
 
+VERSION="${VERSION:-0.1.0}"
 # Seconds to wait between publishes for crates.io index propagation.
-WAIT=30
-# Max retries on rate-limit (429) responses.
-MAX_RETRIES=5
+WAIT="${WAIT:-30}"
+# crates.io new-crate limit: 5 new crates in a burst, then 1 per 10 minutes.
+# Leave a small margin over 600 s for the sliding window.
+NEW_CRATE_BURST="${NEW_CRATE_BURST:-5}"
+NEW_CRATE_WAIT="${NEW_CRATE_WAIT:-615}"
+# Max retries on rate-limit (429) responses; a 10-minute wait can repeat.
+MAX_RETRIES="${MAX_RETRIES:-12}"
+USER_AGENT="truck-craft-publish-script"
+NEW_CRATE_PUBLISHES=0
+
+http_status() {
+    local url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -sS -o /dev/null -w '%{http_code}' -A "$USER_AGENT" "$url" 2>/dev/null || true
+    else
+        printf '000'
+    fi
+}
+
+is_version_published() {
+    local crate="$1"
+    local status
+    status="$(http_status "https://crates.io/api/v1/crates/$crate/$VERSION")"
+    [[ "$status" == "200" ]]
+}
+
+is_new_crate() {
+    local crate="$1"
+    local status
+    status="$(http_status "https://crates.io/api/v1/crates/$crate")"
+    [[ "$status" == "404" ]]
+}
 
 publish_crate() {
     local crate="$1"
-    local attempt=0
+    local attempt=1
     local log
-    log=$(mktemp)
+    local is_new=false
 
-    while (( attempt < MAX_RETRIES )); do
+    if is_version_published "$crate"; then
+        echo "  $crate $VERSION is already published -- skipping."
+        return 0
+    fi
+    if is_new_crate "$crate"; then
+        is_new=true
+        if (( NEW_CRATE_PUBLISHES >= NEW_CRATE_BURST )); then
+            echo "  New-crate burst ($NEW_CRATE_BURST) reached; waiting ${NEW_CRATE_WAIT}s for crates.io rate limit..."
+            sleep "$NEW_CRATE_WAIT"
+        fi
+    fi
+
+    while (( attempt <= MAX_RETRIES )); do
+        log=$(mktemp)
         if cargo publish -p "$crate" 2>&1 | tee "$log" >&2; then
             rm -f "$log"
+            if [[ "$is_new" == "true" ]]; then
+                NEW_CRATE_PUBLISHES=$((NEW_CRATE_PUBLISHES + 1))
+            fi
             return 0
         fi
-        if grep -q "429 Too Many Requests" "$log"; then
-            attempt=$((attempt + 1))
-            echo "  Rate limited (attempt $attempt/$MAX_RETRIES). Waiting 120s before retry..."
-            sleep 120
-        elif grep -qE "already (uploaded|exists on crates\.io)" "$log"; then
-            echo "  $crate already published at this version -- skipping."
+
+        if grep -qE "already (uploaded|exists on crates\.io)|crate version .* is already uploaded" "$log"; then
+            echo "  $crate $VERSION already published at this version -- skipping."
             rm -f "$log"
             return 0
+        elif grep -qiE "429|too many requests|rate.?limit" "$log"; then
+            local retry_wait="$NEW_CRATE_WAIT"
+            local header_wait
+            header_wait="$(grep -iE '^retry-after[[:space:]]*:' "$log" | tail -n 1 | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:]]*$//' || true)"
+            if [[ "$header_wait" =~ ^[0-9]+$ ]] && (( header_wait > retry_wait )); then
+                retry_wait="$header_wait"
+            fi
+            echo "  Rate limited (attempt $attempt/$MAX_RETRIES). Waiting ${retry_wait}s before retry..."
+            attempt=$((attempt + 1))
+            sleep "$retry_wait"
+        elif grep -qE "no matching package named .* found|failed to select a version" "$log"; then
+            echo "  Dependency index not ready for $crate; waiting ${WAIT}s before retry..."
+            attempt=$((attempt + 1))
+            sleep "$WAIT"
         else
             echo "  FAILED: $crate -- see error above."
             rm -f "$log"
             return 1
         fi
+        rm -f "$log"
     done
 
     echo "  FAILED: $crate exceeded $MAX_RETRIES retries."
-    rm -f "$log"
     return 1
 }
 
@@ -94,5 +156,5 @@ done
 if $DRY_RUN; then
     echo "=== Dry run complete. Run with --exec to publish for real. ==="
 else
-    echo "=== All crates published! ==="
+    echo "=== All crates published (or already present)! ==="
 fi

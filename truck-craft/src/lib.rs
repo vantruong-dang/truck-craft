@@ -12,7 +12,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! truck-craft = { version = "0.3", features = ["full"] }
+//! truck-craft = { version = "0.1", features = ["full"] }
 //! ```
 //!
 //! # Architecture
@@ -94,7 +94,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! truck-craft = { version = "0.4", features = ["solid", "step"] }
+//! truck-craft = { version = "0.1", features = ["solid", "step"] }
 //! ```
 //!
 //! ```
@@ -228,6 +228,9 @@ pub use truck_craft_meshing as meshing;
 // error types.
 #[cfg(feature = "solid")]
 pub use truck_craft_solid as solid;
+
+#[cfg(feature = "solid")]
+pub use truck_craft_solid::{ShellError, shell_solid};
 
 #[cfg(feature = "solid")]
 pub use truck_craft_fillet as fillet;

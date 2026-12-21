@@ -139,6 +139,35 @@ flowchart TB
 
 Requires **Rust 1.100.1+** (pinned in `rust-toolchain.toml`).
 
+Add the facade crate with the features you need (or use `features = ["full"]`):
+
+```toml
+[dependencies]
+truck-craft = { version = "0.1.0", features = ["solid"] }
+```
+
+```rust
+use truck_craft::modeling::*;
+use truck_craft::shell_solid;
+
+let block: Solid = primitive::cuboid(BoundingBox::from_iter([
+    Point3::new(0.0, 0.0, 0.0),
+    Point3::new(20.0, 20.0, 10.0),
+]));
+let top = block
+    .face_iter()
+    .find(|face| face.vertex_iter().all(|vertex| vertex.point().z > 5.0))
+    .expect("top face")
+    .id();
+let hollow = shell_solid(&block, &[top], 1.5).expect("shelled solid");
+assert_eq!(hollow.face_iter().count(), 11);
+```
+
+With the `solid` feature, the facade also re-exports `truck_craft::fillet` and
+`truck_craft::healing`; `truck_craft::solid` exposes booleans and shelling.
+
+### Development checks
+
 ```bash
 # Format, lint, and test all default workspace crates in one command each
 cargo fmt --all -- --check

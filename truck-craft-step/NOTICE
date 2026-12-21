@@ -1,0 +1,16 @@
+truck-craft
+Copyright 2026 The truck-craft contributors
+
+This product is a fork of monstertruck
+(https://github.com/virtualritz/monstertruck), which is itself a fork of
+truck (https://github.com/ricosjp/truck).
+
+Fork lineage: ricosjp/truck -> virtualritz/monstertruck -> vantruong-dang/truck-craft.
+
+The workspace crates were renamed from `monstertruck-*` to `truck-craft-*`; the crate directories, package names and Rust module paths were changed accordingly. This is a modification notice under section 4(b) of the Apache License, Version 2.0.
+
+Upstream copyright and attribution notices are retained in the source tree and
+in ATTRIBUTION.md. Modifications made by the truck-craft contributors are
+recorded in the repository history.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
