@@ -12,6 +12,7 @@ use truck_craft_io::step::load::{
     step_geometry::{Curve3D, Surface as StepSurface},
 };
 use truck_craft_modeling::*;
+use truck_craft_topology::Solid as TopologySolid;
 
 /// Healing tolerances tried per body, from the coarsest common CAD gap down.
 const HEALING_TOLERANCES: [f64; 4] = [1.0e-4, 1.0e-3, 1.0e-5, 1.0e-6];
@@ -56,6 +57,43 @@ pub fn load_step_bodies(path: &std::path::Path) -> std::result::Result<Vec<Solid
                 |surface: &StepSurface| Surface::try_from(surface).ok(),
             )
             .ok_or_else(|| format!("STEP {path:?} solid {index}: STEP-to-modeling mapping failed"))?;
+        solids.push(solid);
+    }
+    Ok(solids)
+}
+
+/// Loads a STEP file written by this harness without running the healing
+/// tolerance sweep.
+///
+/// The exported file already carries a closed, oriented B-rep, so extracting
+/// the compressed solid directly avoids repeating the expensive healing search
+/// at every audit stage.
+pub fn load_step_bodies_clean(path: &std::path::Path) -> std::result::Result<Vec<Solid>, String> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|error| format!("could not read STEP {path:?}: {error}"))?;
+    let table = Table::from_step(&source)
+        .map_err(|error| format!("STEP {path:?} did not table-parse: {error}"))?;
+    if table.manifold_solid_brep.is_empty() {
+        return Err(format!("STEP {path:?} has no MANIFOLD_SOLID_BREP"));
+    }
+    let mut solids = Vec::new();
+    for (index, (entity_id, holder)) in table.manifold_solid_brep.iter().enumerate() {
+        let csolid = table.to_compressed_solid(holder).map_err(|error| {
+            format!("STEP {path:?} solid {index} (#{entity_id}) compress error: {error}")
+        })?;
+        let extracted: TopologySolid<Point3, Curve3D, StepSurface> = TopologySolid::extract(csolid)
+            .map_err(|error| {
+                format!("STEP {path:?} solid {index} (#{entity_id}) extract error: {error:?}")
+            })?;
+        let solid: Solid = extracted
+            .try_mapped(
+                |point| Some(*point),
+                |curve: &Curve3D| Curve::try_from(curve).ok(),
+                |surface: &StepSurface| Surface::try_from(surface).ok(),
+            )
+            .ok_or_else(|| {
+                format!("STEP {path:?} solid {index}: STEP-to-modeling mapping failed")
+            })?;
         solids.push(solid);
     }
     Ok(solids)

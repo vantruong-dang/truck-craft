@@ -11,6 +11,10 @@ pub use geometry::{
     mesh_dihedral_gaps, self_intersection_count, shared_edge_watertightness, triangle_quality,
     unmatched_triangle_edge_count, weld_triangle_mesh,
 };
+mod metamorphic;
+pub use metamorphic::{
+    METAMORPHIC_QUATERNION, METAMORPHIC_SCALES, METAMORPHIC_TRANSLATION, MetamorphicTransform,
+};
 mod thickness;
 pub use thickness::{WallThicknessReport, audit_wall_thickness};
 mod winding;

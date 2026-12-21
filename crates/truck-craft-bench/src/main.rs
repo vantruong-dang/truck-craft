@@ -168,6 +168,7 @@ fn main() -> std::process::ExitCode {
             Suite::H,
             Suite::I,
             Suite::M,
+            Suite::K,
         ]
     } else {
         &suites
@@ -381,7 +382,7 @@ fn discover_roundtrip_steps() -> Vec<String> {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW]\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW]\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\
