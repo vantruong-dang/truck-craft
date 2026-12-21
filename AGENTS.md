@@ -17,7 +17,7 @@
   - **Cross-platform gate:** Verify topology invariants (`Closed`, `Oriented`, canonical counts) and volume/area tolerances across native and `wasm32` targets via `truck-craft-bench`.
   - **Cancellation & budgets:** Long SSI/Boolean/Fillet calls must accept cancellation/work-budget checks so callers cannot hang.
 - **License & Clean-Room Boundary:**
-  - Keep **Apache-2.0** for inherited `monstertruck`/`truck` code and preserve attributions in `LICENSE`, `NOTICE`, and `ATTRIBUTION.md`.
+  - Keep **Apache-2.0** for inherited upstream `truck`-lineage code and preserve attributions in `LICENSE`, `NOTICE`, and `ATTRIBUTION.md`.
   - Never copy code from `LGPL-2.1` OCCT patches (e.g., `MitCad` `geometry/` or vcpkg ports) or `LICENSE-BRAND` artwork (`SolidCraft`).
   - Document any referenced algorithm/spec or corpus (`jyviko/ssi-corpus`, including `CC-BY` attribution for `y23_*` cases) in `ATTRIBUTION.md`.
 

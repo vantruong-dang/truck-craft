@@ -1,0 +1,29 @@
+name: Feature request
+description: "Suggest an improvement or new CAD kernel capability"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or geometry problem should this solve?
+      placeholder: I need to ...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or algorithm
+      description: Describe the desired API, algorithm, or behavior.
+      placeholder: Add / change ...
+    validations:
+      required: true
+  - type: textarea
+    id: references
+    attributes:
+      label: Reference paper or benchmark (optional)
+      description: Link papers, specifications, benchmark cases, or prior art.
+      placeholder: https://...
+    validations:
+      required: false

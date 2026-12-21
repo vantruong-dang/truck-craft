@@ -1,0 +1,41 @@
+name: Bug report
+description: "Report a geometry, B-Rep, STEP I/O, or WASM issue"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: affected-crate
+    attributes:
+      label: Affected crate
+      description: Which crate contains the issue?
+      placeholder: truck-craft-geometry
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction or STEP snippet
+      description: Provide a minimal Rust repro, failing test, or STEP excerpt.
+      placeholder: |
+        ```rust
+        // minimal code that triggers the issue
+        ```
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs actual behavior
+      description: What should happen, and what happens instead?
+      placeholder: Expected ... but observed ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Rust / OS / target
+      description: Toolchain version, operating system, and target triple.
+      placeholder: Rust 1.100.1, Windows x86_64 (or wasm32-unknown-unknown)
+    validations:
+      required: true
