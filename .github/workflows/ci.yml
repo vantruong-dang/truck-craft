@@ -19,9 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # CI cannot clone the `.blueprints` submodule (agent tooling), so do
-          # not recurse. Jobs that compile or run code fetch the public
-          # `resources` submodule explicitly below.
+          # Do not fetch the public `resources` submodule automatically in this
+          # job; jobs that compile or run code fetch it explicitly below.
           submodules: false
       # `rustfmt.toml` uses stable options only, so the pinned stable
       # toolchain applies exactly the same formatting locally and in CI.
@@ -36,9 +35,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # CI cannot clone the `.blueprints` submodule (agent tooling), so do
-          # not recurse. Jobs that compile or run code fetch the public
-          # `resources` submodule explicitly below.
+          # Do not fetch the public `resources` submodule automatically in this
+          # job; jobs that compile or run code fetch it explicitly below.
           submodules: false
       - run: git submodule update --init resources
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -54,9 +52,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # CI cannot clone the `.blueprints` submodule (agent tooling), so do
-          # not recurse. Jobs that compile or run code fetch the public
-          # `resources` submodule explicitly below.
+          # Do not fetch the public `resources` submodule automatically in this
+          # job; jobs that compile or run code fetch it explicitly below.
           submodules: false
       - run: git submodule update --init resources
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -78,9 +75,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # CI cannot clone the `.blueprints` submodule (agent tooling), so do
-          # not recurse. Jobs that compile or run code fetch the public
-          # `resources` submodule explicitly below.
+          # Do not fetch the public `resources` submodule automatically in this
+          # job; jobs that compile or run code fetch it explicitly below.
           submodules: false
       - run: git submodule update --init resources
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -94,9 +90,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # CI cannot clone the `.blueprints` submodule (agent tooling), so do
-          # not recurse. Jobs that compile or run code fetch the public
-          # `resources` submodule explicitly below.
+          # Do not fetch the public `resources` submodule automatically in this
+          # job; jobs that compile or run code fetch it explicitly below.
           submodules: false
       - run: git submodule update --init resources
       - uses: dtolnay/rust-toolchain@1.100.1

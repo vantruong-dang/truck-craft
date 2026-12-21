@@ -87,13 +87,6 @@ adhoc-viewer:
         cp examples/bootstrap.js pkg/ && \
         cp examples/script.js pkg/'
 
-# Build the WebGPU example pages.
-wgpu-examples:
-    RUSTFLAGS='{{ wasm_rustflags }}' cargo run --bin example-pages-generator
-
-# Build everything that ships in the GitHub Pages site.
-page-build: adhoc-viewer wgpu-examples
-
 # Generate shape JSON fixtures used by examples and tests.
 create-shape-json:
     cd resources/shape && \

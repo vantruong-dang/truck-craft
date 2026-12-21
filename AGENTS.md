@@ -21,32 +21,6 @@
   - Never copy code from `LGPL-2.1` OCCT patches (e.g., `MitCad` `geometry/` or vcpkg ports) or `LICENSE-BRAND` artwork (`SolidCraft`).
   - Document any referenced algorithm/spec or corpus (`jyviko/ssi-corpus`, including `CC-BY` attribution for `y23_*` cases) in `ATTRIBUTION.md`.
 
-## Blueprint Baseline
-
-This repo adopts the shared `blueprints` baseline via the `.blueprints/` git
-submodule. Those files are the cross-project default for agent behavior, code
-quality, and microtypography; the project-specific rules in this file take
-precedence wherever they conflict.
-
-The upstream `blueprints` repository is not publicly reachable (GitHub returns
-404), so the baseline is referenced by submodule path rather than by clickable
-links.
-
-Core rules (read first):
-
-- `base/AGENTS.md` -- agent behavior.
-- `lang/rust/AGENTS.md` -- Rust agent rules.
-- `lang/rust/testing.md` -- Rust testing.
-- `base/git-safety.md` -- git safety.
-- `base/test-ownership.md` -- test ownership.
-
-Reference:
-
-- `base/microtypography.md` -- slashes, dashes, quotes, ellipses, spacing.
-- `base/documentation.md` -- documentation standards.
-- `base/commit-messages.md` -- commit messages.
-- `base/api-changes.md` -- API change protocol.
-
 ## Build, Test, and Development Commands
 
 **Only use `cargo test` and `cargo run` for native verification. NEVER use `cargo build` for verification. `cargo check --target wasm32-unknown-unknown` is allowed for the wasm compatibility gate.**

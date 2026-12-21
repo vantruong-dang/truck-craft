@@ -1,5 +1,12 @@
 # truck-craft
 
+[![crates.io](https://img.shields.io/crates/v/truck-craft.svg)](https://crates.io/crates/truck-craft)
+[![docs.rs](https://docs.rs/truck-craft/badge.svg)](https://docs.rs/truck-craft)
+[![CI](https://github.com/vantruong-dang/truck-craft/actions/workflows/ci.yml/badge.svg)](https://github.com/vantruong-dang/truck-craft/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![unsafe](https://img.shields.io/badge/unsafe-forbidden-success.svg)](Cargo.toml)
+[![wasm32](https://img.shields.io/badge/wasm32-%3C8%20MiB%20stack-654ff0.svg)](#quick-start)
+
 A **deterministic, fail-closed, pure-Rust B-Rep CAD kernel** (`unsafe_code = "forbid"`, native + `wasm32` within an 8 MiB stack budget).
 
 Forked from [`virtualritz/monstertruck`](https://github.com/virtualritz/monstertruck) (originally [`ricosjp/truck`](https://github.com/ricosjp/truck)), `truck-craft` focuses on industrial-grade geometric robustness: exact analytic and subdivision-based NURBS surface-surface intersection (SSI), Antipodal 3D Generalized Winding Numbers (GWN), fail-closed solid modeling and shelling, and multi-oracle verification against independent CAD kernels.

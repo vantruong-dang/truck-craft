@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "example-pages-generator",
     "truck-craft",
     "truck-craft-assembly",
     "truck-craft-core",
@@ -27,7 +26,6 @@ members = [
 # does not run headless, so it is only exercised when named explicitly
 # (`cargo test -p truck-craft-render`).
 default-members = [
-    "example-pages-generator",
     "truck-craft",
     "truck-craft-assembly",
     "truck-craft-core",
