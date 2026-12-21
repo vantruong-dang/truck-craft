@@ -22,6 +22,7 @@ mod phase_c3;
 mod profile;
 mod radius;
 mod surface;
+mod vertex_blend;
 
 // CSG/boolean-result fillet coverage lives in
 // truck-craft-modeling/tests/fillet_test.rs (feature `fillet`): the

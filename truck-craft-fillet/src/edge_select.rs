@@ -422,6 +422,16 @@ pub fn fillet_edges(
         }
     }
 
+    // Validate per-edge radius count before dispatching a vertex blend.
+    if let RadiusSpec::PerEdge(ref radii) = options.radius
+        && radii.len() != edge_ids.len()
+    {
+        return Err(FilletError::PerEdgeRadiusMismatch {
+            given: radii.len(),
+            expected: edge_ids.len(),
+        });
+    }
+
     {
         let selected: HashSet<EdgeId> = edge_ids.iter().copied().collect();
         let mut visited = HashSet::<EdgeId>::new();
@@ -435,18 +445,23 @@ pub fn fillet_edges(
                 *selected_per_vertex.entry(back.id()).or_default() += 1;
             });
         if selected_per_vertex.values().any(|&count| count >= 3) {
+            let entries: Vec<(EdgeId, f64)> = edge_ids
+                .iter()
+                .enumerate()
+                .map(|(index, &edge_id)| {
+                    let radius = match &options.radius {
+                        RadiusSpec::Constant(radius) => *radius,
+                        RadiusSpec::Variable(_) => return Err(FilletError::VertexBlendUnsupported),
+                        RadiusSpec::PerEdge(radii) => radii[index],
+                    };
+                    Ok((edge_id, radius))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if super::vertex_blend::try_fillet_vertex_blend(shell, &entries, options)? {
+                return Ok(());
+            }
             return Err(FilletError::VertexBlendUnsupported);
         }
-    }
-
-    // Validate per-edge radius count.
-    if let RadiusSpec::PerEdge(ref radii) = options.radius
-        && radii.len() != edge_ids.len()
-    {
-        return Err(FilletError::PerEdgeRadiusMismatch {
-            given: radii.len(),
-            expected: edge_ids.len(),
-        });
     }
 
     // Reject edges that are too short for the requested fillet radius.

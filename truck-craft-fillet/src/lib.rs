@@ -36,6 +36,7 @@ mod geometry;
 mod params;
 mod topology;
 mod types;
+mod vertex_blend;
 
 #[cfg(test)]
 mod tests;
