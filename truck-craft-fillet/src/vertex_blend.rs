@@ -3,54 +3,59 @@
 //! A plain chain fillet processes edges one after another. When three selected
 //! edges meet at one convex vertex, the first chain's miter cuts away the
 //! third edge before its own strip is built, so this module resolves the
-//! whole corner in one surgery instead.
+//! whole corner in one surgery instead. The same surgery handles several
+//! independent junctions on one shell, including every box edge when all
+//! twelve edges are filleted at eight simultaneous corners.
 //!
-//! Scope of this phase: a degree-three vertex whose three selected edges are
-//! straight and lie on three mutually orthogonal planar faces (a box corner),
-//! with any positive radius per edge. Degree four and curved intersections
-//! keep returning [`FilletError::VertexBlendUnsupported`].
+//! Scope: degree-three vertices whose three selected edges are straight and
+//! lie on three planar carrier faces forming a convex trihedral corner, with
+//! any positive radius per edge. Degree four and curved intersections keep
+//! returning [`FilletError::VertexBlendUnsupported`].
 //!
 //! ## Geometry
 //!
-//! Write `V` for the vertex and `e_0, e_1, e_2` for the unit edge directions
-//! leaving it. Face `F_i` is the plane through `V` with outward normal `-e_i`
-//! and contains the other two edges. Each edge `i` has radius `r_i`.
+//! Write `V` for the vertex, `e_0, e_1, e_2` for the unit edge directions
+//! leaving it, and `n_0, n_1, n_2` for the outward unit normals of the three
+//! faces `F_i` opposite edge `i`. Each face `F_i` contains the other two edges,
+//! so `n_i` is perpendicular to `e_j` for `i != j` and `n_i . e_i < 0`; its
+//! absolute determinant must be non-singular. For an orthogonal box corner
+//! `n_i = -e_i`, while a 60-degree prism corner has non-orthogonal edge
+//! directions and normals.
 //!
-//! All three cylindrical strips stop at the common station `S` along their
-//! edge (`S = max r_i` for unequal radii, `S = r` when all radii agree).
-//! Cylinder `i` has axis `V + r_i (e_j + e_k) + t e_i`; its corner arc `A_i`
-//! is a quarter circle of radius `r_i` in the plane `t = S`, running from the
-//! rail on face `j` to the rail on face `k`. At the far vertex `W_i` the strip
-//! ends with the matching quarter arc `D_i` in the plane `t = L_i`.
+//! Along edge `i` of radius `r_i`, the rolling-ball cylinder axis is
+//! `V + t e_i + q_i`, where the perpendicular offset `q_i` solves
+//! `n_j . q_i = n_k . q_i = -r_i` and `e_i . q_i = 0` by a 3x3 linear system.
+//! When all three radii agree, the rolling sphere center `O` solves
+//! `n_i . (O - V) = -r`; each corner arc lies on that sphere and the three
+//! arcs form a spherical triangle. When the radii differ, all strips stop at
+//! the common setback station `S = max r_i * (1 + margin)` and rational
+//! quadratic setback connectors join the rails on each corner face.
 //!
 //! Rail `R_{i,a}` is the straight contact line on face `a` between the corner
-//! vertex `P_{i,a}` and the far vertex `E_{i,a}`. On face `F_a`, the two rails
-//! are joined at the corner by the setback connector `S_a`, a rational
-//! quadratic curve that leaves along the first rail direction and arrives
-//! along the second; when the three radii agree, `P` merges pairwise into the
-//! three tangent points of the rolling-ball sphere and the connectors vanish.
+//! point `P_{i,a}` and either the opposite junction's corner point or the far
+//! face trim point `E_{i,a}`. The far face may be oblique to the edge; the end
+//! arc is the exact rational quadratic plane-cylinder intersection, and the
+//! endpoint rails/neighbor edges are trimmed on that plane.
 //!
-//! The internal spokes are rational quadratic curves that leave each tangent
-//! point inside the carrier tangent plane and meet at a common centre normal.
-//! The gap between the three corner arcs is closed by three rational Bezier
-//! patches: their boundary rows are the exact rational edge curves, and their
-//! adjacent control rows are fitted by a truncated-SVD tangent fit so the
-//! patch normal stays tangent to the adjacent cylinder, plane, and
-//! neighbouring patch all along every boundary. The connector and spoke end
-//! tangents are chosen perpendicular to the adjacent arc tangents, which is
-//! the corner compatibility condition for a smooth tangent-continuous patch.
-//! When the radii are equal the spokes are great-circle arcs of the rolling
-//! ball sphere and the patches stay within the rolling-ball octant.
+//! The internal spokes are rational quadratic curves that leave each carrier
+//! tangent plane and meet at a common centre normal. The gap between the
+//! three corner arcs is closed by three rational Bezier patches: their
+//! boundary rows are the exact rational edge curves, and their adjacent
+//! control rows are fitted by a truncated-SVD tangent fit so the patch normal
+//! stays tangent to the adjacent cylinder, plane, and neighbouring patch all
+//! along every boundary. When the radii are equal the spokes are great-circle
+//! arcs of the rolling-ball sphere and the patches stay within the rolling-ball
+//! triangle.
 //!
 //! ## Invariants
 //!
 //! - Every new edge has one canonical [`Edge`] shared by both incident faces
 //!   with opposite traversal direction, so the shell stays `Closed`.
-//! - All boundary curves are exact rational arcs or lines lying on their
-//!   carrier surfaces; no sampled approximations.
-//! - Invalid input (non-planar or non-orthogonal faces, curved edges, a
-//!   radius larger than the edge, non-convex orientation) returns an error
-//!   before the shell is touched.
+//! - All boundary curves are exact rational arcs, conic slices, or lines lying
+//!   on their carrier surfaces; no sampled approximations.
+//! - Invalid input (non-planar faces, a singular normal matrix, curved edges,
+//!   a radius larger than the edge, a setback collision between two junctions,
+//!   or non-convex orientation) returns an error before the shell is touched.
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -156,22 +161,56 @@ fn failed(context: &'static str) -> FilletError {
     FilletError::GeometryFailed { context }
 }
 
-/// A validated three-edge planar convex corner ready for surgery.
-struct VertexJunction {
-    vertex: Vertex,
-    directions: [Vector3; 3],
-    lengths: [f64; 3],
-    radii: [f64; 3],
-    station: f64,
-    equal_radii: bool,
-    selected_ids: [EdgeId; 3],
-    corner_faces: [usize; 3],
-    end_faces: [usize; 3],
-    far_vertices: [Vertex; 3],
-    neighbor_edges: [[Option<Edge>; 3]; 3],
+/// Solves a 3x3 system `rows[i] . x = rhs[i]`.
+fn solve_linear3(rows: [Vector3; 3], rhs: [f64; 3]) -> Option<Vector3> {
+    let determinant = rows[0].dot(rows[1].cross(rows[2]));
+    if !determinant.is_finite() || determinant.abs() <= 1.0e-9 {
+        return None;
+    }
+    let column0 = rows[1].cross(rows[2]);
+    let column1 = rows[2].cross(rows[0]);
+    let column2 = rows[0].cross(rows[1]);
+    let solution = (column0 * rhs[0] + column1 * rhs[1] + column2 * rhs[2]) / determinant;
+    (solution.x.is_finite() && solution.y.is_finite() && solution.z.is_finite()).then_some(solution)
 }
 
-/// Entry point from `fillet_edges`: handles a single three-edge corner.
+fn validate_arc_radials(start: Vector3, end: Vector3) -> Result<()> {
+    let dot = start.dot(end).clamp(-1.0, 1.0);
+    if !dot.is_finite() || 1.0 + dot <= 1.0e-9 {
+        return Err(FilletError::VertexBlendUnsupported);
+    }
+    Ok(())
+}
+
+/// Validated geometric data of one convex three-edge planar corner.
+struct JunctionSeed {
+    vertex: Vertex,
+    directions: [Vector3; 3],
+    normals: [Vector3; 3],
+    radii: [f64; 3],
+    selected_ids: [EdgeId; 3],
+    corner_faces: [usize; 3],
+    equal_radii: bool,
+    stations: [f64; 3],
+    arc_centers: [Point3; 3],
+    center_point: Point3,
+    center_normal: Vector3,
+    arc_full_cps: [Vec<Vector4>; 3],
+    corner_points: [[Point3; 3]; 3],
+    interior_point: Point3,
+}
+
+/// Built edges and central faces of one corner blend around a junction.
+struct JunctionGeometry {
+    seed: JunctionSeed,
+    vertices: [[Vertex; 3]; 3],
+    connectors: [Option<Edge>; 3],
+    arc_edges: [Option<Edge>; 3],
+    half_arcs: [[Option<Edge>; 2]; 3],
+    patch_faces: Vec<Face>,
+}
+
+/// Entry point from `fillet_edges`: handles one or more three-edge corners.
 ///
 /// Returns `Ok(false)` when the selected edges do not form a vertex cluster,
 /// `Err(FilletError::VertexBlendUnsupported)` when a cluster needs a feature
@@ -185,76 +224,97 @@ pub(super) fn try_fillet_vertex_blend(
     if !matches!(options.profile, FilletProfile::Round) {
         return Err(FilletError::VertexBlendUnsupported);
     }
-    if edge_entries.len() != 3 {
-        return Err(FilletError::VertexBlendUnsupported);
+    let mut seen_edges: Vec<EdgeId> = Vec::with_capacity(edge_entries.len());
+    let mut radius_lookup: std::collections::HashMap<EdgeId, f64> =
+        std::collections::HashMap::with_capacity(edge_entries.len());
+    for &(edge_id, radius) in edge_entries {
+        if seen_edges.contains(&edge_id) {
+            return Err(FilletError::VertexBlendUnsupported);
+        }
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(FilletError::GeometryFailed {
+                context: "vertex blend radius must be finite and positive",
+            });
+        }
+        seen_edges.push(edge_id);
+        radius_lookup.insert(edge_id, radius);
     }
-    let mut cluster_edges: Vec<Edge> = Vec::with_capacity(3);
-    for &(edge_id, _) in edge_entries {
+    let mut selected_edges: Vec<Edge> = Vec::with_capacity(seen_edges.len());
+    for &edge_id in &seen_edges {
         let edge = shell
             .edge_iter()
             .find(|edge| edge.id() == edge_id)
             .ok_or(FilletError::EdgeNotFound)?;
-        if cluster_edges.iter().any(|known| known.id() == edge_id) {
-            return Err(FilletError::VertexBlendUnsupported);
-        }
-        cluster_edges.push(edge);
+        selected_edges.push(edge);
     }
-    // All three edges must meet at one common vertex.
-    let endpoints: Vec<[VertexId; 2]> = cluster_edges
-        .iter()
-        .map(|edge| {
-            let (front, back) = edge.ends();
-            [front.id(), back.id()]
-        })
-        .collect();
-    let common = [endpoints[0][0], endpoints[0][1]]
-        .into_iter()
-        .find(|vertex| endpoints[1].contains(vertex) && endpoints[2].contains(vertex))
-        .ok_or(FilletError::VertexBlendUnsupported)?;
-    // Every far endpoint must be distinct and incident to only its own edge.
-    let mut far = Vec::with_capacity(3);
-    for endpoints_pair in &endpoints {
-        let other = if endpoints_pair[0] == common {
-            endpoints_pair[1]
-        } else {
-            endpoints_pair[0]
-        };
-        if far.contains(&other) {
-            return Err(FilletError::VertexBlendUnsupported);
+    let mut vertex_selected: std::collections::HashMap<VertexId, Vec<EdgeId>> =
+        std::collections::HashMap::new();
+    for edge in &selected_edges {
+        let (front, back) = edge.ends();
+        for vertex in [front, back] {
+            vertex_selected
+                .entry(vertex.id())
+                .or_default()
+                .push(edge.id());
         }
-        far.push(other);
     }
-    let junction = VertexJunction::analyze(shell, common, &cluster_edges, edge_entries)?;
-    let updated = junction.apply(shell)?;
-    *shell = updated;
-    Ok(true)
-}
-
-impl VertexJunction {
-    fn analyze(
-        shell: &Shell,
-        vertex_id: VertexId,
-        edges: &[Edge],
-        edge_entries: &[(EdgeId, f64)],
-    ) -> Result<Self> {
-        // Order the three edges deterministically by the selected input order
-        // (then by a geometric tiebreak that does not depend on memory ids).
-        let mut ordered: Vec<(Edge, f64)> = edges
+    if vertex_selected.values().any(|edges| edges.len() > 3) {
+        return Err(FilletError::VertexBlendUnsupported);
+    }
+    let mut junction_vertices: Vec<(Point3, VertexId)> = Vec::new();
+    for (vertex_id, edges) in &vertex_selected {
+        if edges.len() != 3 {
+            continue;
+        }
+        let point = selected_edges
             .iter()
-            .map(|edge| {
-                let radius = edge_entries
-                    .iter()
-                    .find(|(edge_id, _)| edge_id == &edge.id())
-                    .map(|(_, radius)| *radius)
-                    .ok_or(FilletError::EdgeNotFound)?;
-                if !radius.is_finite() || radius <= 0.0 {
-                    return Err(FilletError::GeometryFailed {
-                        context: "vertex blend radius must be finite and positive",
-                    });
-                }
-                Ok((edge.clone(), radius))
+            .flat_map(|edge| {
+                let (front, back) = edge.ends();
+                [front, back]
             })
-            .collect::<Result<_>>()?;
+            .find(|vertex| vertex.id() == *vertex_id)
+            .map(|vertex| vertex.point())
+            .ok_or(FilletError::EdgeNotFound)?;
+        junction_vertices.push((point, *vertex_id));
+    }
+    if junction_vertices.is_empty() {
+        return Err(FilletError::VertexBlendUnsupported);
+    }
+    for edge in &selected_edges {
+        let (front, back) = edge.ends();
+        let front_junction = vertex_selected
+            .get(&front.id())
+            .is_some_and(|edges| edges.len() == 3);
+        let back_junction = vertex_selected
+            .get(&back.id())
+            .is_some_and(|edges| edges.len() == 3);
+        if !front_junction && !back_junction {
+            return Err(FilletError::VertexBlendUnsupported);
+        }
+    }
+    junction_vertices
+        .sort_by_key(|(point, _)| [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()]);
+    let face_map = build_face_map(shell);
+    let vertex_faces = build_vertex_faces(shell);
+    let edge_face_map = face_map;
+    let mut seeds: Vec<JunctionSeed> = Vec::with_capacity(junction_vertices.len());
+    for (_, vertex_id) in &junction_vertices {
+        let incident_ids: Vec<EdgeId> = vertex_selected
+            .get(vertex_id)
+            .ok_or(FilletError::VertexBlendUnsupported)?
+            .clone();
+        let mut local_edges: Vec<(Edge, f64)> = Vec::with_capacity(3);
+        for edge_id in incident_ids {
+            let edge = selected_edges
+                .iter()
+                .find(|edge| edge.id() == edge_id)
+                .ok_or(FilletError::EdgeNotFound)?
+                .clone();
+            let radius = *radius_lookup
+                .get(&edge_id)
+                .ok_or(FilletError::EdgeNotFound)?;
+            local_edges.push((edge, radius));
+        }
         let key = |edge: &Edge, radius: f64| -> [u64; 7] {
             let (front, back) = edge.ends();
             [
@@ -267,8 +327,576 @@ impl VertexJunction {
                 back.point().z.to_bits(),
             ]
         };
-        ordered.sort_by_key(|(edge, radius)| key(edge, *radius));
+        local_edges.sort_by_key(|(edge, radius)| key(edge, *radius));
+        let seed = JunctionSeed::analyze(shell, *vertex_id, &local_edges, &edge_face_map)?;
+        seeds.push(seed);
+    }
+    let mut junction_lookup: std::collections::HashMap<VertexId, usize> =
+        std::collections::HashMap::new();
+    for (index, seed) in seeds.iter().enumerate() {
+        junction_lookup.insert(seed.vertex.id(), index);
+    }
+    // Validate edge lengths and setback collisions before building geometry.
+    let mut strip_order: Vec<(EdgeId, f64)> = seen_edges
+        .iter()
+        .map(|&edge_id| {
+            let radius = *radius_lookup
+                .get(&edge_id)
+                .ok_or(FilletError::EdgeNotFound)?;
+            Ok((edge_id, radius))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    strip_order.sort_by_key(|&(edge_id, radius)| {
+        let edge = selected_edges
+            .iter()
+            .find(|edge| edge.id() == edge_id)
+            .expect("selected edge exists");
+        let (front, back) = edge.ends();
+        let (a, b) = (front.point(), back.point());
+        let point_key = |point: Point3| [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()];
+        let ka = point_key(a);
+        let kb = point_key(b);
+        let (first, second) = if ka <= kb { (ka, kb) } else { (kb, ka) };
+        [
+            radius.to_bits(),
+            first[0],
+            first[1],
+            first[2],
+            second[0],
+            second[1],
+            second[2],
+        ]
+    });
+    for &(edge_id, radius) in &strip_order {
+        let edge = selected_edges
+            .iter()
+            .find(|edge| edge.id() == edge_id)
+            .ok_or(FilletError::EdgeNotFound)?;
+        let (front, back) = edge.ends();
+        let length = (back.point() - front.point()).magnitude();
+        if !length.is_finite() || length <= TOLERANCE || length < 2.0 * radius {
+            return Err(FilletError::DegenerateEdge);
+        }
+        let start_vertex = if junction_lookup.contains_key(&front.id()) {
+            front
+        } else {
+            back
+        };
+        let end_vertex = if start_vertex.id() == front.id() {
+            back
+        } else {
+            front
+        };
+        if let (Some(&start_index), Some(&end_index)) = (
+            junction_lookup.get(&start_vertex.id()),
+            junction_lookup.get(&end_vertex.id()),
+        ) {
+            let start_seed = &seeds[start_index];
+            let end_seed = &seeds[end_index];
+            let start_local = start_seed
+                .selected_ids
+                .iter()
+                .position(|id| *id == edge_id)
+                .ok_or(FilletError::EdgeNotFound)?;
+            let end_local = end_seed
+                .selected_ids
+                .iter()
+                .position(|id| *id == edge_id)
+                .ok_or(FilletError::EdgeNotFound)?;
+            let start_station = start_seed.stations[start_local];
+            let end_station = end_seed.stations[end_local];
+            let tolerance = 1.0e-9 * length.max(1.0);
+            if start_station + end_station >= length - tolerance {
+                return Err(FilletError::DegenerateEdge);
+            }
+        } else if let Some(&start_index) = junction_lookup.get(&start_vertex.id()) {
+            let start_seed = &seeds[start_index];
+            let start_local = start_seed
+                .selected_ids
+                .iter()
+                .position(|id| *id == edge_id)
+                .ok_or(FilletError::EdgeNotFound)?;
+            if start_seed.stations[start_local] >= length - TOLERANCE {
+                return Err(FilletError::DegenerateEdge);
+            }
+        } else {
+            return Err(FilletError::VertexBlendUnsupported);
+        }
+    }
 
+    let mut pool = VertexPool::new(seeds[0].vertex.point());
+    let mut geometries: Vec<JunctionGeometry> = Vec::with_capacity(seeds.len());
+    for seed in seeds {
+        geometries.push(JunctionGeometry::build(seed, &mut pool)?);
+    }
+    let mut gap_edges_by_face: BTreeMap<usize, Vec<Edge>> = BTreeMap::new();
+    for geometry in &geometries {
+        for (local_face, connector) in geometry.connectors.iter().enumerate() {
+            if let Some(connector) = connector {
+                gap_edges_by_face
+                    .entry(geometry.seed.corner_faces[local_face])
+                    .or_default()
+                    .push(connector.clone());
+            }
+        }
+    }
+    let mut rail_map: std::collections::HashMap<(usize, EdgeId), RailInfo> =
+        std::collections::HashMap::new();
+    let mut neighbor_trims: Vec<(EdgeId, Vec<(VertexId, Vertex)>)> = Vec::new();
+    let mut cylinder_faces: Vec<Face> = Vec::new();
+    let edge_lookup: std::collections::HashMap<EdgeId, Edge> = selected_edges
+        .iter()
+        .cloned()
+        .map(|edge| (edge.id(), edge))
+        .collect();
+    let selected_id_list: Vec<EdgeId> = selected_edges.iter().map(Edge::id).collect();
+    for &(edge_id, _) in &strip_order {
+        let edge = edge_lookup.get(&edge_id).ok_or(FilletError::EdgeNotFound)?;
+        let (front, back) = edge.ends();
+        let start_vertex = if junction_lookup.contains_key(&front.id()) {
+            front
+        } else {
+            back
+        };
+        let end_vertex = if start_vertex.id() == front.id() {
+            back
+        } else {
+            front
+        };
+        let start_point = start_vertex.point();
+        let end_point = end_vertex.point();
+        let chord = end_point - start_point;
+        let length = chord.magnitude();
+        let direction = chord / length;
+        if !(junction_lookup.contains_key(&start_vertex.id())
+            || junction_lookup.contains_key(&end_vertex.id()))
+        {
+            return Err(FilletError::VertexBlendUnsupported);
+        }
+        let start_seed_index = junction_lookup.get(&start_vertex.id()).copied();
+        let geometry_index = match start_seed_index {
+            Some(index) => index,
+            None => {
+                // The strip direction is oriented away from the junction, so
+                // flip the chosen start/end when the junction is at the other
+                // original edge endpoint.
+                continue;
+            }
+        };
+        let start_geometry = &geometries[geometry_index];
+        let start_seed = &start_geometry.seed;
+        let local_i = start_seed
+            .selected_ids
+            .iter()
+            .position(|id| *id == edge_id)
+            .ok_or(FilletError::EdgeNotFound)?;
+        if start_seed.directions[local_i].dot(direction) < 1.0 - 1.0e-6 {
+            return Err(FilletError::VertexBlendUnsupported);
+        }
+        let local_j = (local_i + 1) % 3;
+        let local_k = (local_i + 2) % 3;
+        let face_j = start_seed.corner_faces[local_j];
+        let face_k = start_seed.corner_faces[local_k];
+        let start_j = start_geometry.vertices[local_i][local_j].clone();
+        let start_k = start_geometry.vertices[local_i][local_k].clone();
+        let s_start = start_seed.stations[local_i];
+        let arc_cps = start_seed.arc_full_cps[local_i].clone();
+        let end_geometry_index = junction_lookup.get(&end_vertex.id()).copied();
+        let end_vertices_j: Vertex;
+        let end_vertices_k: Vertex;
+        let end_chain: Vec<Edge>;
+        let s_end: f64;
+        if let Some(end_index) = end_geometry_index {
+            let end_geometry = &geometries[end_index];
+            let end_seed = &end_geometry.seed;
+            let end_local = end_seed
+                .selected_ids
+                .iter()
+                .position(|id| *id == edge_id)
+                .ok_or(FilletError::EdgeNotFound)?;
+            if end_seed.directions[end_local].dot(direction) > -1.0 + 1.0e-6 {
+                return Err(FilletError::VertexBlendUnsupported);
+            }
+            let end_j = (end_local + 1) % 3;
+            let end_k = (end_local + 2) % 3;
+            let end_face_j = end_seed.corner_faces[end_j];
+            let end_face_k = end_seed.corner_faces[end_k];
+            if !(end_face_j == face_j && end_face_k == face_k)
+                && !(end_face_j == face_k && end_face_k == face_j)
+            {
+                return Err(FilletError::VertexBlendUnsupported);
+            }
+            let find_end_vertex = |target_face: usize| -> Result<Vertex> {
+                for a in 0..3 {
+                    if a == end_local {
+                        continue;
+                    }
+                    if end_seed.corner_faces[a] == target_face {
+                        return Ok(end_geometry.vertices[end_local][a].clone());
+                    }
+                }
+                Err(FilletError::VertexBlendUnsupported)
+            };
+            end_vertices_j = find_end_vertex(face_j)?;
+            end_vertices_k = find_end_vertex(face_k)?;
+            let chain = junction_arc_chain(end_geometry, end_local)?;
+            end_chain = if end_face_j == face_j {
+                reverse_chain(&chain)
+            } else {
+                chain
+            };
+            s_end = length - end_seed.stations[end_local];
+            if s_end <= s_start + TOLERANCE {
+                return Err(FilletError::DegenerateEdge);
+            }
+        } else {
+            let end_faces = vertex_faces
+                .get(&end_vertex.id())
+                .ok_or(FilletError::VertexBlendUnsupported)?;
+            let adjacent = [face_j, face_k];
+            let end_face = end_faces
+                .iter()
+                .copied()
+                .find(|face| !adjacent.contains(face) && *face != start_seed.corner_faces[local_i])
+                .ok_or(FilletError::VertexBlendUnsupported)?;
+            let end_normal = planar_outward_normal(&shell[end_face], end_point)?;
+            if !all_vertices_on_plane(&shell[end_face], end_point, end_normal, length.max(1.0)) {
+                return Err(FilletError::VertexBlendUnsupported);
+            }
+            let projection = end_normal.dot(direction);
+            if !projection.is_finite() || projection <= 1.0e-7 {
+                return Err(FilletError::VertexBlendUnsupported);
+            }
+            let plane_offset = end_normal.dot(end_point.to_vec());
+            let mut end_points: [Point3; 2] = [Point3::origin(); 2];
+            let mut end_raw: [Vertex; 2] = [start_j.clone(), start_k.clone()];
+            for (slot, start_contact) in [&start_j, &start_k].into_iter().enumerate() {
+                let distance =
+                    (plane_offset - end_normal.dot(start_contact.point().to_vec())) / projection;
+                if !distance.is_finite() || distance <= TOLERANCE {
+                    return Err(FilletError::DegenerateEdge);
+                }
+                let point = start_contact.point() + direction * distance;
+                if (point - start_point).dot(direction) <= s_start + TOLERANCE {
+                    return Err(FilletError::DegenerateEdge);
+                }
+                end_points[slot] = point;
+            }
+            end_raw[0] = pool.vertex(end_points[0]);
+            end_raw[1] = pool.vertex(end_points[1]);
+            end_vertices_j = end_raw[0].clone();
+            end_vertices_k = end_raw[1].clone();
+            let mut sliced = Vec::with_capacity(arc_cps.len());
+            for cp in &arc_cps {
+                let weight = cp.w;
+                if !(weight.is_finite() && weight > TOLERANCE) {
+                    return Err(failed("slice control weight"));
+                }
+                let point_dot = end_normal.dot(Vector3::new(cp.x, cp.y, cp.z));
+                let shift = (weight * plane_offset - point_dot) / projection;
+                if !shift.is_finite() {
+                    return Err(failed("slice plane shift"));
+                }
+                let moved = direction * shift;
+                sliced.push(Vector4::new(
+                    cp.x + moved.x,
+                    cp.y + moved.y,
+                    cp.z + moved.z,
+                    weight,
+                ));
+            }
+            let curve = NurbsCurve::new(BsplineCurve::new(KnotVector::bezier_knot(2), sliced));
+            let end_arc = make_curve_edge(&end_vertices_j, &end_vertices_k, curve, "end arc")?;
+            // Validate the sliced curve stays on the far plane and compute the
+            // maximum axial station so the cylinder carrier covers the trim.
+            let curve_ref = end_arc.curve();
+            let (t0, t1) = curve_ref.range_tuple();
+            let mut min_station = f64::INFINITY;
+            let mut max_station = f64::NEG_INFINITY;
+            for sample in 0..=16 {
+                let t = t0 + (t1 - t0) * sample as f64 / 16.0;
+                let point = curve_ref.evaluate(t);
+                let station = (point - start_point).dot(direction);
+                min_station = min_station.min(station);
+                max_station = max_station.max(station);
+            }
+            if !(min_station.is_finite() && max_station.is_finite())
+                || max_station <= s_start + TOLERANCE
+                || min_station < s_start - 1.0e-5 * length.max(1.0)
+            {
+                return Err(FilletError::DegenerateEdge);
+            }
+            s_end = max_station;
+            // Register the far face gap and shorten the two neighbor edges.
+            gap_edges_by_face
+                .entry(end_face)
+                .or_default()
+                .push(end_arc.clone());
+            for (slot, adjacent_face) in [face_j, face_k].into_iter().enumerate() {
+                let neighbor = shell[adjacent_face]
+                    .edge_iter()
+                    .find(|candidate| {
+                        let (candidate_front, candidate_back) = candidate.ends();
+                        !selected_id_list.contains(&candidate.id())
+                            && (candidate_front.id() == end_vertex.id()
+                                || candidate_back.id() == end_vertex.id())
+                    })
+                    .ok_or(FilletError::VertexBlendUnsupported)?;
+                let (nfront, nback) = neighbor.ends();
+                let other = if nfront.id() == end_vertex.id() {
+                    nback
+                } else {
+                    nfront
+                };
+                let chord = other.point() - end_point;
+                let chord_length = chord.magnitude();
+                if !chord_length.is_finite() || chord_length <= TOLERANCE {
+                    return Err(FilletError::DegenerateEdge);
+                }
+                let axis = chord / chord_length;
+                let neighbor_curve = neighbor.oriented_curve();
+                let (ct0, ct1) = neighbor_curve.range_tuple();
+                for sample in 0..=2 {
+                    let t = ct0 + (ct1 - ct0) * sample as f64 / 2.0;
+                    let point = neighbor_curve.evaluate(t);
+                    let along = (point - end_point).dot(axis);
+                    let off = (point - end_point) - axis * along;
+                    if off.magnitude() > STRAIGHT_TOLERANCE * chord_length.max(1.0) {
+                        return Err(FilletError::VertexBlendUnsupported);
+                    }
+                }
+                let delta = end_points[slot] - end_point;
+                let along = delta.dot(axis);
+                let off = delta - axis * along;
+                if off.magnitude() > PLANAR_TOLERANCE * chord_length.max(1.0) {
+                    return Err(FilletError::VertexBlendUnsupported);
+                }
+                let parameter = along / chord_length;
+                if !(parameter > 1.0e-7 && parameter < 1.0 - 1.0e-7) {
+                    return Err(FilletError::DegenerateEdge);
+                }
+                if let Some(entry) = neighbor_trims
+                    .iter_mut()
+                    .find(|(known, _)| *known == neighbor.id())
+                {
+                    if let Some((_, existing)) = entry
+                        .1
+                        .iter()
+                        .find(|(vertex_id, _)| *vertex_id == end_vertex.id())
+                    {
+                        if existing.point().distance(end_raw[slot].point()) > TOLERANCE {
+                            return Err(FilletError::VertexBlendUnsupported);
+                        }
+                    } else {
+                        entry.1.push((end_vertex.id(), end_raw[slot].clone()));
+                    }
+                } else {
+                    neighbor_trims.push((
+                        neighbor.id(),
+                        vec![(end_vertex.id(), end_raw[slot].clone())],
+                    ));
+                }
+            }
+            end_chain = reverse_chain(std::slice::from_ref(&end_arc));
+        }
+        let rail_j = make_line_edge(&start_j, &end_vertices_j, "rail edge endpoints")?;
+        let rail_k = make_line_edge(&start_k, &end_vertices_k, "rail edge endpoints")?;
+        let rail_check = |rail: &Edge, expect_start: &Vertex, expect_end: &Vertex| -> Result<()> {
+            let (rf, rb) = rail.ends();
+            if rf.id() != expect_start.id() || rb.id() != expect_end.id() {
+                return Err(failed("rail edge orientation"));
+            }
+            let delta = expect_end.point() - expect_start.point();
+            let along = delta.dot(direction);
+            let off = delta - direction * along;
+            if !(along.is_finite() && along > TOLERANCE)
+                || off.magnitude() > 1.0e-5 * length.max(1.0)
+            {
+                return Err(failed("rail edge alignment"));
+            }
+            Ok(())
+        };
+        rail_check(&rail_j, &start_j, &end_vertices_j)?;
+        rail_check(&rail_k, &start_k, &end_vertices_k)?;
+        let axis_delta = direction * (s_end - s_start);
+        if !(axis_delta.magnitude().is_finite() && axis_delta.magnitude() > TOLERANCE) {
+            return Err(FilletError::DegenerateEdge);
+        }
+        let surface = cylinder_surface(&arc_cps, axis_delta);
+        let mut loop_edges: Vec<Edge> = Vec::new();
+        loop_edges.extend(junction_arc_chain(start_geometry, local_i)?);
+        loop_edges.push(rail_k.clone());
+        loop_edges.extend(end_chain);
+        loop_edges.push(rail_j.inverse());
+        let center = start_seed.arc_centers[local_i] + axis_delta * 0.5;
+        let face = make_oriented_face(
+            loop_edges,
+            surface,
+            move |point| point - center,
+            "cylinder face",
+        )?;
+        cylinder_faces.push(face);
+        let start_vertex_id = start_vertex.id();
+        rail_map.insert(
+            (face_j, edge_id),
+            RailInfo {
+                start_vertex_id,
+                rail: rail_j,
+            },
+        );
+        rail_map.insert(
+            (face_k, edge_id),
+            RailInfo {
+                start_vertex_id,
+                rail: rail_k,
+            },
+        );
+    }
+
+    // Build shortened neighbor edges (possibly trimmed at both endpoints).
+    let mut neighbor_replacements: std::collections::HashMap<EdgeId, NeighborReplacement> =
+        std::collections::HashMap::new();
+    let mut trim_order: Vec<EdgeId> = neighbor_trims.iter().map(|(id, _)| *id).collect();
+    trim_order.sort_by_key(|edge_id| {
+        let edge = shell
+            .edge_iter()
+            .find(|edge| edge.id() == *edge_id)
+            .expect("neighbor edge exists");
+        let (front, back) = edge.ends();
+        let point_key = |point: Point3| [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()];
+        let ka = point_key(front.point());
+        let kb = point_key(back.point());
+        let (first, second) = if ka <= kb { (ka, kb) } else { (kb, ka) };
+        [
+            first[0], first[1], first[2], second[0], second[1], second[2],
+        ]
+    });
+    for old_edge_id in trim_order {
+        let old_edge = shell
+            .edge_iter()
+            .find(|edge| edge.id() == old_edge_id)
+            .ok_or(FilletError::EdgeNotFound)?;
+        let trims = neighbor_trims
+            .iter()
+            .find(|(id, _)| *id == old_edge_id)
+            .map(|(_, trims)| trims)
+            .ok_or(FilletError::EdgeNotFound)?;
+        let old_front = old_edge.absolute_front().clone();
+        let old_back = old_edge.absolute_back().clone();
+        let new_front = trims
+            .iter()
+            .find(|(vertex_id, _)| *vertex_id == old_front.id())
+            .map(|(_, vertex)| vertex.clone())
+            .unwrap_or_else(|| old_front.clone());
+        let new_back = trims
+            .iter()
+            .find(|(vertex_id, _)| *vertex_id == old_back.id())
+            .map(|(_, vertex)| vertex.clone())
+            .unwrap_or_else(|| old_back.clone());
+        if new_front.point().distance(new_back.point()) <= TOLERANCE {
+            return Err(FilletError::DegenerateEdge);
+        }
+        let new_edge = make_line_edge(&new_front, &new_back, "shortened neighbor edge")?;
+        neighbor_replacements.insert(
+            old_edge_id,
+            NeighborReplacement {
+                original_front_id: old_front.id(),
+                original_back_id: old_back.id(),
+                new_edge,
+            },
+        );
+    }
+
+    // Rebuild the original faces once with shared rails/connectors/arcs.
+    let mut rebuilt: BTreeMap<usize, Face> = BTreeMap::new();
+    for (face_index, old_face) in shell.iter().enumerate() {
+        let gaps: &[Edge] = gap_edges_by_face
+            .get(&face_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let new_face = rebuild_face(old_face, gaps, |old| {
+            if let Some(info) = rail_map.get(&(face_index, old.id())) {
+                return Ok(if old.front().id() == info.start_vertex_id {
+                    info.rail.clone()
+                } else {
+                    info.rail.inverse()
+                });
+            }
+            if let Some(replacement) = neighbor_replacements.get(&old.id()) {
+                return Ok(if old.front().id() == replacement.original_front_id {
+                    replacement.new_edge.clone()
+                } else if old.front().id() == replacement.original_back_id {
+                    replacement.new_edge.inverse()
+                } else {
+                    replacement.new_edge.clone()
+                });
+            }
+            Ok(old.clone())
+        })?;
+        rebuilt.insert(face_index, new_face);
+    }
+    let mut result = shell.clone();
+    for (index, face) in rebuilt {
+        result[index] = face;
+    }
+    result.extend(cylinder_faces);
+    for geometry in geometries {
+        result.extend(geometry.patch_faces);
+    }
+    if result.shell_condition() != ShellCondition::Closed {
+        return Err(failed("vertex blend produced a non-closed shell"));
+    }
+    *shell = result;
+    Ok(true)
+}
+
+struct RailInfo {
+    start_vertex_id: VertexId,
+    rail: Edge,
+}
+
+struct NeighborReplacement {
+    original_front_id: VertexId,
+    original_back_id: VertexId,
+    new_edge: Edge,
+}
+
+fn reverse_chain(chain: &[Edge]) -> Vec<Edge> {
+    chain.iter().rev().map(Edge::inverse).collect()
+}
+
+fn junction_arc_chain(geometry: &JunctionGeometry, local_i: usize) -> Result<Vec<Edge>> {
+    if geometry.seed.equal_radii {
+        Ok(vec![
+            geometry.half_arcs[local_i][0]
+                .as_ref()
+                .ok_or_else(|| failed("first half arc"))?
+                .clone(),
+            geometry.half_arcs[local_i][1]
+                .as_ref()
+                .ok_or_else(|| failed("second half arc"))?
+                .clone(),
+        ])
+    } else {
+        Ok(vec![
+            geometry.arc_edges[local_i]
+                .as_ref()
+                .ok_or_else(|| failed("corner arc"))?
+                .clone(),
+        ])
+    }
+}
+
+impl JunctionSeed {
+    fn analyze(
+        shell: &Shell,
+        vertex_id: VertexId,
+        ordered: &[(Edge, f64)],
+        edge_face_map: &std::collections::HashMap<EdgeId, Vec<usize>>,
+    ) -> Result<Self> {
+        if ordered.len() != 3 {
+            return Err(FilletError::VertexBlendUnsupported);
+        }
         let vertex = shell
             .edge_iter()
             .find_map(|edge| {
@@ -283,14 +911,18 @@ impl VertexJunction {
             })
             .ok_or(FilletError::EdgeNotFound)?;
         let v = vertex.point();
-
         let mut directions = [Vector3::zero(); 3];
-        let mut lengths = [0.0; 3];
-        let mut radii = [0.0; 3];
-        let mut far_vertices = Vec::with_capacity(3);
-        let mut selected_ids = [edges[0].id(); 3];
+        let mut lengths = [0.0_f64; 3];
+        let mut radii = [0.0_f64; 3];
+        let mut far_vertices: Vec<Vertex> = Vec::with_capacity(3);
+        let mut selected_ids = [ordered[0].0.id(); 3];
         for i in 0..3 {
             let (edge, radius) = &ordered[i];
+            if !radius.is_finite() || *radius <= 0.0 {
+                return Err(FilletError::GeometryFailed {
+                    context: "vertex blend radius must be finite and positive",
+                });
+            }
             let (front, back) = edge.ends();
             let far = if front.id() == vertex_id {
                 back
@@ -305,14 +937,13 @@ impl VertexJunction {
                 return Err(FilletError::DegenerateEdge);
             }
             let direction = delta / length;
-            // The edge curve must be the straight segment from V to far.
             let curve = edge.oriented_curve();
             let (t0, t1) = curve.range_tuple();
-            for k in 0..=4 {
-                let t = t0 + (t1 - t0) * k as f64 / 4.0;
-                let point = curve.subs(t);
+            for sample in 0..=4 {
+                let t = t0 + (t1 - t0) * sample as f64 / 4.0;
+                let point = curve.evaluate(t);
                 let along = (point - v).dot(direction);
-                let off = (point - v) - along * direction;
+                let off = (point - v) - direction * along;
                 if off.magnitude() > STRAIGHT_TOLERANCE * length.max(1.0) {
                     return Err(FilletError::VertexBlendUnsupported);
                 }
@@ -323,17 +954,7 @@ impl VertexJunction {
             far_vertices.push(far.clone());
             selected_ids[i] = edge.id();
         }
-        for i in 0..3 {
-            for j in (i + 1)..3 {
-                if directions[i].dot(directions[j]).abs() > STRAIGHT_TOLERANCE {
-                    return Err(FilletError::VertexBlendUnsupported);
-                }
-            }
-        }
-
-        let edge_face_map = build_face_map(shell);
-        let mut corner_faces = [usize::MAX; 3];
-        let mut unique_faces = Vec::new();
+        let mut unique_faces: Vec<usize> = Vec::new();
         for &selected_id in &selected_ids {
             let faces = edge_face_map
                 .get(&selected_id)
@@ -350,6 +971,7 @@ impl VertexJunction {
         if unique_faces.len() != 3 {
             return Err(FilletError::VertexBlendUnsupported);
         }
+        let mut corner_faces = [usize::MAX; 3];
         for i in 0..3 {
             let adjacent = edge_face_map
                 .get(&selected_ids[i])
@@ -361,77 +983,36 @@ impl VertexJunction {
                 .ok_or(FilletError::VertexBlendUnsupported)?;
             corner_faces[i] = opposite;
         }
-        // Validate planarity, outward orientation and convexity of F_i.
-        for i in 0..3 {
-            let face = &shell[corner_faces[i]];
-            let normal = planar_outward_normal(face, v)?;
-            if (normal + directions[i]).magnitude() > PLANAR_TOLERANCE {
-                return Err(FilletError::VertexBlendUnsupported);
-            }
-        }
         if corner_faces[0] == corner_faces[1]
             || corner_faces[1] == corner_faces[2]
             || corner_faces[0] == corner_faces[2]
         {
             return Err(FilletError::VertexBlendUnsupported);
         }
-
-        // Far faces and neighbour edges at each W_i.
-        let mut end_faces = [usize::MAX; 3];
-        let mut neighbor_edges: [[Option<Edge>; 3]; 3] = Default::default();
-        let vertex_faces = build_vertex_faces(shell);
+        let mut normals = [Vector3::zero(); 3];
         for i in 0..3 {
-            let far = &far_vertices[i];
-            let adjacent_faces = [corner_faces[(i + 1) % 3], corner_faces[(i + 2) % 3]];
-            let far_faces = vertex_faces
-                .get(&far.id())
-                .ok_or(FilletError::VertexBlendUnsupported)?;
-            let end_face = far_faces
-                .iter()
-                .copied()
-                .find(|face| !adjacent_faces.contains(face) && *face != corner_faces[i])
-                .ok_or(FilletError::VertexBlendUnsupported)?;
-            if corner_faces.contains(&end_face) || end_faces.contains(&end_face) {
+            let face = &shell[corner_faces[i]];
+            let normal = planar_outward_normal(face, v)?;
+            if !normal.magnitude().is_finite() || (normal.magnitude() - 1.0).abs() > 1.0e-5 {
                 return Err(FilletError::VertexBlendUnsupported);
             }
-            let end_normal = planar_outward_normal(&shell[end_face], far.point())?;
-            if (end_normal - directions[i]).magnitude() > PLANAR_TOLERANCE {
+            if !all_vertices_on_plane(face, v, normal, lengths[i].max(1.0)) {
                 return Err(FilletError::VertexBlendUnsupported);
             }
-            if !all_vertices_on_plane(&shell[end_face], far.point(), directions[i], lengths[i]) {
+            normals[i] = normal;
+        }
+        let determinant = normals[0].dot(normals[1].cross(normals[2])).abs();
+        if !determinant.is_finite() || determinant <= 1.0e-9 {
+            return Err(FilletError::VertexBlendUnsupported);
+        }
+        for i in 0..3 {
+            if normals[i].dot(directions[i]) >= -STRAIGHT_TOLERANCE {
                 return Err(FilletError::VertexBlendUnsupported);
             }
-            end_faces[i] = end_face;
-            for a in [(i + 1) % 3, (i + 2) % 3] {
-                let neighbor = shell[corner_faces[a]]
-                    .edge_iter()
-                    .find(|edge| {
-                        let (front, back) = edge.ends();
-                        (front.id() == far.id() || back.id() == far.id())
-                            && !selected_ids.contains(&edge.id())
-                    })
-                    .ok_or(FilletError::VertexBlendUnsupported)?;
-                // The neighbour edge must also be a straight segment.
-                let (nf, nb) = neighbor.ends();
-                let other = if nf.id() == far.id() { nb } else { nf };
-                let chord = other.point() - far.point();
-                let chord_length = chord.magnitude();
-                if chord_length <= TOLERANCE {
-                    return Err(FilletError::DegenerateEdge);
+            for (j, other_direction) in directions.iter().enumerate() {
+                if i != j && normals[i].dot(*other_direction).abs() > PLANAR_TOLERANCE {
+                    return Err(FilletError::VertexBlendUnsupported);
                 }
-                let axis = chord / chord_length;
-                let curve = neighbor.oriented_curve();
-                let (t0, t1) = curve.range_tuple();
-                for k in 0..=2 {
-                    let t = t0 + (t1 - t0) * k as f64 / 2.0;
-                    let point = curve.subs(t);
-                    let along = (point - far.point()).dot(axis);
-                    let off = (point - far.point()) - along * axis;
-                    if off.magnitude() > STRAIGHT_TOLERANCE * chord_length.max(1.0) {
-                        return Err(FilletError::VertexBlendUnsupported);
-                    }
-                }
-                neighbor_edges[i][a] = Some(neighbor.clone());
             }
         }
         for (i, far) in far_vertices.iter().enumerate() {
@@ -442,80 +1023,91 @@ impl VertexJunction {
                 let _ = j;
             }
         }
-
-        // Every edge must hold a strip; reject before touching the shell.
-        for i in 0..3 {
-            if lengths[i] < 2.0 * radii[i] {
-                return Err(FilletError::DegenerateEdge);
-            }
-        }
-
         let max_radius = radii.iter().copied().fold(0.0_f64, f64::max);
         let min_radius = radii.iter().copied().fold(f64::INFINITY, f64::min);
         let equal_radii = (max_radius - min_radius) <= 1.0e-9 * max_radius.max(1.0);
-        let station = if equal_radii {
-            max_radius
-        } else {
-            max_radius * (1.0 + UNEQUAL_SETBACK_MARGIN)
-        };
-        if lengths.iter().any(|length| station >= *length - TOLERANCE) {
-            return Err(FilletError::DegenerateEdge);
+        let mean_radius = radii.iter().sum::<f64>() / 3.0;
+        let target_radius = if equal_radii { max_radius } else { mean_radius };
+        let q_center = solve_linear3(normals, [-target_radius; 3])
+            .ok_or(FilletError::VertexBlendUnsupported)?;
+        let q_length = q_center.magnitude();
+        if !q_length.is_finite() || q_length <= target_radius + TOLERANCE {
+            return Err(FilletError::VertexBlendUnsupported);
         }
-
+        let center_point = v + q_center * (1.0 - target_radius / q_length);
+        let center_normal = -q_center / q_length;
+        let mut stations = [0.0_f64; 3];
+        let mut arc_centers = [Point3::origin(); 3];
+        if equal_radii {
+            let sphere_center = v + q_center;
+            for i in 0..3 {
+                let station = directions[i].dot(q_center);
+                if !station.is_finite() || station <= TOLERANCE {
+                    return Err(FilletError::DegenerateEdge);
+                }
+                stations[i] = station;
+                arc_centers[i] = sphere_center;
+            }
+        } else {
+            let station = max_radius * (1.0 + UNEQUAL_SETBACK_MARGIN);
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let k = (i + 2) % 3;
+                let q_edge = solve_linear3(
+                    [normals[j], normals[k], directions[i]],
+                    [-radii[i], -radii[i], 0.0],
+                )
+                .ok_or(FilletError::VertexBlendUnsupported)?;
+                stations[i] = station;
+                arc_centers[i] = v + directions[i] * station + q_edge;
+            }
+        }
+        let mut arc_full_cps: [Vec<Vector4>; 3] = Default::default();
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            let k = (i + 2) % 3;
+            validate_arc_radials(normals[j], normals[k])?;
+            arc_full_cps[i] =
+                quarter_arc_control_points(arc_centers[i], radii[i], normals[j], normals[k]);
+        }
+        let mut corner_points = [[Point3::origin(); 3]; 3];
+        for i in 0..3 {
+            for a in 0..3 {
+                if i == a {
+                    corner_points[i][a] = v;
+                } else {
+                    corner_points[i][a] = arc_centers[i] + normals[a] * radii[i];
+                }
+            }
+        }
+        let mut interior_offset = Vector3::zero();
+        for i in 0..3 {
+            interior_offset += directions[i] * lengths[i];
+        }
+        let interior_point = v + interior_offset * 0.25;
         Ok(Self {
             vertex,
             directions,
-            lengths,
+            normals,
             radii,
-            station,
-            equal_radii,
             selected_ids,
             corner_faces,
-            end_faces,
-            far_vertices: far_vertices
-                .try_into()
-                .map_err(|_| failed("far vertices"))?,
-            neighbor_edges,
+            equal_radii,
+            stations,
+            arc_centers,
+            center_point,
+            center_normal,
+            arc_full_cps,
+            corner_points,
+            interior_point,
         })
     }
+}
 
-    fn point(&self, coordinates: [f64; 3]) -> Point3 {
-        let origin = self.vertex.point();
-        origin
-            + self.directions[0] * coordinates[0]
-            + self.directions[1] * coordinates[1]
-            + self.directions[2] * coordinates[2]
-    }
-
-    /// Axis point of cylinder `i` in the corner station plane.
-    fn cylinder_center_at(&self, i: usize, station: f64) -> Point3 {
-        let j = (i + 1) % 3;
-        let k = (i + 2) % 3;
-        let mut coords = [0.0; 3];
-        coords[i] = station;
-        coords[j] = self.radii[i];
-        coords[k] = self.radii[i];
-        self.point(coords)
-    }
-
-    /// Common outward normal of the three patches at the centre point.
-    fn center_normal(&self) -> Vector3 {
-        let sum = self.directions[0] + self.directions[1] + self.directions[2];
-        let length = sum.magnitude();
-        if length.is_finite() && length > TOLERANCE {
-            -sum / length
-        } else {
-            -self.directions[0]
-        }
-    }
-
-    fn apply(&self, shell: &Shell) -> Result<Shell> {
-        let mut pool = VertexPool::new(self.vertex.point());
-        // Corner endpoints P_{i,a} for i != a.
-        // Fill the diagonal slots with the origin vertex; they are never
-        // referenced by the i != a loops below.
-        let placeholder = pool.vertex(self.vertex.point());
-        let mut p: [[Vertex; 3]; 3] = std::array::from_fn(|_| {
+impl JunctionGeometry {
+    fn build(seed: JunctionSeed, pool: &mut VertexPool) -> Result<Self> {
+        let placeholder = pool.vertex(seed.vertex.point());
+        let mut vertices: [[Vertex; 3]; 3] = std::array::from_fn(|_| {
             [
                 placeholder.clone(),
                 placeholder.clone(),
@@ -524,201 +1116,166 @@ impl VertexJunction {
         });
         for i in 0..3 {
             for a in 0..3 {
-                if i == a {
-                    continue;
+                if i != a {
+                    vertices[i][a] = pool.vertex(seed.corner_points[i][a]);
                 }
-                let other = 3 - i - a;
-                let mut coords = [0.0; 3];
-                coords[i] = self.station;
-                coords[a] = 0.0;
-                coords[other] = self.radii[i];
-                p[i][a] = pool.vertex(self.point(coords));
             }
         }
-        // End vertices E_{i,a} at station L_i.
-        let mut e: [[Vertex; 3]; 3] = std::array::from_fn(|_| {
-            [
-                placeholder.clone(),
-                placeholder.clone(),
-                placeholder.clone(),
-            ]
-        });
-        for i in 0..3 {
-            for a in 0..3 {
-                if i == a {
-                    continue;
-                }
-                let other = 3 - i - a;
-                let mut coords = [0.0; 3];
-                coords[i] = self.lengths[i];
-                coords[a] = 0.0;
-                coords[other] = self.radii[i];
-                e[i][a] = pool.vertex(self.point(coords));
-            }
-        }
-
-        // Center of the corner blend.
-        let mean_radius = self.radii.iter().sum::<f64>() / 3.0;
-        let center_factor = (1.0 - 1.0 / 3.0_f64.sqrt()) * mean_radius;
-        let center = pool.vertex(self.point([center_factor; 3]));
-
-        // Rails R_{i,a}: canonical P_{i,a} -> E_{i,a}.
-        let mut rails: [[Option<Edge>; 3]; 3] = std::array::from_fn(|_| [None, None, None]);
-        for i in 0..3 {
-            for a in 0..3 {
-                if i == a {
-                    continue;
-                }
-                rails[i][a] = Some(make_line_edge(&p[i][a], &e[i][a], "rail edge endpoints")?);
-            }
-        }
-
-        // Setback connectors on face f: S_f from P_{f+1,f} -> P_{f+2,f}.
-        // The connector leaves along the rail direction of cylinder f+1 and
-        // arrives along the rail direction of cylinder f+2. That makes the
-        // boundary tangent at each hexagon corner perpendicular to the arc
-        // tangent there, which is required for a smooth tangent-continuous
-        // patch (the curvature-symmetry condition at the corner).
         let mut connectors: [Option<Edge>; 3] = Default::default();
-        for f in 0..3 {
-            let u = (f + 1) % 3;
-            let v = (f + 2) % 3;
-            let from = &p[u][f];
-            let to = &p[v][f];
-            if from.id() != to.id() {
-                let mut control_coords = [0.0; 3];
-                control_coords[f] = 0.0;
-                control_coords[u] = self.radii[v];
-                control_coords[v] = self.radii[u];
-                let control = self.point(control_coords);
-                let curve = NurbsCurve::new(BsplineCurve::new(
-                    KnotVector::bezier_knot(2),
-                    vec![
-                        homogeneous(from.point(), 1.0),
-                        homogeneous(control, 1.0),
-                        homogeneous(to.point(), 1.0),
-                    ],
-                ));
-                connectors[f] = Some(make_curve_edge(from, to, curve, "setback connector curve")?);
+        if !seed.equal_radii {
+            for f in 0..3 {
+                let u = (f + 1) % 3;
+                let v = (f + 2) % 3;
+                let from = vertices[u][f].clone();
+                let to = vertices[v][f].clone();
+                if from.id() != to.id() {
+                    let p_from = from.point();
+                    let p_to = to.point();
+                    let delta = p_to - p_from;
+                    let eu = seed.directions[u];
+                    let ev = seed.directions[v];
+                    let a11 = eu.dot(eu);
+                    let a12 = eu.dot(ev);
+                    let a22 = ev.dot(ev);
+                    let determinant = a11 * a22 - a12 * a12;
+                    if !(determinant.is_finite() && determinant > 1.0e-12) {
+                        return Err(FilletError::VertexBlendUnsupported);
+                    }
+                    let b1 = delta.dot(eu);
+                    let b2 = delta.dot(ev);
+                    let cu = (b1 * a22 - b2 * a12) / determinant;
+                    let cv = (a11 * b2 - a12 * b1) / determinant;
+                    let control = p_from + eu * cu;
+                    let control_other = p_to - ev * cv;
+                    if control.distance(control_other)
+                        > 1.0e-6 * control.to_vec().magnitude().max(1.0)
+                    {
+                        return Err(failed("setback connector control"));
+                    }
+                    let curve = NurbsCurve::new(BsplineCurve::new(
+                        KnotVector::bezier_knot(2),
+                        vec![
+                            homogeneous(p_from, 1.0),
+                            homogeneous(control, 1.0),
+                            homogeneous(p_to, 1.0),
+                        ],
+                    ));
+                    connectors[f] = Some(make_curve_edge(
+                        &from,
+                        &to,
+                        curve,
+                        "setback connector curve",
+                    )?);
+                }
             }
         }
-
-        // Full quarter arcs (used by cylinder surfaces) and edge arcs.
-        let mut arc_full_cps: [Vec<Vector4>; 3] = Default::default();
         let mut arc_edges: [Option<Edge>; 3] = Default::default();
         let mut half_arcs: [[Option<Edge>; 2]; 3] = Default::default();
         let mut mid_vertices: [Option<Vertex>; 3] = Default::default();
         for i in 0..3 {
             let j = (i + 1) % 3;
             let k = (i + 2) % 3;
-            let center_s = self.point({
-                let mut c = [0.0; 3];
-                c[i] = self.station;
-                c[j] = self.radii[i];
-                c[k] = self.radii[i];
-                c
-            });
-            let cps = quarter_arc_control_points(
-                center_s,
-                self.radii[i],
-                -self.directions[j],
-                -self.directions[k],
-            );
-            arc_full_cps[i] = cps;
-            if self.equal_radii {
-                let mid_direction = (-(self.directions[j] + self.directions[k])).normalize();
-                let mid_point = center_s + mid_direction * self.radii[i];
+            let center = seed.arc_centers[i];
+            if seed.equal_radii {
+                let sum = seed.normals[j] + seed.normals[k];
+                let length = sum.magnitude();
+                if !length.is_finite() || length <= TOLERANCE {
+                    return Err(FilletError::VertexBlendUnsupported);
+                }
+                let mid_direction = sum / length;
+                let mid_point = center + mid_direction * seed.radii[i];
                 let mid = pool.vertex(mid_point);
                 mid_vertices[i] = Some(mid.clone());
                 let first =
-                    rational_arc_curve(center_s, self.radii[i], -self.directions[j], mid_direction);
+                    rational_arc_curve(center, seed.radii[i], seed.normals[j], mid_direction);
                 let second =
-                    rational_arc_curve(center_s, self.radii[i], mid_direction, -self.directions[k]);
-                half_arcs[i][0] = Some(make_curve_edge(&p[i][j], &mid, first, "first half arc")?);
-                half_arcs[i][1] = Some(make_curve_edge(&mid, &p[i][k], second, "second half arc")?);
+                    rational_arc_curve(center, seed.radii[i], mid_direction, seed.normals[k]);
+                half_arcs[i][0] = Some(make_curve_edge(
+                    &vertices[i][j],
+                    &mid,
+                    first,
+                    "first half arc",
+                )?);
+                half_arcs[i][1] = Some(make_curve_edge(
+                    &mid,
+                    &vertices[i][k],
+                    second,
+                    "second half arc",
+                )?);
             } else {
-                let full = rational_arc_curve(
-                    center_s,
-                    self.radii[i],
-                    -self.directions[j],
-                    -self.directions[k],
-                );
-                arc_edges[i] = Some(make_curve_edge(&p[i][j], &p[i][k], full, "corner arc")?);
+                let full =
+                    rational_arc_curve(center, seed.radii[i], seed.normals[j], seed.normals[k]);
+                arc_edges[i] = Some(make_curve_edge(
+                    &vertices[i][j],
+                    &vertices[i][k],
+                    full,
+                    "corner arc",
+                )?);
             }
         }
-
-        // Far end arcs D_i: canonical E_{i,j} -> E_{i,k}.
-        let mut end_arcs: [Option<Edge>; 3] = Default::default();
-        for i in 0..3 {
-            let j = (i + 1) % 3;
-            let k = (i + 2) % 3;
-            let center_l = self.point({
-                let mut c = [0.0; 3];
-                c[i] = self.lengths[i];
-                c[j] = self.radii[i];
-                c[k] = self.radii[i];
-                c
-            });
-            let curve = rational_arc_curve(
-                center_l,
-                self.radii[i],
-                -self.directions[j],
-                -self.directions[k],
-            );
-            end_arcs[i] = Some(make_curve_edge(&e[i][j], &e[i][k], curve, "end arc")?);
-        }
-
-        let cylinder_centers: [Point3; 3] =
-            std::array::from_fn(|i| self.cylinder_center_at(i, self.station));
-        let center_normal = self.center_normal();
-
-        // Internal spokes: rational quadratic curves tangent to the carrier
-        // surfaces at the hexagon endpoints and to the common centre plane.
+        let center_vertex = pool.vertex(seed.center_point);
         let mut spokes: [Option<Edge>; 3] = Default::default();
         let mut spoke_curves: Vec<SpokeCurve> = Vec::with_capacity(3);
-        if self.equal_radii {
-            let radius = self.radii[0];
-            let sphere_center = self.point([radius, radius, radius]);
+        if seed.equal_radii {
+            let sphere_center = seed.arc_centers[0];
+            let radius = seed.radii[0];
             for i in 0..3 {
                 let mid = mid_vertices[i]
                     .as_ref()
                     .ok_or_else(|| failed("arc midpoint"))?;
-                let cps = great_circle_arc_cps(sphere_center, radius, mid.point(), center.point())?;
-                let start_normal = (mid.point() - cylinder_centers[i]).normalize();
+                let cps = great_circle_arc_cps(
+                    sphere_center,
+                    radius,
+                    mid.point(),
+                    center_vertex.point(),
+                )?;
+                let start_normal = (mid.point() - sphere_center).normalize();
+                if !start_normal.magnitude().is_finite() || start_normal.magnitude() <= TOLERANCE {
+                    return Err(failed("spoke start normal"));
+                }
                 let curve =
                     NurbsCurve::new(BsplineCurve::new(KnotVector::bezier_knot(2), cps.to_vec()));
-                spokes[i] = Some(make_curve_edge(mid, &center, curve, "patch spoke")?);
+                spokes[i] = Some(make_curve_edge(mid, &center_vertex, curve, "patch spoke")?);
                 spoke_curves.push(SpokeCurve {
                     cps,
                     start_normal,
-                    end_normal: center_normal,
+                    end_normal: seed.center_normal,
                 });
             }
         } else {
             for i in 0..3 {
-                let start = &p[i][(i + 1) % 3];
-                let n_start = -self.directions[(i + 1) % 3];
-                let cps = spoke_curve_cps(start.point(), center.point(), n_start, center_normal)?;
+                let j = (i + 1) % 3;
+                let start = &vertices[i][j];
+                let start_normal = seed.normals[j];
+                let cps = spoke_curve_cps(
+                    start.point(),
+                    center_vertex.point(),
+                    start_normal,
+                    seed.center_normal,
+                )?;
                 let curve =
                     NurbsCurve::new(BsplineCurve::new(KnotVector::bezier_knot(2), cps.to_vec()));
-                spokes[i] = Some(make_curve_edge(start, &center, curve, "patch spoke")?);
+                spokes[i] = Some(make_curve_edge(
+                    start,
+                    &center_vertex,
+                    curve,
+                    "patch spoke",
+                )?);
                 spoke_curves.push(SpokeCurve {
                     cps,
-                    start_normal: n_start,
-                    end_normal: center_normal,
+                    start_normal,
+                    end_normal: seed.center_normal,
                 });
             }
         }
         let spoke_curves: [SpokeCurve; 3] = spoke_curves
             .try_into()
             .map_err(|_| failed("spoke curves"))?;
-
-        // Corner rational Bezier patches with tangent-matched boundaries.
         let mut patch_faces = Vec::new();
         for i in 0..3 {
             let j = (i + 1) % 3;
             let k = (i + 2) % 3;
-            let (edge_loop, surface) = if self.equal_radii {
+            let (loop_edges, surface) = if seed.equal_radii {
                 let prev = k;
                 let half_first = half_arcs[i][0]
                     .as_ref()
@@ -728,13 +1285,12 @@ impl VertexJunction {
                     .ok_or_else(|| failed("previous half arc"))?;
                 let spoke_next = spokes[i].as_ref().ok_or_else(|| failed("spoke"))?;
                 let spoke_prev = spokes[prev].as_ref().ok_or_else(|| failed("spoke"))?;
-                let center_i = cylinder_centers[i];
-                let center_k = cylinder_centers[prev];
+                let sphere_center = seed.arc_centers[0];
                 let spokes_ref = &spoke_curves;
-                let bottom = move |_: f64, point: Point3| point - center_i;
+                let bottom = move |_: f64, point: Point3| point - sphere_center;
                 let right = move |t: f64, _: Point3| spokes_ref[i].normal_at(t);
                 let top = move |t: f64, _: Point3| spokes_ref[prev].normal_at(t);
-                let left = move |_: f64, point: Point3| point - center_k;
+                let left = move |_: f64, point: Point3| point - sphere_center;
                 let loop_edges = vec![
                     half_first.clone(),
                     spoke_next.clone(),
@@ -750,8 +1306,8 @@ impl VertexJunction {
                     .ok_or_else(|| failed("setback connector"))?;
                 let spoke_current = spokes[i].as_ref().ok_or_else(|| failed("spoke"))?;
                 let spoke_next = spokes[j].as_ref().ok_or_else(|| failed("next spoke"))?;
-                let center_i = cylinder_centers[i];
-                let plane_normal = -self.directions[k];
+                let center_i = seed.arc_centers[i];
+                let plane_normal = seed.normals[k];
                 let spokes_ref = &spoke_curves;
                 let bottom = move |_: f64, point: Point3| point - center_i;
                 let right = move |_: f64, _: Point3| plane_normal;
@@ -763,7 +1319,7 @@ impl VertexJunction {
                     spoke_next.clone(),
                     spoke_current.inverse(),
                 ];
-                let plane_offset = plane_normal.dot(self.vertex.point().to_vec());
+                let plane_offset = plane_normal.dot(seed.vertex.point().to_vec());
                 let surface = g1_patch(
                     &loop_edges,
                     [&bottom, &right, &top, &left],
@@ -771,165 +1327,23 @@ impl VertexJunction {
                 )?;
                 (loop_edges, surface)
             };
-            let interior = self.interior_point();
+            let interior = seed.interior_point;
             let probe = |point: Point3| point - interior;
             patch_faces.push(make_oriented_face(
-                edge_loop,
+                loop_edges,
                 surface,
                 probe,
                 "corner patch face",
             )?);
         }
-
-        // Cylinder strip faces.
-        let mut cylinder_faces = Vec::new();
-        for i in 0..3 {
-            let j = (i + 1) % 3;
-            let k = (i + 2) % 3;
-            let surface = cylinder_surface(
-                &arc_full_cps[i],
-                self.directions[i] * (self.lengths[i] - self.station),
-            );
-            let mut face_loop = vec![
-                rails[i][j]
-                    .as_ref()
-                    .ok_or_else(|| failed("rail"))?
-                    .inverse(),
-            ];
-            if self.equal_radii {
-                face_loop.push(
-                    half_arcs[i][0]
-                        .as_ref()
-                        .ok_or_else(|| failed("arc"))?
-                        .clone(),
-                );
-                face_loop.push(
-                    half_arcs[i][1]
-                        .as_ref()
-                        .ok_or_else(|| failed("arc"))?
-                        .clone(),
-                );
-            } else {
-                face_loop.push(arc_edges[i].as_ref().ok_or_else(|| failed("arc"))?.clone());
-            }
-            face_loop.push(rails[i][k].as_ref().ok_or_else(|| failed("rail"))?.clone());
-            face_loop.push(
-                end_arcs[i]
-                    .as_ref()
-                    .ok_or_else(|| failed("end arc"))?
-                    .inverse(),
-            );
-            let center_s = self.point({
-                let mut c = [0.0; 3];
-                c[i] = self.station;
-                c[j] = self.radii[i];
-                c[k] = self.radii[i];
-                c
-            });
-            let axis_delta = self.directions[i] * (self.lengths[i] - self.station);
-            let probe = move |point: Point3| point - (center_s + axis_delta * 0.5);
-            cylinder_faces.push(make_oriented_face(
-                face_loop,
-                surface,
-                probe,
-                "cylinder face",
-            )?);
-        }
-
-        // Rebuild the six existing faces touched by the corner surgery.
-        let mut rebuilt: BTreeMap<usize, Face> = BTreeMap::new();
-        // Neighbour edge shortening map.
-        let mut shortened_neighbors: Vec<(EdgeId, VertexId, Edge)> = Vec::new();
-        for i in 0..3 {
-            let far = &self.far_vertices[i];
-            for a in [(i + 1) % 3, (i + 2) % 3] {
-                let old = self.neighbor_edges[i][a]
-                    .as_ref()
-                    .ok_or_else(|| failed("neighbor edge"))?;
-                let (nf, nb) = old.ends();
-                let other = if nf.id() == far.id() { nb } else { nf };
-                let new_edge = make_line_edge(&e[i][a], other, "shortened neighbor edge")?;
-                shortened_neighbors.push((old.id(), far.id(), new_edge));
-            }
-        }
-
-        // Corner faces F_a.
-        for a in 0..3 {
-            let old_face = &shell[self.corner_faces[a]];
-            let mut gaps: Vec<Edge> = Vec::new();
-            if let Some(connector) = &connectors[a] {
-                gaps.push(connector.clone());
-            }
-            let new_face = rebuild_face(old_face, &gaps, |old| {
-                if let Some(i) = (0..3).find(|&i| self.selected_ids[i] == old.id()) {
-                    let rail = rails[i][a]
-                        .as_ref()
-                        .ok_or_else(|| failed("corner face rail"))?;
-                    if old.front().id() == self.vertex.id() {
-                        Ok(rail.clone())
-                    } else {
-                        Ok(rail.inverse())
-                    }
-                } else if let Some((_, far_id, new_edge)) = shortened_neighbors
-                    .iter()
-                    .find(|(old_id, _, _)| old_id == &old.id())
-                {
-                    if old.front().id() == *far_id {
-                        Ok(new_edge.clone())
-                    } else {
-                        Ok(new_edge.inverse())
-                    }
-                } else {
-                    Ok(old.clone())
-                }
-            })?;
-            rebuilt.insert(self.corner_faces[a], new_face);
-        }
-        // End faces G_i.
-        for i in 0..3 {
-            let old_face = &shell[self.end_faces[i]];
-            let mut gaps = vec![
-                end_arcs[i]
-                    .as_ref()
-                    .ok_or_else(|| failed("end arc"))?
-                    .clone(),
-            ];
-            let arc = gaps.remove(0);
-            let new_face = rebuild_face(old_face, &[arc], |old| {
-                if let Some((_, far_id, new_edge)) = shortened_neighbors
-                    .iter()
-                    .find(|(old_id, _, _)| old_id == &old.id())
-                {
-                    if old.front().id() == *far_id {
-                        Ok(new_edge.clone())
-                    } else {
-                        Ok(new_edge.inverse())
-                    }
-                } else {
-                    Ok(old.clone())
-                }
-            })?;
-            rebuilt.insert(self.end_faces[i], new_face);
-        }
-
-        let mut result = shell.clone();
-        for (index, face) in rebuilt {
-            result[index] = face;
-        }
-        result.extend(cylinder_faces);
-        result.extend(patch_faces);
-        if result.shell_condition() != ShellCondition::Closed {
-            return Err(failed("vertex blend produced a non-closed shell"));
-        }
-        Ok(result)
-    }
-
-    fn interior_point(&self) -> Point3 {
-        let mut c = [0.0; 3];
-        for i in 0..3 {
-            c[i] = self.lengths[i] * 0.5;
-        }
-        self.point(c)
+        Ok(Self {
+            seed,
+            vertices,
+            connectors,
+            arc_edges,
+            half_arcs,
+            patch_faces,
+        })
     }
 }
 

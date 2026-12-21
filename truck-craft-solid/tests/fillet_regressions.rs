@@ -131,15 +131,20 @@ fn chamfer_top_perimeter() {
 }
 
 #[test]
-fn rounding_every_cube_edge_reports_missing_vertex_blend() {
+fn rounding_every_cube_edge_blends_all_eight_corners() {
     let cube = cuboid(Point3::origin(), Point3::new(20.0, 20.0, 20.0));
     let mut shell = cube.boundaries()[0].clone();
     let edges = unique_edges(&shell, |_, _| true);
-    let result = fillet_edges(&mut shell, &edges, Some(&round(2.0)));
-    assert!(
-        matches!(result, Err(FilletError::VertexBlendUnsupported)),
-        "{result:?}"
-    );
+    fillet_edges(&mut shell, &edges, Some(&round(2.0)))
+        .unwrap_or_else(|error| panic!("fillet_edges: {error:?}"));
+    let solid = Solid::try_new(vec![shell]).expect("rounded cube solid");
+    let inner = 16.0_f64;
+    let radius = 2.0_f64;
+    let expected = inner.powi(3)
+        + 6.0 * inner.powi(2) * radius
+        + 3.0 * inner * PI * radius * radius
+        + 4.0 / 3.0 * PI * radius.powi(3);
+    assert_volume("rounded cube", &solid, expected, 0.002);
 }
 
 fn post(height: f64) -> Solid {

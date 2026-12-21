@@ -629,3 +629,364 @@ fn curved_nonplanar_intersection_fails_closed() {
     );
     assert_eq!(shell.len(), original_faces);
 }
+fn build_indexed_shell(points: &[Point3], face_indices: &[&[usize]]) -> Shell {
+    let vertices = Vertex::from_points(points);
+    let mut edge_map: std::collections::BTreeMap<(usize, usize), Edge> =
+        std::collections::BTreeMap::new();
+    let mut faces = Vec::with_capacity(face_indices.len());
+    for indices in face_indices {
+        let mut oriented = Vec::with_capacity(indices.len());
+        for position in 0..indices.len() {
+            let a = indices[position];
+            let b = indices[(position + 1) % indices.len()];
+            let key = (a.min(b), a.max(b));
+            let edge = edge_map.entry(key).or_insert_with(|| {
+                let bsp = BsplineCurve::new(
+                    KnotVector::bezier_knot(1),
+                    vec![points[key.0], points[key.1]],
+                );
+                Edge::new(
+                    &vertices[key.0],
+                    &vertices[key.1],
+                    NurbsCurve::from(bsp).into(),
+                )
+            });
+            oriented.push(if a < b { edge.clone() } else { edge.inverse() });
+        }
+        let wire: Wire = oriented.into();
+        let mut plane = None;
+        for window in indices.windows(3) {
+            let candidate = Plane::new(points[window[0]], points[window[1]], points[window[2]]);
+            if candidate.normal().magnitude() > 1.0e-9 {
+                plane = Some(candidate);
+                break;
+            }
+        }
+        let plane = plane.expect("planar face");
+        let surface: NurbsSurface<Vector4> = BsplineSurface::<Point3>::from(plane).into();
+        faces.push(Face::new(vec![wire], surface));
+    }
+    faces.into()
+}
+
+fn unique_edge_ids_at(shell: &Shell, point: Point3) -> Vec<EdgeId> {
+    let mut ids = Vec::new();
+    for edge in shell.edge_iter() {
+        if ids.iter().any(|id| *id == edge.id()) {
+            continue;
+        }
+        let (front, back) = edge.ends();
+        if (front.point() - point).magnitude() < 1.0e-9
+            || (back.point() - point).magnitude() < 1.0e-9
+        {
+            ids.push(edge.id());
+        }
+    }
+    ids
+}
+
+fn prism_shell() -> (Shell, Vec<EdgeId>) {
+    let height = 5.0_f64 * 3.0_f64.sqrt();
+    let points = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(5.0, height, 0.0),
+        Point3::new(0.0, 0.0, 10.0),
+        Point3::new(10.0, 0.0, 10.0),
+        Point3::new(5.0, height, 10.0),
+    ];
+    let shell = build_indexed_shell(
+        &points,
+        &[
+            &[0, 2, 1],
+            &[3, 4, 5],
+            &[0, 1, 4, 3],
+            &[1, 2, 5, 4],
+            &[2, 0, 3, 5],
+        ],
+    );
+    let edges = unique_edge_ids_at(&shell, Point3::new(0.0, 0.0, 0.0));
+    assert_eq!(edges.len(), 3);
+    (shell, edges)
+}
+
+fn blend_face_g1_max_deg(shell: &Shell, include_face: impl Fn(usize) -> bool) -> f64 {
+    let faces: Vec<(NurbsSurface<Vector4>, bool)> = shell
+        .face_iter()
+        .map(|face| (face.surface(), face.orientation()))
+        .collect();
+    let mut seen = Vec::new();
+    let mut max_gap = 0.0_f64;
+    for face in shell.face_iter() {
+        for edge in face.edge_iter() {
+            if seen.iter().any(|id| *id == edge.id()) {
+                continue;
+            }
+            seen.push(edge.id());
+            let incident: Vec<usize> = shell
+                .face_iter()
+                .enumerate()
+                .filter(|(_, other)| {
+                    other
+                        .edge_iter()
+                        .any(|candidate| candidate.id() == edge.id())
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if incident.len() != 2 || incident.iter().all(|index| !include_face(*index)) {
+                continue;
+            }
+            let (first, second) = (incident[0], incident[1]);
+            let curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
+            for step in 1..=12 {
+                let t = t0 + (t1 - t0) * step as f64 / 13.0;
+                let point = curve.evaluate(t);
+                let face_normal = |index: usize| -> Vector3 {
+                    let (surface, orientation) = &faces[index];
+                    let (u, v) = surface
+                        .search_nearest_parameter(point, None, 50)
+                        .expect("nearest blend parameter");
+                    let normal = surface.derivative_u(u, v).cross(surface.derivative_v(u, v));
+                    let normal = normal.normalize();
+                    if *orientation { normal } else { -normal }
+                };
+                let gap = face_normal(first)
+                    .dot(face_normal(second))
+                    .clamp(-1.0, 1.0)
+                    .acos()
+                    .to_degrees();
+                max_gap = max_gap.max(gap);
+            }
+        }
+    }
+    max_gap
+}
+
+fn max_aspect_of_faces(shell: &Shell, tolerance: f64, include_face: impl Fn(usize) -> bool) -> f64 {
+    let mut max_aspect = 0.0_f64;
+    for (index, face) in shell.face_iter().enumerate() {
+        if !include_face(index) {
+            continue;
+        }
+        let sub: Shell = vec![face.clone()].into();
+        let meshed = sub.robust_triangulation(tolerance);
+        for meshed_face in meshed.face_iter() {
+            let Some(polygon) = meshed_face.surface() else {
+                continue;
+            };
+            for triangle in polygon.faces().triangle_iter() {
+                let points: Vec<Point3> = triangle
+                    .iter()
+                    .map(|vertex| polygon.positions()[vertex.pos])
+                    .collect();
+                let area = 0.5
+                    * (points[1] - points[0])
+                        .cross(points[2] - points[0])
+                        .magnitude();
+                let longest = (points[0] - points[1])
+                    .magnitude()
+                    .max((points[1] - points[2]).magnitude())
+                    .max((points[2] - points[0]).magnitude());
+                if !(area.is_finite() && area > 1.0e-12 && longest.is_finite() && longest > 0.0) {
+                    continue;
+                }
+                let altitude = 2.0 * area / longest;
+                max_aspect = max_aspect.max(longest / altitude);
+            }
+        }
+    }
+    max_aspect
+}
+
+fn assert_closed_winding(shell: &Shell) {
+    assert_eq!(shell.shell_condition(), ShellCondition::Closed);
+    assert_winding_clean(shell);
+}
+
+#[test]
+fn fillet_prism_60deg_3edge_corner() {
+    let (mut shell, edges) = prism_shell();
+    fillet_edges(&mut shell, &edges, Some(&FilletOptions::constant(1.0)))
+        .expect("60-degree prism corner blend");
+    assert_closed_winding(&shell);
+    let original_faces = 5;
+    let patch_start = original_faces + 3;
+    let patch_end = patch_start + 3;
+    let g1 = blend_face_g1_max_deg(&shell, |index| index >= patch_start && index < patch_end);
+    assert!(g1 <= 2.0, "prism patch G1 {g1:.4} deg exceeds 2 deg");
+    let aspect = max_aspect_of_faces(&shell, 0.01, |index| {
+        index >= patch_start && index < patch_end
+    });
+    assert!(
+        aspect <= 100.0,
+        "prism patch aspect {aspect:.1} exceeds 100"
+    );
+    let measured = volume(&shell, 0.01);
+    let reference = 422.321_820_0;
+    let relative = (measured - reference).abs() / reference;
+    assert!(
+        relative < 5.0e-3,
+        "prism corner volume {measured:.6} vs reference {reference:.6}"
+    );
+}
+
+#[test]
+fn fillet_box_all_12_edges_equal_radii() {
+    let build = || {
+        let (mut shell, ids) = build_box_shell(100.0);
+        let edges: Vec<EdgeId> = ids.to_vec();
+        fillet_edges(&mut shell, &edges, Some(&FilletOptions::constant(5.0)))
+            .expect("all-12 equal-radius box");
+        shell
+    };
+    let shell = build();
+    assert_closed_winding(&shell);
+    let g1 = blend_face_g1_max_deg(&shell, |index| index >= 6);
+    assert!(g1 <= 2.0, "all-12 equal G1 {g1:.4} deg exceeds 2 deg");
+    let aspect = max_aspect_of_faces(&shell, 0.01, |index| index >= 6 + 12);
+    assert!(
+        aspect <= 100.0,
+        "all-12 equal patch aspect {aspect:.1} exceeds 100"
+    );
+    let inner = 90.0_f64;
+    let radius = 5.0_f64;
+    let expected = inner.powi(3)
+        + 6.0 * inner.powi(2) * radius
+        + 3.0 * inner * PI * radius * radius
+        + 4.0 / 3.0 * PI * radius.powi(3);
+    let measured = volume(&shell, 0.01);
+    let relative = (measured - expected).abs() / expected;
+    assert!(
+        relative <= 2.0e-3,
+        "all-12 equal volume {measured:.3} vs analytic {expected:.3} (relative {relative:.3e})"
+    );
+    let reference = signature(&shell);
+    for _ in 0..2 {
+        assert_eq!(
+            signature(&build()),
+            reference,
+            "all-12 equal is not bit-exact"
+        );
+    }
+}
+
+#[test]
+fn fillet_box_all_12_edges_per_axis_radii() {
+    let build = || {
+        let (mut shell, ids) = build_box_shell(100.0);
+        let mut edges = Vec::new();
+        let mut radii = Vec::new();
+        for id in ids {
+            let edge = shell
+                .edge_iter()
+                .find(|edge| edge.id() == id)
+                .expect("box edge");
+            let (front, back) = edge.ends();
+            let delta = back.point() - front.point();
+            let radius = if delta.x.abs() > delta.y.abs() && delta.x.abs() > delta.z.abs() {
+                3.0
+            } else if delta.y.abs() > delta.z.abs() {
+                5.0
+            } else {
+                8.0
+            };
+            edges.push(id);
+            radii.push(radius);
+        }
+        let options = FilletOptions {
+            radius: RadiusSpec::PerEdge(radii),
+            ..Default::default()
+        };
+        fillet_edges(&mut shell, &edges, Some(&options)).expect("all-12 per-axis-radius box");
+        shell
+    };
+    let shell = build();
+    assert_closed_winding(&shell);
+    let g1 = blend_face_g1_max_deg(&shell, |index| index >= 6);
+    assert!(g1 <= 2.0, "all-12 per-axis G1 {g1:.4} deg exceeds 2 deg");
+    let aspect = max_aspect_of_faces(&shell, 0.01, |index| index >= 6 + 12);
+    assert!(
+        aspect <= 100.0,
+        "all-12 per-axis patch aspect {aspect:.1} exceeds 100"
+    );
+    let measured = volume(&shell, 0.01);
+    assert!(measured.is_finite() && measured > 0.0);
+    let reference = signature(&shell);
+    for _ in 0..2 {
+        assert_eq!(
+            signature(&build()),
+            reference,
+            "all-12 per-axis is not bit-exact"
+        );
+    }
+}
+
+#[test]
+fn fillet_box_short_edge_setback_collision_fails_closed() {
+    let length = 10.05_f64;
+    let block = build_indexed_shell(
+        &[
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(length, 0.0, 0.0),
+            Point3::new(length, 20.0, 0.0),
+            Point3::new(0.0, 20.0, 0.0),
+            Point3::new(0.0, 0.0, 20.0),
+            Point3::new(length, 0.0, 20.0),
+            Point3::new(length, 20.0, 20.0),
+            Point3::new(0.0, 20.0, 20.0),
+        ],
+        &[
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ],
+    );
+    let mut shell = block;
+    let first = Point3::new(0.0, 0.0, 0.0);
+    let second = Point3::new(length, 0.0, 0.0);
+    let mut edges = Vec::new();
+    let mut seen = Vec::new();
+    for edge in shell.edge_iter() {
+        if seen.contains(&edge.id()) {
+            continue;
+        }
+        seen.push(edge.id());
+        let (front, back) = edge.ends();
+        let at = |point: Point3| {
+            (front.point() - point).magnitude() < 1.0e-9
+                || (back.point() - point).magnitude() < 1.0e-9
+        };
+        if at(first) || at(second) {
+            edges.push(edge.clone());
+        }
+    }
+    edges.sort_by(|left, right| {
+        let key = |edge: &Edge| {
+            let (a, b) = edge.ends();
+            [
+                (a.point().x + b.point().x).to_bits(),
+                (a.point().y + b.point().y).to_bits(),
+                (a.point().z + b.point().z).to_bits(),
+            ]
+        };
+        key(left).cmp(&key(right))
+    });
+    assert_eq!(edges.len(), 5);
+    let edge_ids: Vec<EdgeId> = edges.iter().map(|edge| edge.id()).collect();
+    let options = FilletOptions {
+        radius: RadiusSpec::PerEdge(vec![5.0, 5.0, 5.0, 4.9, 4.9]),
+        ..Default::default()
+    };
+    let original_len = shell.len();
+    let result = fillet_edges(&mut shell, &edge_ids, Some(&options));
+    assert!(
+        matches!(result, Err(FilletError::DegenerateEdge)),
+        "short-edge setback collision must fail closed with DegenerateEdge, got {result:?}"
+    );
+    assert_eq!(shell.len(), original_len);
+    assert_eq!(shell.shell_condition(), ShellCondition::Closed);
+}
