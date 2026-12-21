@@ -47,7 +47,8 @@ pub struct TopologyCounts {
     pub faces: usize,
     /// Number of supplied shells.
     pub shells: usize,
-    /// Aggregate Euler characteristic `V - E + F` across supplied shells.
+    /// Aggregate Euler characteristic across supplied shells, counting each
+    /// face's inner boundary wires as handles (`V - E + sum(2 - wires)`).
     pub euler_characteristic: i128,
 }
 
@@ -142,16 +143,18 @@ pub fn verify_shells<P: Debug, C: Debug, S: Debug>(
         .iter()
         .flat_map(|edge| [edge.front().id(), edge.back().id()])
         .collect();
+    let face_count: usize = shells.iter().map(|shell| shell.face_iter().count()).sum();
+    let face_euler: i128 = shells
+        .iter()
+        .flat_map(|shell| shell.face_iter())
+        .map(|face| 2 - face.boundaries().len() as i128)
+        .sum();
     let counts = TopologyCounts {
         vertices: vertices.len(),
         edges: edges.len(),
-        faces: shells.iter().map(|shell| shell.face_iter().count()).sum(),
+        faces: face_count,
         shells: shells.len(),
-        euler_characteristic: vertices.len() as i128 - edges.len() as i128
-            + shells
-                .iter()
-                .map(|shell| shell.face_iter().count() as i128)
-                .sum::<i128>(),
+        euler_characteristic: vertices.len() as i128 - edges.len() as i128 + face_euler,
     };
     let conditions: Vec<_> = shells.iter().map(TopologyShell::shell_condition).collect();
     let non_empty_shell_count = shells

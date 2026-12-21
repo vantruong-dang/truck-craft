@@ -9,6 +9,7 @@
 use super::super::check::{
     PLANAR_TOL, audit_vertex_blend, cuboid, cylinder_x, cylinder_z, describe_error, unique_edges,
 };
+use crate::shelling_audit::{ShellingAuditOptions, audit_shelled, step_roundtrip, top_open_face};
 use crate::step_load::load_step_bodies_clean;
 use crate::{BenchCase, Suite};
 use std::f64::consts::PI;
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::result::Result;
 use truck_craft_geometry::prelude::{InnerSpace, Point3, Vector3};
 use truck_craft_modeling::*;
-use truck_craft_solid::{difference, or};
+use truck_craft_solid::{difference, or, shell_solid};
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {
@@ -46,6 +47,11 @@ pub fn cases() -> Vec<BenchCase> {
             "acid_loft_cut_recut",
             "B-spline loft -> lift core -> crossing second slot, NURBS carrier preserved",
             acid_loft_cut_recut
+        ),
+        case!(
+            "acid_fillet_3edge_shell",
+            "3-edge vertex blend (5,5,5) -> shell_solid; fail-closed if fillet+shell unsupported",
+            acid_fillet_3edge_shell
         ),
     ]
 }
@@ -427,5 +433,90 @@ fn acid_loft_cut_recut() -> Result<(), String> {
         return Err("acid loft stage 2: second slot lost the loft carrier".to_owned());
     }
     super::suite_g::write_step("k_acid_loft_cut_recut", &recut)?;
+    Ok(())
+}
+
+/// Filleted three-edge cube corner `(5,5,5)` then `shell_solid` on the top
+/// face with a 2 mm wall. A clean refusal is reported as an explicit
+/// fail-closed failure rather than dropping the chain.
+fn acid_fillet_3edge_shell() -> Result<(), String> {
+    let filleted = super::suite_h::filleted_box_corner(&[5.0, 5.0, 5.0])?;
+    let open = top_open_face(&filleted, 99.0)?;
+    let thickness = 2.0;
+    let shelled = match shell_solid(&filleted, &[open], thickness) {
+        Ok(solid) => solid,
+        Err(error) => {
+            return Err(format!(
+                "acid fillet shell stage 1 shell_solid refused fail-closed: {error}"
+            ));
+        }
+    };
+    super::suite_g::write_step("k_acid_fillet_3edge_shell", &shelled)?;
+    let audit = audit_shelled(
+        "acid fillet 3-edge shell",
+        &filleted,
+        &shelled,
+        &ShellingAuditOptions {
+            target_thickness: thickness,
+            min_allowed: thickness * 0.99,
+            mesh_tolerance: 0.01,
+            wall_tolerance: 0.01,
+            max_samples: 512,
+        },
+    )?;
+    let wall_summary = format!(
+        "volume={:.6}, wall samples={} min={:.6} max={:.6} mean={:.6} p99_error={:.3e} thin={}",
+        audit.volume,
+        audit.wall.samples,
+        audit.wall.min_thickness,
+        audit.wall.max_thickness,
+        audit.wall.mean_thickness,
+        audit.wall.p99_error,
+        audit.wall.thin_samples
+    );
+    if !audit.geometrically_consistent
+        || !audit.gwn_consistent
+        || audit.gwn_flipped != 0
+        || audit.gwn_open != 0
+        || audit.gwn_nested != 0
+        || !audit.watertight
+        || audit.self_intersections != 0
+    {
+        return Err(format!(
+            "acid fillet shell audit failed (consistent={}, gwn={}/{}/{}/{}, watertight={:?}, si={}); {wall_summary}",
+            audit.geometrically_consistent,
+            audit.gwn_consistent,
+            audit.gwn_flipped,
+            audit.gwn_open,
+            audit.gwn_nested,
+            audit.watertightness,
+            audit.self_intersections
+        ));
+    }
+    if !audit.wall.is_acceptable() {
+        return Err(format!(
+            "acid fillet shell wall thickness rejected (target={thickness}): {wall_summary}"
+        ));
+    }
+    let step = step_roundtrip(
+        "acid fillet 3-edge shell",
+        "k_acid_fillet_3edge_shell",
+        &shelled,
+        audit.volume,
+        0.01,
+    )?;
+    if !step.gwn_consistent
+        || !step.watertight
+        || step.self_intersections != 0
+        || step.relative_volume_delta > 5.0e-4
+    {
+        return Err(format!(
+            "acid fillet shell STEP round-trip failed (gwn={}, watertight={}, si={}, delta={:.3e})",
+            step.gwn_consistent,
+            step.watertight,
+            step.self_intersections,
+            step.relative_volume_delta
+        ));
+    }
     Ok(())
 }
