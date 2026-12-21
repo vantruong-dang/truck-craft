@@ -1,14 +1,14 @@
 //! Suite H: multi-edge fillet, shelling/thickening and scale stress.
 //!
-//! These cases exercise kernel capabilities that are intentionally honest about
-//! their current support: `VertexBlendUnsupported` is reported as a real `FAIL`
-//! (three edges meeting at one vertex needs a vertex blend, which the fillet
-//! backend does not implement), and shelling/thickening is reported as `SKIP`
-//! (`unimplemented`) because `truck-craft-solid` has no shell/thicken backend
-//! yet. Nothing here pretends to pass.
+//! Fillet and shelling cases audit their results with the full TCB, Antipodal
+//! GWN, shared-edge watertightness and self-intersection stack, plus wall
+//! thickness and STEP round-trip checks for shelling.
 use super::super::check::{
     PLANAR_TOL, assert_valid_solid, audit_solid, audit_vertex_blend, cuboid, cylinder_z,
     describe_error, unique_edges,
+};
+use crate::shelling_audit::{
+    ShellingAudit, ShellingAuditOptions, audit_shelled, step_roundtrip, top_open_face,
 };
 use crate::{BenchCase, Suite};
 use std::f64::consts::PI;
@@ -18,7 +18,8 @@ use std::time::Instant;
 use truck_craft_geometry::prelude::{InnerSpace, Point3, Vector3};
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
-use truck_craft_solid::{difference, or};
+use truck_craft_solid::{ShellError, difference, or, shell_solid};
+use truck_craft_topology::FaceId;
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {
@@ -411,29 +412,55 @@ fn fillet_steinmetz_tee() -> Result<(), String> {
     Err(format!("tee fillet refused: {}", attempts.join("; ")))
 }
 
-/// Shelling a closed box by removing one face. `truck-craft-solid` has no
-/// shell/thicken backend yet, so this reports `SKIP (unimplemented)` honestly
-/// with the SolidCraft reference measurement.
+/// Shelling a closed box by removing one face.
+///
+/// SolidCraft 0.68.0 reference: box 20x20x10, thickness 1.5 inside, top face
+/// removed -> closed=true volume=1543.5 mm^3, V=16 E=24 F=11,
+/// timeline Box 10.29 ms + Shell 103.71 ms.
 fn shelling_box_hollow() -> Result<(), String> {
-    let box_solid = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
-    let volume = mesh_volume(&box_solid);
-    Err(format!(
-        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
-         Builder box 20x20x10 volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 1.5 inside, \
-         top face removed -> closed=true volume=1543.5 mm^3, V=16 E=24 F=11, timeline Box 10.29 ms + Shell 103.71 ms"
-    ))
+    let block = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    let open = [top_open_face(&block, 5.0)?];
+    finish_shelling_case(
+        &ShellingSpec {
+            label: "hollow box 20x20x10 t=1.5",
+            oracle_name: "h_shelling_box_hollow",
+            thickness: 1.5,
+            expected_volume: Some(1543.5),
+            volume_tolerance: 2.0e-3,
+            min_allowed: 1.5 * 0.99,
+            mesh_tolerance: 0.01,
+            wall_tolerance: 0.01,
+        },
+        &block,
+        &open,
+    )
+    .map(|_| ())
 }
 
-/// Shelling a curved cylinder block. Also unimplemented: honest `SKIP` with
-/// the SolidCraft reference measurement.
+/// Shelling a curved cylinder block.
+///
+/// SolidCraft 0.68.0 reference: cylinder r=8 h=20, thickness 1.5 inside, top
+/// face removed -> closed=true volume=1565.691 mm^3, V=4 E=6 F=5,
+/// timeline Cylinder 32.33 ms + Shell 248.21 ms.
 fn shelling_curved_spline() -> Result<(), String> {
     let block = cylinder_z(0.0, 0.0, 0.0, 8.0, 20.0, 8)?;
-    let volume = mesh_volume(&block);
-    Err(format!(
-        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
-         Builder cylinder r=8 h=20 volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 1.5 inside, \
-         top face removed -> closed=true volume=1565.691 mm^3, V=4 E=6 F=5, timeline Cylinder 32.33 ms + Shell 248.21 ms"
-    ))
+    let open = [top_open_face(&block, 10.0)?];
+    let expected = PI * (8.0_f64.powi(2) * 20.0 - 6.5_f64.powi(2) * 18.5);
+    finish_shelling_case(
+        &ShellingSpec {
+            label: "hollow cylinder r=8 h=20 t=1.5",
+            oracle_name: "h_shelling_curved_spline",
+            thickness: 1.5,
+            expected_volume: Some(expected),
+            volume_tolerance: 5.0e-3,
+            min_allowed: 1.5 * 0.99,
+            mesh_tolerance: 0.01,
+            wall_tolerance: 0.01,
+        },
+        &block,
+        &open,
+    )
+    .map(|_| ())
 }
 
 fn corner_edges_at(shell: &Shell, corner: Point3) -> Vec<Edge> {
@@ -870,12 +897,22 @@ fn shelling_block_with_through_hole() -> Result<(), String> {
     let drill = cylinder_z(30.0, 20.0, -1.0, 6.0, 22.0, 16)?;
     let drilled = difference(&block, &drill, PLANAR_TOL)
         .map_err(|error| format!("through-hole block failed: {}", describe_error(&error)))?;
-    let volume = mesh_volume(&drilled);
-    Err(format!(
-        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
-         Builder drilled block volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 2 inside, \
-         top face removed -> closed=true volume=13069.168 mm^3, V=20 E=30 F=14, timeline Box 165.06 ms + Hole 81.11 ms + Shell 288.07 ms"
-    ))
+    let open = [top_open_face(&drilled, 15.0)?];
+    finish_shelling_case(
+        &ShellingSpec {
+            label: "hollow drilled block 60x40x20 t=2",
+            oracle_name: "h_shelling_block_with_through_hole",
+            thickness: 2.0,
+            expected_volume: Some(13_069.168),
+            volume_tolerance: 5.0e-3,
+            min_allowed: 2.0 * 0.99,
+            mesh_tolerance: 0.01,
+            wall_tolerance: 0.01,
+        },
+        &drilled,
+        &open,
+    )
+    .map(|_| ())
 }
 
 /// Shelling with a wall thickness close to half the block height.
@@ -885,12 +922,22 @@ fn shelling_block_with_through_hole() -> Result<(), String> {
 /// Shell 88.44 ms) with no self-intersection report.
 fn shelling_near_overflow() -> Result<(), String> {
     let block = cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]);
-    let volume = mesh_volume(&block);
-    Err(format!(
-        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
-         Builder block volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell thickness 9.9 inside, \
-         top face removed -> closed=true volume=21918.996 mm^3, V=16 E=24 F=11, timeline Box 163.08 ms + Shell 88.44 ms, no self-intersection"
-    ))
+    let open = [top_open_face(&block, 10.0)?];
+    finish_shelling_case(
+        &ShellingSpec {
+            label: "hollow block 40x30x20 t=9.9",
+            oracle_name: "h_shelling_near_overflow",
+            thickness: 9.9,
+            expected_volume: Some(21_918.996),
+            volume_tolerance: 5.0e-3,
+            min_allowed: 9.9 * 0.99,
+            mesh_tolerance: 0.01,
+            wall_tolerance: 0.01,
+        },
+        &block,
+        &open,
+    )
+    .map(|_| ())
 }
 
 /// 64 sequential holes through a plate: O(n^2) stress and timing mark.
@@ -1027,27 +1074,182 @@ fn fillet_pyramid_apex_4edge_vertex() -> Result<(), String> {
 /// no room for a cavity could be shown inside the body".
 fn shelling_sharp_corner_overflow() -> Result<(), String> {
     let block = cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]);
-    let volume = mesh_volume(&block);
-    Err(format!(
-        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
-         Builder block volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: 14.9 mm wall -> closed=true volume=23989.596 mm^3, V=16 E=24 F=11; \
-         15.1 mm wall -> fail-closed (\"the wall may be too thick: no room for a cavity could be shown inside the body\")"
-    ))
+    let open = [top_open_face(&block, 10.0)?];
+    finish_shelling_case(
+        &ShellingSpec {
+            label: "hollow block 40x30x20 t=14.9",
+            oracle_name: "h_shelling_sharp_corner_overflow",
+            thickness: 14.9,
+            expected_volume: Some(23_989.596),
+            volume_tolerance: 5.0e-3,
+            min_allowed: 14.9 * 0.99,
+            mesh_tolerance: 0.01,
+            wall_tolerance: 0.01,
+        },
+        &block,
+        &open,
+    )?;
+    match shell_solid(&block, &open, 15.1) {
+        Err(ShellError::WallTooThick) => Ok(()),
+        Err(error) => Err(format!(
+            "15.1 mm wall must fail with WallTooThick, got {error}"
+        )),
+        Ok(_) => Err("15.1 mm wall unexpectedly succeeded instead of WallTooThick".to_owned()),
+    }
 }
 
 /// Shelling a curved NURBS block.
 ///
 /// SolidCraft 0.68.0 documents that shelling refuses bodies with lofted or
 /// swept faces ("offset: only bodies with planes, cylinders, cones, spheres and
-/// tori"), so the expected reference behaviour here is an explicit refusal.
+/// tori"); Builder shells the wavy block, so its STEP is still exported for the
+/// antipodal GWN oracle and Gmsh order 2, while the independent watertightness
+/// and wall-thickness audits report whatever defects remain.
 fn shelling_nurbs_curved() -> Result<(), String> {
     let block = crate::cases::suite_i::wavy_block([0.0, 0.0, 0.0], 20.0, 0.5, 10.0)?;
-    let volume = mesh_volume(&block);
-    Err(format!(
-        "SKIP: shelling/thickening is unimplemented in truck-craft-solid (no shell/thicken API); \
-         Builder NURBS block volume={volume:.3} mm^3; SolidCraft 0.68.0 reference: shell refuses lofted/swept faces \
-         (\"offset: only bodies with planes, cylinders, cones, spheres and tori\"), so the expected outcome is an explicit refusal"
-    ))
+    let open = [top_open_face(&block, 9.0)?];
+    finish_shelling_case(
+        &ShellingSpec {
+            label: "hollow wavy NURBS block t=0.5",
+            oracle_name: "h_shelling_nurbs_curved",
+            thickness: 0.5,
+            expected_volume: None,
+            volume_tolerance: 5.0e-3,
+            min_allowed: 0.5 * 0.99,
+            mesh_tolerance: 0.005,
+            wall_tolerance: 0.005,
+        },
+        &block,
+        &open,
+    )
+    .map(|_| ())
+}
+
+struct ShellingSpec<'a> {
+    label: &'a str,
+    oracle_name: &'a str,
+    thickness: f64,
+    expected_volume: Option<f64>,
+    volume_tolerance: f64,
+    min_allowed: f64,
+    mesh_tolerance: f64,
+    wall_tolerance: f64,
+}
+
+fn finish_shelling_case(
+    spec: &ShellingSpec,
+    source: &Solid,
+    open_faces: &[FaceId<Surface>],
+) -> Result<ShellingAudit, String> {
+    let shelled = shell_solid(source, open_faces, spec.thickness)
+        .map_err(|error| format!("{}: shell_solid failed: {error}", spec.label))?;
+    // Export before auditing so a shelling finding still leaves its STEP file
+    // available to the external oracles for cross-checking.
+    crate::cases::suite_g::write_step(spec.oracle_name, &shelled)?;
+    let audit = audit_shelled(
+        spec.label,
+        source,
+        &shelled,
+        &ShellingAuditOptions {
+            target_thickness: spec.thickness,
+            min_allowed: spec.min_allowed,
+            mesh_tolerance: spec.mesh_tolerance,
+            wall_tolerance: spec.wall_tolerance,
+            max_samples: 512,
+        },
+    )?;
+    let wall_summary = format!(
+        "volume={:.6}, wall samples={} min={:.6} max={:.6} mean={:.6} p99_error={:.3e} thin={}",
+        audit.volume,
+        audit.wall.samples,
+        audit.wall.min_thickness,
+        audit.wall.max_thickness,
+        audit.wall.mean_thickness,
+        audit.wall.p99_error,
+        audit.wall.thin_samples
+    );
+    if !audit.geometrically_consistent
+        || !audit.gwn_consistent
+        || audit.gwn_flipped != 0
+        || audit.gwn_open != 0
+        || audit.gwn_nested != 0
+        || !audit.watertight
+        || audit.self_intersections != 0
+        || audit.faces == 0
+        || audit.outer_triangles == 0
+        || audit.inner_triangles == 0
+    {
+        return Err(format!(
+            "{}: shelled audit failed (consistent={}, gwn={}/{}/{}/{} int_defect={:.3e} pair_jump={:.3e}, watertight={:?}, si={}, faces={}, outer_tris={}, inner_tris={}); {wall_summary}",
+            spec.label,
+            audit.geometrically_consistent,
+            audit.gwn_consistent,
+            audit.gwn_flipped,
+            audit.gwn_open,
+            audit.gwn_nested,
+            audit.winding_integer_defect,
+            audit.winding_pair_jump_defect,
+            audit.watertightness,
+            audit.self_intersections,
+            audit.faces,
+            audit.outer_triangles,
+            audit.inner_triangles
+        ));
+    }
+    if let Some(expected) = spec.expected_volume {
+        let allowed = spec.volume_tolerance * expected.abs().max(1.0);
+        if (audit.volume - expected).abs() > allowed {
+            return Err(format!(
+                "{}: volume {:.6}, expected {expected:.6} (allowed {allowed:.3e}); wall min={:.6} max={:.6} mean={:.6} p99_error={:.3e}",
+                spec.label,
+                audit.volume,
+                audit.wall.min_thickness,
+                audit.wall.max_thickness,
+                audit.wall.mean_thickness,
+                audit.wall.p99_error
+            ));
+        }
+    }
+    if !audit.wall.is_acceptable() {
+        return Err(format!(
+            "{}: wall thickness rejected (target={}, min_allowed={}): samples={}, min={:.6}, max={:.6}, mean={:.6}, p99_error={:.3e}, thin_samples={}",
+            spec.label,
+            spec.thickness,
+            spec.min_allowed,
+            audit.wall.samples,
+            audit.wall.min_thickness,
+            audit.wall.max_thickness,
+            audit.wall.mean_thickness,
+            audit.wall.p99_error,
+            audit.wall.thin_samples
+        ));
+    }
+    let step = step_roundtrip(
+        spec.label,
+        spec.oracle_name,
+        &shelled,
+        audit.volume,
+        spec.mesh_tolerance,
+    )?;
+    if !step.path.is_file()
+        || !step.volume.is_finite()
+        || step.relative_volume_delta > 5.0e-4
+        || !step.gwn_consistent
+        || !step.watertight
+        || step.self_intersections != 0
+    {
+        return Err(format!(
+            "{}: STEP round-trip audit failed (path={}, volume={:.6}, delta={:.3e}, gwn={}, watertight={}, si={})",
+            spec.label,
+            step.path.display(),
+            step.volume,
+            step.relative_volume_delta,
+            step.gwn_consistent,
+            step.watertight,
+            step.self_intersections
+        ));
+    }
+    Ok(audit)
 }
 
 fn mesh_volume(solid: &Solid) -> f64 {

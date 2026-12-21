@@ -24,6 +24,7 @@ mod diff;
 
 #[cfg(test)]
 mod metamorphic;
+mod shelling_audit;
 mod ssi_corpus;
 mod ssi_nurbs;
 mod step_load;
