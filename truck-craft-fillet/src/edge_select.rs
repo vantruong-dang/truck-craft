@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use truck_craft_geometry::prelude::{NurbsSurface, Point3, Vector4};
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_traits::{
-    BoundedCurve, ParametricCurve, ParametricSurface, SearchNearestParameter,
+    BoundedCurve, BoundedSurface, ParametricCurve, ParametricSurface, SearchNearestParameter,
 };
 
 use super::convert::{FilletableCurve, FilletableSurface, convert_shell_in, convert_shell_out};
@@ -395,6 +395,48 @@ fn apply_single_edge_fillet(
     Ok(())
 }
 
+/// Whether the face's underlying surface is a planar patch: the sampled
+/// normal stays constant and every sample lies in the tangent plane.
+fn face_is_planar(face: &Face) -> bool {
+    let surface = face.oriented_surface();
+    let (u0, u1) = surface.range_tuple().0;
+    let (v0, v1) = surface.range_tuple().1;
+    let center_u = (u0 + u1) * 0.5;
+    let center_v = (v0 + v1) * 0.5;
+    let origin = surface.subs(center_u, center_v);
+    let du = surface.derivative_u(center_u, center_v);
+    let dv = surface.derivative_v(center_u, center_v);
+    let normal = [
+        du.y * dv.z - du.z * dv.y,
+        du.z * dv.x - du.x * dv.z,
+        du.x * dv.y - du.y * dv.x,
+    ];
+    let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    if !(length.is_finite() && length > 1.0e-9) {
+        return false;
+    }
+    let normal = [normal[0] / length, normal[1] / length, normal[2] / length];
+    let origin_norm = (origin.x * origin.x + origin.y * origin.y + origin.z * origin.z).sqrt();
+    let scale = (u1 - u0)
+        .abs()
+        .max((v1 - v0).abs())
+        .max(origin_norm)
+        .max(1.0);
+    for iu in 0..=4 {
+        for iv in 0..=4 {
+            let u = u0 + (u1 - u0) * iu as f64 / 4.0;
+            let v = v0 + (v1 - v0) * iv as f64 / 4.0;
+            let point = surface.subs(u, v);
+            let offset = point - origin;
+            let height = normal[0] * offset.x + normal[1] * offset.y + normal[2] * offset.z;
+            if height.abs() > 1.0e-5 * scale {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Fillets the specified edges of a shell.
 ///
 /// Resolves face adjacency automatically and dispatches to
@@ -418,6 +460,13 @@ pub fn fillet_edges(
             let faces = edge_face_map.get(&eid).ok_or(FilletError::EdgeNotFound)?;
             if faces.len() != 2 {
                 return Err(FilletError::NonManifoldEdge(faces.len()));
+            }
+            // A curved intersection between two non-planar carriers (for
+            // example a cylinder-cylinder intersection curve) needs a curved
+            // vertex blend the planar fillet engine cannot build; refuse it
+            // up front instead of leaving a non-closed shell behind.
+            if !faces.iter().any(|&index| face_is_planar(&shell[index])) {
+                return Err(FilletError::VertexBlendUnsupported);
             }
         }
     }
@@ -512,6 +561,8 @@ pub fn fillet_edges(
         })
         .collect::<Result<_>>()?;
 
+    let original_shell = shell.clone();
+    let input_was_closed = shell.shell_condition() == ShellCondition::Closed;
     // Process each chain with a fresh edge-face map, so that mutations from
     // earlier chains don't cause stale face indices.
     for chain in &chains {
@@ -750,6 +801,10 @@ pub fn fillet_edges(
                     return Err(FilletError::NoFilletApplied);
                 }
             }
+        }
+        if input_was_closed && shell.shell_condition() != ShellCondition::Closed {
+            *shell = original_shell;
+            return Err(FilletError::VertexBlendUnsupported);
         }
     }
     Ok(())

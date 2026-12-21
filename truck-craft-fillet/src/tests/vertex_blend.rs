@@ -270,6 +270,123 @@ fn equal_corner_analytic_volume(length: f64, radius: f64) -> f64 {
             + radius.powi(3) * (1.0 - PI / 6.0))
 }
 
+/// Maximum normal gap (degrees) along corner arcs, setback connectors, and
+/// internal spokes, with the number of edges sampled in each class.
+fn g1_dihedral_gaps(shell: &Shell) -> ([usize; 3], [f64; 3]) {
+    let faces: Vec<(NurbsSurface<Vector4>, bool)> = shell
+        .face_iter()
+        .map(|face| (face.surface(), face.orientation()))
+        .collect();
+    let is_plane = |index: usize| index < 6;
+    let is_cylinder = |index: usize| (6..9).contains(&index);
+    let is_patch = |index: usize| (9..12).contains(&index);
+    let mut counts = [0usize; 3];
+    let mut maxima = [0.0_f64; 3];
+    for (face_index, face) in shell.face_iter().enumerate() {
+        for edge in face.edge_iter() {
+            let edge_id = edge.id();
+            let incident: Vec<usize> = shell
+                .face_iter()
+                .enumerate()
+                .filter(|(_, other)| other.edge_iter().any(|candidate| candidate.id() == edge_id))
+                .map(|(index, _)| index)
+                .collect();
+            if incident.len() != 2 || incident[0] != face_index {
+                continue;
+            }
+            let (first, second) = (incident[0], incident[1]);
+            let class = if (is_cylinder(first) && is_patch(second))
+                || (is_cylinder(second) && is_patch(first))
+            {
+                0
+            } else if (is_plane(first) && is_patch(second)) || (is_plane(second) && is_patch(first))
+            {
+                1
+            } else if is_patch(first) && is_patch(second) {
+                2
+            } else {
+                continue;
+            };
+            counts[class] += 1;
+            let curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
+            let mut max_gap = 0.0_f64;
+            for step in 1..=12 {
+                let t = t0 + (t1 - t0) * step as f64 / 13.0;
+                let point = curve.evaluate(t);
+                let face_normal = |index: usize| -> Vector3 {
+                    let (surface, orientation) = &faces[index];
+                    let (u, v) = surface
+                        .search_nearest_parameter(point, None, 50)
+                        .expect("nearest patch parameter");
+                    let normal = surface.derivative_u(u, v).cross(surface.derivative_v(u, v));
+                    let normal = normal.normalize();
+                    if *orientation { normal } else { -normal }
+                };
+                let gap = face_normal(first)
+                    .dot(face_normal(second))
+                    .clamp(-1.0, 1.0)
+                    .acos()
+                    .to_degrees();
+                max_gap = max_gap.max(gap);
+            }
+            maxima[class] = maxima[class].max(max_gap);
+        }
+    }
+    (counts, maxima)
+}
+
+/// Worst triangle aspect ratio (longest edge / altitude) over the three blend
+/// patches, matching the mesh audit metric.
+fn max_patch_aspect(shell: &Shell, tolerance: f64) -> f64 {
+    let mut max_aspect = 0.0_f64;
+    for face in shell.face_iter().skip(9).take(3) {
+        let sub: Shell = vec![face.clone()].into();
+        let meshed = sub.robust_triangulation(tolerance);
+        for meshed_face in meshed.face_iter() {
+            let Some(polygon) = meshed_face.surface() else {
+                continue;
+            };
+            for triangle in polygon.faces().triangle_iter() {
+                let points: Vec<Point3> = triangle
+                    .iter()
+                    .map(|vertex| polygon.positions()[vertex.pos])
+                    .collect();
+                let area = 0.5
+                    * (points[1] - points[0])
+                        .cross(points[2] - points[0])
+                        .magnitude();
+                let longest = (points[0] - points[1])
+                    .magnitude()
+                    .max((points[1] - points[2]).magnitude())
+                    .max((points[2] - points[0]).magnitude());
+                if !(area.is_finite() && area > 1.0e-12 && longest.is_finite() && longest > 0.0) {
+                    continue;
+                }
+                let altitude = 2.0 * area / longest;
+                max_aspect = max_aspect.max(longest / altitude);
+            }
+        }
+    }
+    max_aspect
+}
+
+fn assert_g1(shell: &Shell, label: &str, expected_counts: [usize; 3], max_degrees: [f64; 3]) {
+    let (counts, maxima) = g1_dihedral_gaps(shell);
+    assert_eq!(
+        counts, expected_counts,
+        "{label}: unexpected corner boundary edge counts"
+    );
+    for (index, name) in ["arc", "setback", "spoke"].iter().enumerate() {
+        assert!(
+            maxima[index] <= max_degrees[index],
+            "{label}: {name} normal gap {:.4} deg exceeds {:.4} deg",
+            maxima[index],
+            max_degrees[index]
+        );
+    }
+}
+
 #[test]
 fn fillet_box_3edge_corner_equal_radii() {
     let length = 100.0;
@@ -280,6 +397,12 @@ fn fillet_box_3edge_corner_equal_radii() {
     fillet_edges(&mut shell, &edges, Some(&options)).expect("equal-radius corner blend");
     assert_eq!(shell.shell_condition(), ShellCondition::Closed);
     assert_winding_clean(&shell);
+    assert_g1(&shell, "(5,5,5)", [6, 0, 3], [1.0, 1.0, 1.0]);
+    let aspect = max_patch_aspect(&shell, 0.01);
+    assert!(
+        aspect < 200.0,
+        "(5,5,5) patch aspect {aspect:.1} exceeds 200"
+    );
     let expected = equal_corner_analytic_volume(length, radius);
     let measured = volume(&shell, 0.01);
     let relative = (measured - expected).abs() / expected;
@@ -300,6 +423,12 @@ fn fillet_box_3edge_unequal_5_5_10() {
     fillet_edges(&mut shell, &edges, Some(&options)).expect("5/5/10 corner blend");
     assert_eq!(shell.shell_condition(), ShellCondition::Closed);
     assert_winding_clean(&shell);
+    assert_g1(&shell, "(5,5,10)", [3, 3, 3], [2.0, 2.0, 2.0]);
+    let aspect = max_patch_aspect(&shell, 0.01);
+    assert!(
+        aspect < 200.0,
+        "(5,5,10) patch aspect {aspect:.1} exceeds 200"
+    );
     let measured = volume(&shell, 0.01);
     let solidcraft_reference = 996_813.411_473_705_8;
     let relative = (measured - solidcraft_reference).abs() / solidcraft_reference;
@@ -322,6 +451,12 @@ fn fillet_box_3edge_unequal_3_5_8() {
     fillet_edges(&mut shell, &edges, Some(&options)).expect("3/5/8 corner blend");
     assert_eq!(shell.shell_condition(), ShellCondition::Closed);
     assert_winding_clean(&shell);
+    assert_g1(&shell, "(3,5,8)", [3, 3, 3], [2.0, 2.0, 2.0]);
+    let aspect = max_patch_aspect(&shell, 0.01);
+    assert!(
+        aspect < 200.0,
+        "(3,5,8) patch aspect {aspect:.1} exceeds 200"
+    );
     let reference = signature(&shell);
     for _ in 0..2 {
         let (mut repeat, repeat_ids) = build_box_shell(100.0);
@@ -420,4 +555,77 @@ fn degree_four_vertex_stays_fail_closed() {
     );
     assert_eq!(shell.len(), original_faces);
     assert_eq!(shell.shell_condition(), ShellCondition::Closed);
+}
+
+/// Two curved (non-planar) faces sharing one curved intersection edge model
+/// the Steinmetz tee branch: no planar carrier can host the rolling ball, so
+/// the fillet must refuse with `VertexBlendUnsupported` up front and leave
+/// the shell untouched instead of returning `Ok` and a non-closed shell.
+#[test]
+fn curved_nonplanar_intersection_fails_closed() {
+    let p = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(0.5, 0.5, 0.4),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(1.0, 1.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+        Point3::new(1.0, -1.0, 0.5),
+        Point3::new(0.0, -1.0, 0.5),
+    ];
+    let v = Vertex::from_points(p);
+    let line_edge = |i: usize, j: usize| {
+        let bsp = BsplineCurve::new(KnotVector::bezier_knot(1), vec![p[i], p[j]]);
+        Edge::new(&v[i], &v[j], NurbsCurve::from(bsp).into())
+    };
+    let curved_edge = Edge::new(
+        &v[0],
+        &v[2],
+        NurbsCurve::new(BsplineCurve::new(
+            KnotVector::bezier_knot(2),
+            vec![
+                Vector4::new(p[0].x, p[0].y, p[0].z, 1.0),
+                Vector4::new(p[1].x, p[1].y, p[1].z, 1.0),
+                Vector4::new(p[2].x, p[2].y, p[2].z, 1.0),
+            ],
+        ))
+        .into(),
+    );
+    let curved_surface = |first_row: [Point3; 3], second_row: [Point3; 3]| {
+        let bsp = BsplineSurface::new(
+            (KnotVector::bezier_knot(1), KnotVector::bezier_knot(2)),
+            vec![first_row.to_vec(), second_row.to_vec()],
+        );
+        NurbsSurface::from(bsp)
+    };
+    let a2 = line_edge(2, 3);
+    let a3 = line_edge(3, 4);
+    let a4 = line_edge(4, 0);
+    let wire_a: Wire = wire![curved_edge.clone(), a2.clone(), a3.clone(), a4.clone()];
+    let b1 = line_edge(0, 6);
+    let b2 = line_edge(6, 5);
+    let b3 = line_edge(5, 2);
+    let wire_b: Wire = wire![curved_edge.inverse(), b1.clone(), b2.clone(), b3.clone()];
+    let face_a = Face::new(
+        vec![wire_a],
+        curved_surface([p[0], p[1], p[2]], [p[4], Point3::new(0.5, 1.5, 0.4), p[3]]),
+    );
+    let face_b = Face::new(
+        vec![wire_b],
+        curved_surface(
+            [p[0], p[1], p[2]],
+            [p[6], Point3::new(0.5, -1.5, 0.9), p[5]],
+        ),
+    );
+    let mut shell: Shell = [face_a, face_b].into();
+    let original_faces = shell.len();
+    let result = fillet_edges(
+        &mut shell,
+        &[curved_edge.id()],
+        Some(&FilletOptions::constant(0.2)),
+    );
+    assert!(
+        matches!(result, Err(crate::FilletError::VertexBlendUnsupported)),
+        "curved non-planar intersection must fail closed, got {result:?}"
+    );
+    assert_eq!(shell.len(), original_faces);
 }

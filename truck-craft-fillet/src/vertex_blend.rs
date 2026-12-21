@@ -25,15 +25,22 @@
 //!
 //! Rail `R_{i,a}` is the straight contact line on face `a` between the corner
 //! vertex `P_{i,a}` and the far vertex `E_{i,a}`. On face `F_a`, the two rails
-//! are joined at the corner by the setback segment `S_a`; when the three
-//! radii agree, `P` merges pairwise into the three tangent points of the
-//! rolling-ball sphere and the setback segments vanish.
+//! are joined at the corner by the setback connector `S_a`, a rational
+//! quadratic curve that leaves along the first rail direction and arrives
+//! along the second; when the three radii agree, `P` merges pairwise into the
+//! three tangent points of the rolling-ball sphere and the connectors vanish.
 //!
-//! The gap between the three corner arcs is closed by three bicubic Coons
-//! patches (built with [`BsplineSurface::gordon`]) that share their internal
-//! edges and a common centre point. When the radii are equal this is the
-//! spherical triangle of the rolling ball; with unequal radii the same layout
-//! gives the setback blend with exact shared boundary curves.
+//! The internal spokes are rational quadratic curves that leave each tangent
+//! point inside the carrier tangent plane and meet at a common centre normal.
+//! The gap between the three corner arcs is closed by three rational Bezier
+//! patches: their boundary rows are the exact rational edge curves, and their
+//! adjacent control rows are fitted by a truncated-SVD tangent fit so the
+//! patch normal stays tangent to the adjacent cylinder, plane, and
+//! neighbouring patch all along every boundary. The connector and spoke end
+//! tangents are chosen perpendicular to the adjacent arc tangents, which is
+//! the corner compatibility condition for a smooth tangent-continuous patch.
+//! When the radii are equal the spokes are great-circle arcs of the rolling
+//! ball sphere and the patches stay within the rolling-ball octant.
 //!
 //! ## Invariants
 //!
@@ -46,6 +53,7 @@
 //!   before the shell is touched.
 
 use std::collections::BTreeMap;
+use std::f64::consts::PI;
 
 use truck_craft_geometry::prelude::*;
 use truck_craft_topology::shell::ShellCondition;
@@ -60,8 +68,89 @@ const STRAIGHT_TOLERANCE: f64 = 1.0e-6;
 const PLANAR_TOLERANCE: f64 = 1.0e-5;
 const MERGE_TOLERANCE: f64 = 1.0e-7;
 /// Unequal radii stop slightly past the largest radius so every setback
-/// segment has non-zero length and the three Coons patches share full edges.
+/// segment has non-zero length and the three patches share full edges.
 const UNEQUAL_SETBACK_MARGIN: f64 = 1.0e-2;
+/// Polynomial degree of the rational corner patches. The interior degrees of
+/// freedom of an adjacent control row per boundary give enough room to fit
+/// tangent continuity along every arc, setback connector, and internal spoke.
+const PATCH_DEGREE: usize = 7;
+
+/// Rational quadratic spoke curve with the normal field shared by both
+/// neighbouring patches.
+struct SpokeCurve {
+    cps: [Vector4; 3],
+    start_normal: Vector3,
+    end_normal: Vector3,
+}
+
+impl SpokeCurve {
+    fn point_and_tangent(&self, t: f64) -> Result<(Point3, Vector3)> {
+        let w = |i: usize| self.cps[i].w;
+        let p = |i: usize| {
+            Point3::new(
+                self.cps[i].x / self.cps[i].w,
+                self.cps[i].y / self.cps[i].w,
+                self.cps[i].z / self.cps[i].w,
+            )
+        };
+        let b0 = (1.0 - t) * (1.0 - t);
+        let b1 = 2.0 * t * (1.0 - t);
+        let b2 = t * t;
+        let weight = b0 * w(0) + b1 * w(1) + b2 * w(2);
+        if !(weight.is_finite() && weight > TOLERANCE) {
+            return Err(failed("spoke curve weight"));
+        }
+        let position = (p(0).to_vec() * (b0 * w(0))
+            + p(1).to_vec() * (b1 * w(1))
+            + p(2).to_vec() * (b2 * w(2)))
+            / weight;
+        // Homogeneous derivative: H'(t) = 2[(1-t)(H1-H0) + t(H2-H1)].
+        let d0 = self.cps[1] - self.cps[0];
+        let d1 = self.cps[2] - self.cps[1];
+        let h_derivative = d0 * (2.0 * (1.0 - t)) + d1 * (2.0 * t);
+        let w_derivative = h_derivative.w;
+        let derivative = Vector3::new(
+            h_derivative.x - position.x * w_derivative,
+            h_derivative.y - position.y * w_derivative,
+            h_derivative.z - position.z * w_derivative,
+        );
+        Ok((Point3::new(position.x, position.y, position.z), derivative))
+    }
+
+    /// Unit normal perpendicular to the spoke tangent, blending the carrier
+    /// normal at the hexagon endpoint into the common centre normal.
+    fn normal_at(&self, t: f64) -> Vector3 {
+        let (_, tangent) = match self.point_and_tangent(t) {
+            Ok(value) => value,
+            Err(_) => return self.start_normal,
+        };
+        let length = tangent.magnitude();
+        if !(length.is_finite() && length > TOLERANCE) {
+            return self.start_normal;
+        }
+        let unit_tangent = tangent / length;
+        let blend = self.start_normal * (1.0 - t) + self.end_normal * t;
+        let blend_length = blend.magnitude();
+        if !(blend_length.is_finite() && blend_length > TOLERANCE) {
+            return self.start_normal;
+        }
+        let base = blend / blend_length;
+        let projected = base - unit_tangent * base.dot(unit_tangent);
+        let projected_length = projected.magnitude();
+        if !(projected_length.is_finite() && projected_length > TOLERANCE) {
+            return base;
+        }
+        projected / projected_length
+    }
+}
+
+fn homogeneous(point: Point3, weight: f64) -> Vector4 {
+    Vector4::new(point.x * weight, point.y * weight, point.z * weight, weight)
+}
+
+fn dehomogenize(point: Vector4) -> Point3 {
+    Point3::new(point.x / point.w, point.y / point.w, point.z / point.w)
+}
 
 fn failed(context: &'static str) -> FilletError {
     FilletError::GeometryFailed { context }
@@ -398,6 +487,28 @@ impl VertexJunction {
             + self.directions[2] * coordinates[2]
     }
 
+    /// Axis point of cylinder `i` in the corner station plane.
+    fn cylinder_center_at(&self, i: usize, station: f64) -> Point3 {
+        let j = (i + 1) % 3;
+        let k = (i + 2) % 3;
+        let mut coords = [0.0; 3];
+        coords[i] = station;
+        coords[j] = self.radii[i];
+        coords[k] = self.radii[i];
+        self.point(coords)
+    }
+
+    /// Common outward normal of the three patches at the centre point.
+    fn center_normal(&self) -> Vector3 {
+        let sum = self.directions[0] + self.directions[1] + self.directions[2];
+        let length = sum.magnitude();
+        if length.is_finite() && length > TOLERANCE {
+            -sum / length
+        } else {
+            -self.directions[0]
+        }
+    }
+
     fn apply(&self, shell: &Shell) -> Result<Shell> {
         let mut pool = VertexPool::new(self.vertex.point());
         // Corner endpoints P_{i,a} for i != a.
@@ -463,12 +574,32 @@ impl VertexJunction {
         }
 
         // Setback connectors on face f: S_f from P_{f+1,f} -> P_{f+2,f}.
+        // The connector leaves along the rail direction of cylinder f+1 and
+        // arrives along the rail direction of cylinder f+2. That makes the
+        // boundary tangent at each hexagon corner perpendicular to the arc
+        // tangent there, which is required for a smooth tangent-continuous
+        // patch (the curvature-symmetry condition at the corner).
         let mut connectors: [Option<Edge>; 3] = Default::default();
         for f in 0..3 {
-            let from = &p[(f + 1) % 3][f];
-            let to = &p[(f + 2) % 3][f];
+            let u = (f + 1) % 3;
+            let v = (f + 2) % 3;
+            let from = &p[u][f];
+            let to = &p[v][f];
             if from.id() != to.id() {
-                connectors[f] = Some(make_line_edge(from, to, "setback connector endpoints")?);
+                let mut control_coords = [0.0; 3];
+                control_coords[f] = 0.0;
+                control_coords[u] = self.radii[v];
+                control_coords[v] = self.radii[u];
+                let control = self.point(control_coords);
+                let curve = NurbsCurve::new(BsplineCurve::new(
+                    KnotVector::bezier_knot(2),
+                    vec![
+                        homogeneous(from.point(), 1.0),
+                        homogeneous(control, 1.0),
+                        homogeneous(to.point(), 1.0),
+                    ],
+                ));
+                connectors[f] = Some(make_curve_edge(from, to, curve, "setback connector curve")?);
             }
         }
 
@@ -537,85 +668,109 @@ impl VertexJunction {
             end_arcs[i] = Some(make_curve_edge(&e[i][j], &e[i][k], curve, "end arc")?);
         }
 
-        // Internal spokes for the Coons patches.
+        let cylinder_centers: [Point3; 3] =
+            std::array::from_fn(|i| self.cylinder_center_at(i, self.station));
+        let center_normal = self.center_normal();
+
+        // Internal spokes: rational quadratic curves tangent to the carrier
+        // surfaces at the hexagon endpoints and to the common centre plane.
         let mut spokes: [Option<Edge>; 3] = Default::default();
+        let mut spoke_curves: Vec<SpokeCurve> = Vec::with_capacity(3);
         if self.equal_radii {
+            let radius = self.radii[0];
+            let sphere_center = self.point([radius, radius, radius]);
             for i in 0..3 {
                 let mid = mid_vertices[i]
                     .as_ref()
                     .ok_or_else(|| failed("arc midpoint"))?;
-                spokes[i] = Some(make_line_edge(mid, &center, "patch spoke")?);
+                let cps = great_circle_arc_cps(sphere_center, radius, mid.point(), center.point())?;
+                let start_normal = (mid.point() - cylinder_centers[i]).normalize();
+                let curve =
+                    NurbsCurve::new(BsplineCurve::new(KnotVector::bezier_knot(2), cps.to_vec()));
+                spokes[i] = Some(make_curve_edge(mid, &center, curve, "patch spoke")?);
+                spoke_curves.push(SpokeCurve {
+                    cps,
+                    start_normal,
+                    end_normal: center_normal,
+                });
             }
         } else {
-            // Spoke_i joins P_{i,(i+1)%3} to the centre.
             for i in 0..3 {
-                spokes[i] = Some(make_line_edge(&p[i][(i + 1) % 3], &center, "patch spoke")?);
+                let start = &p[i][(i + 1) % 3];
+                let n_start = -self.directions[(i + 1) % 3];
+                let cps = spoke_curve_cps(start.point(), center.point(), n_start, center_normal)?;
+                let curve =
+                    NurbsCurve::new(BsplineCurve::new(KnotVector::bezier_knot(2), cps.to_vec()));
+                spokes[i] = Some(make_curve_edge(start, &center, curve, "patch spoke")?);
+                spoke_curves.push(SpokeCurve {
+                    cps,
+                    start_normal: n_start,
+                    end_normal: center_normal,
+                });
             }
         }
+        let spoke_curves: [SpokeCurve; 3] = spoke_curves
+            .try_into()
+            .map_err(|_| failed("spoke curves"))?;
 
-        // Corner Coons patches.
+        // Corner rational Bezier patches with tangent-matched boundaries.
         let mut patch_faces = Vec::new();
         for i in 0..3 {
-            let (edge_loop, corners): (Vec<Edge>, [Point3; 4]) = if self.equal_radii {
-                let j = (i + 1) % 3;
-                let k = (i + 2) % 3;
-                let prev = (i + 2) % 3;
+            let j = (i + 1) % 3;
+            let k = (i + 2) % 3;
+            let (edge_loop, surface) = if self.equal_radii {
+                let prev = k;
                 let half_first = half_arcs[i][0]
                     .as_ref()
                     .ok_or_else(|| failed("first half arc"))?;
                 let half_second = half_arcs[prev][1]
                     .as_ref()
                     .ok_or_else(|| failed("previous half arc"))?;
-                let mid_next = mid_vertices[i]
-                    .as_ref()
-                    .ok_or_else(|| failed("arc midpoint"))?;
-                let mid_prev = mid_vertices[prev]
-                    .as_ref()
-                    .ok_or_else(|| failed("previous midpoint"))?;
                 let spoke_next = spokes[i].as_ref().ok_or_else(|| failed("spoke"))?;
                 let spoke_prev = spokes[prev].as_ref().ok_or_else(|| failed("spoke"))?;
-                let _ = (j, k);
-                (
-                    vec![
-                        half_first.clone(),
-                        spoke_next.clone(),
-                        spoke_prev.inverse(),
-                        half_second.clone(),
-                    ],
-                    [
-                        p[i][j].point(),
-                        mid_next.point(),
-                        center.point(),
-                        mid_prev.point(),
-                    ],
-                )
+                let center_i = cylinder_centers[i];
+                let center_k = cylinder_centers[prev];
+                let spokes_ref = &spoke_curves;
+                let bottom = move |_: f64, point: Point3| point - center_i;
+                let right = move |t: f64, _: Point3| spokes_ref[i].normal_at(t);
+                let top = move |t: f64, _: Point3| spokes_ref[prev].normal_at(t);
+                let left = move |_: f64, point: Point3| point - center_k;
+                let loop_edges = vec![
+                    half_first.clone(),
+                    spoke_next.clone(),
+                    spoke_prev.inverse(),
+                    half_second.clone(),
+                ];
+                let surface = g1_patch(&loop_edges, [&bottom, &right, &top, &left], None)?;
+                (loop_edges, surface)
             } else {
-                let j = (i + 1) % 3;
-                let k = (i + 2) % 3;
                 let arc = arc_edges[i].as_ref().ok_or_else(|| failed("corner arc"))?;
                 let connector = connectors[k]
                     .as_ref()
                     .ok_or_else(|| failed("setback connector"))?;
                 let spoke_current = spokes[i].as_ref().ok_or_else(|| failed("spoke"))?;
-                let spoke_next = spokes[(i + 1) % 3]
-                    .as_ref()
-                    .ok_or_else(|| failed("next spoke"))?;
-                (
-                    vec![
-                        arc.clone(),
-                        connector.clone(),
-                        spoke_next.clone(),
-                        spoke_current.inverse(),
-                    ],
-                    [
-                        p[i][j].point(),
-                        p[i][k].point(),
-                        p[(i + 1) % 3][k].point(),
-                        center.point(),
-                    ],
-                )
+                let spoke_next = spokes[j].as_ref().ok_or_else(|| failed("next spoke"))?;
+                let center_i = cylinder_centers[i];
+                let plane_normal = -self.directions[k];
+                let spokes_ref = &spoke_curves;
+                let bottom = move |_: f64, point: Point3| point - center_i;
+                let right = move |_: f64, _: Point3| plane_normal;
+                let top = move |t: f64, _: Point3| spokes_ref[j].normal_at(1.0 - t);
+                let left = move |t: f64, _: Point3| spokes_ref[i].normal_at(t);
+                let loop_edges = vec![
+                    arc.clone(),
+                    connector.clone(),
+                    spoke_next.clone(),
+                    spoke_current.inverse(),
+                ];
+                let plane_offset = plane_normal.dot(self.vertex.point().to_vec());
+                let surface = g1_patch(
+                    &loop_edges,
+                    [&bottom, &right, &top, &left],
+                    Some((plane_normal, plane_offset)),
+                )?;
+                (loop_edges, surface)
             };
-            let surface = coons_patch(&edge_loop, &corners, &center)?;
             let interior = self.interior_point();
             let probe = |point: Point3| point - interior;
             patch_faces.push(make_oriented_face(
@@ -868,34 +1023,540 @@ fn edge_rational_curve(edge: &Edge) -> Result<BsplineCurve<Vector4>> {
     }
 }
 
-/// Builds a Coons patch from a four-edge boundary loop `P0->P1->P2->P3->P0`.
-fn coons_patch(
+/// Rational quadratic control points of the great-circle arc on the sphere
+/// `(center, radius)` from `start` to `end`.
+fn great_circle_arc_cps(
+    center: Point3,
+    radius: f64,
+    start: Point3,
+    end: Point3,
+) -> Result<[Vector4; 3]> {
+    let a = (start - center) / radius;
+    let b = (end - center) / radius;
+    let dot = a.dot(b).clamp(-1.0, 1.0);
+    if !dot.is_finite() || dot <= -1.0 + 1.0e-9 || !radius.is_finite() || radius <= TOLERANCE {
+        return Err(failed("degenerate sphere arc"));
+    }
+    let tangent = center + (a + b) * (radius / (1.0 + dot));
+    let weight = ((1.0 + dot) * 0.5).sqrt();
+    Ok([
+        homogeneous(start, 1.0),
+        homogeneous(tangent, weight),
+        homogeneous(end, 1.0),
+    ])
+}
+
+/// Rational quadratic control points of a spoke from `start` to `end` whose
+/// tangent at `start` lies in both carrier tangent planes and whose tangent at
+/// `end` is perpendicular to `end_normal`.
+fn spoke_curve_cps(
+    start: Point3,
+    end: Point3,
+    start_normal: Vector3,
+    end_normal: Vector3,
+) -> Result<[Vector4; 3]> {
+    let n1 = start_normal.normalize();
+    let n2 = end_normal.normalize();
+    let d1 = start.to_vec().dot(n1);
+    let d2 = end.to_vec().dot(n2);
+    let coupling = n1.dot(n2);
+    let denominator = 1.0 - coupling * coupling;
+    if !(denominator.is_finite() && denominator > 1.0e-9) {
+        return Err(failed("degenerate spoke tangent planes"));
+    }
+    let base =
+        n1 * ((d1 - d2 * coupling) / denominator) + n2 * ((d2 - d1 * coupling) / denominator);
+    let axis = n1.cross(n2);
+    let axis_length = axis.magnitude();
+    if !(axis_length.is_finite() && axis_length > TOLERANCE) {
+        return Err(failed("degenerate spoke axis"));
+    }
+    let axis = axis / axis_length;
+    let midpoint = (start.to_vec() + end.to_vec()) * 0.5;
+    let control = base + axis * (midpoint - base).dot(axis);
+    let control_point = Point3::new(control.x, control.y, control.z);
+    Ok([
+        homogeneous(start, 1.0),
+        homogeneous(control_point, 1.0),
+        homogeneous(end, 1.0),
+    ])
+}
+
+fn binomial(degree: usize, index: usize) -> f64 {
+    let mut value = 1.0;
+    for step in 0..index {
+        value = value * (degree - step) as f64 / (step + 1) as f64;
+    }
+    value
+}
+
+fn bernstein_basis(degree: usize, t: f64) -> Vec<f64> {
+    let complement = 1.0 - t;
+    (0..=degree)
+        .map(|index| {
+            binomial(degree, index)
+                * t.powi(index as i32)
+                * complement.powi((degree - index) as i32)
+        })
+        .collect()
+}
+
+fn evaluate_homogeneous(cps: &[Vector4], basis: &[f64]) -> Vector4 {
+    cps.iter()
+        .zip(basis)
+        .fold(Vector4::new(0.0, 0.0, 0.0, 0.0), |sum, (cp, weight)| {
+            sum + *cp * *weight
+        })
+}
+
+/// Returns the exact degree-`degree` rational Bezier control points of an edge
+/// curve, oriented as the edge. Both linear and rational quadratic edges are
+/// degree-elevated in homogeneous coordinates without sampling.
+fn edge_bezier_cps(edge: &Edge, degree: usize) -> Result<Vec<Vector4>> {
+    let curve = edge_rational_curve(edge)?;
+    let (knot_vector, mut cps) = curve.destruct();
+    let curve_degree = knot_vector.len() - cps.len() - 1;
+    if knot_vector.len() != 2 * curve_degree + 2 || cps.len() != curve_degree + 1 {
+        return Err(failed("patch boundary edge is not a Bezier curve"));
+    }
+    if curve_degree > degree {
+        return Err(failed("patch boundary degree exceeds patch degree"));
+    }
+    if cps.iter().any(|cp| !(cp.w.is_finite() && cp.w > TOLERANCE)) {
+        return Err(failed("non-positive boundary weight"));
+    }
+    while cps.len() - 1 < degree {
+        let current_degree = cps.len() - 1;
+        let next_degree = current_degree + 1;
+        let mut elevated = Vec::with_capacity(next_degree + 1);
+        elevated.push(cps[0]);
+        for index in 1..=current_degree {
+            let alpha = index as f64 / next_degree as f64;
+            elevated.push(cps[index - 1] * alpha + cps[index] * (1.0 - alpha));
+        }
+        elevated.push(cps[current_degree]);
+        cps = elevated;
+    }
+    Ok(cps)
+}
+
+fn smooth_weight(weight: f64) -> f64 {
+    if weight.is_finite() && weight > 0.05 {
+        weight
+    } else {
+        1.0
+    }
+}
+
+/// Solves `A (target + delta) = rhs` for the minimum-norm correction `delta`
+/// using a one-sided Jacobi SVD. Directions not constrained by tangency (the
+/// tangential derivative components) keep their smooth target; near-null
+/// Bernstein modes are truncated to keep the control net well behaved.
+fn solve_tangent_linear_system(
+    mut columns: Vec<Vec<f64>>,
+    rhs: &[f64],
+    target: &[f64],
+) -> Result<Vec<f64>> {
+    let columns_count = columns.len();
+    let rows = rhs.len();
+    if columns_count == 0 || rows == 0 {
+        return Err(failed("empty tangent fit"));
+    }
+    let mut residual = rhs.to_vec();
+    for (column, target_value) in columns.iter().zip(target) {
+        for (row, value) in column.iter().enumerate() {
+            residual[row] -= value * target_value;
+        }
+    }
+    let mut right_vectors: Vec<Vec<f64>> = (0..columns_count)
+        .map(|index| {
+            let mut basis = vec![0.0; columns_count];
+            basis[index] = 1.0;
+            basis
+        })
+        .collect();
+    let dot =
+        |left: &[f64], right: &[f64]| -> f64 { left.iter().zip(right).map(|(a, b)| a * b).sum() };
+    for _sweep in 0..60 {
+        let mut worst = 0.0_f64;
+        for left in 0..columns_count {
+            for right in (left + 1)..columns_count {
+                let alpha = dot(&columns[left], &columns[left]);
+                let beta = dot(&columns[right], &columns[right]);
+                let gamma = dot(&columns[left], &columns[right]);
+                let scale = (alpha * beta).sqrt();
+                if !(scale.is_finite() && scale > 0.0) {
+                    continue;
+                }
+                let correlation = gamma.abs() / scale;
+                if correlation > worst {
+                    worst = correlation;
+                }
+                if correlation <= 1.0e-14 {
+                    continue;
+                }
+                // Orthogonal rotation `up' = c up - s uq`, `uq' = s up + c uq`
+                // zeroes the cross term; choose the smaller root for stability.
+                let zeta = (beta - alpha) / (2.0 * gamma);
+                let root = (1.0 + zeta * zeta).sqrt();
+                let t = if zeta >= 0.0 {
+                    1.0 / (zeta + root)
+                } else {
+                    -1.0 / (-zeta + root)
+                };
+                let cosine = 1.0 / (1.0 + t * t).sqrt();
+                let sine = cosine * t;
+                let (left_column, right_column) = {
+                    let (head, tail) = columns.split_at_mut(right);
+                    (&mut head[left], &mut tail[0])
+                };
+                for row in 0..rows {
+                    let old_left = left_column[row];
+                    let old_right = right_column[row];
+                    left_column[row] = cosine * old_left - sine * old_right;
+                    right_column[row] = sine * old_left + cosine * old_right;
+                }
+                let (left_vector, right_vector) = {
+                    let (head, tail) = right_vectors.split_at_mut(right);
+                    (&mut head[left], &mut tail[0])
+                };
+                for row in 0..columns_count {
+                    let old_left = left_vector[row];
+                    let old_right = right_vector[row];
+                    left_vector[row] = cosine * old_left - sine * old_right;
+                    right_vector[row] = sine * old_left + cosine * old_right;
+                }
+            }
+        }
+        if worst <= 1.0e-14 {
+            break;
+        }
+    }
+    let singular_values: Vec<f64> = columns
+        .iter()
+        .map(|column| dot(column, column).sqrt())
+        .collect();
+    let largest = singular_values.iter().copied().fold(0.0_f64, f64::max);
+    if !(largest.is_finite() && largest > 1.0e-12) {
+        return Err(failed("rank-zero tangent fit"));
+    }
+    // Bernstein collocation modes with tiny singular values are high-order
+    // control oscillations: applying them to cancel a sampled residual would
+    // require enormous control point excursions. Truncate them; the remaining
+    // singular subspace still carries the carrier tangency.
+    let cutoff = largest * 1.0e-3;
+    let mut delta = vec![0.0; columns_count];
+    for (index, &sigma) in singular_values.iter().enumerate() {
+        if !(sigma.is_finite() && sigma > cutoff) {
+            continue;
+        }
+        let projection = dot(&columns[index], &residual) / (sigma * sigma);
+        let right_vector = &right_vectors[index];
+        for (slot, value) in delta.iter_mut().enumerate() {
+            *value += projection * right_vector[slot];
+        }
+    }
+    Ok(target
+        .iter()
+        .zip(&delta)
+        .map(|(base, correction)| base + correction)
+        .collect())
+}
+
+/// Solves for the homogeneous control points adjacent to one patch boundary
+/// so that the transverse derivative stays perpendicular to the adjacent
+/// carrier normal along the whole boundary:
+/// `n(t) . sum_i B_i(t) w_i (p_i - S(t)) = 0`.
+fn solve_tangent_controls(
+    boundary: &[Vector4],
+    normal: &dyn Fn(f64, Point3) -> Vector3,
+    known: &[(usize, Vector4)],
+    unknowns: &[(usize, f64, Point3)],
+    point_constraints: &[(usize, Vector3, f64)],
+) -> Result<Vec<Vector4>> {
+    let degree = boundary.len() - 1;
+    let known_map: BTreeMap<usize, Vector4> = known.iter().copied().collect();
+    let weight_map: BTreeMap<usize, f64> = unknowns
+        .iter()
+        .map(|&(index, weight, _)| (index, weight))
+        .collect();
+    let target_map: BTreeMap<usize, Point3> = unknowns
+        .iter()
+        .map(|&(index, _, target)| (index, target))
+        .collect();
+    let unknown_indices: Vec<usize> = weight_map.keys().copied().collect();
+    let variable_count = unknown_indices.len() * 3;
+    let tangency_rows = variable_count + 8;
+    let rows = tangency_rows + point_constraints.len();
+    let mut columns_data = vec![vec![0.0; rows]; variable_count];
+    let mut rhs = vec![0.0; rows];
+    for row in 0..tangency_rows {
+        let angle = PI * (row as f64 + 0.5) / rows as f64;
+        let t = 0.5 * (1.0 - angle.cos());
+        let basis = bernstein_basis(degree, t);
+        let boundary_homogeneous = evaluate_homogeneous(boundary, &basis);
+        if !(boundary_homogeneous.w.is_finite() && boundary_homogeneous.w > TOLERANCE) {
+            return Err(failed("boundary weight evaluation"));
+        }
+        let surface_point = dehomogenize(boundary_homogeneous);
+        let normal_vector = normal(t, surface_point);
+        let normal_length = normal_vector.magnitude();
+        if !(normal_length.is_finite() && normal_length > TOLERANCE) {
+            return Err(failed("degenerate boundary normal"));
+        }
+        let mut total_weight = 0.0;
+        let mut known_sum = Vector3::zero();
+        for (index, basis_value) in basis.iter().copied().enumerate() {
+            let weight = if let Some(cp) = known_map.get(&index) {
+                cp.w
+            } else {
+                *weight_map
+                    .get(&index)
+                    .ok_or_else(|| failed("missing tangent control weight"))?
+            };
+            let coefficient = basis_value * weight;
+            total_weight += coefficient;
+            if let Some(cp) = known_map.get(&index) {
+                known_sum += dehomogenize(*cp).to_vec() * coefficient;
+            }
+        }
+        for (slot, &index) in unknown_indices.iter().enumerate() {
+            let weight = weight_map[&index];
+            let factor = basis[index] * weight;
+            columns_data[3 * slot][row] = factor * normal_vector.x;
+            columns_data[3 * slot + 1][row] = factor * normal_vector.y;
+            columns_data[3 * slot + 2][row] = factor * normal_vector.z;
+        }
+        rhs[row] = normal_vector.dot(surface_point.to_vec() * total_weight - known_sum);
+    }
+    for (constraint_index, &(cp_index, constraint_normal, constraint_offset)) in
+        point_constraints.iter().enumerate()
+    {
+        let slot = unknown_indices
+            .iter()
+            .position(|&index| index == cp_index)
+            .ok_or_else(|| failed("point constraint on fixed control"))?;
+        let row = tangency_rows + constraint_index;
+        columns_data[3 * slot][row] = constraint_normal.x;
+        columns_data[3 * slot + 1][row] = constraint_normal.y;
+        columns_data[3 * slot + 2][row] = constraint_normal.z;
+        rhs[row] = constraint_offset;
+    }
+    let mut target = vec![0.0; variable_count];
+    for (slot, &index) in unknown_indices.iter().enumerate() {
+        let point = target_map
+            .get(&index)
+            .ok_or_else(|| failed("missing tangent control target"))?;
+        target[3 * slot] = point.x;
+        target[3 * slot + 1] = point.y;
+        target[3 * slot + 2] = point.z;
+    }
+    let solution = solve_tangent_linear_system(columns_data, &rhs, &target)?;
+    let mut result = vec![Vector4::new(0.0, 0.0, 0.0, 1.0); degree + 1];
+    for (&index, cp) in &known_map {
+        result[index] = *cp;
+    }
+    for (slot, &index) in unknown_indices.iter().enumerate() {
+        let position = Vector3::new(
+            solution[3 * slot],
+            solution[3 * slot + 1],
+            solution[3 * slot + 2],
+        );
+        let weight = weight_map[&index];
+        result[index] = Vector4::new(
+            position.x * weight,
+            position.y * weight,
+            position.z * weight,
+            weight,
+        );
+    }
+    Ok(result)
+}
+
+fn corner_close(a: Vector4, b: Vector4, scale: f64) -> bool {
+    (dehomogenize(a) - dehomogenize(b)).magnitude() <= 1.0e-6 * scale.max(1.0)
+        && (a.w - b.w).abs() <= 1.0e-6
+}
+
+/// Builds a rational Bezier patch from a four-edge loop `Q0->Q1->Q2->Q3->Q0`
+/// whose boundary rows are the exact rational edge curves and whose adjacent
+/// control rows are tangent-matched to the carriers in `normals` (ordered
+/// bottom, right, top, left).
+fn g1_patch(
     loop_edges: &[Edge],
-    corners: &[Point3; 4],
-    _center: &Vertex,
+    normals: [&dyn Fn(f64, Point3) -> Vector3; 4],
+    plane: Option<(Vector3, f64)>,
 ) -> Result<NurbsSurface<Vector4>> {
     if loop_edges.len() != 4 {
-        return Err(failed("coons patch loop"));
+        return Err(failed("patch loop"));
     }
-    let c0 = edge_rational_curve(&loop_edges[0])?;
-    let c1 = edge_rational_curve(&loop_edges[1])?;
-    let c2 = edge_rational_curve(&loop_edges[2])?;
-    let c3 = edge_rational_curve(&loop_edges[3])?;
-    let mut top = c2;
-    top.invert();
-    let mut left = c3;
-    left.invert();
-    // c0: P0->P1 (bottom), right: c1 P1->P2, top: P3->P2, left: P0->P3.
-    let point = |p: Point3| Vector4::new(p.x, p.y, p.z, 1.0);
-    let patch = BsplineSurface::gordon(
-        vec![c0, top],
-        vec![left, c1],
+    let degree = PATCH_DEGREE;
+    let bottom = edge_bezier_cps(&loop_edges[0], degree)?;
+    let right = edge_bezier_cps(&loop_edges[1], degree)?;
+    let mut top = edge_bezier_cps(&loop_edges[2], degree)?;
+    top.reverse();
+    let mut left = edge_bezier_cps(&loop_edges[3], degree)?;
+    left.reverse();
+    let scale = bottom
+        .iter()
+        .chain(right.iter())
+        .chain(top.iter())
+        .chain(left.iter())
+        .map(|cp| dehomogenize(*cp).to_vec().magnitude())
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    if !corner_close(bottom[0], left[0], scale)
+        || !corner_close(bottom[degree], right[0], scale)
+        || !corner_close(top[degree], right[degree], scale)
+        || !corner_close(top[0], left[degree], scale)
+    {
+        return Err(failed("patch boundary corners do not meet"));
+    }
+    let corner00 = bottom[0];
+    let corner10 = bottom[degree];
+    let corner01 = top[0];
+    let corner11 = top[degree];
+    let mut net = vec![vec![Vector4::new(0.0, 0.0, 0.0, 1.0); degree + 1]; degree + 1];
+    for (b, row) in net.iter_mut().enumerate() {
+        let v = b as f64 / degree as f64;
+        for (a, slot) in row.iter_mut().enumerate() {
+            let u = a as f64 / degree as f64;
+            let bilinear_corner = corner00 * ((1.0 - u) * (1.0 - v))
+                + corner10 * (u * (1.0 - v))
+                + corner01 * ((1.0 - u) * v)
+                + corner11 * (u * v);
+            *slot = bottom[a] * (1.0 - v) + top[a] * v + left[b] * (1.0 - u) + right[b] * u
+                - bilinear_corner;
+        }
+    }
+    net[0].clone_from_slice(&bottom);
+    net[degree].clone_from_slice(&top);
+    for (row, (&left_cp, &right_cp)) in net.iter_mut().zip(left.iter().zip(right.iter())) {
+        row[0] = left_cp;
+        row[degree] = right_cp;
+    }
+    // A plane boundary requires every adjacent control point (all Bernstein
+    // coefficients of the transverse derivative) to lie in the plane, so the
+    // corner-adjacent control points shared with the row solves carry the
+    // same point constraint.
+    let row_constraints: Vec<(usize, Vector3, f64)> = match plane {
+        Some((normal, offset)) => vec![(degree - 1, normal, offset)],
+        None => Vec::new(),
+    };
+    let none_constraints: Vec<(usize, Vector3, f64)> = Vec::new();
+    // Bottom adjacent row (v = 1/degree).
+    let bottom_unknown: Vec<(usize, f64, Point3)> = (1..degree)
+        .map(|a| (a, smooth_weight(net[1][a].w), dehomogenize(net[1][a])))
+        .collect();
+    let bottom_row = solve_tangent_controls(
+        &bottom,
+        normals[0],
+        &[(0, left[1]), (degree, right[1])],
+        &bottom_unknown,
+        &row_constraints,
+    )?;
+    net[1].clone_from_slice(&bottom_row);
+    // Top adjacent row (v = (degree-1)/degree).
+    let top_unknown: Vec<(usize, f64, Point3)> = (1..degree)
+        .map(|a| {
+            (
+                a,
+                smooth_weight(net[degree - 1][a].w),
+                dehomogenize(net[degree - 1][a]),
+            )
+        })
+        .collect();
+    let top_row = solve_tangent_controls(
+        &top,
+        normals[2],
+        &[(0, left[degree - 1]), (degree, right[degree - 1])],
+        &top_unknown,
+        &row_constraints,
+    )?;
+    net[degree - 1].clone_from_slice(&top_row);
+    // Left adjacent column (u = 1/degree).
+    let left_unknown: Vec<(usize, f64, Point3)> = (2..=degree - 2)
+        .map(|b| (b, smooth_weight(net[b][1].w), dehomogenize(net[b][1])))
+        .collect();
+    let left_column = solve_tangent_controls(
+        &left,
+        normals[3],
         &[
-            vec![point(corners[0]), point(corners[1])],
-            vec![point(corners[3]), point(corners[2])],
+            (0, net[0][1]),
+            (1, net[1][1]),
+            (degree - 1, net[degree - 1][1]),
+            (degree, net[degree][1]),
         ],
-    );
-    Ok(NurbsSurface::new(patch))
+        &left_unknown,
+        &none_constraints,
+    )?;
+    for (b, row) in net.iter_mut().enumerate().take(degree - 1).skip(2) {
+        row[1] = left_column[b];
+    }
+    // Right adjacent column (u = (degree-1)/degree).
+    if let Some((plane_normal, plane_offset)) = plane {
+        let squared = plane_normal.magnitude2();
+        if !(squared.is_finite() && squared > TOLERANCE) {
+            return Err(failed("degenerate plane constraint"));
+        }
+        for row in net.iter_mut() {
+            let cp = row[degree - 1];
+            let point = dehomogenize(cp);
+            let normal_offset = (point.to_vec().dot(plane_normal) - plane_offset) / squared;
+            let fixed = Point3::new(
+                point.x - plane_normal.x * normal_offset,
+                point.y - plane_normal.y * normal_offset,
+                point.z - plane_normal.z * normal_offset,
+            );
+            let weight = if cp.w.is_finite() && cp.w > 0.05 {
+                cp.w
+            } else {
+                1.0
+            };
+            row[degree - 1] =
+                Vector4::new(fixed.x * weight, fixed.y * weight, fixed.z * weight, weight);
+        }
+    } else {
+        let right_unknown: Vec<(usize, f64, Point3)> = (2..=degree - 2)
+            .map(|b| {
+                (
+                    b,
+                    smooth_weight(net[b][degree - 1].w),
+                    dehomogenize(net[b][degree - 1]),
+                )
+            })
+            .collect();
+        let right_column = solve_tangent_controls(
+            &right,
+            normals[1],
+            &[
+                (0, net[0][degree - 1]),
+                (1, net[1][degree - 1]),
+                (degree - 1, net[degree - 1][degree - 1]),
+                (degree, net[degree][degree - 1]),
+            ],
+            &right_unknown,
+            &none_constraints,
+        )?;
+        for (b, row) in net.iter_mut().enumerate().take(degree - 1).skip(2) {
+            row[degree - 1] = right_column[b];
+        }
+    }
+    if net
+        .iter()
+        .flatten()
+        .any(|cp| !(cp.w.is_finite() && cp.w > TOLERANCE))
+    {
+        return Err(failed("non-positive fitted patch weight"));
+    }
+    let knot_vector = KnotVector::bezier_knot(degree);
+    // `BsplineSurface` indexes control points as `[u][v]`; `net` is stored
+    // as `[b][a]` with `b` the v-index, so transpose when handing it over.
+    let control_points: Vec<Vec<Vector4>> = (0..=degree)
+        .map(|a| (0..=degree).map(|b| net[b][a]).collect())
+        .collect();
+    let surface = BsplineSurface::new((knot_vector.clone(), knot_vector), control_points);
+    Ok(NurbsSurface::new(surface))
 }
 
 /// Builds a face from an outward surface and a boundary loop.
