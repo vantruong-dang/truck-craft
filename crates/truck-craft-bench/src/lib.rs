@@ -1,6 +1,6 @@
 //! Baseline and regression benchmark harness for `truck-craft`.
 //!
-//! The harness groups cases into ten suites:
+//! The harness groups cases into eleven suites:
 //!
 //! - `A` -- coplanar and small-hole regressions.
 //! - `B` -- analytic and curved SSI cases.
@@ -12,6 +12,7 @@
 //! - `H` -- multi-edge fillet, shelling/thickening and scale stress.
 //! - `I` -- research-derived NURBS overlap and curved Boolean probes.
 //! - `M` -- MassingCraft architectural massing cases.
+//! - `K` -- multi-stage acid tests and tangent-contact probes across one body.
 //!
 //! Every case returns `Ok(())` only after the `Ok` result has passed the
 //! invariant checks in [`check::assert_valid_solid`] and the expected volume
@@ -20,6 +21,9 @@
 pub mod cases;
 pub mod check;
 mod diff;
+
+#[cfg(test)]
+mod metamorphic;
 mod ssi_corpus;
 mod ssi_nurbs;
 mod step_load;
@@ -36,7 +40,7 @@ use std::time::{Duration, Instant};
 #[cfg(all(feature = "external-oracles", not(target_arch = "wasm32")))]
 mod oracle;
 
-/// The eight benchmark tiers.
+/// The benchmark suites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Suite {
@@ -60,6 +64,8 @@ pub enum Suite {
     I,
     /// MassingCraft architectural massing cases.
     M,
+    /// Multi-stage acid tests over one body.
+    K,
 }
 
 impl Suite {
@@ -76,6 +82,7 @@ impl Suite {
             Self::H => "H",
             Self::I => "I",
             Self::M => "M",
+            Self::K => "K",
         }
     }
 
@@ -92,6 +99,7 @@ impl Suite {
             Self::H => "Multi-edge fillet, shelling/thickening and scale stress",
             Self::I => "Research adversarial NURBS and curved Boolean probes",
             Self::M => "MassingCraft architectural massing",
+            Self::K => "Multi-stage acid tests",
         }
     }
 
@@ -108,6 +116,7 @@ impl Suite {
             "H" => Some(Self::H),
             "I" => Some(Self::I),
             "M" => Some(Self::M),
+            "K" => Some(Self::K),
             _ => None,
         }
     }
@@ -219,6 +228,7 @@ pub fn all_cases() -> Vec<BenchCase> {
     cases.extend(cases::suite_h::cases());
     cases.extend(cases::suite_i::cases());
     cases.extend(cases::suite_m::cases());
+    cases.extend(cases::suite_k::cases());
     cases
 }
 
@@ -437,6 +447,7 @@ pub fn run_all() -> Vec<CaseRecord> {
         Suite::H,
         Suite::I,
         Suite::M,
+        Suite::K,
     ])
 }
 
@@ -533,6 +544,7 @@ pub fn summary_report(records: &[CaseRecord]) -> String {
         Suite::H,
         Suite::I,
         Suite::M,
+        Suite::K,
     ] {
         if !records.iter().any(|record| record.suite == suite) {
             continue;

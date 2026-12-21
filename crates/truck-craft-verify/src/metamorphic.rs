@@ -1,0 +1,215 @@
+//! Deterministic rigid and uniform-scale transforms for metamorphic checks.
+
+use truck_craft_geometry::prelude::{Matrix3, Matrix4, Point3, Transform, Vector3};
+
+use crate::geometry::TriangleMesh;
+
+/// Fixed translation applied by the standard metamorphic probe.
+pub const METAMORPHIC_TRANSLATION: [f64; 3] = [1234.5, -678.9, 42.25];
+
+/// Fixed normalized quaternion, stored as `[x, y, z, w]`.
+///
+/// This is a 120 degree rotation about the body diagonal `(1, -1, 1)`; none
+/// of its axes are aligned with a coordinate axis and its norm is one.
+pub const METAMORPHIC_QUATERNION: [f64; 4] = [0.5, -0.5, 0.5, 0.5];
+
+/// Uniform scales probed by the standard metamorphic harness.
+pub const METAMORPHIC_SCALES: [f64; 3] = [0.01, 1.0, 100.0];
+
+/// One deterministic translation, quaternion rotation and uniform scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MetamorphicTransform {
+    /// Translation applied after rotation and scaling.
+    pub translation: [f64; 3],
+    /// Quaternion stored as `[x, y, z, w]`; normalized before use.
+    pub rotation: [f64; 4],
+    /// Positive uniform scale factor.
+    pub scale: f64,
+}
+
+impl MetamorphicTransform {
+    /// Creates a transform from its raw components.
+    pub const fn new(translation: [f64; 3], rotation: [f64; 4], scale: f64) -> Self {
+        Self {
+            translation,
+            rotation,
+            scale,
+        }
+    }
+
+    /// Creates the standard rigid-plus-uniform-scale probe for one scale.
+    pub const fn standard(scale: f64) -> Self {
+        Self {
+            translation: METAMORPHIC_TRANSLATION,
+            rotation: METAMORPHIC_QUATERNION,
+            scale,
+        }
+    }
+
+    /// Returns the unit quaternion, or `None` when the stored rotation is not
+    /// finite or has zero length.
+    pub fn normalized_quaternion(&self) -> Option<[f64; 4]> {
+        let [x, y, z, w] = self.rotation;
+        let norm = (x * x + y * y + z * z + w * w).sqrt();
+        if !(norm.is_finite() && norm > 0.0) || !self.scale.is_finite() || self.scale <= 0.0 {
+            return None;
+        }
+        Some([x / norm, y / norm, z / norm, w / norm])
+    }
+
+    /// Returns the scale-then-rotate-then-translate matrix, or `None` for an
+    /// invalid quaternion or non-positive scale.
+    pub fn matrix(&self) -> Option<Matrix4> {
+        let [x, y, z, w] = self.normalized_quaternion()?;
+        let rotation = Matrix3::from_cols(
+            Vector3::new(
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y + z * w),
+                2.0 * (x * z - y * w),
+            ),
+            Vector3::new(
+                2.0 * (x * y - z * w),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z + x * w),
+            ),
+            Vector3::new(
+                2.0 * (x * z + y * w),
+                2.0 * (y * z - x * w),
+                1.0 - 2.0 * (x * x + y * y),
+            ),
+        );
+        let translation = Matrix4::from_translation(Vector3::new(
+            self.translation[0],
+            self.translation[1],
+            self.translation[2],
+        ));
+        let scale = Matrix4::from_nonuniform_scale(self.scale, self.scale, self.scale);
+        Some(translation * Matrix4::from(rotation) * scale)
+    }
+
+    /// Maps one point through the transform.
+    pub fn apply_point(&self, point: [f64; 3]) -> Option<[f64; 3]> {
+        let matrix = self.matrix()?;
+        let transformed = matrix.transform_point(Point3::new(point[0], point[1], point[2]));
+        Some([transformed.x, transformed.y, transformed.z])
+    }
+
+    /// Maps every vertex of a triangle mesh through the transform while
+    /// preserving the triangle indices.
+    pub fn apply_mesh(&self, mesh: &TriangleMesh) -> Option<TriangleMesh> {
+        let matrix = self.matrix()?;
+        let vertices = mesh
+            .vertices
+            .iter()
+            .map(|&[x, y, z]| {
+                let point = matrix.transform_point(Point3::new(x, y, z));
+                [point.x, point.y, point.z]
+            })
+            .collect();
+        Some(TriangleMesh {
+            vertices,
+            triangles: mesh.triangles.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_cube_mesh() -> TriangleMesh {
+        TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+            triangles: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        }
+    }
+
+    fn mesh_volume(mesh: &TriangleMesh) -> f64 {
+        let count = mesh.vertices.len() as f64;
+        let center = mesh.vertices.iter().fold([0.0; 3], |sum, point| {
+            [
+                sum[0] + point[0] / count,
+                sum[1] + point[1] / count,
+                sum[2] + point[2] / count,
+            ]
+        });
+        mesh.triangles
+            .iter()
+            .map(|triangle| {
+                let [p, q, r] = triangle.map(|index| {
+                    let point = mesh.vertices[index];
+                    [
+                        point[0] - center[0],
+                        point[1] - center[1],
+                        point[2] - center[2],
+                    ]
+                });
+                let det = (q[1] - p[1]) * (r[2] - p[2]) - (r[1] - p[1]) * (q[2] - p[2]);
+                (p[0] + q[0] + r[0]) * det / 6.0
+            })
+            .sum()
+    }
+
+    #[test]
+    fn standard_quaternion_is_normalized_and_not_axis_aligned() {
+        assert_eq!(METAMORPHIC_QUATERNION, [0.5, -0.5, 0.5, 0.5]);
+        let norm = METAMORPHIC_QUATERNION
+            .iter()
+            .map(|v| v * v)
+            .sum::<f64>()
+            .sqrt();
+        assert!((norm - 1.0).abs() < 1.0e-15);
+        let transform = MetamorphicTransform::standard(1.0);
+        assert_eq!(
+            transform.normalized_quaternion(),
+            Some(METAMORPHIC_QUATERNION)
+        );
+        assert_eq!(
+            transform.apply_point([0.0, 0.0, 0.0]),
+            Some(METAMORPHIC_TRANSLATION)
+        );
+        assert_eq!(MetamorphicTransform::standard(0.0).matrix(), None);
+        assert_eq!(
+            MetamorphicTransform::new([0.0; 3], [0.0; 4], 1.0).matrix(),
+            None
+        );
+    }
+
+    #[test]
+    fn mesh_volume_scales_by_the_cube_of_uniform_scale() {
+        let cube = unit_cube_mesh();
+        let base_volume = mesh_volume(&cube);
+        assert!((base_volume - 1.0).abs() < 1.0e-12);
+        for scale in METAMORPHIC_SCALES {
+            let transform = MetamorphicTransform::standard(scale);
+            let transformed = transform.apply_mesh(&cube).expect("valid transform");
+            let volume = mesh_volume(&transformed);
+            assert!(
+                ((volume / scale.powi(3)) - base_volume).abs() < 1.0e-9,
+                "scale {scale}: {volume} / {scale}^3 != {base_volume}"
+            );
+        }
+    }
+}

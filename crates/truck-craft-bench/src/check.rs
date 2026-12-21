@@ -269,6 +269,7 @@ pub fn audit_vertex_blend(
     solid: &Solid,
     mesh_tolerance: f64,
 ) -> Result<VertexBlendAudit, String> {
+    let mesh_tolerance = mesh_tolerance.min(scale_relative_tolerance(solid_extent(solid)));
     let solid_audit = audit_solid(label, solid, mesh_tolerance)?;
     let raw_mesh = triangle_mesh(solid, mesh_tolerance);
     let mesh = weld_triangle_mesh(&raw_mesh, mesh_tolerance * 0.05);
@@ -310,6 +311,57 @@ pub fn unique_edges(shell: &Shell) -> Vec<Edge> {
 /// Maps a boolean error into a short failure string.
 pub fn describe_error(error: &ShapeOpsError) -> String {
     error.to_string()
+}
+
+/// Runs `task` under a wall-clock budget, returning an error if it does not
+/// finish in time.
+///
+/// Native builds run the task on a worker thread so a stalled kernel call
+/// cannot hold a case past the budget; a timed-out thread is abandoned and
+/// ends when the case worker process exits. WebAssembly targets run the task
+/// inline because they have no threads.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_time_budget<T, E, F>(
+    label: &str,
+    budget: std::time::Duration,
+    task: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("bench-budget".to_owned())
+        .spawn(move || {
+            let _ = sender.send(task().map_err(|error| error.to_string()));
+        })
+        .map_err(|error| format!("{label}: could not spawn budgeted task: {error}"))?;
+    match receiver.recv_timeout(budget) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "{label}: exceeded the {:.1} s work budget",
+            budget.as_secs_f64()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("{label}: budgeted task exited without a result"))
+        }
+    }
+}
+
+/// Runs `task` inline on WebAssembly, which has no threads.
+#[cfg(target_arch = "wasm32")]
+pub fn with_time_budget<T, E, F>(
+    label: &str,
+    _budget: std::time::Duration,
+    task: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, E>,
+    E: std::fmt::Display,
+{
+    task().map_err(|error| format!("{label}: {error}"))
 }
 
 /// Returns a skip result with a stable reason.

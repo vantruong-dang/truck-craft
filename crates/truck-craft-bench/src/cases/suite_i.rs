@@ -9,21 +9,25 @@
 //! - `boolean_boundary_crossing_trim`: Hybrid Boolean (SIGGRAPH 2025), slides 29--30.
 //! - `boolean_4sphere_singular_point`: Hybrid Boolean (SIGGRAPH 2025), slide 37.
 //! - `curved_grid_boolean_stress`: combined NURBS/curved Boolean stress.
+//! - `viviani_common`, `ice_cream_cone`, `small_cylinder_raised_a_hundredth_common`,
+//!   `box_pocket_rounded_then_cut`: tangent-contact probes adapted from
+//!   `bmander/brep-bench`.
 
 use super::super::check::{
-    PLANAR_TOL, audit_solid, audit_winding, cylinder_z, describe_error, sphere, triangle_mesh,
+    PLANAR_TOL, audit_solid, audit_vertex_blend, audit_winding, cuboid, cylinder_z, describe_error,
+    sphere, triangle_mesh, unique_edges, with_time_budget,
 };
 use crate::{BenchCase, Suite};
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 use std::result::Result;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use truck_craft_geometry::prelude::{
-    BsplineSurface, GeneralSurfacePatch, InnerSpace, KnotVector, Plane, Point3, Sphere,
+    BsplineSurface, GeneralSurfacePatch, InnerSpace, KnotVector, Plane, Point3, Rad, Sphere,
     SsiSurfaceSource, SurfaceDomain, Vector3, Vector4, intersect_surface_patches,
 };
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
-use truck_craft_solid::{difference, or};
+use truck_craft_solid::{and, difference, or};
 use truck_craft_verify::{
     antipodal_winding_report, self_intersection_count, shared_edge_watertightness,
 };
@@ -81,6 +85,26 @@ pub fn cases() -> Vec<BenchCase> {
             "tess_non_monotone_boundary",
             "JCDE tessellation: boundary curve whose parameter is not monotone",
             tess_non_monotone_boundary
+        ),
+        case!(
+            "viviani_common",
+            "brep-bench: sphere r=10 common with tangent cylinder r=5 (Viviani solid)",
+            viviani_common
+        ),
+        case!(
+            "ice_cream_cone",
+            "brep-bench: ball r=15 union with a cone tangent along its rim",
+            ice_cream_cone
+        ),
+        case!(
+            "small_cylinder_raised_a_hundredth_common",
+            "brep-bench: two 0.75 um-scale cylinders raised by 1% of their height",
+            small_cylinder_raised_a_hundredth_common
+        ),
+        case!(
+            "box_pocket_rounded_then_cut",
+            "brep-bench: rounded-corner pocket then through cut preserves cylinder faces",
+            box_pocket_rounded_then_cut
         ),
     ]
 }
@@ -623,4 +647,287 @@ fn scaling_row(n: usize) -> String {
             "INCONSISTENT"
         }
     )
+}
+
+/// Sphere whose poles lie on the y axis and whose meridian seams avoid the
+/// positive x axis, as `brep-bench` prescribes for tangent-contact probes.
+fn rotated_sphere(radius: f64, divisions: usize) -> Result<Solid, String> {
+    let sphere = sphere(Point3::origin(), radius, divisions)?;
+    let poles_on_y = builder::rotated(
+        &sphere,
+        Point3::origin(),
+        Vector3::unit_x(),
+        Rad(std::f64::consts::FRAC_PI_2),
+    );
+    Ok(builder::rotated(
+        &poles_on_y,
+        Point3::origin(),
+        Vector3::unit_y(),
+        Rad(PI / 12.0),
+    ))
+}
+
+/// Z-aligned cylinder whose seam starts at an explicit point on the base rim.
+fn seam_cylinder_z(
+    axis_x: f64,
+    axis_y: f64,
+    seam_x: f64,
+    seam_y: f64,
+    z0: f64,
+    height: f64,
+    division: usize,
+) -> Result<Solid, String> {
+    let center = Point3::new(axis_x, axis_y, z0);
+    let start = Point3::new(seam_x, seam_y, z0);
+    let rim: Wire = primitive::circle(start, center, Vector3::unit_z(), division);
+    let base = builder::try_attach_plane(&[rim])
+        .map_err(|error| format!("failed to attach planar cap to seam cylinder: {error:?}"))?;
+    Ok(builder::extrude(&base, Vector3::unit_z() * height))
+}
+
+/// Exact solid cone built by revolving the triangle `(apex, rim, base axis)`
+/// around the z axis and orienting the closed shell outward.
+fn cone_solid(radius: f64, z_base: f64, apex_z: f64, division: usize) -> Result<Solid, String> {
+    let apex = builder::vertex(Point3::new(0.0, 0.0, apex_z));
+    let rim_point = builder::vertex(Point3::new(radius, 0.0, z_base));
+    let base_axis = builder::vertex(Point3::new(0.0, 0.0, z_base));
+    let wire: Wire = vec![
+        builder::line(&apex, &rim_point),
+        builder::line(&rim_point, &base_axis),
+    ]
+    .into();
+    let mut shell: Shell = builder::revolve_wire(
+        &wire,
+        Point3::new(0.0, 0.0, z_base),
+        Vector3::unit_z(),
+        builder::SweepAngle::Closed,
+        division,
+    );
+    let mut solid = Solid::try_new(vec![shell.clone()])
+        .map_err(|error| format!("cone shell is invalid: {error:?}"))?;
+    if solid.triangulation(0.01).to_polygon().volume() < 0.0 {
+        shell.iter_mut().for_each(|face| {
+            face.invert();
+        });
+        solid = Solid::try_new(vec![shell])
+            .map_err(|error| format!("inverted cone shell is invalid: {error:?}"))?;
+    }
+    Ok(solid)
+}
+
+fn require_relative_volume(
+    label: &str,
+    actual: f64,
+    expected: f64,
+    relative_tolerance: f64,
+) -> Result<(), String> {
+    let allowed = relative_tolerance * expected.abs().max(1.0);
+    if (actual - expected).abs() > allowed {
+        return Err(format!(
+            "{label}: volume {actual:.9}, expected {expected:.9} (allowed {allowed:.3e})"
+        ));
+    }
+    Ok(())
+}
+
+/// `brep-bench` Viviani common: the ball of radius 10 centred on the origin
+/// intersected with the cylinder `(x - 5)^2 + y^2 <= 5^2`, `|z| <= 12`.
+///
+/// In polar coordinates about the origin the cylinder disk is
+/// `0 <= r <= R cos(theta)`, `|theta| <= pi/2`, with `R = 10`. Integrating the
+/// ball height gives
+///
+/// `integral_{-pi/2}^{pi/2} integral_0^{R cos theta} 2 sqrt(R^2 - r^2) r dr dtheta`
+/// `= (2 R^3 / 3) integral_{-pi/2}^{pi/2} (1 - |sin theta|^3) dtheta`
+/// `= (2 R^3 / 3) (pi - 4/3)`.
+///
+/// For `R = 10` this is `(2000/3) (pi - 4/3) ≈ 1205.5062`, half of the
+/// `(4000/3) (pi - 4/3)` prefactor quoted in the first draft formula because
+/// the cylinder disk only covers one side of the ball centre.
+fn viviani_common() -> Result<(), String> {
+    let divisions = 12;
+    let ball = rotated_sphere(10.0, divisions)?;
+    let cylinder = seam_cylinder_z(5.0, 0.0, 0.0, 0.0, -12.0, 24.0, divisions)?;
+    let result = and(&ball, &cylinder, PLANAR_TOL)
+        .map_err(|error| format!("viviani common failed: {}", describe_error(&error)))?;
+    let audit = audit_vertex_blend("viviani common", &result, 0.01)?;
+    let expected = 2.0 * 10.0_f64.powi(3) / 3.0 * (PI - 4.0 / 3.0);
+    require_relative_volume("viviani common", audit.solid.volume, expected, 5.0e-3)
+}
+
+/// `brep-bench` ice-cream cone: the ball of radius 15 centred on the origin
+/// unioned with a cone of base radius 12 at `z = -9` and apex `(0, 0, -25)`.
+///
+/// The cone side is tangent to the ball along the base rim circle, and the
+/// ball's lower cap of height `h = 6` lies inside the cone, so
+/// `V = (16/3) pi rho^2 + (4/3) pi R^3 - (pi h^2 / 3)(3R - h)`
+/// `= 768 pi + 4500 pi - 468 pi = 4800 pi ≈ 15079.6447`.
+/// Four exact revolution patches per body keep the tangent-circle Boolean
+/// probe fast; any remaining run uses a bounded work budget so a stalled SSI
+/// march fails closed instead of hanging the suite.
+fn ice_cream_cone() -> Result<(), String> {
+    let divisions = 4;
+    let ball = rotated_sphere(15.0, divisions)?;
+    let cone = cone_solid(12.0, -9.0, -25.0, divisions)?;
+    let expected = 4800.0 * PI;
+    let result = with_time_budget("ice_cream_cone", Duration::from_secs(20), move || {
+        or(&ball, &cone, PLANAR_TOL)
+    })?;
+    let audit = audit_vertex_blend("ice cream cone", &result, 0.01)?;
+    require_relative_volume("ice cream cone", audit.solid.volume, expected, 5.0e-3)
+}
+
+/// `brep-bench` small cylinder raised a hundredth: two cylinders of radius
+/// `r = 0.00075` and height `h = 0.0015`, the copy lifted by `t = 0.000015`.
+/// Their common part is the cylinder of height `h - t`, with volume
+/// `pi r^2 (h - t) ≈ 2.6242116e-9`.
+fn small_cylinder_raised_a_hundredth_common() -> Result<(), String> {
+    let radius = 0.00075;
+    let height = 0.0015;
+    let lift = 0.000015;
+    let lower = cylinder_z(0.0, 0.0, 0.0, radius, height, 64)?;
+    let raised = cylinder_z(0.0, 0.0, lift, radius, height, 64)?;
+    let common = and(&lower, &raised, 1.0e-6)
+        .map_err(|error| format!("small-cylinder common failed: {}", describe_error(&error)))?;
+    let audit = audit_vertex_blend("small cylinder common", &common, 2.0e-6)?;
+    let expected = PI * radius * radius * (height - lift);
+    require_relative_volume(
+        "small cylinder common",
+        audit.solid.volume,
+        expected,
+        5.0e-3,
+    )
+}
+
+/// Counts how many requested vertical cylinder axes are still represented by
+/// at least one non-planar face whose boundary vertices all lie on the
+/// cylinder of `radius` over `[z_min, z_max]`.
+fn preserved_corner_cylinders(
+    solid: &Solid,
+    radius: f64,
+    axes: &[(f64, f64)],
+    z_min: f64,
+    z_max: f64,
+) -> usize {
+    let mut preserved = vec![false; axes.len()];
+    for face in solid.face_iter() {
+        if matches!(face.surface(), Surface::Plane(_)) {
+            continue;
+        }
+        let points: Vec<Point3> = face
+            .edge_iter()
+            .flat_map(|edge| {
+                let curve = edge.curve();
+                let (start, end) = curve.range_tuple();
+                [curve.evaluate(start), curve.evaluate(end)]
+            })
+            .collect();
+        if points.len() < 4 {
+            continue;
+        }
+        let low_z = points
+            .iter()
+            .map(|point| point.z)
+            .fold(f64::INFINITY, f64::min);
+        let high_z = points
+            .iter()
+            .map(|point| point.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if (low_z - z_min).abs() > 1.0e-6 || (high_z - z_max).abs() > 1.0e-6 {
+            continue;
+        }
+        axes.iter()
+            .zip(preserved.iter_mut())
+            .for_each(|(&(center_x, center_y), flag)| {
+                if !*flag {
+                    let on_cylinder = points.iter().all(|point| {
+                        let radial =
+                            ((point.x - center_x).powi(2) + (point.y - center_y).powi(2)).sqrt();
+                        (radial - radius).abs() < 1.0e-6
+                    });
+                    if on_cylinder {
+                        *flag = true;
+                    }
+                }
+            });
+    }
+    preserved.iter().filter(|flag| **flag).count()
+}
+
+/// `brep-bench` style rounded pocket then through cut: round the four vertical
+/// edges of a 20 x 20 x 17 tool with radius 3, cut a blind pocket 12 deep into
+/// a 40 x 40 x 20 block, then drill a radius-5 hole through the pocket floor.
+/// All four cylindrical corner faces must survive the second Boolean, and the
+/// removed volume is `12 * (400 - 36 (1 - pi/4)) + 200 pi`.
+fn box_pocket_rounded_then_cut() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [40.0, 40.0, 20.0]);
+    let mut tool = cuboid([10.0, 10.0, 8.0], [30.0, 30.0, 25.0])
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| "rounded pocket tool has no shell".to_owned())?;
+    let vertical_edges: Vec<Edge> = unique_edges(&tool)
+        .into_iter()
+        .filter(|edge| {
+            let (start, end) = (edge.front().point(), edge.back().point());
+            (start.x - end.x).abs() < 1.0e-9 && (start.y - end.y).abs() < 1.0e-9
+        })
+        .collect();
+    if vertical_edges.len() != 4 {
+        return Err(format!(
+            "rounded pocket tool: expected 4 vertical edges, found {}",
+            vertical_edges.len()
+        ));
+    }
+    fillet_edges(
+        &mut tool,
+        &vertical_edges,
+        Some(&FilletOptions::constant(3.0)),
+    )
+    .map_err(|error| format!("rounded pocket tool fillet failed: {error}"))?;
+    let tool = Solid::try_new(vec![tool])
+        .map_err(|error| format!("rounded pocket tool invalid: {error:?}"))?;
+    let pocketed = difference(&block, &tool, PLANAR_TOL)
+        .map_err(|error| format!("rounded pocket cut failed: {}", describe_error(&error)))?;
+    let pocketed_audit = audit_vertex_blend("rounded pocket", &pocketed, 0.01)?;
+    let corner_removal = 4.0 * 9.0 * (1.0 - PI / 4.0);
+    let pocket_removed = 12.0 * (400.0 - corner_removal);
+    let volume_after_pocket = 32_000.0 - pocket_removed;
+    require_relative_volume(
+        "rounded pocket",
+        pocketed_audit.solid.volume,
+        volume_after_pocket,
+        5.0e-3,
+    )?;
+    let axes = [(13.0, 13.0), (27.0, 13.0), (27.0, 27.0), (13.0, 27.0)];
+    let preserved_before = preserved_corner_cylinders(&pocketed, 3.0, &axes, 8.0, 20.0);
+    if preserved_before != axes.len() {
+        return Err(format!(
+            "rounded pocket: only {preserved_before}/{} cylindrical corner faces preserved",
+            axes.len()
+        ));
+    }
+
+    let drill = cylinder_z(20.0, 20.0, -1.0, 5.0, 22.0, 16)?;
+    let cut = difference(&pocketed, &drill, PLANAR_TOL).map_err(|error| {
+        format!(
+            "pocket floor through cut failed: {}",
+            describe_error(&error)
+        )
+    })?;
+    let cut_audit = audit_vertex_blend("rounded pocket with through cut", &cut, 0.01)?;
+    let volume_after_cut = volume_after_pocket - PI * 25.0 * 8.0;
+    require_relative_volume(
+        "rounded pocket with through cut",
+        cut_audit.solid.volume,
+        volume_after_cut,
+        5.0e-3,
+    )?;
+    let preserved_after = preserved_corner_cylinders(&cut, 3.0, &axes, 8.0, 20.0);
+    if preserved_after != preserved_before {
+        return Err(format!(
+            "pocket floor through cut: cylindrical corners dropped from {preserved_before} to {preserved_after}"
+        ));
+    }
+    Ok(())
 }
