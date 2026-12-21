@@ -372,7 +372,7 @@ fn step_token(name: &str) -> String {
     name.trim_end_matches(".step").replace('-', "_")
 }
 
-fn write_step(name: &str, solid: &Solid) -> Result<PathBuf, String> {
+pub(crate) fn write_step(name: &str, solid: &Solid) -> Result<PathBuf, String> {
     use truck_craft_io::step::save::{CompleteStepDisplay, StepHeaderDescriptor, StepModel};
     let compressed = solid.compress();
     let step = CompleteStepDisplay::new(

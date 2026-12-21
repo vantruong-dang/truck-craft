@@ -6,8 +6,10 @@ use truck_craft_topology::{Shell as TopologyShell, shell::ShellCondition};
 
 mod geometry;
 pub use geometry::{
-    GeometryMeasurements, TriangleMesh, WatertightnessReport, measure_edge_face_deviation,
-    self_intersection_count, shared_edge_watertightness, unmatched_triangle_edge_count,
+    EdgeDihedralGap, GeometryMeasurements, TriangleMesh, TriangleQualityReport,
+    WatertightnessReport, edge_dihedral_gaps, measure_edge_face_deviation, self_intersection_count,
+    shared_edge_watertightness, triangle_quality, unmatched_triangle_edge_count,
+    weld_triangle_mesh,
 };
 mod winding;
 pub use winding::{
@@ -684,5 +686,40 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn weld_dihedral_and_triangle_quality_helpers() {
+        let mesh = tetrahedron_mesh();
+        assert!(shared_edge_watertightness(&mesh, 1.0e-9).is_watertight());
+        let quality = triangle_quality(&mesh);
+        assert_eq!(quality.triangles, 4);
+        assert_eq!(quality.degenerate_triangles, 0);
+        assert!(quality.min_area > 0.0 && quality.min_altitude > 0.0);
+        assert!(quality.max_aspect_ratio.is_finite());
+
+        let mut unwelded = TriangleMesh::default();
+        for triangle in &mesh.triangles {
+            let base = unwelded.vertices.len();
+            for &index in triangle {
+                unwelded.vertices.push(mesh.vertices[index]);
+            }
+            unwelded.triangles.push([base, base + 1, base + 2]);
+        }
+        assert!(!shared_edge_watertightness(&unwelded, 1.0e-9).is_watertight());
+        let welded = weld_triangle_mesh(&unwelded, 1.0e-9);
+        assert_eq!(
+            shared_edge_watertightness(&welded, 1.0e-9),
+            WatertightnessReport::default()
+        );
+
+        let shell = geometric_tetrahedron(false);
+        let gaps = edge_dihedral_gaps(std::slice::from_ref(&shell), 4).expect("dihedral gaps");
+        assert_eq!(gaps.len(), 6);
+        assert!(gaps.iter().all(|gap| {
+            gap.gap_radians.is_finite()
+                && gap.gap_radians > 0.0
+                && gap.gap_radians <= std::f64::consts::PI
+        }));
     }
 }

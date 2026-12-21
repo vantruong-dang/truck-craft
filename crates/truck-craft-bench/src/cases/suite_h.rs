@@ -7,7 +7,8 @@
 //! (`unimplemented`) because `truck-craft-solid` has no shell/thicken backend
 //! yet. Nothing here pretends to pass.
 use super::super::check::{
-    PLANAR_TOL, assert_valid_solid, audit_solid, cuboid, cylinder_z, describe_error, unique_edges,
+    PLANAR_TOL, assert_valid_solid, audit_solid, audit_vertex_blend, cuboid, cylinder_z,
+    describe_error, unique_edges,
 };
 use crate::{BenchCase, Suite};
 use std::f64::consts::PI;
@@ -35,7 +36,7 @@ pub fn cases() -> Vec<BenchCase> {
     vec![
         case!(
             "fillet_box_3edge_corner",
-            "three edges meeting at one cube corner: vertex blend unsupported",
+            "three edges meeting at one cube corner: simultaneous VertexJunction blend",
             fillet_box_3edge_corner
         ),
         case!(
@@ -65,8 +66,18 @@ pub fn cases() -> Vec<BenchCase> {
         ),
         case!(
             "fillet_box_3edge_unequal_radii",
-            "three-edge cube corner with unequal fillet radii (vertex blend)",
+            "three-edge cube corner with radii (5, 5, 10) in one command",
             fillet_box_3edge_unequal_radii
+        ),
+        case!(
+            "fillet_box_3edge_unequal_3_5_8",
+            "three-edge cube corner with three distinct radii (3, 5, 8) in one command",
+            fillet_box_3edge_unequal_3_5_8
+        ),
+        case!(
+            "fillet_box_3edge_radius_overflow",
+            "three-edge corner radius exceeding the edge length must fail closed",
+            fillet_box_3edge_radius_overflow
         ),
         case!(
             "shelling_block_with_through_hole",
@@ -101,9 +112,8 @@ pub fn cases() -> Vec<BenchCase> {
     ]
 }
 
-/// Fillets three cube edges that meet at one vertex. The fillet backend
-/// rejects this with `VertexBlendUnsupported` because vertex blends are not
-/// implemented -- this is an honest FAIL, not a skip.
+/// Fillets three cube edges that meet at one vertex with equal radius and runs
+/// the full TCB + Antipodal GWN + shared-edge watertightness audit.
 fn fillet_box_3edge_corner() -> Result<(), String> {
     let cube = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     let shell = cube.boundaries()[0].clone();
@@ -126,13 +136,15 @@ fn fillet_box_3edge_corner() -> Result<(), String> {
         Ok(()) => {
             let result =
                 Solid::try_new(vec![shell]).map_err(|error| format!("try_new: {error:?}"))?;
-            assert_valid_solid(
-                "3-edge corner fillet",
-                &result,
-                1000.0 - 3.0 * 10.0 * (1.0 - PI / 4.0),
-                5.0e-3,
-                0.01,
-            )
+            let audit = audit_vertex_blend("3-edge corner fillet", &result, 0.01)?;
+            let expected = 1000.0 - 3.0 * 10.0 * (1.0 - PI / 4.0);
+            if (audit.solid.volume - expected).abs() > 5.0e-3 * expected {
+                return Err(format!(
+                    "3-edge corner fillet: volume {:.6}, expected {expected:.6}",
+                    audit.solid.volume
+                ));
+            }
+            Ok(())
         }
         Err(error) => Err(format!(
             "FAIL (vertex blend unsupported): 3-edge corner fillet refused: {error}"
@@ -404,81 +416,138 @@ fn shelling_curved_spline() -> Result<(), String> {
     ))
 }
 
-/// Fillets a cube corner with unequal radii.
-///
-/// SolidCraft 0.68.0 reference on a 100 mm cube: two top edges filleted
-/// together at r=5 and the vertical corner edge at r=10 gives
-/// volume=996813.411 mm^3, V/E/F=14/22/10 (Box 10.88 ms, TopBothR5 89.85 ms,
-/// VerticalR10 121.13 ms). Three distinct radii in one corner are not
-/// reachable through SolidCraft's single-radius fillet command either: after
-/// the first fillet the tangent chain merges the remaining top edge.
-fn fillet_box_3edge_unequal_radii() -> Result<(), String> {
+fn corner_edges_at(shell: &Shell, corner: Point3) -> Vec<Edge> {
+    unique_edges(shell)
+        .into_iter()
+        .filter(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            (a - corner).magnitude() < 1.0e-9 || (b - corner).magnitude() < 1.0e-9
+        })
+        .collect()
+}
+
+pub(crate) fn filleted_box_corner(radii: &[f64]) -> Result<Solid, String> {
     let block = cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
     let mut shell = block
         .boundaries()
         .first()
         .cloned()
-        .ok_or_else(|| "unequal-radius fillet source has no shell".to_owned())?;
-    let corner = Point3::new(100.0, 100.0, 100.0);
-    let top_edges: Vec<Edge> = unique_edges(&shell)
-        .into_iter()
-        .filter(|edge| {
-            let (a, b) = (edge.front().point(), edge.back().point());
-            (a.z - 100.0).abs() < 1.0e-9
-                && (b.z - 100.0).abs() < 1.0e-9
-                && ((a - corner).magnitude() < 1.0e-9 || (b - corner).magnitude() < 1.0e-9)
-        })
-        .collect();
-    if top_edges.len() != 2 {
+        .ok_or_else(|| "vertex blend source has no shell".to_owned())?;
+    let edges = corner_edges_at(&shell, Point3::new(100.0, 100.0, 100.0));
+    if edges.len() != 3 {
         return Err(format!(
-            "expected 2 top edges at the corner, found {}",
-            top_edges.len()
+            "expected 3 edges at the 100 mm cube corner, found {}",
+            edges.len()
         ));
     }
-    fillet_edges(
-        &mut shell,
-        &top_edges,
-        Some(&FilletOptions::constant(5.0)),
-    )
-    .map_err(|error| {
-        format!(
-            "unequal-radius fillet refused the two top edges at r=5 (SolidCraft 0.68.0 does this in 89.85 ms): {error}"
-        )
-    })?;
-    let vertical: Vec<Edge> = unique_edges(&shell)
-        .into_iter()
-        .filter(|edge| {
-            let (a, b) = (edge.front().point(), edge.back().point());
-            (a.x - 100.0).abs() < 1.0e-6
-                && (a.y - 100.0).abs() < 1.0e-6
-                && (b.x - 100.0).abs() < 1.0e-6
-                && (b.y - 100.0).abs() < 1.0e-6
-        })
-        .collect();
-    if vertical.is_empty() {
-        return Err(
-            "unequal-radius fillet: the vertical corner edge disappeared after the r=5 top fillets (tangent-chain merge)"
-                .to_owned(),
-        );
+    let options = FilletOptions {
+        radius: RadiusSpec::PerEdge(radii.to_vec()),
+        ..Default::default()
+    };
+    fillet_edges(&mut shell, &edges, Some(&options))
+        .map_err(|error| format!("three-edge vertex blend failed: {error}"))?;
+    Solid::try_new(vec![shell]).map_err(|error| format!("try_new: {error:?}"))
+}
+
+/// Fillets a cube corner with radii (5, 5, 10) in a single command.
+///
+/// SolidCraft 0.68.0 reference on a 100 mm cube: two top edges filleted
+/// together at r=5 and the vertical corner edge at r=10 gives
+/// volume=996813.411 mm^3, V/E/F=14/22/10 (Box 10.88 ms, TopBothR5 89.85 ms,
+/// VerticalR10 121.13 ms). Three distinct radii in one corner are not
+/// reachable through SolidCraft's single-radius fillet command either.
+fn fillet_box_3edge_unequal_radii() -> Result<(), String> {
+    let result = filleted_box_corner(&[5.0, 5.0, 10.0])?;
+    let audit = audit_vertex_blend("3-edge unequal-radius fillet (5,5,10)", &result, 0.01)?;
+    let reference = 996_813.411_473_705_8;
+    if (audit.solid.volume - reference).abs() > 5.0e-3 * reference {
+        return Err(format!(
+            "3-edge (5,5,10) fillet: volume {:.6}, SolidCraft reference {reference:.6}",
+            audit.solid.volume
+        ));
     }
-    fillet_edges(
-        &mut shell,
-        &vertical,
-        Some(&FilletOptions::constant(10.0)),
-    )
-    .map_err(|error| {
-        format!(
-            "unequal-radius fillet refused the vertical edge at r=10 (SolidCraft 0.68.0 does this in 121.13 ms): {error}"
-        )
-    })?;
-    let result = Solid::try_new(vec![shell]).map_err(|error| format!("try_new: {error:?}"))?;
-    assert_valid_solid(
-        "3-edge unequal-radius fillet",
-        &result,
-        996813.411_473_705_8,
-        5.0e-3,
+    Ok(())
+}
+
+/// Fillets a cube corner with three distinct radii (3, 5, 8) in one command.
+///
+/// Runs the complete TCB + Antipodal GWN + shared-edge watertightness +
+/// self-intersection audit, repeats the build for a bit-exact volume/face
+/// check, and round-trips the solid through STEP and re-audits the reloaded
+/// solid.
+fn fillet_box_3edge_unequal_3_5_8() -> Result<(), String> {
+    let result = filleted_box_corner(&[3.0, 5.0, 8.0])?;
+    let audit = audit_vertex_blend("3-edge unequal-radius fillet (3,5,8)", &result, 0.01)?;
+    if !audit.solid.volume.is_finite() || audit.solid.volume <= 0.0 {
+        return Err(format!(
+            "3-edge (3,5,8) fillet: non-positive volume {}",
+            audit.solid.volume
+        ));
+    }
+    let repeat = filleted_box_corner(&[3.0, 5.0, 8.0])?;
+    let repeat_volume = repeat.triangulation(0.01).to_polygon().volume();
+    if repeat_volume.to_bits() != audit.solid.volume.to_bits()
+        || repeat.face_iter().count() != result.face_iter().count()
+    {
+        return Err(format!(
+            "3-edge (3,5,8) fillet is not deterministic: volume bits {:.9} vs {:.9}",
+            repeat_volume, audit.solid.volume
+        ));
+    }
+    let path = super::suite_g::write_step("g_fillet_box_3edge_unequal_3_5_8", &result)?;
+    let reloaded = crate::step_load::load_step_bodies(&path)?;
+    let reloaded = reloaded
+        .first()
+        .ok_or_else(|| "re-imported (3,5,8) STEP has no bodies".to_owned())?;
+    let reloaded_audit = audit_vertex_blend(
+        "re-imported 3-edge unequal-radius fillet (3,5,8)",
+        reloaded,
         0.01,
-    )
+    )?;
+    let relative = (reloaded_audit.solid.volume - audit.solid.volume).abs()
+        / audit.solid.volume.abs().max(f64::MIN_POSITIVE);
+    if relative > 1.0e-4 {
+        return Err(format!(
+            "re-imported (3,5,8) STEP volume {:.6} differs from original {:.6} by {:.3e}",
+            reloaded_audit.solid.volume, audit.solid.volume, relative
+        ));
+    }
+    Ok(())
+}
+
+/// A corner radius past the edge limit must return an error and leave the
+/// shell untouched, never an open shell.
+fn fillet_box_3edge_radius_overflow() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
+    let shell = block
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| "overflow source has no shell".to_owned())?;
+    let edges = corner_edges_at(&shell, Point3::new(100.0, 100.0, 100.0));
+    if edges.len() != 3 {
+        return Err(format!("expected 3 corner edges, found {}", edges.len()));
+    }
+    let mut attempt = shell.clone();
+    let options = FilletOptions::constant(60.0);
+    match fillet_edges(&mut attempt, &edges, Some(&options)) {
+        Err(FilletError::DegenerateEdge) => {
+            if attempt.len() != shell.len()
+                || attempt.shell_condition() != truck_craft_topology::shell::ShellCondition::Closed
+            {
+                return Err(
+                    "overflow refusal mutated the shell instead of leaving it closed".to_owned(),
+                );
+            }
+            Ok(())
+        }
+        Err(other) => Err(format!(
+            "overflow expected DegenerateEdge refusal, got {other}"
+        )),
+        Ok(()) => {
+            Err("radius past the edge limit returned Ok instead of failing closed".to_owned())
+        }
+    }
 }
 
 /// Shelling a block that has a through hole, with the top face removed.

@@ -6,8 +6,9 @@ use truck_craft_modeling::*;
 use truck_craft_solid::ShapeOpsError;
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_verify::{
-    AntipodalWindingReport, TriangleMesh, antipodal_winding_report, scale_relative_tolerance,
-    verify_shells_with_geometry,
+    AntipodalWindingReport, TriangleMesh, WatertightnessReport, antipodal_winding_report,
+    scale_relative_tolerance, self_intersection_count, shared_edge_watertightness,
+    verify_shells_with_geometry, weld_triangle_mesh,
 };
 
 /// Boolean tolerance used by planar cases.
@@ -246,6 +247,54 @@ pub fn solid_extent(solid: &Solid) -> f64 {
         .map(|axis| (max[axis] - min[axis]).powi(2))
         .sum::<f64>()
         .sqrt()
+}
+
+/// Complete independent audit used by the vertex-blend cases.
+pub struct VertexBlendAudit {
+    /// TCB volume and geometric-consistency flag.
+    pub solid: SolidAudit,
+    /// Antipodal winding probes on the tessellated solid.
+    pub winding: AntipodalWindingReport,
+    /// Shared-edge watertightness of the tessellated solid.
+    pub watertightness: WatertightnessReport,
+    /// Non-adjacent mesh triangle intersections.
+    pub self_intersections: usize,
+    /// Number of tessellation triangles.
+    pub triangles: usize,
+}
+
+/// Runs TCB, Antipodal GWN, shared-edge watertightness and SI on a solid.
+pub fn audit_vertex_blend(
+    label: &str,
+    solid: &Solid,
+    mesh_tolerance: f64,
+) -> Result<VertexBlendAudit, String> {
+    let solid_audit = audit_solid(label, solid, mesh_tolerance)?;
+    let raw_mesh = triangle_mesh(solid, mesh_tolerance);
+    let mesh = weld_triangle_mesh(&raw_mesh, mesh_tolerance * 0.05);
+    let winding = antipodal_winding_report(&mesh, 0.0, 256);
+    if !winding.is_consistent(0.05) {
+        return Err(format!("{label}: Antipodal GWN failed: {winding:?}"));
+    }
+    let watertightness = shared_edge_watertightness(&mesh, mesh_tolerance);
+    if !watertightness.is_watertight() {
+        return Err(format!(
+            "{label}: shared-edge watertightness failed: {watertightness:?}"
+        ));
+    }
+    let self_intersections = self_intersection_count(&mesh, mesh_tolerance);
+    if self_intersections > 0 {
+        return Err(format!(
+            "{label}: {self_intersections} self-intersecting triangle pairs"
+        ));
+    }
+    Ok(VertexBlendAudit {
+        solid: solid_audit,
+        winding,
+        watertightness,
+        self_intersections,
+        triangles: mesh.triangles.len(),
+    })
 }
 
 /// Returns each edge of a shell once, in shell iteration order.

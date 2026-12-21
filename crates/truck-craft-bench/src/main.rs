@@ -42,6 +42,7 @@ fn main() -> std::process::ExitCode {
     let mut oracle_requested = false;
     let mut ssi_requested = false;
     let mut scaling = false;
+    let mut vertex_audit = false;
     let mut arguments = raw_arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -56,6 +57,7 @@ fn main() -> std::process::ExitCode {
             "--oracles" => oracle_requested = true,
             "--ssi-corpus" => ssi_requested = true,
             "--scaling" => scaling = true,
+            "--vertex-audit" => vertex_audit = true,
             "--oracle-step" => match arguments.next() {
                 Some(path) => {
                     oracle_steps.push(path);
@@ -83,6 +85,24 @@ fn main() -> std::process::ExitCode {
     if scaling {
         print!("{}", truck_craft_bench::cases::suite_i::scaling_table());
         return std::process::ExitCode::SUCCESS;
+    }
+    if vertex_audit {
+        return match truck_craft_bench::vertex_audit::run() {
+            Ok(records) => match serde_json::to_string_pretty(&records) {
+                Ok(json) => {
+                    println!("{json}");
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("vertex audit serialization failed: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            },
+            Err(error) => {
+                eprintln!("vertex audit failed: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
     let has_explicit_oracle_steps =
         !oracle_steps.is_empty() || std::env::var_os("TRUCK_CRAFT_ORACLE_STEP").is_some();
@@ -323,7 +343,7 @@ fn discover_roundtrip_steps() -> Vec<String> {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling]\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit]\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\
