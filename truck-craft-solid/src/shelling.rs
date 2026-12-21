@@ -295,7 +295,7 @@ where
         if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= f64::EPSILON {
             return Err(ShellError::UnsupportedSurface);
         }
-        const EDGE_SAMPLES: usize = 33;
+        const EDGE_SAMPLES: usize = 65;
         let mut points = Vec::with_capacity(EDGE_SAMPLES);
         let mut constraint_hints = vec![None; constraints.len()];
         points.push(front_vertex.point());
@@ -314,32 +314,59 @@ where
             points.push(point);
         }
         points.push(back_vertex.point());
-
-        let curve = if points_are_collinear(&points, scale) {
-            let (first, last) = (
-                points
-                    .first()
-                    .copied()
-                    .ok_or(ShellError::InvalidOutput("empty edge"))?,
-                points
-                    .last()
-                    .copied()
-                    .ok_or(ShellError::InvalidOutput("empty edge"))?,
-            );
-            C::from(Line(first, last))
-        } else {
-            let degree = 3usize.min(points.len() - 1);
-            let knots = KnotVector::uniform_knot(degree, points.len() - degree);
-            let parameter_points: Vec<(f64, Point3)> = points
-                .iter()
-                .enumerate()
-                .map(|(index, point)| (index as f64 / (points.len() - 1) as f64, *point))
-                .collect();
-            let interpolated = BsplineCurve::try_interpolate(knots, parameter_points)
-                .map_err(|_| ShellError::InvalidOutput("edge interpolation failed"))?;
-            let homogeneous: BsplineCurve<Vector4> = BsplineCurve::lift_up(interpolated);
-            C::from(NurbsCurve::new(homogeneous))
-        };
+        let tangents: Vec<Vector3> = (1..EDGE_SAMPLES - 1)
+            .map(|sample| {
+                let fraction = sample as f64 / (EDGE_SAMPLES - 1) as f64;
+                let t = t0 + (t1 - t0) * fraction;
+                let tangent = outer_curve.derivative(t);
+                if tangent.magnitude2() > f64::MIN_POSITIVE {
+                    tangent
+                } else {
+                    points[sample] - points[sample - 1]
+                }
+            })
+            .collect();
+        let mut forward = vec![false; points.len()];
+        let mut previous = 0usize;
+        for sample in 1..points.len() - 1 {
+            if (points[sample] - points[previous]).dot(tangents[sample - 1]) >= 0.0 {
+                forward[sample] = true;
+                previous = sample;
+            }
+        }
+        let mut backward = vec![false; points.len()];
+        previous = points.len() - 1;
+        for sample in (1..points.len() - 1).rev() {
+            if (points[previous] - points[sample]).dot(tangents[sample - 1]) >= 0.0 {
+                backward[sample] = true;
+                previous = sample;
+            }
+        }
+        let trimmed: Vec<Point3> = points
+            .iter()
+            .enumerate()
+            .filter(|&(sample, _)| {
+                sample == 0 || sample + 1 == points.len() || (forward[sample] && backward[sample])
+            })
+            .map(|(_, point)| *point)
+            .collect();
+        let curve =
+            if trimmed.len() == 2 || (trimmed.len() > 2 && points_are_collinear(&trimmed, scale)) {
+                let (first, last) = (
+                    trimmed
+                        .first()
+                        .copied()
+                        .ok_or(ShellError::InvalidOutput("empty edge"))?,
+                    trimmed
+                        .last()
+                        .copied()
+                        .ok_or(ShellError::InvalidOutput("empty edge"))?,
+                );
+                C::from(Line(first, last))
+            } else {
+                let curve = interpolate_inner_edge(&trimmed)?;
+                C::from(curve)
+            };
         let inner_edge = Edge::try_new(&front_vertex, &back_vertex, curve)
             .map_err(|_| ShellError::InvalidOutput("degenerate inner edge"))?;
         inner_edges.push((canonical_orientation, inner_edge));
@@ -1042,6 +1069,41 @@ fn gaussian_solve_in_place(matrix: &mut [Vec<f64>]) -> ShellResult<()> {
         }
     }
     Ok(())
+}
+
+fn interpolate_inner_edge(points: &[Point3]) -> ShellResult<NurbsCurve<Vector4>> {
+    let count = points.len();
+    let degree = 3usize.min(count.saturating_sub(1));
+    let lengths: Vec<f64> = points
+        .windows(2)
+        .map(|window| window[0].distance(window[1]))
+        .collect();
+    let total: f64 = lengths.iter().sum();
+    let parameters: Vec<f64> = if total.is_finite() && total > TOLERANCE {
+        std::iter::once(0.0)
+            .chain(lengths.iter().scan(0.0, |run, length| {
+                *run += length / total;
+                Some(*run)
+            }))
+            .collect()
+    } else {
+        (0..count)
+            .map(|index| index as f64 / (count - 1) as f64)
+            .collect()
+    };
+    let knots: Vec<f64> = std::iter::repeat_n(0.0, degree + 1)
+        .chain(
+            (1..count - degree)
+                .map(|index| parameters[index..index + degree].iter().sum::<f64>() / degree as f64),
+        )
+        .chain(std::iter::repeat_n(1.0, degree + 1))
+        .collect();
+    let parameter_points: Vec<(f64, Point3)> =
+        parameters.into_iter().zip(points.iter().copied()).collect();
+    let interpolated = BsplineCurve::try_interpolate(KnotVector::from(knots), parameter_points)
+        .map_err(|_| ShellError::InvalidOutput("edge interpolation failed"))?;
+    let homogeneous: BsplineCurve<Vector4> = BsplineCurve::lift_up(interpolated);
+    Ok(NurbsCurve::new(homogeneous))
 }
 
 fn points_are_collinear(points: &[Point3], scale: f64) -> bool {

@@ -87,6 +87,390 @@ fn assert_winding(solid: &Solid, point: Point3, expected: f64) {
     );
 }
 
+#[derive(Clone, Debug, Default)]
+struct AuditMesh {
+    vertices: Vec<[f64; 3]>,
+    triangles: Vec<[usize; 3]>,
+}
+
+fn raw_audit_mesh(solid: &Solid, tolerance: f64) -> AuditMesh {
+    let polygon = solid.triangulation(tolerance).to_polygon();
+    AuditMesh {
+        vertices: polygon
+            .positions()
+            .iter()
+            .map(|point| [point.x, point.y, point.z])
+            .collect(),
+        triangles: polygon
+            .faces()
+            .triangle_iter()
+            .map(|triangle| triangle.map(|vertex| vertex.pos))
+            .collect(),
+    }
+}
+
+fn weld_audit_mesh(mesh: &AuditMesh, tolerance: f64) -> AuditMesh {
+    let cell = tolerance * 4.0;
+    let mut cells: std::collections::BTreeMap<[i64; 3], Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let mut vertices: Vec<[f64; 3]> = Vec::new();
+    let mut remap: Vec<usize> = Vec::with_capacity(mesh.vertices.len());
+    for point in &mesh.vertices {
+        let key = [
+            (point[0] / cell).floor() as i64,
+            (point[1] / cell).floor() as i64,
+            (point[2] / cell).floor() as i64,
+        ];
+        let mut found = None;
+        'search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(candidates) = cells.get(&[key[0] + dx, key[1] + dy, key[2] + dz]) {
+                        for &index in candidates {
+                            let other = vertices[index];
+                            let distance = ((point[0] - other[0]).powi(2)
+                                + (point[1] - other[1]).powi(2)
+                                + (point[2] - other[2]).powi(2))
+                            .sqrt();
+                            if distance <= tolerance {
+                                found = Some(index);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let index = match found {
+            Some(index) => index,
+            None => {
+                let index = vertices.len();
+                vertices.push(*point);
+                cells.entry(key).or_default().push(index);
+                index
+            }
+        };
+        remap.push(index);
+    }
+    let triangles = mesh
+        .triangles
+        .iter()
+        .filter_map(|triangle| {
+            let mapped = [remap[triangle[0]], remap[triangle[1]], remap[triangle[2]]];
+            (mapped[0] != mapped[1] && mapped[1] != mapped[2] && mapped[0] != mapped[2])
+                .then_some(mapped)
+        })
+        .collect();
+    AuditMesh {
+        vertices,
+        triangles,
+    }
+}
+
+fn audit_watertightness(mesh: &AuditMesh, tolerance: f64) -> (usize, usize, usize) {
+    let mut uses: std::collections::BTreeMap<(usize, usize), usize> =
+        std::collections::BTreeMap::new();
+    for triangle in &mesh.triangles {
+        for index in 0..3 {
+            let a = triangle[index];
+            let b = triangle[(index + 1) % 3];
+            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    let open: Vec<(usize, usize)> = uses
+        .iter()
+        .filter(|(_, count)| **count == 1)
+        .map(|(edge, _)| *edge)
+        .collect();
+    let non_manifold = uses.values().filter(|count| **count > 2).count();
+    let boundary_vertices: std::collections::BTreeSet<usize> =
+        open.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    let t_junction = open
+        .iter()
+        .filter(|(a, b)| {
+            let (start, end) = (mesh.vertices[*a], mesh.vertices[*b]);
+            let ab = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+            let length_squared = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            if !(length_squared.is_finite() && length_squared > 0.0) {
+                return false;
+            }
+            let length = length_squared.sqrt();
+            let margin = (tolerance / length).min(0.25);
+            boundary_vertices.iter().any(|&vertex| {
+                vertex != *a && vertex != *b && {
+                    let point = mesh.vertices[vertex];
+                    let ap = [
+                        point[0] - start[0],
+                        point[1] - start[1],
+                        point[2] - start[2],
+                    ];
+                    let parameter =
+                        (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / length_squared;
+                    if parameter <= margin || parameter >= 1.0 - margin {
+                        false
+                    } else {
+                        let projected = [
+                            start[0] + ab[0] * parameter,
+                            start[1] + ab[1] * parameter,
+                            start[2] + ab[2] * parameter,
+                        ];
+                        let delta = [
+                            point[0] - projected[0],
+                            point[1] - projected[1],
+                            point[2] - projected[2],
+                        ];
+                        (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt()
+                            <= tolerance
+                    }
+                }
+            })
+        })
+        .count();
+    (open.len(), non_manifold, t_junction)
+}
+
+fn audit_antipodal_winding(mesh: &AuditMesh) -> (usize, usize, usize) {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for point in &mesh.vertices {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    let span = (0..3)
+        .map(|axis| max[axis] - min[axis])
+        .fold(0.0_f64, f64::max);
+    let delta = if span.is_finite() && span > 0.0 {
+        span * 1.0e-3
+    } else {
+        1.0e-3
+    };
+    let vertices: Vec<Point3> = mesh
+        .vertices
+        .iter()
+        .map(|point| Point3::new(point[0], point[1], point[2]))
+        .collect();
+    let winding_mesh = truck_craft_geometry::prelude::WindingMesh::new(&vertices, &mesh.triangles);
+    let stride = mesh.triangles.len().div_ceil(256).max(1);
+    let mut flipped = 0usize;
+    let mut open = 0usize;
+    let mut nested = 0usize;
+    for index in (0..mesh.triangles.len()).step_by(stride) {
+        let [a, b, c] = mesh.triangles[index].map(|vertex| mesh.vertices[vertex]);
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let normal = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if !(length.is_finite() && length > 0.0) {
+            continue;
+        }
+        let normal = [normal[0] / length, normal[1] / length, normal[2] / length];
+        let centroid = [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ];
+        for side in [-1.0_f64, 1.0_f64] {
+            let probe = Point3::new(
+                centroid[0] + normal[0] * delta * side,
+                centroid[1] + normal[1] * delta * side,
+                centroid[2] + normal[2] * delta * side,
+            );
+            let winding = winding_mesh.winding_number(probe);
+            if !winding.is_finite() || (winding - winding.round()).abs() > 0.05 {
+                open += 1;
+            }
+            if winding < -0.5 {
+                flipped += 1;
+            }
+            if winding.abs() > 1.05 {
+                nested += 1;
+            }
+        }
+    }
+    (flipped, open, nested)
+}
+
+fn append_sampled_surface(
+    surface: &Surface,
+    vertices: &mut Vec<[f64; 3]>,
+    triangles: &mut Vec<[usize; 3]>,
+) {
+    const STEPS: usize = 64;
+    let (u_range, v_range) = surface.try_range_tuple();
+    let ((u0, u1), (v0, v1)) = (
+        u_range.expect("curved surface needs u range"),
+        v_range.expect("curved surface needs v range"),
+    );
+    let offset = vertices.len();
+    for i in 0..=STEPS {
+        let u = u0 + (u1 - u0) * i as f64 / STEPS as f64;
+        for j in 0..=STEPS {
+            let v = v0 + (v1 - v0) * j as f64 / STEPS as f64;
+            let point = surface.evaluate(u, v);
+            vertices.push([point.x, point.y, point.z]);
+        }
+    }
+    let row = STEPS + 1;
+    for i in 0..STEPS {
+        for j in 0..STEPS {
+            let a = offset + i * row + j;
+            let b = offset + i * row + j + 1;
+            let c = offset + (i + 1) * row + j + 1;
+            let d = offset + (i + 1) * row + j;
+            triangles.push([a, b, c]);
+            triangles.push([a, c, d]);
+        }
+    }
+}
+
+fn faces_audit_mesh(faces: &[Face], tolerance: f64) -> AuditMesh {
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for face in faces {
+        let sub: Shell = vec![face.clone()].into();
+        let meshed = sub.robust_triangulation(tolerance);
+        let polygon = meshed
+            .face_iter()
+            .next()
+            .and_then(|face| face.surface())
+            .expect("face tessellation");
+        let kernel_triangles = polygon.faces().triangle_iter().count();
+        let curved_patch = matches!(
+            face.surface(),
+            Surface::BsplineSurface(_) | Surface::NurbsSurface(_)
+        );
+        if curved_patch && kernel_triangles < 32 {
+            append_sampled_surface(&face.surface(), &mut vertices, &mut triangles);
+            continue;
+        }
+        let offset = vertices.len();
+        vertices.extend(
+            polygon
+                .positions()
+                .iter()
+                .map(|point| [point.x, point.y, point.z]),
+        );
+        triangles.extend(
+            polygon
+                .faces()
+                .triangle_iter()
+                .map(|triangle| triangle.map(|vertex| vertex.pos + offset)),
+        );
+    }
+    AuditMesh {
+        vertices,
+        triangles,
+    }
+}
+
+fn point_triangle_distance(point: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let subtract = |left: [f64; 3], right: [f64; 3]| {
+        [left[0] - right[0], left[1] - right[1], left[2] - right[2]]
+    };
+    let dot = |left: [f64; 3], right: [f64; 3]| {
+        left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
+    };
+    let segment_distance = |point: [f64; 3], start: [f64; 3], end: [f64; 3]| {
+        let direction = subtract(end, start);
+        let length_squared = dot(direction, direction);
+        let t = if length_squared > 0.0 {
+            (dot(subtract(point, start), direction) / length_squared).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let closest = [
+            start[0] + direction[0] * t,
+            start[1] + direction[1] * t,
+            start[2] + direction[2] * t,
+        ];
+        let delta = subtract(point, closest);
+        dot(delta, delta).sqrt()
+    };
+    let ab = subtract(b, a);
+    let ac = subtract(c, a);
+    let ap = subtract(point, a);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return dot(ap, ap).sqrt();
+    }
+    let bp = subtract(point, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return dot(bp, bp).sqrt();
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        let closest = [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v];
+        let delta = subtract(point, closest);
+        return dot(delta, delta).sqrt();
+    }
+    let cp = subtract(point, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return dot(cp, cp).sqrt();
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        let closest = [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w];
+        let delta = subtract(point, closest);
+        return dot(delta, delta).sqrt();
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let bc = subtract(c, b);
+        let closest = [b[0] + bc[0] * w, b[1] + bc[1] * w, b[2] + bc[2] * w];
+        let delta = subtract(point, closest);
+        return dot(delta, delta).sqrt();
+    }
+    let denom = va + vb + vc;
+    if !(denom.is_finite() && denom.abs() > f64::MIN_POSITIVE) {
+        return segment_distance(point, a, b)
+            .min(segment_distance(point, b, c))
+            .min(segment_distance(point, c, a));
+    }
+    let v = vb / denom;
+    let w = vc / denom;
+    let closest = [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ];
+    let delta = subtract(point, closest);
+    dot(delta, delta).sqrt()
+}
+
+fn min_wall_thickness(outer: &AuditMesh, inner: &AuditMesh) -> f64 {
+    let stride = inner.triangles.len().div_ceil(512).max(1);
+    let mut minimum = f64::INFINITY;
+    for triangle in inner.triangles.iter().step_by(stride) {
+        let [a, b, c] = triangle.map(|index| inner.vertices[index]);
+        let centroid = [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ];
+        let mut nearest = f64::INFINITY;
+        for outer_triangle in &outer.triangles {
+            let [oa, ob, oc] = outer_triangle.map(|index| outer.vertices[index]);
+            nearest = nearest.min(point_triangle_distance(centroid, oa, ob, oc));
+        }
+        minimum = minimum.min(nearest);
+    }
+    minimum
+}
+
 #[test]
 fn shelling_box_hollow() {
     let block = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
@@ -250,6 +634,43 @@ fn shelling_nurbs_wavy_block() {
     }
     println!("wavy thickness min={min_thickness} max={max_thickness} max_error={max_error}");
     assert!(max_error < 0.02, "wavy wall error {max_error}");
+    let raw_mesh = raw_audit_mesh(&first, 0.005);
+    let welded = weld_audit_mesh(&raw_mesh, 0.005 * 0.05);
+    let (open, non_manifold, t_junction) = audit_watertightness(&welded, 0.005);
+    assert_eq!(
+        (open, non_manifold, t_junction),
+        (0, 0, 0),
+        "wavy shelled mesh is not watertight: open={open}, non-manifold={non_manifold}, t-junction={t_junction}"
+    );
+    let (flipped, gwn_open, nested) = audit_antipodal_winding(&welded);
+    assert_eq!(
+        (flipped, gwn_open, nested),
+        (0, 0, 0),
+        "wavy shelled GWN is not clean: flipped={flipped}, open={gwn_open}, nested={nested}"
+    );
+    let source_shell = &block.boundaries()[0];
+    let source_face_ids: Vec<_> = source_shell.face_iter().map(|face| face.id()).collect();
+    let source_edge_ids: Vec<_> = source_shell.edge_iter().map(|edge| edge.id()).collect();
+    let mut outer_faces = Vec::new();
+    let mut inner_faces = Vec::new();
+    for face in first.boundaries()[0].face_iter() {
+        if source_face_ids.contains(&face.id()) {
+            outer_faces.push(face.clone());
+        } else if !face
+            .edge_iter()
+            .any(|edge| source_edge_ids.contains(&edge.id()))
+        {
+            inner_faces.push(face.clone());
+        }
+    }
+    let outer_mesh = faces_audit_mesh(&outer_faces, 0.005);
+    let inner_mesh = faces_audit_mesh(&inner_faces, 0.005);
+    let minimum_wall = min_wall_thickness(&outer_mesh, &inner_mesh);
+    println!("wavy audit min wall {minimum_wall}");
+    assert!(
+        minimum_wall >= 0.48,
+        "wavy shelled minimum wall {minimum_wall} is below 0.48"
+    );
     // Determinism: repeat three times and compare volume bits and counts.
     let mut reference_volume = volume.to_bits();
     let reference_faces = first.face_iter().count();

@@ -59,6 +59,10 @@ where
     };
     let (x, y) = hint0.or_else(|| surface0.search_nearest_parameter(plane_point, hint0, trials))?;
     let (z, w) = hint1.or_else(|| surface1.search_nearest_parameter(plane_point, hint1, trials))?;
+    let initial_error = surface0
+        .evaluate(x, y)
+        .distance(plane_point)
+        .max(surface1.evaluate(z, w).distance(plane_point));
     let res = newton::solve(function, Vector4 { x, y, z, w }, trials);
     let Vector4 { x, y, z, w } = match res {
         Ok(res) => res,
@@ -80,6 +84,14 @@ where
         }
     };
     let point = surface0.evaluate(x, y).midpoint(surface1.evaluate(z, w));
+    // A Newton solve that leaves the local neighbourhood of the leader point
+    // has jumped onto another branch of the untrimmed surface intersection.
+    // Bounded NURBS extrapolation can even amplify such a jump; keep the
+    // projection local so callers fall back to the leader instead.
+    let allowed_jump = 64.0 * initial_error.max(TOLERANCE);
+    if point.distance(plane_point) > allowed_jump {
+        return None;
+    }
     Some((point, Point2::new(x, y), Point2::new(z, w)))
 }
 
@@ -305,10 +317,18 @@ where
         };
         let (x, y) = hint0.or_else(|| surface0.search_nearest_parameter(point, hint0, trials))?;
         let (z, w) = hint1.or_else(|| surface1.search_nearest_parameter(point, hint1, trials))?;
+        let initial_error = surface0
+            .evaluate(x, y)
+            .distance(point)
+            .max(surface1.evaluate(z, w).distance(point));
         let Vector4 { x, y, z, w } =
             newton::solve(function, Vector4 { x, y, z, w }, trials).ok()?;
-        let point = surface0.evaluate(x, y).midpoint(surface1.evaluate(z, w));
-        Some((point, Point2::new(x, y), Point2::new(z, w)))
+        let candidate = surface0.evaluate(x, y).midpoint(surface1.evaluate(z, w));
+        let allowed_jump = 64.0 * initial_error.max(TOLERANCE);
+        if candidate.distance(point) > allowed_jump {
+            return None;
+        }
+        Some((candidate, Point2::new(x, y), Point2::new(z, w)))
     }
 }
 
