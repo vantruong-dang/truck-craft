@@ -12,6 +12,39 @@ Forked from [`virtualritz/monstertruck`](https://github.com/virtualritz/monstert
 - **Rust 1.100.1 Workspace:** Standardized `[workspace.lints]` with `unsafe_code = "forbid"`, MSRV `1.100.1`, and executable `architecture_guards` enforcing determinism, recursion bounds, and 8 MiB stack safety.
 - **Verified by Multi-Oracle Benchmarks:** Independently audited against `SolidCraft 0.68.0`, `Gmsh`, and Antipodal GWN (`77/82` executed = **93.9%** on Suites A–H; **100%** on Suites A–F).
 
+## Verification & Multi-Oracle Benchmarks
+
+`truck-craft` is audited by an independent adversarial harness (`dev/geometry-redteam`) combining **dual external oracles** (SolidCraft 0.68.0 + Gmsh linear/order-2), **Antipodal 3D GWN**, **analytic B-Rep $G^1$ continuity checks**, **watertight/self-intersection (`SI == 0`)**, **triangle aspect quality**, and **scale-invariant fuzzing** (`1e-5..1e5`).
+
+### Current Scoreboard (Release, `--oracles --ssi-corpus`)
+
+| Suite | Scope | Result | Key Verified Metrics |
+| --- | --- | --- | --- |
+| **Suites A–F** | Core primitives, coplanar, analytic & curved Booleans | **66 / 66** (100% exec.) | Zero coplanar/seam regressions; bit-exact determinism across repeated runs |
+| **`jyviko/ssi-corpus`** | 49 analytic + 70 NURBS (`y23_*`) SSI benchmarks | **119 / 119** (100%) | Max pcurve-to-3D gap **`1.182e-10 mm`** (`c2n_quartic_circle`) |
+| **Suite G** | Dirty-STEP / ABC real-world cuts | **8 / 10** | `abc-0006`, `abc-0008`, `abc-0035` all pass Antipodal GWN **`0/0/0`** (`flipped/open/nested`) |
+| **Suite H** | Multi-edge Vertex Blend & Shelling | **D.2A-3 verified** / D.2B implemented | 3-edge corner `(5,5,5)`, `(5,5,10)`, `(3,5,8)` in **one call**: analytic $G^1$ **`0.0000°–0.9974°`** (`≤ 2.0°`), max aspect **`7.2–54.1`** (`≤ 100`), STEP volume within `2.92e-6` on SolidCraft 0.68.0 |
+| **Suite I** | Research adversarial (SSI, tessellation, curved stress) | **7 / 8** (87.5%) | All 3 JCDE `SI == 0` tessellation cases & curved-grid stress pass |
+| **Suite M** | Architectural massing (`MassingCraft`) | **3 / 3** (100%) | Stepped tower, B-spline loft core cut, spherical dome cut (analytic carriers preserved) |
+
+### Comparison Against Upstream & Peer Open-Source Kernels
+
+| Criterion | `truck-craft` (v0.1.0-dev) | `monstertruck` / `truck` | OpenCASCADE (OCCT 8.x) | SolidCraft (`SolidCore`) | MitCAD (patched OCCT) |
+| --- | --- | --- | --- | --- | --- |
+| **Core Stack & Safety** | Pure Rust (`unsafe_code = "forbid"`) | Pure Rust | C++ (legacy) | Pure Rust (fork/evolution of `truck` + custom `solidcore`) | C++17 / OCCT 8.0.1 (+1,600 patches) + Rust model |
+| **WASM (`wasm32`)** | Native CI gate (`< 8 MiB` stack) | Partial | Heavy (Emscripten) | Yes (browser + desktop) | Desktop (Qt 6) |
+| **Verification Methodology** | Dual-oracle (SolidCraft + Gmsh) + Antipodal GWN + Analytic $G^1$ + Watertight/SI + Scale Fuzz | Unit/integration `cargo test` | Massive TCL Draw `testgrid` (thousands of regression scripts) | `kernel-rig` / `ladder` hand-derived tests + mutation testing | `mitcad-model-testkit` + CTest geometry suite |
+| **Single-Call 3-Edge Unequal Fillet `(r1 ≠ r2 ≠ r3)`** | **Yes** (`(3,5,8)` $G^1 < 1°$, orthogonal convex; general angles in D.2) | No | Yes | Limited to 1 radius per call on 0.68.0 | Yes (via OCCT) |
+| **Public Open Benchmarks** | `brep-bench` & `cad-acid-tests` runners planned for **v0.1.0** | Listed on `brep-bench` (no runner) | Benchmarked on `brep-bench` (606 cases) | Benchmarked on `brep-bench` & `cad-acid-tests` | Benchmarked on `cad-acid-tests` |
+
+### Research & Benchmark Foundations
+
+- **Antipodal 3D Generalized Winding Numbers** (Martens et al., SIGGRAPH 2026 / [arXiv:2605.01536](https://arxiv.org/abs/2605.01536)) — **integrated in core** (`truck-craft-geometry::winding`, `truck-craft-healing::orient_shell_gwn`) and verification harness.
+- **NURBS SSI Watertightness, Overlap & Small Loops** (Yang & Jia et al., CGF 2025 / SIGGRAPH Asia 2025 / ACM TOG 2026) — active in pcurve-gap & Suite I benchmarks; bilevel overlap extraction planned for `nurbs_ssi`.
+- **Self-Intersection-Free CAD Tessellation** (Li et al., JCDE 2025/2026) — active in `SI == 0` / shared-edge crack audit; cross-parametric mesher planned for `truck-craft-meshing`.
+- **Hybrid B-Rep Boolean** (Yang et al., SIGGRAPH 2025) — active in Suite I stress cases; hybrid fallback planned for Phase E.
+- **Public Benchmark Targets for v0.1.0:** [`bmander/brep-bench`](https://github.com/bmander/brep-bench) (606 exact STEP cases) and [`theironchef/cad-acid-tests`](https://github.com/theironchef/cad-acid-tests) (multi-stage CAD acid tests).
+
 ## Crate Architecture
 
 ```mermaid
@@ -130,9 +163,9 @@ cargo bench -p truck-craft-bench --bench kernel
 - [x] Deterministic tolerance layers, Analytic SSI & Subdivision NURBS SSI (`119/119` corpus)
 - [x] Antipodal 3D GWN in core geometry, healing, and fail-closed Boolean retry
 - [x] Full `truck-craft-*` crate rename & Rust 1.100.1 workspace standardization
-- [ ] Dirty-STEP multi-body closure (`abc-0000`, `abc-0008` shell orientation) & curved-grid silent no-op fixes
-- [ ] Phase D.2: Multi-edge Vertex Blend (`truck-craft-fillet`) & Shelling/Thickening (`truck-craft-solid`)
-- [ ] Initial `v0.1.0` publication to crates.io
+- [x] Dirty-STEP orientation closure (`abc-0006`/`abc-0008`/`abc-0035` GWN `0/0/0`), curved-grid silent no-op fixes & `unsafe_code = "forbid"`
+- [ ] Phase D.2: Multi-edge Vertex Blend (D.2A-3 G1 orthogonal & D.2B Shelling/Thickening complete; general-angle vertex blend + polish next)
+- [ ] Initial `v0.1.0` publication to crates.io + public runner submissions to `brep-bench` & `cad-acid-tests`
 
 ## License & Attribution
 

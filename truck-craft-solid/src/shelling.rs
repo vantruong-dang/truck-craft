@@ -1,0 +1,1400 @@
+//! Solid shelling and thickening.
+//!
+//! `shell_solid` hollows a closed B-rep solid inward by `thickness`, leaving the
+//! selected `open_faces` removed so the cavity stays open. The sign convention
+//! is fixed: positive `thickness` offsets every non-open face into the material
+//! along its outward normal, and the cavity reaches the original surfaces of
+//! the open faces.
+//!
+//! # Mathematical construction
+//!
+//! For each kept face `F` with outward unit normal `n_F` the inner supporting
+//! surface is the normal offset `P + d_F N`, where `d_F = -thickness` in the
+//! face's outward frame. Planar faces are translated analytically, cylindrical
+//! extrusion patches are rescaled radially around their axis (an affine map on
+//! homogeneous control points, so rational circular arcs stay exact), and
+//! general B-spline/NURBS faces are sampled at a deterministic tensor grid and
+//! refitted by cubic least squares.
+//!
+//! The inner boundary maintains the connectivity of the outer kept sub-shell:
+//! every outer vertex is solved as the least-norm Gauss-Newton intersection of
+//! all incident offset constraints, every outer edge becomes a straight line
+//! or an interpolated cubic curve lying on the two adjacent offset surfaces,
+//! and every kept face is copied with reversed orientation onto its offset
+//! carrier. Each boundary wire `W` of an open face produces one rim face on the
+//! open carrier with boundary `W` and the reversed mapped inner wire, so rim
+//! faces share edges with both shells instead of duplicating them.
+//!
+//! # Invariants and fail-closed checks
+//!
+//! - The input must consist of closed manifold shells and a valid, non-adjacent
+//!   open-face selection; otherwise [`ShellError::NotClosed`] or
+//!   [`ShellError::InvalidOpenFaces`] is returned.
+//! - Analytical offset inversions (non-positive cylinder radius, crossing
+//!   opposite planar walls, or failed intersection recovery) return
+//!   [`ShellError::WallTooThick`].
+//! - The candidate solid must pass `Solid::try_new` (`Closed`, compatible
+//!   orientations), `is_geometric_consistent`, a positive volume smaller than
+//!   the input, and an internal Antipodal generalized winding-number audit with
+//!   no flipped, open or nested probes.
+//! - The implementation is deterministic (`Vec` traversal order, `BTreeMap`
+//!   welding, `FxHashMap` lookup-only maps) and uses no `unsafe`.
+
+use rustc_hash::FxHashMap as HashMap;
+use std::collections::BTreeMap;
+use thiserror::Error as ThisError;
+use truck_craft_core::tolerance::TOLERANCE;
+use truck_craft_geometry::prelude::*;
+use truck_craft_meshing::prelude::*;
+use truck_craft_topology::{shell::ShellCondition, *};
+
+use crate::{ShapeOpsCurve, ShapeOpsSurface};
+
+type ShellResult<T> = std::result::Result<T, ShellError>;
+
+/// Fail-closed errors for [`shell_solid`].
+#[derive(Debug, Clone, PartialEq, Eq, ThisError)]
+pub enum ShellError {
+    /// `thickness` was non-finite, non-positive, or not above `TOLERANCE`.
+    #[error("thickness must be finite and greater than TOLERANCE.")]
+    InvalidThickness,
+    /// The input solid has no closed manifold shells.
+    #[error("input solid boundaries must be non-empty closed manifold shells.")]
+    NotClosed,
+    /// The open-face selection is empty, unknown, duplicated, or contains
+    /// open faces adjacent along an edge.
+    #[error("open face selection is empty, unknown or has adjacent open faces.")]
+    InvalidOpenFaces,
+    /// A face carrier has no supported analytic or homogeneous B-spline form.
+    #[error("surface geometry is not supported for shelling.")]
+    UnsupportedSurface,
+    /// The requested wall thickness cannot be realized without inverting or
+    /// self-intersecting the inner offset shell.
+    #[error("the wall may be too thick: no room for a cavity inside the body.")]
+    WallTooThick,
+    /// The assembled shell failed a topology, geometry, volume or winding
+    /// invariant.
+    #[error("shelling produced an invalid shell: {0}")]
+    InvalidOutput(&'static str),
+}
+
+/// Hollows a closed solid by offsetting all non-open faces inward by
+/// `thickness`.
+///
+/// Faces whose ids appear in `open_faces` are removed and replaced by rim faces
+/// spanning between the original boundary wires and the inner offset loops.
+/// Positive `thickness` is inward; the outer geometry is preserved exactly.
+///
+/// # Errors
+///
+/// Returns [`ShellError`] when the input is not a closed solid, the open-face
+/// selection is invalid, a face carrier is unsupported, the wall is too thick,
+/// or the assembled shell fails the closed/oriented/geometric/winding checks.
+///
+/// # Examples
+///
+/// ```
+/// use truck_craft_modeling::*;
+/// use truck_craft_solid::{ShellError, shell_solid};
+///
+/// let block: Solid = primitive::cuboid(BoundingBox::from_iter([
+///     Point3::new(0.0, 0.0, 0.0),
+///     Point3::new(20.0, 20.0, 10.0),
+/// ]));
+/// let shell = &block.boundaries()[0];
+/// let top = shell
+///     .face_iter()
+///     .find(|face| face.vertex_iter().all(|vertex| vertex.point().z > 5.0))
+///     .map(|face| face.id())
+///     .expect("top face");
+/// let hollow = shell_solid(&block, &[top], 1.5).expect("hollow box");
+/// assert_eq!(hollow.boundaries()[0].shell_condition(), truck_craft_topology::shell::ShellCondition::Closed);
+/// # let _: Option<ShellError> = None;
+/// ```
+pub fn shell_solid<C, S>(
+    solid: &Solid<Point3, C, S>,
+    open_faces: &[FaceId<S>],
+    thickness: f64,
+) -> ShellResult<Solid<Point3, C, S>>
+where
+    C: ShapeOpsCurve<S>
+        + BoundedCurve<Point = Point3>
+        + From<Line<Point3>>
+        + From<NurbsCurve<Vector4>>,
+    S: ShapeOpsSurface + IncludeCurve<C> + From<Plane> + From<NurbsSurface<Vector4>>,
+{
+    if !thickness.is_finite() || thickness <= TOLERANCE {
+        return Err(ShellError::InvalidThickness);
+    }
+    let shells = solid.boundaries();
+    if shells.len() != 1 {
+        return Err(ShellError::UnsupportedSurface);
+    }
+    let shell = shells.first().ok_or(ShellError::NotClosed)?;
+    if shell.shell_condition() != ShellCondition::Closed {
+        return Err(ShellError::NotClosed);
+    }
+    if open_faces.is_empty() {
+        return Err(ShellError::InvalidOpenFaces);
+    }
+
+    let faces: Vec<Face<Point3, C, S>> = shell.face_iter().cloned().collect();
+    if faces.is_empty() {
+        return Err(ShellError::NotClosed);
+    }
+
+    let mut open_set: HashMap<FaceId<S>, ()> = HashMap::default();
+    for id in open_faces {
+        if open_set.insert(*id, ()).is_some() {
+            return Err(ShellError::InvalidOpenFaces);
+        }
+    }
+    let known_ids: Vec<FaceId<S>> = faces.iter().map(Face::id).collect();
+    for &id in open_faces {
+        if !known_ids.contains(&id) {
+            return Err(ShellError::InvalidOpenFaces);
+        }
+    }
+
+    let scale = solid_scale(solid);
+    let mut face_infos = Vec::with_capacity(faces.len());
+    for face in &faces {
+        let is_open = open_set.contains_key(&face.id());
+        let surface = face.surface();
+        let orientation = face.orientation();
+        let orientation_sign = if orientation { 1.0 } else { -1.0 };
+        let offset_distance = if is_open {
+            0.0
+        } else {
+            -thickness * orientation_sign
+        };
+        let constraint = prepare_constraint(&surface, offset_distance, is_open)?;
+        let output_surface = if is_open {
+            None
+        } else {
+            Some(constraint.to_external_surface::<S>())
+        };
+        face_infos.push(FaceInfo {
+            is_open,
+            orientation,
+            offset_distance,
+            constraint,
+            output_surface,
+            original_surface: surface,
+        });
+    }
+
+    // Collect edge and vertex incidence in deterministic shell order.
+    let mut edge_order: Vec<EdgeId<C>> = Vec::new();
+    let mut edge_index: HashMap<EdgeId<C>, usize> = HashMap::default();
+    let mut edge_records: Vec<EdgeRecord<C>> = Vec::new();
+    let mut vertex_order: Vec<VertexId<Point3>> = Vec::new();
+    let mut vertex_index: HashMap<VertexId<Point3>, usize> = HashMap::default();
+    let mut vertex_objects: Vec<Vertex<Point3>> = Vec::new();
+    let mut vertex_faces: Vec<Vec<usize>> = Vec::new();
+
+    for (face_idx, face) in faces.iter().enumerate() {
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                let edge_id = edge.id();
+                let record_idx = match edge_index.get(&edge_id) {
+                    Some(index) => *index,
+                    None => {
+                        let index = edge_records.len();
+                        edge_order.push(edge_id);
+                        edge_index.insert(edge_id, index);
+                        edge_records.push(EdgeRecord {
+                            canonical: edge.clone(),
+                            faces: Vec::new(),
+                        });
+                        index
+                    }
+                };
+                let record = edge_records
+                    .get_mut(record_idx)
+                    .ok_or(ShellError::InvalidOutput("edge record missing"))?;
+                if !record.faces.contains(&face_idx) {
+                    record.faces.push(face_idx);
+                }
+                for vertex in [edge.front(), edge.back()] {
+                    let vertex_id = vertex.id();
+                    let index = match vertex_index.get(&vertex_id) {
+                        Some(index) => *index,
+                        None => {
+                            let index = vertex_objects.len();
+                            vertex_order.push(vertex_id);
+                            vertex_index.insert(vertex_id, index);
+                            vertex_objects.push(vertex.clone());
+                            vertex_faces.push(Vec::new());
+                            index
+                        }
+                    };
+                    let incident = vertex_faces
+                        .get_mut(index)
+                        .ok_or(ShellError::InvalidOutput("vertex record missing"))?;
+                    if !incident.contains(&face_idx) {
+                        incident.push(face_idx);
+                    }
+                }
+            }
+        }
+    }
+    if edge_order.len() != edge_records.len() {
+        return Err(ShellError::InvalidOutput("edge index mismatch"));
+    }
+    for record in &edge_records {
+        if record.faces.len() != 2 {
+            return Err(ShellError::NotClosed);
+        }
+        let both_open = record
+            .faces
+            .iter()
+            .all(|index| face_infos.get(*index).is_some_and(|info| info.is_open));
+        if both_open {
+            return Err(ShellError::InvalidOpenFaces);
+        }
+    }
+
+    check_opposite_planar_walls(&faces, &face_infos, thickness, scale)?;
+    let original_volume = mesh_volume(solid, scale)?;
+
+    // Solve inner vertices.
+    let mut inner_vertices: Vec<Vertex<Point3>> = Vec::with_capacity(vertex_objects.len());
+    let mut inner_vertex_map: HashMap<VertexId<Point3>, Vertex<Point3>> = HashMap::default();
+    for (vertex_idx, outer_vertex) in vertex_objects.iter().enumerate() {
+        let incident = vertex_faces
+            .get(vertex_idx)
+            .ok_or(ShellError::InvalidOutput("vertex incidence missing"))?;
+        let point = outer_vertex.point();
+        let guess = initial_guess(point, incident, &face_infos);
+        let mut vertex_hints = vec![None; incident.len()];
+        let solved = solve_constraints(incident, &face_infos, guess, scale, &mut vertex_hints)?;
+        let vertex = Vertex::new(solved);
+        inner_vertex_map.insert(vertex_order[vertex_idx], vertex.clone());
+        inner_vertices.push(vertex);
+    }
+
+    // Solve inner edges and build the inner edge map.
+    let mut inner_edges: Vec<(bool, Edge<Point3, C>)> = Vec::with_capacity(edge_records.len());
+    for record in &edge_records {
+        let constraints = &record.faces;
+        let canonical_orientation = record.canonical.orientation();
+        let front_id = record.canonical.front().id();
+        let back_id = record.canonical.back().id();
+        let front_vertex = inner_vertex_map
+            .get(&front_id)
+            .ok_or(ShellError::InvalidOpenFaces)?
+            .clone();
+        let back_vertex = inner_vertex_map
+            .get(&back_id)
+            .ok_or(ShellError::InvalidOpenFaces)?
+            .clone();
+
+        let outer_curve = record.canonical.oriented_curve();
+        let (t0, t1) = outer_curve.range_tuple();
+        if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= f64::EPSILON {
+            return Err(ShellError::UnsupportedSurface);
+        }
+        const EDGE_SAMPLES: usize = 33;
+        let mut points = Vec::with_capacity(EDGE_SAMPLES);
+        let mut constraint_hints = vec![None; constraints.len()];
+        points.push(front_vertex.point());
+        for sample in 1..EDGE_SAMPLES - 1 {
+            let fraction = sample as f64 / (EDGE_SAMPLES - 1) as f64;
+            let t = t0 + (t1 - t0) * fraction;
+            let outer_point = outer_curve.evaluate(t);
+            let guess = initial_guess(outer_point, constraints, &face_infos);
+            let point = solve_constraints(
+                constraints,
+                &face_infos,
+                guess,
+                scale,
+                &mut constraint_hints,
+            )?;
+            points.push(point);
+        }
+        points.push(back_vertex.point());
+
+        let curve = if points_are_collinear(&points, scale) {
+            let (first, last) = (
+                points
+                    .first()
+                    .copied()
+                    .ok_or(ShellError::InvalidOutput("empty edge"))?,
+                points
+                    .last()
+                    .copied()
+                    .ok_or(ShellError::InvalidOutput("empty edge"))?,
+            );
+            C::from(Line(first, last))
+        } else {
+            let degree = 3usize.min(points.len() - 1);
+            let knots = KnotVector::uniform_knot(degree, points.len() - degree);
+            let parameter_points: Vec<(f64, Point3)> = points
+                .iter()
+                .enumerate()
+                .map(|(index, point)| (index as f64 / (points.len() - 1) as f64, *point))
+                .collect();
+            let interpolated = BsplineCurve::try_interpolate(knots, parameter_points)
+                .map_err(|_| ShellError::InvalidOutput("edge interpolation failed"))?;
+            let homogeneous: BsplineCurve<Vector4> = BsplineCurve::lift_up(interpolated);
+            C::from(NurbsCurve::new(homogeneous))
+        };
+        let inner_edge = Edge::try_new(&front_vertex, &back_vertex, curve)
+            .map_err(|_| ShellError::InvalidOutput("degenerate inner edge"))?;
+        inner_edges.push((canonical_orientation, inner_edge));
+    }
+
+    let mut new_faces: Vec<Face<Point3, C, S>> = Vec::new();
+    // Outer kept faces preserve their original geometry and ids.
+    for (face_idx, face) in faces.iter().enumerate() {
+        if !face_infos.get(face_idx).is_some_and(|info| !info.is_open) {
+            continue;
+        }
+        new_faces.push(face.clone());
+    }
+    // Inner kept faces, reversed onto their offset carriers.
+    for (face_idx, face) in faces.iter().enumerate() {
+        let info = face_infos
+            .get(face_idx)
+            .ok_or(ShellError::InvalidOutput("face info missing"))?;
+        if info.is_open {
+            continue;
+        }
+        let surface = info
+            .output_surface
+            .clone()
+            .ok_or(ShellError::InvalidOutput("offset surface missing"))?;
+        let mapped_wires = map_boundaries(face.absolute_boundaries(), &edge_records, &inner_edges)?;
+        let mut inner_face = Face::try_new(mapped_wires, surface)
+            .map_err(|_| ShellError::InvalidOutput("invalid inner face"))?;
+        if info.orientation {
+            inner_face.invert();
+        }
+        new_faces.push(inner_face);
+    }
+    // Rim faces: one per boundary wire of each open face.
+    for (face_idx, face) in faces.iter().enumerate() {
+        let info = face_infos
+            .get(face_idx)
+            .ok_or(ShellError::InvalidOutput("face info missing"))?;
+        if !info.is_open {
+            continue;
+        }
+        let outward_sign = if info.orientation { 1.0 } else { -1.0 };
+        for wire in face.boundaries() {
+            let mapped_wire = map_wire(&wire, &edge_records, &inner_edges)?;
+            let mapped_inverse = mapped_wire.inverse();
+            let orientation_sign =
+                wire_area_orientation(&wire, &info.original_surface, outward_sign)?;
+            let mut desired = if orientation_sign >= 0.0 {
+                vec![wire.clone(), mapped_inverse]
+            } else {
+                vec![mapped_inverse, wire.clone()]
+            };
+            if !info.orientation {
+                desired = desired.iter().map(|boundary| boundary.inverse()).collect();
+            }
+            let mut rim_face = Face::try_new(desired, info.original_surface.clone())
+                .map_err(|_| ShellError::InvalidOutput("invalid rim face"))?;
+            if !info.orientation {
+                rim_face.invert();
+            }
+            new_faces.push(rim_face);
+        }
+    }
+    if new_faces.is_empty() {
+        return Err(ShellError::InvalidOutput("no faces produced"));
+    }
+
+    let new_shell: Shell<Point3, C, S> = new_faces.into();
+    if new_shell.shell_condition() != ShellCondition::Closed {
+        return Err(ShellError::InvalidOutput("resulting shell is not closed"));
+    }
+    let result = Solid::try_new(vec![new_shell])
+        .map_err(|_| ShellError::InvalidOutput("resulting solid is invalid"))?;
+    if !result.is_geometric_consistent() {
+        return Err(ShellError::InvalidOutput(
+            "resulting solid is not geometrically consistent",
+        ));
+    }
+    let result_volume = mesh_volume(&result, scale)?;
+    if !(result_volume.is_finite() && result_volume > 0.0 && result_volume < original_volume) {
+        return Err(ShellError::WallTooThick);
+    }
+    if !winding_audit_passes(&result, scale)? {
+        return Err(ShellError::InvalidOutput(
+            "Antipodal generalized winding-number audit failed",
+        ));
+    }
+    Ok(result)
+}
+
+struct FaceInfo<S> {
+    is_open: bool,
+    orientation: bool,
+    offset_distance: f64,
+    constraint: PreparedSurface,
+    output_surface: Option<S>,
+    original_surface: S,
+}
+
+struct EdgeRecord<C> {
+    canonical: Edge<Point3, C>,
+    faces: Vec<usize>,
+}
+
+enum PreparedSurface {
+    Plane {
+        plane: Plane,
+    },
+    Cylinder {
+        nurbs: NurbsSurface<Vector4>,
+        center: Point3,
+        axis: Vector3,
+        radius: f64,
+        radial_sign: f64,
+    },
+    Nurbs {
+        nurbs: NurbsSurface<Vector4>,
+    },
+}
+
+impl PreparedSurface {
+    fn to_external_surface<S>(&self) -> S
+    where
+        S: From<Plane> + From<NurbsSurface<Vector4>>,
+    {
+        match self {
+            Self::Plane { plane } => S::from(*plane),
+            Self::Cylinder { nurbs, .. } | Self::Nurbs { nurbs } => S::from(nurbs.clone()),
+        }
+    }
+
+    fn value_and_gradient(
+        &self,
+        point: Point3,
+        hint: &mut Option<(f64, f64)>,
+    ) -> ShellResult<(f64, Vector3)> {
+        match self {
+            Self::Plane { plane } => {
+                let normal = plane.normal();
+                if !normal.magnitude().is_finite() || normal.magnitude() <= 0.5 {
+                    return Err(ShellError::InvalidOutput("degenerate plane normal"));
+                }
+                let value = normal.dot(point - plane.origin());
+                Ok((value, normal))
+            }
+            Self::Cylinder {
+                center,
+                axis,
+                radius,
+                ..
+            } => {
+                let relative = point - *center;
+                let radial = relative - *axis * relative.dot(*axis);
+                let length = radial.magnitude();
+                if !length.is_finite() || length <= TOLERANCE {
+                    return Err(ShellError::WallTooThick);
+                }
+                Ok((length - *radius, radial / length))
+            }
+            Self::Nurbs { nurbs } => {
+                let parameter = nearest_parameter(nurbs, point, *hint)?;
+                hint.replace(parameter);
+                let (u, v) = parameter;
+                let foot = nurbs.evaluate(u, v);
+                let normal = nurbs.normal(u, v);
+                if !normal.magnitude().is_finite() || normal.magnitude() <= 0.5 {
+                    return Err(ShellError::InvalidOutput("degenerate offset normal"));
+                }
+                let normal = normal.normalize();
+                let value = normal.dot(point - foot);
+                Ok((value, normal))
+            }
+        }
+    }
+}
+
+fn prepare_constraint<S>(
+    surface: &S,
+    offset_distance: f64,
+    is_open: bool,
+) -> ShellResult<PreparedSurface>
+where
+    S: ShapeOpsSurface,
+{
+    if is_open {
+        if let Some(AnalyticSurfaceKind::Plane(plane)) = surface.try_into_analytic_surface_kind() {
+            return Ok(PreparedSurface::Plane { plane });
+        }
+        let homogeneous = surface
+            .try_into_homogeneous_bspline_surface()
+            .ok_or(ShellError::UnsupportedSurface)?;
+        return Ok(PreparedSurface::Nurbs {
+            nurbs: NurbsSurface::new(homogeneous),
+        });
+    }
+    if let Some(kind) = surface.try_into_analytic_surface_kind() {
+        match kind {
+            AnalyticSurfaceKind::Plane(plane) => {
+                let translation = plane.normal() * offset_distance;
+                let offset_plane = Plane::new(
+                    plane.origin() + translation,
+                    plane.origin() + plane.axis_u() + translation,
+                    plane.origin() + plane.axis_v() + translation,
+                );
+                return Ok(PreparedSurface::Plane {
+                    plane: offset_plane,
+                });
+            }
+            AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => {
+                if let Some(cylinder) = detect_cylinder(surface, &extrusion) {
+                    let radius = cylinder.radius + offset_distance * cylinder.radial_sign;
+                    if !radius.is_finite() || radius <= TOLERANCE * 4.0 {
+                        return Err(ShellError::WallTooThick);
+                    }
+                    let scale_factor = radius / cylinder.radius;
+                    let homogeneous = surface
+                        .try_into_homogeneous_bspline_surface()
+                        .ok_or(ShellError::UnsupportedSurface)?;
+                    let transformed = scale_cylinder_control_points(
+                        homogeneous,
+                        cylinder.center,
+                        cylinder.axis,
+                        scale_factor,
+                    )?;
+                    return Ok(PreparedSurface::Cylinder {
+                        nurbs: NurbsSurface::new(transformed),
+                        center: cylinder.center,
+                        axis: cylinder.axis,
+                        radius,
+                        radial_sign: cylinder.radial_sign,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let fitted = fit_offset_surface(surface, offset_distance)?;
+    Ok(PreparedSurface::Nurbs { nurbs: fitted })
+}
+
+struct CylinderInfo {
+    center: Point3,
+    axis: Vector3,
+    radius: f64,
+    radial_sign: f64,
+}
+
+fn detect_cylinder<S>(surface: &S, extrusion: &HomogeneousExtrusionSurface) -> Option<CylinderInfo>
+where
+    S: ShapeOpsSurface,
+{
+    let vector = extrusion.vector;
+    let vector_length = vector.magnitude();
+    if !vector_length.is_finite() || vector_length <= TOLERANCE {
+        return None;
+    }
+    let axis = vector / vector_length;
+    let (t0, t1) = extrusion.curve_range;
+    if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= f64::EPSILON {
+        return None;
+    }
+    const CIRCLE_SAMPLES: usize = 7;
+    let mut samples = Vec::with_capacity(CIRCLE_SAMPLES);
+    for index in 0..CIRCLE_SAMPLES {
+        let t = t0 + (t1 - t0) * index as f64 / (CIRCLE_SAMPLES - 1) as f64;
+        let homogeneous = extrusion.curve.evaluate(t);
+        if !homogeneous.w.is_finite() || homogeneous.w.abs() <= TOLERANCE {
+            return None;
+        }
+        samples.push(homogeneous.to_point());
+    }
+    let axial_values: Vec<f64> = samples
+        .iter()
+        .map(|point| point.to_vec().dot(axis))
+        .collect();
+    let axial_min = axial_values.iter().copied().fold(f64::INFINITY, f64::min);
+    let axial_max = axial_values
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let axial_mean = 0.5 * (axial_min + axial_max);
+    let scale = axial_max.abs().max(axial_min.abs()).max(1.0);
+    if (axial_max - axial_min).abs() > 1.0e-5 * scale {
+        return None;
+    }
+    let reference_axis = if axis.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
+    };
+    let e1 = axis.cross(reference_axis).normalize();
+    let e2 = axis.cross(e1).normalize();
+    let projected: Vec<(f64, f64)> = samples
+        .iter()
+        .map(|point| {
+            let vector = point.to_vec();
+            (vector.dot(e1), vector.dot(e2))
+        })
+        .collect();
+    let (center_x, center_y) = circle_center(&projected)?;
+    let radius = projected
+        .iter()
+        .map(|&(x, y)| ((x - center_x).powi(2) + (y - center_y).powi(2)).sqrt())
+        .sum::<f64>()
+        / projected.len() as f64;
+    if !radius.is_finite() || radius <= TOLERANCE {
+        return None;
+    }
+    let tolerance = 1.0e-5 * radius.max(1.0);
+    if projected.iter().any(|&(x, y)| {
+        (((x - center_x).powi(2) + (y - center_y).powi(2)).sqrt() - radius).abs() > tolerance
+    }) {
+        return None;
+    }
+    let center = Point3::new(
+        e1.x * center_x + e2.x * center_y + axis.x * axial_mean,
+        e1.y * center_x + e2.y * center_y + axis.y * axial_mean,
+        e1.z * center_x + e2.z * center_y + axis.z * axial_mean,
+    );
+    let mid_curve = 0.5 * (t0 + t1);
+    let (extrusion_start, extrusion_end) = extrusion.extrusion_range;
+    let mid_extrusion = 0.5 * (extrusion_start + extrusion_end);
+    let (u, v) = match extrusion.curve_axis {
+        SurfaceParameterAxis::U => (mid_curve, mid_extrusion),
+        SurfaceParameterAxis::V => (mid_extrusion, mid_curve),
+    };
+    let point = surface.evaluate(u, v);
+    let normal = surface.normal(u, v);
+    if !normal.magnitude().is_finite() || normal.magnitude() <= 0.5 {
+        return None;
+    }
+    let relative = point - center;
+    let radial = relative - axis * relative.dot(axis);
+    if radial.magnitude() <= TOLERANCE {
+        return None;
+    }
+    let alignment = normal.normalize().dot(radial.normalize());
+    if alignment.abs() < 1.0e-6 {
+        return None;
+    }
+    let radial_sign = if alignment > 0.0 { 1.0 } else { -1.0 };
+    Some(CylinderInfo {
+        center,
+        axis,
+        radius,
+        radial_sign,
+    })
+}
+
+fn circle_center(points: &[(f64, f64)]) -> Option<(f64, f64)> {
+    for first in 0..points.len() {
+        for second in first + 1..points.len() {
+            for third in second + 1..points.len() {
+                let (ax, ay) = *points.get(first)?;
+                let (bx, by) = *points.get(second)?;
+                let (cx, cy) = *points.get(third)?;
+                let determinant = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+                if determinant.abs() <= 1.0e-12 {
+                    continue;
+                }
+                let a2 = ax * ax + ay * ay;
+                let b2 = bx * bx + by * by;
+                let c2 = cx * cx + cy * cy;
+                let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / determinant;
+                let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / determinant;
+                if ux.is_finite() && uy.is_finite() {
+                    return Some((ux, uy));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scale_cylinder_control_points(
+    mut surface: BsplineSurface<Vector4>,
+    center: Point3,
+    axis: Vector3,
+    factor: f64,
+) -> ShellResult<BsplineSurface<Vector4>> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return Err(ShellError::WallTooThick);
+    }
+    surface
+        .control_points_mut()
+        .try_for_each(|control_point| -> ShellResult<()> {
+            let weight = control_point.w;
+            if !weight.is_finite() || weight.abs() <= TOLERANCE {
+                return Err(ShellError::UnsupportedSurface);
+            }
+            let point = control_point.to_point();
+            let relative = point - center;
+            let axial = axis * relative.dot(axis);
+            let radial = relative - axial;
+            let point = point + radial * (factor - 1.0);
+            *control_point =
+                Vector4::new(point.x * weight, point.y * weight, point.z * weight, weight);
+            Ok(())
+        })?;
+    Ok(surface)
+}
+
+fn fit_offset_surface<S>(surface: &S, distance: f64) -> ShellResult<NurbsSurface<Vector4>>
+where
+    S: ShapeOpsSurface,
+{
+    let (u_range, v_range) = surface.try_range_tuple();
+    let ((u0, u1), (v0, v1)) = match (u_range, v_range) {
+        (Some(u_range), Some(v_range)) => (u_range, v_range),
+        _ => return Err(ShellError::UnsupportedSurface),
+    };
+    const CONTROLS: usize = 13;
+    const SAMPLES: usize = 25;
+    let degree = 3usize;
+    let knot_u = KnotVector::uniform_knot(degree, CONTROLS - degree);
+    let knot_v = KnotVector::uniform_knot(degree, CONTROLS - degree);
+    let mut samples = Vec::with_capacity(SAMPLES * SAMPLES);
+    for i in 0..SAMPLES {
+        let u_fraction = i as f64 / (SAMPLES - 1) as f64;
+        let u = u0 + (u1 - u0) * u_fraction;
+        for j in 0..SAMPLES {
+            let v_fraction = j as f64 / (SAMPLES - 1) as f64;
+            let v = v0 + (v1 - v0) * v_fraction;
+            let point = surface.evaluate(u, v);
+            let normal = surface.normal(u, v);
+            if !point.x.is_finite()
+                || !point.y.is_finite()
+                || !point.z.is_finite()
+                || !normal.x.is_finite()
+                || !normal.y.is_finite()
+                || !normal.z.is_finite()
+                || normal.magnitude() <= 0.5
+            {
+                return Err(ShellError::UnsupportedSurface);
+            }
+            let offset_point = point + normal.normalize() * distance;
+            samples.push(((u_fraction, v_fraction), offset_point));
+        }
+    }
+    let fitted = BsplineSurface::least_square((knot_u, knot_v), (degree, degree), &samples)
+        .map_err(|_| ShellError::UnsupportedSurface)?;
+    let homogeneous = fitted
+        .try_into_homogeneous_bspline_surface()
+        .ok_or(ShellError::UnsupportedSurface)?;
+    Ok(NurbsSurface::new(homogeneous))
+}
+
+fn nearest_parameter(
+    surface: &NurbsSurface<Vector4>,
+    point: Point3,
+    hint: Option<(f64, f64)>,
+) -> ShellResult<(f64, f64)> {
+    if let Some(hint) = hint
+        && let Some(found) = surface.search_nearest_parameter(point, hint, 8)
+    {
+        return Ok(found);
+    }
+    let hint = coarse_nearest_parameter(surface, point);
+    surface
+        .search_nearest_parameter(point, hint, 16)
+        .or_else(|| surface.search_nearest_parameter(point, None, 32))
+        .ok_or(ShellError::InvalidOutput(
+            "point projection onto offset surface failed",
+        ))
+}
+
+fn coarse_nearest_parameter(surface: &NurbsSurface<Vector4>, point: Point3) -> (f64, f64) {
+    let (u_range, v_range) = surface.try_range_tuple();
+    let ((u0, u1), (v0, v1)) = match (u_range, v_range) {
+        (Some(u_range), Some(v_range)) => (u_range, v_range),
+        _ => ((0.0, 1.0), (0.0, 1.0)),
+    };
+    const GRID: usize = 8;
+    let mut best = (u0, v0);
+    let mut best_distance = f64::INFINITY;
+    for i in 0..=GRID {
+        let u = u0 + (u1 - u0) * i as f64 / GRID as f64;
+        for j in 0..=GRID {
+            let v = v0 + (v1 - v0) * j as f64 / GRID as f64;
+            let distance = surface.evaluate(u, v).distance2(point);
+            if distance < best_distance {
+                best_distance = distance;
+                best = (u, v);
+            }
+        }
+    }
+    best
+}
+
+fn initial_guess<S>(point: Point3, face_indices: &[usize], face_infos: &[FaceInfo<S>]) -> Point3 {
+    let mut sum = Vector3::zero();
+    let mut count = 0usize;
+    for &face_idx in face_indices {
+        let Some(info) = face_infos.get(face_idx) else {
+            continue;
+        };
+        if info.offset_distance.abs() <= f64::EPSILON {
+            continue;
+        }
+        let offset = match &info.constraint {
+            PreparedSurface::Plane { plane } => plane.normal() * info.offset_distance,
+            PreparedSurface::Cylinder {
+                center,
+                axis,
+                radial_sign,
+                ..
+            } => {
+                let relative = point - *center;
+                let radial = relative - *axis * relative.dot(*axis);
+                let length = radial.magnitude();
+                if length <= TOLERANCE {
+                    continue;
+                }
+                let natural = radial / length * *radial_sign;
+                natural * info.offset_distance
+            }
+            PreparedSurface::Nurbs { .. } => Vector3::zero(),
+        };
+        sum += offset;
+        count += 1;
+    }
+    if count == 0 {
+        point
+    } else {
+        point + sum / count as f64
+    }
+}
+
+fn solve_constraints<S>(
+    constraints: &[usize],
+    face_infos: &[FaceInfo<S>],
+    guess: Point3,
+    scale: f64,
+    hints: &mut [Option<(f64, f64)>],
+) -> ShellResult<Point3> {
+    if constraints.is_empty() {
+        return Err(ShellError::InvalidOutput("vertex has no incident faces"));
+    }
+    if hints.len() != constraints.len() {
+        return Err(ShellError::InvalidOutput("constraint hint length mismatch"));
+    }
+    let mut point = guess;
+    let tolerance = 1.0e-9 * scale.max(1.0);
+    for _iteration in 0..48 {
+        let count = constraints.len();
+        let mut residuals = Vec::with_capacity(count);
+        let mut gradients = Vec::with_capacity(count);
+        let mut max_residual = 0.0_f64;
+        for (slot, &face_idx) in constraints.iter().enumerate() {
+            let info = face_infos
+                .get(face_idx)
+                .ok_or(ShellError::InvalidOutput("constraint face missing"))?;
+            let hint = hints
+                .get_mut(slot)
+                .ok_or(ShellError::InvalidOutput("constraint hint missing"))?;
+            let (value, gradient) = info.constraint.value_and_gradient(point, hint)?;
+            if !value.is_finite() || !gradient.magnitude().is_finite() {
+                return Err(ShellError::WallTooThick);
+            }
+            max_residual = max_residual.max(value.abs());
+            residuals.push(value);
+            gradients.push(gradient);
+        }
+        if max_residual <= tolerance {
+            return Ok(point);
+        }
+        // Solve min ||dx|| subject to J dx = -f.
+        // dx = J^T (J J^T + lambda I)^-1 (-f).
+        let mut matrix = vec![vec![0.0; count]; count];
+        let mut max_diagonal = 1.0_f64;
+        for row in 0..count {
+            for column in 0..count {
+                let value = gradients[row].dot(gradients[column]);
+                matrix[row][column] = value;
+                if row == column {
+                    max_diagonal = max_diagonal.max(value);
+                }
+            }
+        }
+        let regularization = 1.0e-12 * max_diagonal;
+        for (index, row) in matrix.iter_mut().enumerate() {
+            row[index] += regularization;
+            row.push(-residuals[index]);
+        }
+        gaussian_solve_in_place(&mut matrix)?;
+        let multipliers: Vec<f64> = matrix.iter().map(|row| row[count]).collect();
+        let mut step = Vector3::zero();
+        for (row, multiplier) in gradients.iter().zip(multipliers.iter()) {
+            step += *row * *multiplier;
+        }
+        if !step.x.is_finite() || !step.y.is_finite() || !step.z.is_finite() {
+            return Err(ShellError::WallTooThick);
+        }
+        let step_length = step.magnitude();
+        let max_step = scale.max(1.0) * 0.5;
+        let step = if step_length > max_step {
+            step * (max_step / step_length)
+        } else {
+            step
+        };
+        point += step;
+        if point.x.is_infinite() || point.y.is_infinite() || point.z.is_infinite() {
+            return Err(ShellError::WallTooThick);
+        }
+    }
+    // Re-check residual after the iteration budget.
+    let mut points = Vec::with_capacity(constraints.len());
+    for (slot, &face_idx) in constraints.iter().enumerate() {
+        let info = face_infos
+            .get(face_idx)
+            .ok_or(ShellError::InvalidOutput("constraint face missing"))?;
+        let hint = hints
+            .get_mut(slot)
+            .ok_or(ShellError::InvalidOutput("constraint hint missing"))?;
+        points.push(info.constraint.value_and_gradient(point, hint)?.0.abs());
+    }
+    if points
+        .iter()
+        .all(|residual| *residual <= tolerance * 1024.0)
+    {
+        Ok(point)
+    } else {
+        Err(ShellError::WallTooThick)
+    }
+}
+
+fn gaussian_solve_in_place(matrix: &mut [Vec<f64>]) -> ShellResult<()> {
+    let size = matrix.len();
+    for column in 0..size {
+        let mut pivot_row = column;
+        let mut pivot_abs = 0.0_f64;
+        for row in column..size {
+            let value = matrix
+                .get(row)
+                .and_then(|line| line.get(column))
+                .unwrap_or(0.0)
+                .abs();
+            if value > pivot_abs {
+                pivot_abs = value;
+                pivot_row = row;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs <= f64::MIN_POSITIVE {
+            return Err(ShellError::WallTooThick);
+        }
+        if pivot_row != column {
+            matrix.swap(column, pivot_row);
+        }
+        let pivot = matrix
+            .get(column)
+            .and_then(|line| line.get(column))
+            .ok_or(ShellError::WallTooThick)?;
+        for row in column + 1..size {
+            let factor = matrix
+                .get(row)
+                .and_then(|line| line.get(column))
+                .ok_or(ShellError::WallTooThick)?
+                / pivot;
+            for entry in column..=size {
+                let upper = matrix
+                    .get(column)
+                    .and_then(|line| line.get(entry))
+                    .unwrap_or(0.0);
+                if let Some(line) = matrix.get_mut(row)
+                    && let Some(value) = line.get_mut(entry)
+                {
+                    *value -= factor * upper;
+                }
+            }
+        }
+    }
+    for row in (0..size).rev() {
+        let mut value = matrix
+            .get(row)
+            .and_then(|line| line.get(size))
+            .ok_or(ShellError::WallTooThick)?;
+        for column in row + 1..size {
+            let coefficient = matrix
+                .get(row)
+                .and_then(|line| line.get(column))
+                .unwrap_or(0.0);
+            let solution = matrix
+                .get(column)
+                .and_then(|line| line.get(size))
+                .unwrap_or(0.0);
+            value -= coefficient * solution;
+        }
+        let diagonal = matrix
+            .get(row)
+            .and_then(|line| line.get(row))
+            .ok_or(ShellError::WallTooThick)?;
+        if diagonal.abs() <= f64::MIN_POSITIVE {
+            return Err(ShellError::WallTooThick);
+        }
+        if let Some(line) = matrix.get_mut(row)
+            && let Some(entry) = line.get_mut(size)
+        {
+            *entry = value / diagonal;
+        }
+    }
+    Ok(())
+}
+
+fn points_are_collinear(points: &[Point3], scale: f64) -> bool {
+    let (Some(first), Some(last)) = (points.first().copied(), points.last().copied()) else {
+        return false;
+    };
+    let chord = last - first;
+    let length = chord.magnitude();
+    if !length.is_finite() || length <= TOLERANCE {
+        return false;
+    }
+    let direction = chord / length;
+    let tolerance = 1.0e-7 * scale.max(1.0);
+    points.iter().all(|point| {
+        let relative = *point - first;
+        let perpendicular = relative - direction * relative.dot(direction);
+        perpendicular.magnitude() <= tolerance
+    })
+}
+
+fn map_boundaries<C>(
+    boundaries: &[Wire<Point3, C>],
+    edge_records: &[EdgeRecord<C>],
+    inner_edges: &[(bool, Edge<Point3, C>)],
+) -> ShellResult<Vec<Wire<Point3, C>>>
+where
+    C: Clone,
+{
+    boundaries
+        .iter()
+        .map(|wire| map_wire(wire, edge_records, inner_edges))
+        .collect()
+}
+
+fn map_wire<C>(
+    wire: &Wire<Point3, C>,
+    edge_records: &[EdgeRecord<C>],
+    inner_edges: &[(bool, Edge<Point3, C>)],
+) -> ShellResult<Wire<Point3, C>>
+where
+    C: Clone,
+{
+    let mut edges = Vec::with_capacity(wire.len());
+    for edge in wire.iter() {
+        let record_index = edge_records
+            .iter()
+            .position(|record| record.canonical.id() == edge.id())
+            .ok_or(ShellError::InvalidOutput("edge record not found"))?;
+        let (canonical_orientation, inner_edge) = inner_edges
+            .get(record_index)
+            .ok_or(ShellError::InvalidOutput("inner edge not found"))?;
+        let mapped = if edge.orientation() == *canonical_orientation {
+            inner_edge.clone()
+        } else {
+            inner_edge.inverse()
+        };
+        edges.push(mapped);
+    }
+    Ok(edges.into())
+}
+
+fn wire_area_orientation<C, S>(
+    wire: &Wire<Point3, C>,
+    surface: &S,
+    outward_sign: f64,
+) -> ShellResult<f64>
+where
+    C: ParametricCurve3D + BoundedCurve<Point = Point3> + Invertible,
+    S: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let mut points = Vec::new();
+    for edge in wire.iter() {
+        let curve = edge.oriented_curve();
+        let (t0, t1) = curve.range_tuple();
+        if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= f64::EPSILON {
+            return Err(ShellError::UnsupportedSurface);
+        }
+        const SAMPLES: usize = 6;
+        for sample in 0..SAMPLES {
+            let t = t0 + (t1 - t0) * sample as f64 / SAMPLES as f64;
+            points.push(curve.evaluate(t));
+        }
+    }
+    if points.len() < 3 {
+        return Err(ShellError::InvalidOutput("degenerate rim wire"));
+    }
+    let center = points
+        .iter()
+        .fold(Point3::origin(), |sum, point| sum + point.to_vec())
+        / points.len() as f64;
+    let mut area_vector = Vector3::zero();
+    for index in 0..points.len() {
+        let next = (index + 1) % points.len();
+        let first = points[index] - center;
+        let second = points[next] - center;
+        area_vector += first.cross(second);
+    }
+    let sample_point = points[0];
+    let (u, v) = surface
+        .search_nearest_parameter(sample_point, None, 64)
+        .ok_or(ShellError::InvalidOutput(
+            "rim wire does not lie on its carrier",
+        ))?;
+    let normal = surface.normal(u, v);
+    if normal.magnitude() <= 0.5 {
+        return Err(ShellError::InvalidOutput("degenerate rim carrier normal"));
+    }
+    let normal = normal.normalize() * outward_sign;
+    Ok(area_vector.dot(normal))
+}
+
+struct PlanarWall {
+    outward_normal: Vector3,
+    origin: Point3,
+    vertices: Vec<Point3>,
+}
+
+fn check_opposite_planar_walls<C, S>(
+    faces: &[Face<Point3, C, S>],
+    face_infos: &[FaceInfo<S>],
+    thickness: f64,
+    scale: f64,
+) -> ShellResult<()>
+where
+    S: ShapeOpsSurface,
+{
+    let mut walls = Vec::new();
+    for (face_idx, face) in faces.iter().enumerate() {
+        let Some(info) = face_infos.get(face_idx) else {
+            continue;
+        };
+        if info.is_open {
+            continue;
+        }
+        let Some(kind) = info.original_surface.try_into_analytic_surface_kind() else {
+            continue;
+        };
+        let AnalyticSurfaceKind::Plane(plane) = kind else {
+            continue;
+        };
+        let orientation_sign = if info.orientation { 1.0 } else { -1.0 };
+        let outward_normal = plane.normal() * orientation_sign;
+        if !outward_normal.magnitude().is_finite() || outward_normal.magnitude() <= 0.5 {
+            continue;
+        }
+        let vertices: Vec<Point3> = face
+            .absolute_boundaries()
+            .iter()
+            .flat_map(|wire| wire.iter())
+            .flat_map(|edge| [edge.front().point(), edge.back().point()])
+            .collect();
+        if vertices.is_empty() {
+            continue;
+        }
+        walls.push(PlanarWall {
+            outward_normal: outward_normal.normalize(),
+            origin: plane.origin(),
+            vertices,
+        });
+    }
+    for first in 0..walls.len() {
+        for second in first + 1..walls.len() {
+            let (Some(left), Some(right)) = (walls.get(first), walls.get(second)) else {
+                continue;
+            };
+            if left.outward_normal.dot(right.outward_normal) > -1.0 + 1.0e-9 {
+                continue;
+            }
+            let reference = if left.outward_normal.x.abs() < 0.9 {
+                Vector3::unit_x()
+            } else {
+                Vector3::unit_y()
+            };
+            let axis_u = left.outward_normal.cross(reference).normalize();
+            let axis_v = left.outward_normal.cross(axis_u).normalize();
+            let gap = (right.origin - left.origin).dot(left.outward_normal).abs();
+            if gap <= TOLERANCE * 4.0 {
+                continue;
+            }
+            let (left_min_u, left_max_u, left_min_v, left_max_v) =
+                projected_bounds(&left.vertices, axis_u, axis_v);
+            let (right_min_u, right_max_u, right_min_v, right_max_v) =
+                projected_bounds(&right.vertices, axis_u, axis_v);
+            let tolerance = 1.0e-9 * scale.max(1.0);
+            if left_max_u < right_min_u - tolerance
+                || right_max_u < left_min_u - tolerance
+                || left_max_v < right_min_v - tolerance
+                || right_max_v < left_min_v - tolerance
+            {
+                continue;
+            }
+            if 2.0 * thickness >= gap - tolerance {
+                return Err(ShellError::WallTooThick);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn projected_bounds(points: &[Point3], axis_u: Vector3, axis_v: Vector3) -> (f64, f64, f64, f64) {
+    points.iter().fold(
+        (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ),
+        |(min_u, max_u, min_v, max_v), point| {
+            let vector = point.to_vec();
+            let u = vector.dot(axis_u);
+            let v = vector.dot(axis_v);
+            (min_u.min(u), max_u.max(u), min_v.min(v), max_v.max(v))
+        },
+    )
+}
+
+fn solid_scale<C, S>(solid: &Solid<Point3, C, S>) -> f64 {
+    let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for vertex in solid.vertex_iter() {
+        let point = vertex.point();
+        min.x = min.x.min(point.x);
+        min.y = min.y.min(point.y);
+        min.z = min.z.min(point.z);
+        max.x = max.x.max(point.x);
+        max.y = max.y.max(point.y);
+        max.z = max.z.max(point.z);
+    }
+    if !(min.x.is_finite() && max.x.is_finite()) {
+        return 1.0;
+    }
+    (max - min).magnitude().max(1.0)
+}
+
+fn mesh_tolerance(scale: f64) -> f64 {
+    (scale * 1.0e-3).clamp(1.0e-5, 1.0e-2)
+}
+
+fn mesh_volume<C, S>(solid: &Solid<Point3, C, S>, scale: f64) -> ShellResult<f64>
+where
+    C: ParametricCurve3D
+        + BoundedCurve<Point = Point3>
+        + ParameterDivision1D<Point = Point3>
+        + Send
+        + Sync,
+    S: ParametricSurface3D
+        + ParameterDivision2D
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + Send
+        + Sync,
+{
+    let tolerance = mesh_tolerance(scale);
+    let polygon = solid.triangulation(tolerance).to_polygon();
+    let volume = polygon.volume();
+    if !volume.is_finite() {
+        return Err(ShellError::InvalidOutput("non-finite tessellated volume"));
+    }
+    Ok(volume)
+}
+
+fn winding_audit_passes<C, S>(solid: &Solid<Point3, C, S>, scale: f64) -> ShellResult<bool>
+where
+    C: ParametricCurve3D
+        + BoundedCurve<Point = Point3>
+        + ParameterDivision1D<Point = Point3>
+        + Send
+        + Sync,
+    S: ParametricSurface3D
+        + ParameterDivision2D
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + Send
+        + Sync,
+{
+    let tolerance = mesh_tolerance(scale);
+    let triangulated = solid.triangulation(tolerance);
+    let weld_epsilon = scale.max(1.0) * 1.0e-8;
+    let mut vertices: Vec<Point3> = Vec::new();
+    let mut lookup: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+    let mut triangles: Vec<[usize; 3]> = Vec::new();
+    let mut triangle_points: Vec<[Point3; 3]> = Vec::new();
+    for shell in triangulated.boundaries() {
+        for face in shell.face_iter() {
+            let Some(mesh) = face.surface() else {
+                continue;
+            };
+            let local: Vec<usize> = mesh
+                .positions()
+                .iter()
+                .map(|point| {
+                    let key = [
+                        (point.x / weld_epsilon).round() as i64,
+                        (point.y / weld_epsilon).round() as i64,
+                        (point.z / weld_epsilon).round() as i64,
+                    ];
+                    *lookup.entry(key).or_insert_with(|| {
+                        vertices.push(*point);
+                        vertices.len() - 1
+                    })
+                })
+                .collect();
+            let flip = !face.orientation();
+            for triangle in mesh.faces().triangle_iter() {
+                let [a, b, c] = triangle.map(|vertex| local[vertex.pos]);
+                let indices = if flip { [a, c, b] } else { [a, b, c] };
+                let (Some(pa), Some(pb), Some(pc)) = (
+                    vertices.get(indices[0]),
+                    vertices.get(indices[1]),
+                    vertices.get(indices[2]),
+                ) else {
+                    return Err(ShellError::InvalidOutput("mesh index out of range"));
+                };
+                triangles.push(indices);
+                triangle_points.push([pa, pb, pc]);
+            }
+        }
+    }
+    if triangles.len() < 4 {
+        return Err(ShellError::InvalidOutput(
+            "tessellation produced no triangles",
+        ));
+    }
+    let winding_mesh = WindingMesh::new(&vertices, &triangles);
+    const MAX_PROBES: usize = 24;
+    let stride = triangles.len().div_ceil(MAX_PROBES).max(1);
+    let delta = scale.max(1.0) * 1.0e-3;
+    let mut sampled = 0usize;
+    for index in (0..triangles.len()).step_by(stride) {
+        let Some([a, b, c]) = triangle_points.get(index) else {
+            continue;
+        };
+        let normal = (b - a).cross(c - a);
+        let normal_length = normal.magnitude();
+        if !normal_length.is_finite() || normal_length <= f64::MIN_POSITIVE {
+            continue;
+        }
+        let normal = normal / normal_length;
+        let centroid = Point3::new(
+            (a.x + b.x + c.x) / 3.0,
+            (a.y + b.y + c.y) / 3.0,
+            (a.z + b.z + c.z) / 3.0,
+        );
+        for side in [-1.0_f64, 1.0_f64] {
+            let probe = centroid + normal * (delta * side);
+            let winding = winding_mesh.winding_number(probe);
+            if !winding.is_finite() {
+                return Ok(false);
+            }
+            let defect = (winding - winding.round()).abs();
+            if defect > 0.05 || winding < -0.5 || winding.abs() > 1.05 {
+                return Ok(false);
+            }
+        }
+        sampled += 1;
+    }
+    Ok(sampled > 0)
+}
