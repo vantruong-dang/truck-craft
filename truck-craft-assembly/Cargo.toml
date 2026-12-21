@@ -1,12 +1,13 @@
 [package]
 name = "truck-craft-assembly"
-version = "0.4.3"
+version = "0.1.0"
 authors = ["Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
 rust-version.workspace = true
 description = "Assembly data structures using a directed acyclic graph (DAG)"
 repository.workspace = true
 license.workspace = true
+readme = "README.md"
 
 keywords = ["truck", "graphics"]
 categories = ["graphics"]

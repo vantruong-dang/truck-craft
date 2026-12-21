@@ -1,12 +1,13 @@
 [package]
 name = "truck-craft-wasm"
-version = "0.4.3"
+version = "0.1.0"
 authors = ["Yoshinori Tanimura <tanimura@ricos.co.jp>", "Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
 rust-version.workspace = true
 description = "WebAssembly/JavaScript bindings"
 repository.workspace = true
 license.workspace = true
+readme = "README.md"
 
 keywords = ["truck", "graphics"]
 categories = ["graphics"]

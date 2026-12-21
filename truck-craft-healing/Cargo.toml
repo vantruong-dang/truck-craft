@@ -1,12 +1,13 @@
 [package]
 name = "truck-craft-healing"
-version = "0.4.3"
+version = "0.1.0"
 authors = ["Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
 rust-version.workspace = true
 description = "Shape healing for solids imported from other CAD systems"
 repository.workspace = true
 license.workspace = true
+readme = "README.md"
 
 keywords = ["truck", "graphics"]
 categories = ["graphics"]

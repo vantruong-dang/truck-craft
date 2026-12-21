@@ -1,12 +1,13 @@
 [package]
 name = "truck-craft-solid"
-version = "0.4.3"
+version = "0.1.0"
 authors = ["Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
 rust-version.workspace = true
 description = "Boolean operations for solids"
 repository.workspace = true
 license.workspace = true
+readme = "README.md"
 
 keywords = ["truck", "graphics"]
 categories = ["graphics"]

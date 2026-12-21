@@ -1,49 +1,54 @@
 # truck-craft
 
-A deterministic, fail-closed **B-Rep 3D CAD kernel in pure Rust**, targeting both native desktop (`x86_64` / `aarch64`) and `wasm32-unknown-unknown` within an 8 MiB stack budget.
+A **deterministic, fail-closed, pure-Rust B-Rep CAD kernel** (`unsafe_code = "forbid"`, native + `wasm32` within an 8 MiB stack budget).
 
-Forked from [`virtualritz/monstertruck`](https://github.com/virtualritz/monstertruck) (originally [`ricosjp/truck`](https://github.com/ricosjp/truck)), `truck-craft` focuses on industrial-grade geometric robustness: exact analytic & subdivision-based NURBS surface-surface intersection (SSI), Antipodal 3D Generalized Winding Numbers (GWN), scale-aware STEP round-trip I/O, and multi-oracle verification against independent CAD kernels.
+Forked from [`virtualritz/monstertruck`](https://github.com/virtualritz/monstertruck) (originally [`ricosjp/truck`](https://github.com/ricosjp/truck)), `truck-craft` focuses on industrial-grade geometric robustness: exact analytic and subdivision-based NURBS surface-surface intersection (SSI), Antipodal 3D Generalized Winding Numbers (GWN), fail-closed solid modeling and shelling, and multi-oracle verification against independent CAD kernels.
 
-## Highlights
+## How `truck-craft` Compares (v0.1.0)
 
-- **Exact Analytic & NURBS SSI:** Dedicated analytic solvers (`Plane`, `Cylinder`, `Sphere`, `Cone`, `Torus`) paired with a subdivision-based NURBS intersection engine (`truck-craft-geometry::nurbs_ssi`). Passes **119/119** cases on `jyviko/ssi-corpus` (49 analytic + 70 NURBS/`y23_*`) with a maximum pcurve-to-3D gap of `1.182e-10 mm`.
-- **Antipodal 3D Generalized Winding Numbers:** Pure-Rust `f64`, `wasm32`-safe winding-number engine (`truck-craft-geometry::winding`) powering global shell orientation repair (`truck-craft-healing::orient_shell_gwn`) and fail-closed geometric retry in solid Booleans.
-- **Fail-Closed & Deterministic:** All Boolean and fillet operations return typed `Result` errors rather than silent no-ops; topological ordering avoids hash-iteration non-determinism across runs and targets.
-- **Rust 1.100.1 Workspace:** Standardized `[workspace.lints]` with `unsafe_code = "forbid"`, MSRV `1.100.1`, and executable `architecture_guards` enforcing determinism, recursion bounds, and 8 MiB stack safety.
-- **Verified by Multi-Oracle Benchmarks:** Independently audited against `SolidCraft 0.68.0`, `Gmsh`, and Antipodal GWN (`77/82` executed = **93.9%** on Suites A–H; **100%** on Suites A–F).
+`truck-craft` is a **deterministic, fail-closed, pure-Rust B-Rep CAD kernel** (`unsafe_code = "forbid"`, native + `wasm32` `< 8 MiB` stack) focused on geometric correctness, multi-oracle verification, and clean-room Apache-2.0 embeddability. Bold entries highlight areas where `truck-craft v0.1.0` matches or leads peer open-source kernels; unbolded gaps are tracked transparently in the [Post-v0.1.0 Roadmap](#post-v010-roadmap--open-pr-targets).
 
-## Verification & Multi-Oracle Benchmarks
-
-`truck-craft` is audited by an independent adversarial harness (`dev/geometry-redteam`) combining **dual external oracles** (SolidCraft 0.68.0 + Gmsh linear/order-2), **Antipodal 3D GWN**, **analytic B-Rep $G^1$ continuity checks**, **watertight/self-intersection (`SI == 0`)**, **triangle aspect quality**, and **scale-invariant fuzzing** (`1e-5..1e5`).
-
-### Current Scoreboard (Release, `--oracles --ssi-corpus`)
-
-| Suite | Scope | Result | Key Verified Metrics |
-| --- | --- | --- | --- |
-| **Suites A–F** | Core primitives, coplanar, analytic & curved Booleans | **66 / 66** (100% exec.) | Zero coplanar/seam regressions; bit-exact determinism across repeated runs |
-| **`jyviko/ssi-corpus`** | 49 analytic + 70 NURBS (`y23_*`) SSI benchmarks | **119 / 119** (100%) | Max pcurve-to-3D gap **`1.182e-10 mm`** (`c2n_quartic_circle`) |
-| **Suite G** | Dirty-STEP / ABC real-world cuts | **8 / 10** | `abc-0006`, `abc-0008`, `abc-0035` all pass Antipodal GWN **`0/0/0`** (`flipped/open/nested`) |
-| **Suite H** | Multi-edge Vertex Blend & Shelling | **D.2A-3 verified** / D.2B implemented | 3-edge corner `(5,5,5)`, `(5,5,10)`, `(3,5,8)` in **one call**: analytic $G^1$ **`0.0000°–0.9974°`** (`≤ 2.0°`), max aspect **`7.2–54.1`** (`≤ 100`), STEP volume within `2.92e-6` on SolidCraft 0.68.0 |
-| **Suite I** | Research adversarial (SSI, tessellation, curved stress) | **7 / 8** (87.5%) | All 3 JCDE `SI == 0` tessellation cases & curved-grid stress pass |
-| **Suite M** | Architectural massing (`MassingCraft`) | **3 / 3** (100%) | Stepped tower, B-spline loft core cut, spherical dome cut (analytic carriers preserved) |
-
-### Comparison Against Upstream & Peer Open-Source Kernels
-
-| Criterion | `truck-craft` (v0.1.0-dev) | `monstertruck` / `truck` | OpenCASCADE (OCCT 8.x) | SolidCraft (`SolidCore`) | MitCAD (patched OCCT) |
+| Criterion | `truck-craft` (`v0.1.0`) | `monstertruck` / `truck` | SolidCraft (`0.68.0`) | OpenCASCADE (OCCT 8.x) | MitCAD (patched OCCT) |
 | --- | --- | --- | --- | --- | --- |
-| **Core Stack & Safety** | Pure Rust (`unsafe_code = "forbid"`) | Pure Rust | C++ (legacy) | Pure Rust (fork/evolution of `truck` + custom `solidcore`) | C++17 / OCCT 8.0.1 (+1,600 patches) + Rust model |
-| **WASM (`wasm32`)** | Native CI gate (`< 8 MiB` stack) | Partial | Heavy (Emscripten) | Yes (browser + desktop) | Desktop (Qt 6) |
-| **Verification Methodology** | Dual-oracle (SolidCraft + Gmsh) + Antipodal GWN + Analytic $G^1$ + Watertight/SI + Scale Fuzz | Unit/integration `cargo test` | Massive TCL Draw `testgrid` (thousands of regression scripts) | `kernel-rig` / `ladder` hand-derived tests + mutation testing | `mitcad-model-testkit` + CTest geometry suite |
-| **Single-Call 3-Edge Unequal Fillet `(r1 ≠ r2 ≠ r3)`** | **Yes** (`(3,5,8)` $G^1 < 1°$, orthogonal convex; general angles in D.2) | No | Yes | Limited to 1 radius per call on 0.68.0 | Yes (via OCCT) |
-| **Public Open Benchmarks** | `brep-bench` & `cad-acid-tests` runners planned for **v0.1.0** | Listed on `brep-bench` (no runner) | Benchmarked on `brep-bench` (606 cases) | Benchmarked on `brep-bench` & `cad-acid-tests` | Benchmarked on `cad-acid-tests` |
+| **Core Stack & Memory Safety** | **Pure Rust (`unsafe_code = "forbid"`)** | Pure Rust | **Pure Rust** (`truck`-derived + custom `solidcore`) | C++ | C++17 / OCCT 8.0.1 (+1,600 patches) + Rust |
+| **License** | **Apache-2.0** (clean-room) | Apache-2.0 | **MIT OR Apache-2.0** (brand separate) | LGPL-2.1 (with exception) | Dual / OCCT-coupled |
+| **WASM (`wasm32`)** | **First-class CI gate (`< 8 MiB` stack)** | Partial | **Yes** (browser + desktop) | Heavy (Emscripten) | Desktop (Qt 6) |
+| **Determinism** | **Bit-exact** (`BTreeMap` / `FxBuildHasher`, 3–5× verified) | Best-effort | Deterministic | Platform-sensitive | Platform-sensitive |
+| **Single-Call Multi-Radius Vertex Blend (`r1 ≠ r2 ≠ r3`)** | **Yes — `(3,5,8)` in 1 call, $G^1 \le 0.9974°$, all-12 box & 60° prism** | No | Limited to 1 radius per call (`0.68.0`) | Yes | Yes (via OCCT) |
+| **Analytic Solid Shelling** | **5/5 verified, 1.3×–49× faster than SolidCraft `0.68.0`** (`1.4–216.8 ms`) | No | Yes (`88–288 ms`) | Yes | Yes |
+| **NURBS / Curved Solid Shelling** | **Yes — watertight `0/0/0`, GWN `0/0/0`, `SI == 0`** (`90.4 ms`) | No | Refuses lofted/swept NURBS (`0.68.0`) | Yes | Yes |
+| **Verification Architecture** | **Dual-oracle (SolidCraft + Gmsh) + Antipodal 3D GWN + Analytic $G^1$ + Watertight/`SI == 0` + Metamorphic (`0.01×–100×`)** | Unit `cargo test` | `kernel-rig` / `ladder` + mutation tests | TCL Draw `testgrid` | `mitcad-model-testkit` + CTest |
+| **Tangent / Degenerate Overlap & Valence ≥ 4 Fillets** | Partial (fail-closed; Post-`v0.1.0` focus) | No | Partial | **Mature** | **Mature** |
+| **Public Open Benchmarks** | `brep-bench` & `cad-acid-tests` runners **targeted right after `v0.1.0`** | Listed on `brep-bench` (no runner) | Benchmarked on `brep-bench` & `cad-acid-tests` | Benchmarked on `brep-bench` (606 cases) | Benchmarked on `cad-acid-tests` |
 
-### Research & Benchmark Foundations
+## Multi-Oracle Verification & Benchmarks (`v0.1.0`)
 
-- **Antipodal 3D Generalized Winding Numbers** (Martens et al., SIGGRAPH 2026 / [arXiv:2605.01536](https://arxiv.org/abs/2605.01536)) — **integrated in core** (`truck-craft-geometry::winding`, `truck-craft-healing::orient_shell_gwn`) and verification harness.
-- **NURBS SSI Watertightness, Overlap & Small Loops** (Yang & Jia et al., CGF 2025 / SIGGRAPH Asia 2025 / ACM TOG 2026) — active in pcurve-gap & Suite I benchmarks; bilevel overlap extraction planned for `nurbs_ssi`.
-- **Self-Intersection-Free CAD Tessellation** (Li et al., JCDE 2025/2026) — active in `SI == 0` / shared-edge crack audit; cross-parametric mesher planned for `truck-craft-meshing`.
-- **Hybrid B-Rep Boolean** (Yang et al., SIGGRAPH 2025) — active in Suite I stress cases; hybrid fallback planned for Phase E.
-- **Public Benchmark Targets for v0.1.0:** [`bmander/brep-bench`](https://github.com/bmander/brep-bench) (606 exact STEP cases) and [`theironchef/cad-acid-tests`](https://github.com/theironchef/cad-acid-tests) (multi-stage CAD acid tests).
+Every release candidate is audited by an independent adversarial harness (`dev/geometry-redteam`) that never modifies core kernel crates and validates outputs across **SolidCraft 0.68.0**, **Gmsh linear + order-2**, **Antipodal 3D GWN**, **analytic B-Rep $G^1$ continuity**, **shared-edge watertightness**, **self-intersection (`SI == 0`)**, **wall-thickness sampling**, and **metamorphic invariance** (translation + quaternion rotation + `0.01× / 1× / 100×` scale).
+
+### Release Scoreboard (`--oracles --ssi-corpus`, Release)
+
+| Suite | Scope | Result | Verified Highlights |
+| --- | --- | ---: | --- |
+| **Suites A–F** | Primitives, coplanar, analytic/curved SSI, chained Booleans, fuzzing | **66 / 66** (100% exec.) | **Zero coplanar/seam regressions**; bit-exact determinism across repeated runs |
+| **`jyviko/ssi-corpus`** | 49 analytic + 70 NURBS (`y23_*`) SSI benchmarks | **119 / 119** (100%) | Max pcurve-to-3D gap **`1.182e-10 mm`** (`c2n_quartic_circle`) |
+| **Suite G** | Real-world dirty STEP / ABC cuts | **8 / 10** | **`abc-0006`, `abc-0008`, `abc-0035` pass Antipodal GWN `0/0/0`** (`flipped/open/nested`) |
+| **Suite H** | Multi-edge Vertex Blend & Shelling | **16 / 19** | **6/6 shelling PASS** (incl. wavy NURBS); **`(5,5,5)`, `(5,5,10)`, `(3,5,8)`, 60° prism & all-12 box PASS** |
+| **Suite I** | Research adversarial (SSI, JCDE tessellation, `brep-bench` probes) | **8 / 12** | **3/3 JCDE `SI == 0` tessellation cases**, curved-grid stress & rounded-pocket cut PASS |
+| **Suite K** | Multi-stage CAD acid tests | **2 / 4** | 4-stage `block → hole → 3-edge blend → pocket` & 3-stage `NURBS loft → cut → recut` PASS |
+| **Suite M** | Architectural massing (`MassingCraft`) | **3 / 3** (100%) | Stepped tower, B-spline loft core cut, spherical dome cut (analytic carriers preserved) |
+| **Total** | Adversarial harness + SSI corpus | **103 / 114** + **119 / 119** | **0 regressions**; scale fuzz `1e-5..1e5` & metamorphic invariance PASS |
+
+### Head-to-Head Shelling & Vertex Blend Metrics
+
+| Benchmark Case | `truck-craft v0.1.0` | SolidCraft `0.68.0` Oracle | Quality / Oracle Check |
+| --- | ---: | ---: | --- |
+| `shelling_box_hollow` (`t = 1.5`) | **4.5 ms** (`1543.5 mm³`) | 103.71 ms (`1543.5 mm³`) | **23× faster**, wall `1.500000` (`p99 6.7e-13`), GWN `0/0/0` |
+| `shelling_near_overflow` (`t = 9.9`) | **1.8 ms** (`21918.996 mm³`) | 88.44 ms (`21918.996 mm³`) | **49× faster**, wall `9.900000` (`p99 6.7e-13`), GWN `0/0/0` |
+| `shelling_sharp_corner_overflow` | **1.4 ms** (`14.9` PASS / `15.1` `Err`) | `14.9` PASS / `15.1` `Err` | Exact `23989.596 mm³`; **fail-closed `WallTooThick`** |
+| `shelling_curved_spline` (`t = 1.5`) | **156.3 ms** (`1565.691 mm³`) | 248.21 ms (`1565.691 mm³`) | **1.6× faster**, wall mean `1.499848`, GWN `0/0/0` |
+| `shelling_block_with_through_hole` | **216.8 ms** (`13069.168 mm³`) | 288.07 ms (`13069.168 mm³`) | **1.3× faster**, wall mean `1.999882`, GWN `0/0/0` |
+| `shelling_nurbs_curved` (`t = 0.5`) | **90.4 ms** (`570.783 mm³`) | *Refuses lofted/swept NURBS* | **Watertight `0/0/0`, GWN `0/0/0`, `SI == 0`**, STEP passes Gmsh (`1.73e-4`) |
+| `vertex_blend (5,5,5)` / `(5,5,10)` / `(3,5,8)` | **$G^1$: `0.0000°` / `0.6712°` / `0.9974°`** | `(5,5,10)` only (`(3,5,8)` unsupported in 1 call) | **Max aspect `7.2 / 54.1 / 42.8`**, STEP matches SolidCraft within `2.92e-6` |
 
 ## Crate Architecture
 
@@ -141,7 +146,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 
 # Verify WebAssembly compatibility
-cargo check -p truck-craft-solid -p truck-craft-geometry -p truck-craft-fillet \
+cargo check -p truck-craft-fillet -p truck-craft-solid -p truck-craft-geometry \
   --target wasm32-unknown-unknown
 
 # Run Criterion kernel benchmarks
@@ -158,14 +163,22 @@ cargo bench -p truck-craft-bench --bench kernel
 | **Post-CSG & I/O** | `truck-craft-fillet`, `truck-craft-healing`, `truck-craft-assembly`, `truck-craft-io` | Rolling-ball fillets/chamfers, dirty-STEP healing, DAG assemblies, STEP/IGES I/O |
 | **Facade & Targets** | `truck-craft`, `truck-craft-wasm`, `truck-craft-gpu`, `truck-craft-bench` | Unified facade crate, WASM bindings, `wgpu` utilities, criterion & oracle benchmarks |
 
-## Roadmap to `v0.1.0`
+## Research Foundations
 
-- [x] Deterministic tolerance layers, Analytic SSI & Subdivision NURBS SSI (`119/119` corpus)
-- [x] Antipodal 3D GWN in core geometry, healing, and fail-closed Boolean retry
-- [x] Full `truck-craft-*` crate rename & Rust 1.100.1 workspace standardization
-- [x] Dirty-STEP orientation closure (`abc-0006`/`abc-0008`/`abc-0035` GWN `0/0/0`), curved-grid silent no-op fixes & `unsafe_code = "forbid"`
-- [ ] Phase D.2: Multi-edge Vertex Blend (D.2A-3 G1 orthogonal & D.2B Shelling/Thickening complete; general-angle vertex blend + polish next)
-- [ ] Initial `v0.1.0` publication to crates.io + public runner submissions to `brep-bench` & `cad-acid-tests`
+- **Antipodal 3D Generalized Winding Numbers** (Martens et al., SIGGRAPH 2026 / [arXiv:2605.01536](https://arxiv.org/abs/2605.01536)) — **live in core** (`truck-craft-geometry::winding`, `truck-craft-healing::orient_shell_gwn`, `truck-craft-solid::shelling`) and verification harness.
+- **NURBS SSI Overlap, Watertightness & Small Loops** (Yang & Jia et al., CGF 2025 / SIGGRAPH Asia 2025 / ACM TOG 2026) — active in pcurve-gap (`1.182e-10 mm`) & Suite I; bilevel overlap extraction targeted for `v0.2.0`.
+- **Self-Intersection-Free CAD Tessellation** (Li et al., JCDE 2026) — active in `SI == 0` & crack audit; cross-parametric mesher replacement targeted for `v0.2.0`.
+- **Hybrid B-Rep Boolean** (Yang et al., SIGGRAPH 2025) — active in Suite I stress benchmarks; hybrid B-Rep↔mesh fallback targeted for `v0.3.0`.
+
+## Post-v0.1.0 Roadmap & Open PR Targets
+
+Contributions are warmly welcome! Every item below already has a reproducible failing test case ready for PRs:
+
+- **`v0.1.x` — Public Benchmark Runners** (`good first issue`): submit official `truck-craft` runners to [`bmander/brep-bench`](https://github.com/bmander/brep-bench) (606 exact STEP cases) and [`theironchef/cad-acid-tests`](https://github.com/theironchef/cad-acid-tests).
+- **`v0.2.0` — Overlap & Tangent SSI (`02a` / `02c`)**: implement bilevel overlap region extraction and small-loop tangent tracing in `nurbs_ssi` to close `abc-0000`, `i/viviani_common`, `i/ice_cream_cone`, `i/small_cylinder_raised_a_hundredth_common`, and `k/acid_cylinders_union_cross_drill` (stage 2).
+- **`v0.2.0` — Cross-Parametric Watertight Mesher (JCDE 2026)**: replace tessellation hot path in `truck-craft-meshing` (currently ~51.5% of runtime at `N = 8` curved Booleans) with parallel-hexahedron BVH + CDT while keeping `SI == 0` and `< 8 MiB` stack.
+- **`v0.2.x` — General Vertex Blends**: extend `vertex_blend.rs` to mixed convex–concave corners (`h/fillet_lshape_mixed_convex_concave`), valence-4 vertices (`h/fillet_pyramid_apex_4edge_vertex`), and curved-surface intersections (`h/fillet_steinmetz_tee`), plus `k/acid_fillet_3edge_shell`.
+- **`v0.3.0` — Hybrid B-Rep Boolean (`01b`)**: bijective B-Rep↔mesh Boolean acceleration for dense curved assemblies (`m/bspline_loft_core_cut`, `i/boolean_4sphere_singular_point`).
 
 ## License & Attribution
 

@@ -87,8 +87,6 @@ at the top.
 - `step` -- STEP (ISO 10303-21) reader and writer for parts and
   assemblies.
 - `gpu` -- `wgpu` device wrapper used by the renderer.
-- `render` -- a small forward renderer that draws meshes produced by
-  `meshing`.
 
 ## Example: subtract a cylinder from a box, then export STEP
 
@@ -163,7 +161,6 @@ Each sub-crate is gated behind a feature with the same name.
 | `assembly` | `truck-craft-assembly` |                                 |
 | `step`     | `truck-craft-step`     | `modeling`                      |
 | `gpu`      | `truck-craft-gpu`      |                                 |
-| `render`   | `truck-craft-render`   | `gpu`, `mesh`, `meshing`        |
 
 `solid` pulls three crates rather than one: the boolean kernel plus the
 post-CSG, kernel-independent fillet and healing passes, which live in their
@@ -175,7 +172,7 @@ duplicating them.
 | Bundle    | Features                                                               |
 | --------- | ---------------------------------------------------------------------- |
 | `default` | `modeling`, `meshing`                                                  |
-| `full`    | `modeling`, `meshing`, `solid`, `assembly`, `step`, `render`, `derive` |
+| `full`    | `modeling`, `meshing`, `solid`, `assembly`, `step`, `derive` |
 
 `rkyv` is orthogonal: it enables zero-copy serialisation in `core` and
 `topology`.

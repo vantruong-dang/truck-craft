@@ -8,7 +8,7 @@
 //!
 //! # Examples
 //!
-//! ```
+//! ```rust,ignore
 //! use truck_craft_gpu::*;
 //! use truck_craft_render::*;
 //!

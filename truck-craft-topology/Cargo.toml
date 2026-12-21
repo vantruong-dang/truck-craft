@@ -1,12 +1,13 @@
 [package]
 name = "truck-craft-topology"
-version = "0.4.3"
+version = "0.1.0"
 authors = ["Yoshinori Tanimura <tanimura@ricos.co.jp>", "Moritz Moeller <virtualritz@protonmail.com>"]
 edition = "2024"
 rust-version.workspace = true
 description = "Topological data structures: vertices, edges, wires, faces, shells, and solids"
 repository.workspace = true
 license.workspace = true
+readme = "README.md"
 
 keywords = ["truck", "graphics"]
 categories = ["graphics"]

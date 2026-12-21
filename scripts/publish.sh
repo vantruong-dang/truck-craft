@@ -15,23 +15,25 @@ if [[ "${1:-}" == "--exec" ]]; then
     DRY_RUN=false
 fi
 
-# Topological order (leaves first, dependents later).
-#
-# `truck-craft-solid` precedes `truck-craft-modeling` because modeling
-# has `solid` as an optional real dependency (the `fillet` feature), while
-# solid only references modeling as a dev-dependency.
+# Topological order (leaves first, dependents later). This includes internal
+# normal and versioned dev-dependencies, so publishing each crate only needs
+# crates already present in the list above it. `truck-craft-render` stays
+# `publish = false`, so the published facade does not reference it.
 CRATES=(
     truck-craft-core
     truck-craft-derive
-    truck-craft-assembly
     truck-craft-traits
+    truck-craft-assembly
     truck-craft-gpu
     truck-craft-mesh
     truck-craft-geometry
     truck-craft-topology
     truck-craft-meshing
-    truck-craft-solid
+    truck-craft-fillet
     truck-craft-modeling
+    truck-craft-healing
+    truck-craft-solid
+    truck-craft-io
     truck-craft-step
     # truck-craft-render is `publish = false` (legacy wgpu fixture); not released.
     truck-craft-wasm
