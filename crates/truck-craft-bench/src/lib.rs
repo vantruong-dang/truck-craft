@@ -19,10 +19,13 @@
 
 pub mod cases;
 pub mod check;
+mod diff;
 mod ssi_corpus;
 mod ssi_nurbs;
 mod step_load;
 pub mod vertex_audit;
+
+pub use diff::diff_files;
 
 use serde::Serialize;
 use std::panic::{AssertUnwindSafe, catch_unwind};

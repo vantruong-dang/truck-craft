@@ -80,6 +80,26 @@ pub fn cases() -> Vec<BenchCase> {
             fillet_box_3edge_radius_overflow
         ),
         case!(
+            "fillet_prism_60deg_3edge_corner",
+            "triangular prism 60-degree corner: non-orthogonal three-edge vertex blend",
+            fillet_prism_60deg_3edge_corner
+        ),
+        case!(
+            "fillet_lshape_mixed_convex_concave",
+            "L-shaped prism reentrant corner: two convex edges and one concave edge",
+            fillet_lshape_mixed_convex_concave
+        ),
+        case!(
+            "fillet_box_short_edge_setback_collision",
+            "two three-edge corners whose setback sum exceeds the short connecting edge",
+            fillet_box_short_edge_setback_collision
+        ),
+        case!(
+            "fillet_box_all_12_edges",
+            "all 12 box edges filleted at eight simultaneous corners (equal and per-axis radii)",
+            fillet_box_all_12_edges
+        ),
+        case!(
             "shelling_block_with_through_hole",
             "hollow a block with a through hole, top face removed",
             shelling_block_with_through_hole
@@ -426,6 +446,48 @@ fn corner_edges_at(shell: &Shell, corner: Point3) -> Vec<Edge> {
         .collect()
 }
 
+/// Builds a closed polyhedron from indexed planar faces.
+fn indexed_polyhedron(points: &[Point3], face_indices: &[&[usize]]) -> Result<Solid, String> {
+    let vertices = Vertex::from_points(points);
+    let mut edge_map: std::collections::BTreeMap<(usize, usize), Edge> =
+        std::collections::BTreeMap::new();
+    let mut faces = Vec::with_capacity(face_indices.len());
+    for indices in face_indices {
+        let mut oriented = Vec::with_capacity(indices.len());
+        for position in 0..indices.len() {
+            let a = indices[position];
+            let b = indices[(position + 1) % indices.len()];
+            let key = (a.min(b), a.max(b));
+            let edge = edge_map
+                .entry(key)
+                .or_insert_with(|| builder::line::<Curve>(&vertices[key.0], &vertices[key.1]));
+            oriented.push(if a < b { edge.clone() } else { edge.inverse() });
+        }
+        let wire: Wire = oriented.into();
+        let mut plane = None;
+        for window in indices.windows(3) {
+            let candidate = Plane::new(points[window[0]], points[window[1]], points[window[2]]);
+            if candidate.normal().magnitude() > 1.0e-9 {
+                plane = Some(candidate);
+                break;
+            }
+        }
+        let plane = plane.ok_or_else(|| "degenerate planar face".to_owned())?;
+        faces.push(Face::new(vec![wire], plane.into()));
+    }
+    Solid::try_new(vec![faces.into()]).map_err(|error| format!("polyhedron invalid: {error:?}"))
+}
+
+fn edges_at_point(shell: &Shell, point: Point3) -> Vec<Edge> {
+    unique_edges(shell)
+        .into_iter()
+        .filter(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            (a - point).magnitude() < 1.0e-9 || (b - point).magnitude() < 1.0e-9
+        })
+        .collect()
+}
+
 pub(crate) fn filleted_box_corner(radii: &[f64]) -> Result<Solid, String> {
     let block = cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
     let mut shell = block
@@ -547,6 +609,254 @@ fn fillet_box_3edge_radius_overflow() -> Result<(), String> {
         Ok(()) => {
             Err("radius past the edge limit returned Ok instead of failing closed".to_owned())
         }
+    }
+}
+
+/// Triangular prism with a 60-degree base corner at the selected vertex.
+///
+/// SolidCraft 0.68.0 reference: base triangle (0,0)-(10,0)-(5,5*sqrt3),
+/// height 10, r=1 at the 60-degree corner gives volume=422.321820 mm^3,
+/// V=11 E=18 F=9. The Builder kernel refuses non-orthogonal three-edge
+/// corners fail-closed.
+fn fillet_prism_60deg_3edge_corner() -> Result<(), String> {
+    let height = 5.0_f64 * 3.0_f64.sqrt();
+    let points = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(5.0, height, 0.0),
+        Point3::new(0.0, 0.0, 10.0),
+        Point3::new(10.0, 0.0, 10.0),
+        Point3::new(5.0, height, 10.0),
+    ];
+    let solid = indexed_polyhedron(
+        &points,
+        &[
+            &[0, 2, 1],
+            &[3, 4, 5],
+            &[0, 1, 4, 3],
+            &[1, 2, 5, 4],
+            &[2, 0, 3, 5],
+        ],
+    )?;
+    let mut shell = solid.boundaries()[0].clone();
+    let corner = Point3::new(0.0, 0.0, 0.0);
+    let edges = edges_at_point(&shell, corner);
+    if edges.len() != 3 {
+        return Err(format!(
+            "60-degree prism: expected 3 edges at corner, found {}",
+            edges.len()
+        ));
+    }
+    match fillet_edges(&mut shell, &edges, Some(&FilletOptions::constant(1.0))) {
+        Ok(()) => {
+            let result = Solid::try_new(vec![shell])
+                .map_err(|error| format!("60-degree prism try_new: {error:?}"))?;
+            audit_vertex_blend("60-degree prism corner", &result, 0.01)?;
+            Ok(())
+        }
+        Err(error) => Err(format!(
+            "60-degree prism non-orthogonal corner refused fail-closed: {error}"
+        )),
+    }
+}
+
+/// L-shaped prism with a reentrant top corner: two convex top edges and one
+/// concave vertical edge meet at one vertex.
+///
+/// SolidCraft 0.68.0 reference: L outline 20x20 with a 10x10 notch, height 10,
+/// r=1 at the reentrant top corner gives volume=2997.870793 mm^3,
+/// V=18 E=28 F=12.
+fn fillet_lshape_mixed_convex_concave() -> Result<(), String> {
+    let outline = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (10.0, 20.0),
+        (0.0, 20.0),
+    ];
+    let mut points = Vec::new();
+    for z in [0.0, 10.0] {
+        for (x, y) in outline {
+            points.push(Point3::new(x, y, z));
+        }
+    }
+    let bottom = [5, 4, 3, 2, 1, 0];
+    let top = [6, 7, 8, 9, 10, 11];
+    let side_ab = [0, 1, 7, 6];
+    let side_bc = [1, 2, 8, 7];
+    let side_cd = [2, 3, 9, 8];
+    let side_de = [3, 4, 10, 9];
+    let side_ef = [4, 5, 11, 10];
+    let side_fa = [5, 0, 6, 11];
+    let solid = indexed_polyhedron(
+        &points,
+        &[
+            &bottom, &top, &side_ab, &side_bc, &side_cd, &side_de, &side_ef, &side_fa,
+        ],
+    )?;
+    let mut shell = solid.boundaries()[0].clone();
+    let corner = Point3::new(10.0, 10.0, 10.0);
+    let edges = edges_at_point(&shell, corner);
+    if edges.len() != 3 {
+        return Err(format!(
+            "L-shape: expected 3 edges at reentrant corner, found {}",
+            edges.len()
+        ));
+    }
+    match fillet_edges(&mut shell, &edges, Some(&FilletOptions::constant(1.0))) {
+        Ok(()) => {
+            let result = Solid::try_new(vec![shell])
+                .map_err(|error| format!("L-shape try_new: {error:?}"))?;
+            audit_vertex_blend("L-shape mixed corner", &result, 0.01)?;
+            Ok(())
+        }
+        Err(error) => Err(format!(
+            "L-shape mixed convex/concave corner refused fail-closed: {error}"
+        )),
+    }
+}
+
+/// Two three-edge corners connected by a short edge where the two setback
+/// stations (S_A = S_B = 1.01 * 5 = 5.05) exceed the edge length 10.05.
+///
+/// SolidCraft 0.68.0 reference with a single equal radius 5 on the five
+/// incident edges of a 10.05 x 20 x 20 block succeeds: volume=3578.728687 mm^3,
+/// V=16 E=27 F=13. The Builder mismatch here is the unequal-mode station
+/// margin, so the blend must fail closed without mutating the shell.
+fn fillet_box_short_edge_setback_collision() -> Result<(), String> {
+    let length = 10.05;
+    let block = cuboid([0.0, 0.0, 0.0], [length, 20.0, 20.0]);
+    let shell = block.boundaries()[0].clone();
+    let first = Point3::new(0.0, 0.0, 0.0);
+    let second = Point3::new(length, 0.0, 0.0);
+    let mut edges: Vec<Edge> = unique_edges(&shell)
+        .into_iter()
+        .filter(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            let at = |point: Point3| {
+                (a - point).magnitude() < 1.0e-9 || (b - point).magnitude() < 1.0e-9
+            };
+            at(first) || at(second)
+        })
+        .collect();
+    edges.sort_by(|left, right| {
+        let key = |edge: &Edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            [
+                (a.x + b.x).to_bits(),
+                (a.y + b.y).to_bits(),
+                (a.z + b.z).to_bits(),
+            ]
+        };
+        key(left).cmp(&key(right))
+    });
+    if edges.len() != 5 {
+        return Err(format!(
+            "short-edge collision: expected 5 edges around two corners, found {}",
+            edges.len()
+        ));
+    }
+    // Radii (5, 5, 4.9, ...) force unequal mode with station 1.01 * 5 = 5.05
+    // at both ends; 5.05 + 5.05 = 10.1 > 10.05 while 2 * 5 < 10.05.
+    let radii = [5.0, 5.0, 5.0, 4.9, 4.9];
+    let options = FilletOptions {
+        radius: RadiusSpec::PerEdge(radii.to_vec()),
+        ..Default::default()
+    };
+    let mut attempt = shell.clone();
+    match fillet_edges(&mut attempt, &edges, Some(&options)) {
+        Err(_) => {
+            if attempt.len() != shell.len() || attempt.shell_condition() != ShellCondition::Closed {
+                return Err(
+                    "short-edge collision refusal mutated the shell instead of leaving it closed"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        }
+        Ok(()) => {
+            let result = Solid::try_new(vec![attempt])
+                .map_err(|error| format!("short-edge collision try_new: {error:?}"))?;
+            audit_vertex_blend("short-edge setback collision", &result, 0.01)?;
+            Err("short-edge setback collision returned Ok instead of failing closed".to_owned())
+        }
+    }
+}
+
+/// Fillets all 12 box edges at eight simultaneous corners.
+///
+/// Runs once with equal radius 5 (SolidCraft 0.68.0 reference:
+/// volume=993729.349187 mm^3, V=24 E=48 F=26) and once with per-axis radii
+/// (r_x, r_y, r_z) = (3, 5, 8) assigned to x/y/z edges. Both runs audit
+/// TCB + GWN + watertightness when the kernel accepts them.
+fn fillet_box_all_12_edges() -> Result<(), String> {
+    let mut failures = Vec::new();
+
+    let block = cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
+    let shell = block.boundaries()[0].clone();
+    let edges = unique_edges(&shell);
+    if edges.len() != 12 {
+        return Err(format!(
+            "all-12 box: expected 12 edges, found {}",
+            edges.len()
+        ));
+    }
+    let mut equal = shell.clone();
+    match fillet_edges(&mut equal, &edges, Some(&FilletOptions::constant(5.0))) {
+        Ok(()) => match Solid::try_new(vec![equal]) {
+            Ok(result) => {
+                let audit = audit_vertex_blend("all-12 equal-radius box", &result, 0.01)?;
+                let inner = 90.0_f64;
+                let expected = inner.powi(3)
+                    + 6.0 * inner.powi(2) * 5.0
+                    + 3.0 * inner * PI * 25.0
+                    + 4.0 / 3.0 * PI * 125.0;
+                if (audit.solid.volume - expected).abs() > 2.0e-3 * expected {
+                    failures.push(format!(
+                        "equal-radius all-12 volume {:.3} vs rounded-cube analytic {expected:.3}",
+                        audit.solid.volume
+                    ));
+                }
+            }
+            Err(error) => failures.push(format!("equal-radius try_new: {error:?}")),
+        },
+        Err(error) => failures.push(format!("equal-radius refused: {error}")),
+    }
+
+    let radii: Vec<f64> = edges
+        .iter()
+        .map(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            let delta = b - a;
+            if delta.x.abs() > delta.y.abs() && delta.x.abs() > delta.z.abs() {
+                3.0
+            } else if delta.y.abs() > delta.z.abs() {
+                5.0
+            } else {
+                8.0
+            }
+        })
+        .collect();
+    let options = FilletOptions {
+        radius: RadiusSpec::PerEdge(radii),
+        ..Default::default()
+    };
+    let mut per_axis = shell;
+    match fillet_edges(&mut per_axis, &edges, Some(&options)) {
+        Ok(()) => match Solid::try_new(vec![per_axis]) {
+            Ok(result) => {
+                audit_vertex_blend("all-12 per-axis-radius box", &result, 0.01)?;
+            }
+            Err(error) => failures.push(format!("per-axis try_new: {error:?}")),
+        },
+        Err(error) => failures.push(format!("per-axis refused: {error}")),
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
     }
 }
 

@@ -43,6 +43,7 @@ fn main() -> std::process::ExitCode {
     let mut ssi_requested = false;
     let mut scaling = false;
     let mut vertex_audit = false;
+    let mut diff_paths: Option<(String, String)> = None;
     let mut arguments = raw_arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -58,6 +59,17 @@ fn main() -> std::process::ExitCode {
             "--ssi-corpus" => ssi_requested = true,
             "--scaling" => scaling = true,
             "--vertex-audit" => vertex_audit = true,
+            "--diff" => {
+                let Some(base) = arguments.next() else {
+                    eprintln!("--diff requires <base.json> <head.json>");
+                    return std::process::ExitCode::from(2);
+                };
+                let Some(head) = arguments.next() else {
+                    eprintln!("--diff requires <base.json> <head.json>");
+                    return std::process::ExitCode::from(2);
+                };
+                diff_paths = Some((base, head));
+            }
             "--oracle-step" => match arguments.next() {
                 Some(path) => {
                     oracle_steps.push(path);
@@ -82,6 +94,18 @@ fn main() -> std::process::ExitCode {
             },
         }
     }
+    if let Some((base, head)) = diff_paths {
+        return match truck_craft_bench::diff_files(&base, &head) {
+            Ok(report) => {
+                println!("{report}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("diff failed: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if scaling {
         print!("{}", truck_craft_bench::cases::suite_i::scaling_table());
         return std::process::ExitCode::SUCCESS;
@@ -91,7 +115,21 @@ fn main() -> std::process::ExitCode {
             Ok(records) => match serde_json::to_string_pretty(&records) {
                 Ok(json) => {
                     println!("{json}");
-                    std::process::ExitCode::SUCCESS
+                    let failed = records
+                        .iter()
+                        .filter(|record| !record.thresholds_pass)
+                        .count();
+                    if failed == 0 {
+                        std::process::ExitCode::SUCCESS
+                    } else {
+                        eprintln!(
+                            "vertex audit thresholds: {failed}/{} corners failed (G1 <= {:.1} deg, patch aspect <= {:.0})",
+                            records.len(),
+                            truck_craft_bench::vertex_audit::ANALYTIC_G1_LIMIT_DEG,
+                            truck_craft_bench::vertex_audit::PATCH_ASPECT_LIMIT
+                        );
+                        std::process::ExitCode::FAILURE
+                    }
                 }
                 Err(error) => {
                     eprintln!("vertex audit serialization failed: {error}");
@@ -343,7 +381,7 @@ fn discover_roundtrip_steps() -> Vec<String> {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit]\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW]\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\

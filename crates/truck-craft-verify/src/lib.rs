@@ -6,11 +6,13 @@ use truck_craft_topology::{Shell as TopologyShell, shell::ShellCondition};
 
 mod geometry;
 pub use geometry::{
-    EdgeDihedralGap, GeometryMeasurements, TriangleMesh, TriangleQualityReport,
-    WatertightnessReport, edge_dihedral_gaps, measure_edge_face_deviation, self_intersection_count,
-    shared_edge_watertightness, triangle_quality, unmatched_triangle_edge_count,
-    weld_triangle_mesh,
+    EdgeDihedralGap, GeometryMeasurements, MeshDihedralReport, TriangleMesh, TriangleQualityReport,
+    WatertightnessReport, analytic_g1_edge_gaps, edge_dihedral_gaps, measure_edge_face_deviation,
+    mesh_dihedral_gaps, self_intersection_count, shared_edge_watertightness, triangle_quality,
+    unmatched_triangle_edge_count, weld_triangle_mesh,
 };
+mod thickness;
+pub use thickness::{WallThicknessReport, audit_wall_thickness};
 mod winding;
 pub use winding::{
     AntipodalWindingReport, antipodal_winding_report, generalized_winding_number,
@@ -686,6 +688,60 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn wall_thickness_detects_clean_and_thin_shells() {
+        fn box_mesh(min: [f64; 3], max: [f64; 3]) -> TriangleMesh {
+            let v = [
+                [min[0], min[1], min[2]],
+                [max[0], min[1], min[2]],
+                [max[0], max[1], min[2]],
+                [min[0], max[1], min[2]],
+                [min[0], min[1], max[2]],
+                [max[0], min[1], max[2]],
+                [max[0], max[1], max[2]],
+                [min[0], max[1], max[2]],
+            ];
+            let triangles = vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ];
+            TriangleMesh {
+                vertices: v.to_vec(),
+                triangles,
+            }
+        }
+        let outer = box_mesh([0.0; 3], [10.0; 3]);
+        let clean = box_mesh([1.0; 3], [9.0; 3]);
+        let report = audit_wall_thickness(&outer, &clean, 1.0, 0.8, 256);
+        assert!(report.is_acceptable(), "{report:?}");
+        assert!((report.min_thickness - 1.0).abs() < 1.0e-9, "{report:?}");
+        assert!((report.max_thickness - 1.0).abs() < 1.0e-9, "{report:?}");
+        assert!(report.p99_error < 1.0e-9, "{report:?}");
+        assert_eq!(report.thin_samples, 0);
+
+        let mut thin = clean.clone();
+        thin.vertices.iter_mut().for_each(|point| {
+            if point[2] > 8.0 {
+                point[2] = 9.7;
+            }
+        });
+        let report = audit_wall_thickness(&outer, &thin, 1.0, 0.8, 256);
+        assert!(!report.is_acceptable(), "{report:?}");
+        assert!(report.min_thickness < 0.8, "{report:?}");
+        assert!(report.thin_samples > 0, "{report:?}");
+        assert!(report.p99_error > 0.1, "{report:?}");
     }
 
     #[test]
