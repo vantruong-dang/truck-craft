@@ -1,9 +1,9 @@
 //! Deterministic geometric checks over sampled B-rep curves and triangle meshes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use truck_craft_geometry::prelude::{
     BoundedCurve, InnerSpace, MetricSpace, ParametricCurve, ParametricSurface, Point3,
-    SearchParameter, SurfaceParameter,
+    SearchParameter, SurfaceParameter, Vector3,
 };
 use truck_craft_topology::{EdgeId, Shell};
 
@@ -110,6 +110,223 @@ pub fn shared_edge_watertightness(mesh: &TriangleMesh, tolerance: f64) -> Watert
         non_manifold_edges,
         t_junction_cracks,
     }
+}
+
+/// Tangent-plane kink across one shell edge, sampled at interior points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeDihedralGap {
+    /// Midpoint of the edge curve.
+    pub midpoint: [f64; 3],
+    /// Largest angle between the two incident outward face normals, radians.
+    pub gap_radians: f64,
+    /// Index pair of the two incident faces in shell-major face order.
+    pub faces: [usize; 2],
+}
+
+/// Samples every manifold edge and measures the largest normal angle between
+/// its two incident faces.
+///
+/// A zero gap on a filleted edge is `G1` tangent continuity; a sharp box edge
+/// keeps its original dihedral angle. Edges without exactly two incident
+/// faces are skipped.
+pub fn edge_dihedral_gaps<C, S>(
+    shells: &[Shell<Point3, C, S>],
+    divisions: usize,
+) -> Option<Vec<EdgeDihedralGap>>
+where
+    C: BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3> + Clone,
+    S: ParametricSurface<Point = Point3, Vector = Vector3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + Clone,
+{
+    if divisions == 0 {
+        return None;
+    }
+    let mut incident: HashMap<EdgeId<C>, Vec<(usize, S, bool)>> = HashMap::new();
+    let mut face_index = 0usize;
+    for shell in shells {
+        for face in shell.face_iter() {
+            let surface = face.surface();
+            let orientation = face.orientation();
+            for edge in face.edge_iter() {
+                incident.entry(edge.id()).or_default().push((
+                    face_index,
+                    surface.clone(),
+                    orientation,
+                ));
+            }
+            face_index += 1;
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut gaps = Vec::new();
+    for shell in shells {
+        for edge in shell.edge_iter() {
+            if !seen.insert(edge.id()) {
+                continue;
+            }
+            let Some(faces) = incident.get(&edge.id()) else {
+                continue;
+            };
+            if faces.len() != 2 {
+                continue;
+            }
+            let curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
+            let mut max_gap = 0.0_f64;
+            let mut valid = true;
+            for step in 1..=divisions {
+                let t = t0 + (t1 - t0) * step as f64 / (divisions + 1) as f64;
+                let point = curve.evaluate(t);
+                let normals: Option<Vec<Vector3>> = faces
+                    .iter()
+                    .map(|(_, surface, orientation)| {
+                        let (u, v) = surface.search_parameter(point, None, 50)?;
+                        let normal = surface.derivative_u(u, v).cross(surface.derivative_v(u, v));
+                        if normal.magnitude2() <= 0.0 {
+                            return None;
+                        }
+                        let normal = normal.normalize();
+                        Some(if *orientation { normal } else { -normal })
+                    })
+                    .collect();
+                let Some(normals) = normals else {
+                    valid = false;
+                    break;
+                };
+                let cosine = normals[0].dot(normals[1]).clamp(-1.0, 1.0);
+                max_gap = max_gap.max(cosine.acos());
+            }
+            if !valid {
+                return None;
+            }
+            let midpoint = curve.evaluate((t0 + t1) * 0.5);
+            gaps.push(EdgeDihedralGap {
+                midpoint: [midpoint.x, midpoint.y, midpoint.z],
+                gap_radians: max_gap,
+                faces: [faces[0].0, faces[1].0],
+            });
+        }
+    }
+    Some(gaps)
+}
+
+/// Welds coincident vertices of a triangle mesh within `tolerance`.
+///
+/// A tessellated B-rep keeps one position entry per face, so index-based
+/// adjacency sees duplicate seams even on a watertight shell. Welding by
+/// position restores shared edge indices deterministically (ordered map and a
+/// scan through at most 27 neighbouring cells).
+pub fn weld_triangle_mesh(mesh: &TriangleMesh, tolerance: f64) -> TriangleMesh {
+    let tolerance = if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance
+    } else {
+        1.0e-9
+    };
+    let cell = tolerance * 4.0;
+    let mut cells: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
+    let mut vertices: Vec<[f64; 3]> = Vec::new();
+    let mut remap: Vec<usize> = Vec::with_capacity(mesh.vertices.len());
+    for point in &mesh.vertices {
+        let key = [
+            (point[0] / cell).floor() as i64,
+            (point[1] / cell).floor() as i64,
+            (point[2] / cell).floor() as i64,
+        ];
+        let mut found = None;
+        'search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(candidates) = cells.get(&[key[0] + dx, key[1] + dy, key[2] + dz]) {
+                        for &index in candidates {
+                            let other = vertices[index];
+                            let distance = ((point[0] - other[0]) * (point[0] - other[0])
+                                + (point[1] - other[1]) * (point[1] - other[1])
+                                + (point[2] - other[2]) * (point[2] - other[2]))
+                                .sqrt();
+                            if distance <= tolerance {
+                                found = Some(index);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let index = match found {
+            Some(index) => index,
+            None => {
+                let index = vertices.len();
+                vertices.push(*point);
+                cells.entry(key).or_default().push(index);
+                index
+            }
+        };
+        remap.push(index);
+    }
+    let triangles = mesh
+        .triangles
+        .iter()
+        .filter_map(|triangle| {
+            let mapped = [remap[triangle[0]], remap[triangle[1]], remap[triangle[2]]];
+            (mapped[0] != mapped[1] && mapped[1] != mapped[2] && mapped[0] != mapped[2])
+                .then_some(mapped)
+        })
+        .collect();
+    TriangleMesh {
+        vertices,
+        triangles,
+    }
+}
+
+/// Triangle and tessellation quality summary.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TriangleQualityReport {
+    /// Number of non-degenerate triangles.
+    pub triangles: usize,
+    /// Triangles with area at or below `1e-12`.
+    pub degenerate_triangles: usize,
+    /// Smallest triangle area.
+    pub min_area: f64,
+    /// Smallest triangle altitude (shortest height).
+    pub min_altitude: f64,
+    /// Largest longest-edge over shortest-altitude ratio.
+    pub max_aspect_ratio: f64,
+}
+
+/// Measures triangle area, altitude and aspect quality of a triangle mesh.
+pub fn triangle_quality(mesh: &TriangleMesh) -> TriangleQualityReport {
+    let mut report = TriangleQualityReport {
+        min_area: f64::INFINITY,
+        min_altitude: f64::INFINITY,
+        ..Default::default()
+    };
+    for indices in &mesh.triangles {
+        let (Some(a), Some(b), Some(c)) = (
+            mesh.vertices.get(indices[0]),
+            mesh.vertices.get(indices[1]),
+            mesh.vertices.get(indices[2]),
+        ) else {
+            report.degenerate_triangles += 1;
+            continue;
+        };
+        let area = 0.5 * normal_magnitude(cross(subtract(*b, *a), subtract(*c, *a)));
+        let longest = distance(*a, *b).max(distance(*b, *c)).max(distance(*c, *a));
+        if !(area.is_finite() && area > 1.0e-12 && longest.is_finite() && longest > 0.0) {
+            report.degenerate_triangles += 1;
+            continue;
+        }
+        let altitude = 2.0 * area / longest;
+        report.triangles += 1;
+        report.min_area = report.min_area.min(area);
+        report.min_altitude = report.min_altitude.min(altitude);
+        report.max_aspect_ratio = report.max_aspect_ratio.max(longest / altitude);
+    }
+    if report.triangles == 0 {
+        report.min_area = 0.0;
+        report.min_altitude = 0.0;
+    }
+    report
 }
 
 /// Whether `point` lies in the open segment `(start, end)` within `tolerance`.
