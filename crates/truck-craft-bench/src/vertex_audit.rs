@@ -11,9 +11,12 @@ use std::f64::consts::PI;
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_verify::{
-    TriangleMesh, edge_dihedral_gaps, measure_edge_face_deviation, shared_edge_watertightness,
-    triangle_quality, weld_triangle_mesh,
+    TriangleMesh, analytic_g1_edge_gaps, measure_edge_face_deviation, mesh_dihedral_gaps,
+    shared_edge_watertightness, triangle_quality, weld_triangle_mesh,
 };
+
+pub const ANALYTIC_G1_LIMIT_DEG: f64 = 2.0;
+pub const PATCH_ASPECT_LIMIT: f64 = 100.0;
 
 use crate::cases::suite_g::write_step;
 use crate::cases::suite_h::filleted_box_corner;
@@ -27,6 +30,8 @@ pub struct PatchQualityRecord {
     pub min_area: f64,
     pub min_altitude: f64,
     pub max_aspect_ratio: f64,
+    pub mesh_dihedral_max_deg: Option<f64>,
+    pub mesh_dihedral_mean_deg: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -65,11 +70,17 @@ pub struct CornerAuditRecord {
     pub max_edge_carrier_gap: f64,
     pub max_vertex_edge_gap: f64,
     pub boundary_arc_edges: usize,
-    pub boundary_arc_g1_max_deg: Option<f64>,
+    pub analytic_g1_arc_max_deg: Option<f64>,
     pub setback_edges: usize,
-    pub setback_g1_max_deg: Option<f64>,
+    pub analytic_g1_setback_max_deg: Option<f64>,
     pub internal_spoke_edges: usize,
-    pub internal_spoke_g1_max_deg: Option<f64>,
+    pub analytic_g1_spoke_max_deg: Option<f64>,
+    pub analytic_g1_max_deg: f64,
+    pub g1_limit_deg: f64,
+    pub g1_pass: bool,
+    pub aspect_limit: f64,
+    pub aspect_pass: bool,
+    pub thresholds_pass: bool,
     pub patch_tessellation: Vec<PatchQualityRecord>,
     pub step_roundtrip: StepRoundtripRecord,
 }
@@ -106,14 +117,17 @@ fn patch_quality(
         .next()
         .and_then(|face| face.surface())
         .ok_or_else(|| format!("face {face_index} tessellated to no polygon"))?;
-    let mesh = polygon_to_triangle_mesh(&polygon);
+    let mesh = weld_triangle_mesh(&polygon_to_triangle_mesh(&polygon), 1.0e-9);
     let quality = triangle_quality(&mesh);
+    let mesh_dihedral = mesh_dihedral_gaps(&mesh);
     Ok(PatchQualityRecord {
         triangles: quality.triangles,
         degenerate_triangles: quality.degenerate_triangles,
         min_area: quality.min_area,
         min_altitude: quality.min_altitude,
         max_aspect_ratio: quality.max_aspect_ratio,
+        mesh_dihedral_max_deg: mesh_dihedral.map(|report| report.max_gap_radians.to_degrees()),
+        mesh_dihedral_mean_deg: mesh_dihedral.map(|report| report.mean_gap_radians.to_degrees()),
     })
 }
 
@@ -196,8 +210,8 @@ fn audit_corner(
     let is_plane = |index: usize| matches!(surfaces.get(index), Some(Surface::Plane(_)));
     let is_cylinder = |index: usize| (6..9).contains(&index);
     let is_patch = |index: usize| (9..12).contains(&index);
-    let gaps = edge_dihedral_gaps(std::slice::from_ref(&shell), 12)
-        .ok_or_else(|| format!("{label}: dihedral sampling failed"))?;
+    let gaps = analytic_g1_edge_gaps(std::slice::from_ref(&shell), 12)
+        .ok_or_else(|| format!("{label}: analytic G1 sampling failed"))?;
     let mut arc_edges = 0usize;
     let mut arc_max = 0.0_f64;
     let mut setback_edges = 0usize;
@@ -223,6 +237,11 @@ fn audit_corner(
     for index in 9..12 {
         patches.push(patch_quality(&solid, index)?);
     }
+    let analytic_g1_max_deg = arc_max.max(setback_max).max(spoke_max);
+    let g1_pass = analytic_g1_max_deg <= ANALYTIC_G1_LIMIT_DEG;
+    let aspect_pass = patches.iter().all(|patch| {
+        patch.degenerate_triangles == 0 && patch.max_aspect_ratio <= PATCH_ASPECT_LIMIT
+    });
     let volume = audit.solid.volume;
     Ok(CornerAuditRecord {
         radii: radii.to_vec(),
@@ -248,11 +267,17 @@ fn audit_corner(
         max_edge_carrier_gap: edge_gap,
         max_vertex_edge_gap: vertex_gap,
         boundary_arc_edges: arc_edges,
-        boundary_arc_g1_max_deg: (arc_edges > 0).then_some(arc_max),
+        analytic_g1_arc_max_deg: (arc_edges > 0).then_some(arc_max),
         setback_edges,
-        setback_g1_max_deg: (setback_edges > 0).then_some(setback_max),
+        analytic_g1_setback_max_deg: (setback_edges > 0).then_some(setback_max),
         internal_spoke_edges: spoke_edges,
-        internal_spoke_g1_max_deg: (spoke_edges > 0).then_some(spoke_max),
+        analytic_g1_spoke_max_deg: (spoke_edges > 0).then_some(spoke_max),
+        analytic_g1_max_deg,
+        g1_limit_deg: ANALYTIC_G1_LIMIT_DEG,
+        g1_pass,
+        aspect_limit: PATCH_ASPECT_LIMIT,
+        aspect_pass,
+        thresholds_pass: g1_pass && aspect_pass,
         patch_tessellation: patches,
         step_roundtrip: step_roundtrip(&solid, tag, volume),
     })

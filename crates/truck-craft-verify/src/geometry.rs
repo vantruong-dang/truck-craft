@@ -123,13 +123,15 @@ pub struct EdgeDihedralGap {
     pub faces: [usize; 2],
 }
 
-/// Samples every manifold edge and measures the largest normal angle between
-/// its two incident faces.
+/// Samples every manifold edge and measures the largest analytic normal angle
+/// between its two incident B-Rep faces.
 ///
-/// A zero gap on a filleted edge is `G1` tangent continuity; a sharp box edge
-/// keeps its original dihedral angle. Edges without exactly two incident
-/// faces are skipped.
-pub fn edge_dihedral_gaps<C, S>(
+/// The normals come from the surface derivatives at the nearest `(u, v)` of
+/// sampled points on the shared 3D edge curve, not from a tessellation, so a
+/// degenerate mesh cannot hide or invent a tangent kink. A zero gap on a
+/// filleted edge is `G1` continuity; edges without exactly two incident faces
+/// are skipped.
+pub fn analytic_g1_edge_gaps<C, S>(
     shells: &[Shell<Point3, C, S>],
     divisions: usize,
 ) -> Option<Vec<EdgeDihedralGap>>
@@ -209,6 +211,88 @@ where
         }
     }
     Some(gaps)
+}
+
+/// Backward-compatible alias for [`analytic_g1_edge_gaps`].
+pub fn edge_dihedral_gaps<C, S>(
+    shells: &[Shell<Point3, C, S>],
+    divisions: usize,
+) -> Option<Vec<EdgeDihedralGap>>
+where
+    C: BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3> + Clone,
+    S: ParametricSurface<Point = Point3, Vector = Vector3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + Clone,
+{
+    analytic_g1_edge_gaps(shells, divisions)
+}
+
+/// Mean and worst dihedral angle between adjacent triangles of a welded mesh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshDihedralReport {
+    /// Interior mesh edges shared by exactly two triangles.
+    pub shared_edges: usize,
+    /// Largest angle between adjacent triangle normals over all shared edges.
+    pub max_gap_radians: f64,
+    /// Mean angle between adjacent triangle normals over all shared edges.
+    pub mean_gap_radians: f64,
+}
+
+/// Measures triangle-normal jumps across a welded triangle mesh.
+///
+/// This is the tessellation-side statistical view: on a curved patch it shows
+/// how much facet noise comes from the mesher itself, separately from the
+/// analytic B-Rep G1 gap of [`analytic_g1_edge_gaps`].
+pub fn mesh_dihedral_gaps(mesh: &TriangleMesh) -> Option<MeshDihedralReport> {
+    let mut normals = Vec::with_capacity(mesh.triangles.len());
+    for triangle in &mesh.triangles {
+        let (Some(a), Some(b), Some(c)) = (
+            mesh.vertices.get(triangle[0]),
+            mesh.vertices.get(triangle[1]),
+            mesh.vertices.get(triangle[2]),
+        ) else {
+            return None;
+        };
+        let normal = cross(subtract(*b, *a), subtract(*c, *a));
+        let magnitude = normal_magnitude(normal);
+        if !(magnitude.is_finite() && magnitude > 1.0e-15) {
+            return None;
+        }
+        normals.push([
+            normal[0] / magnitude,
+            normal[1] / magnitude,
+            normal[2] / magnitude,
+        ]);
+    }
+    let mut edges: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (triangle_index, triangle) in mesh.triangles.iter().enumerate() {
+        for index in 0..3 {
+            let a = triangle[index];
+            let b = triangle[(index + 1) % 3];
+            edges
+                .entry((a.min(b), a.max(b)))
+                .or_default()
+                .push(triangle_index);
+        }
+    }
+    let mut shared_edges = 0usize;
+    let mut max_gap = 0.0_f64;
+    let mut sum_gap = 0.0_f64;
+    for triangles in edges.values() {
+        if triangles.len() != 2 {
+            continue;
+        }
+        let cosine = dot(normals[triangles[0]], normals[triangles[1]]).clamp(-1.0, 1.0);
+        let gap = cosine.acos();
+        shared_edges += 1;
+        max_gap = max_gap.max(gap);
+        sum_gap += gap;
+    }
+    (shared_edges > 0).then_some(MeshDihedralReport {
+        shared_edges,
+        max_gap_radians: max_gap,
+        mean_gap_radians: sum_gap / shared_edges as f64,
+    })
 }
 
 /// Welds coincident vertices of a triangle mesh within `tolerance`.
