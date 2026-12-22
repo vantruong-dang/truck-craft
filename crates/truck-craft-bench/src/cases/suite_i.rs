@@ -17,6 +17,8 @@ use super::super::check::{
     PLANAR_TOL, audit_solid, audit_vertex_blend, audit_winding, cuboid, cylinder_z, describe_error,
     sphere, triangle_mesh, unique_edges, with_time_budget,
 };
+use crate::brep_measure::audit_solid_measurements;
+use crate::step_load::load_step_bodies_clean;
 use crate::{BenchCase, Suite};
 use std::f64::consts::{PI, TAU};
 use std::result::Result;
@@ -29,7 +31,8 @@ use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::{and, difference, or};
 use truck_craft_verify::{
-    antipodal_winding_report, self_intersection_count, shared_edge_watertightness,
+    MeasurementReference, STEP_MEASUREMENT_TOLERANCE, antipodal_winding_report,
+    self_intersection_count, shared_edge_watertightness,
 };
 
 macro_rules! case {
@@ -105,6 +108,51 @@ pub fn cases() -> Vec<BenchCase> {
             "box_pocket_rounded_then_cut",
             "brep-bench: rounded-corner pocket then through cut preserves cylinder faces",
             box_pocket_rounded_then_cut
+        ),
+        case!(
+            "v011_boxes_common",
+            "brep-bench repro: two 10-cubes overlapping at a corner, common intersection",
+            v011_boxes_common
+        ),
+        case!(
+            "v011_boxes_cut",
+            "brep-bench repro: shifted 10-cube difference",
+            v011_boxes_cut
+        ),
+        case!(
+            "v011_boxes_union",
+            "brep-bench repro: shifted 10-cube union",
+            v011_boxes_union
+        ),
+        case!(
+            "v011_hemisphere",
+            "brep-bench repro: sphere r=5 minus lower half-space",
+            v011_hemisphere
+        ),
+        case!(
+            "v011_half_torus",
+            "brep-bench repro: torus R=10 r=2 minus x<=0 half-space",
+            v011_half_torus
+        ),
+        case!(
+            "v011_cone_frustum",
+            "brep-bench repro: revolved line-profile cone frustum r=5..2 h=6",
+            v011_cone_frustum
+        ),
+        case!(
+            "v011_box_minus_through_cylinder",
+            "brep-bench repro: 10-cube drilled by r=3 through cylinder (1.3e-5 STEP drift)",
+            v011_box_minus_through_cylinder
+        ),
+        case!(
+            "v011_acid6_sphere_r500",
+            "acid-6 repro: sphere R=500 cut 0.00025 below its pole",
+            v011_acid6_sphere_r500
+        ),
+        case!(
+            "v011_acid7_revolved_cone",
+            "acid-7 repro: revolved cone frustum r=100..40 h=200",
+            v011_acid7_revolved_cone
         ),
     ]
 }
@@ -930,4 +978,308 @@ fn box_pocket_rounded_then_cut() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+fn v011_boolean_tolerance(a: &Solid, b: &Solid) -> f64 {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for point in a
+        .vertex_iter()
+        .chain(b.vertex_iter())
+        .map(|vertex| vertex.point())
+    {
+        min[0] = min[0].min(point.x);
+        min[1] = min[1].min(point.y);
+        min[2] = min[2].min(point.z);
+        max[0] = max[0].max(point.x);
+        max[1] = max[1].max(point.y);
+        max[2] = max[2].max(point.z);
+    }
+    let diagonal =
+        ((max[0] - min[0]).powi(2) + (max[1] - min[1]).powi(2) + (max[2] - min[2]).powi(2)).sqrt();
+    (1.0e-5 * diagonal).clamp(1.0e-6, 0.05)
+}
+
+fn v011_sphere(origin: [f64; 3], radius: f64) -> Result<Solid, String> {
+    let center = Point3::new(origin[0], origin[1], origin[2]);
+    let vertex = builder::vertex(Point3::new(origin[0], origin[1] + radius, origin[2]));
+    let wire: Wire = builder::revolve(
+        &vertex,
+        center,
+        Vector3::unit_x(),
+        builder::SweepAngle::Partial(Rad(PI)),
+        3,
+    );
+    let shell: Shell = builder::revolve_wire(
+        &wire,
+        center,
+        Vector3::unit_y(),
+        builder::SweepAngle::Closed,
+        4,
+    );
+    Solid::try_new(vec![shell]).map_err(|error| format!("sphere r={radius} is invalid: {error:?}"))
+}
+
+fn v011_torus(center: [f64; 3], major: f64, minor: f64) -> Result<Solid, String> {
+    let origin = Point3::new(center[0], center[1], center[2]);
+    let vertex = builder::vertex(Point3::new(center[0] + major, center[1], center[2] + minor));
+    let wire: Wire = builder::revolve(
+        &vertex,
+        Point3::new(center[0] + major, center[1], center[2]),
+        Vector3::unit_y(),
+        builder::SweepAngle::Closed,
+        2,
+    );
+    let shell: Shell = builder::revolve_wire(
+        &wire,
+        origin,
+        Vector3::unit_z(),
+        builder::SweepAngle::Closed,
+        4,
+    );
+    Solid::try_new(vec![shell]).map_err(|error| format!("torus is invalid: {error:?}"))
+}
+
+fn v011_cylinder(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    height: f64,
+) -> Result<Solid, String> {
+    let axis = Vector3::new(axis[0], axis[1], axis[2]).normalize();
+    let candidate = if axis.z.abs() < 0.9 {
+        Vector3::unit_z()
+    } else {
+        Vector3::unit_x()
+    };
+    let radial = axis.cross(candidate).normalize();
+    let origin = Point3::new(origin[0], origin[1], origin[2]);
+    let start = origin + radial * radius;
+    let wire: Wire = primitive::circle(start, origin, axis, 2);
+    let face =
+        builder::try_attach_plane(&[wire]).map_err(|error| format!("cylinder base: {error:?}"))?;
+    Ok(builder::extrude(&face, axis * height))
+}
+
+fn v011_cone_frustum_z(r0: f64, r1: f64, height: f64) -> Solid {
+    let a = builder::vertex(Point3::new(r0, 0.0, 0.0));
+    let b = builder::vertex(Point3::new(r1, 0.0, height));
+    let c = builder::vertex(Point3::new(0.0, 0.0, height));
+    let d = builder::vertex(Point3::new(0.0, 0.0, 0.0));
+    let wire: Wire = vec![
+        builder::line(&a, &b),
+        builder::line(&b, &c),
+        builder::line(&c, &d),
+        builder::line(&d, &a),
+    ]
+    .into();
+    let shell: Shell = builder::revolve_wire(
+        &wire,
+        Point3::origin(),
+        Vector3::unit_z(),
+        builder::SweepAngle::Closed,
+        4,
+    );
+    let mut solid = Solid::new(vec![shell]);
+    solid.not();
+    solid
+}
+
+fn v011_verify_step_reload(
+    name: &str,
+    solid: &Solid,
+    reference: MeasurementReference,
+) -> Result<(), String> {
+    let path = super::suite_g::write_step(&format!("v011_{name}"), solid)?;
+    let bodies = load_step_bodies_clean(&path)?;
+    if bodies.len() != 1 {
+        return Err(format!(
+            "{name}: STEP reload produced {} bodies, expected 1",
+            bodies.len()
+        ));
+    }
+    let audit = audit_solid_measurements(&bodies[0], &reference, STEP_MEASUREMENT_TOLERANCE);
+    if audit.passed {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name}: STEP reload measurement audit failed at relative tolerance {:.0e}: {}",
+            audit.tolerance,
+            audit.failures.join("; ")
+        ))
+    }
+}
+
+fn v011_boxes_common() -> Result<(), String> {
+    let a = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let b = cuboid([5.0, 5.0, 0.0], [15.0, 15.0, 10.0]);
+    let tolerance = v011_boolean_tolerance(&a, &b);
+    let solid = and(&a, &b, tolerance).map_err(|error| {
+        format!(
+            "boxes-common: boolean intersection refused: {}",
+            describe_error(&error)
+        )
+    })?;
+    v011_verify_step_reload(
+        "boxes_common",
+        &solid,
+        MeasurementReference {
+            volume: Some(250.0),
+            surface_area: Some(250.0),
+            centroid: Some([7.5, 7.5, 5.0]),
+        },
+    )
+}
+
+fn v011_boxes_cut() -> Result<(), String> {
+    let a = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let b = cuboid([5.0, 5.0, 0.0], [15.0, 15.0, 10.0]);
+    let tolerance = v011_boolean_tolerance(&a, &b);
+    let solid = difference(&a, &b, tolerance).map_err(|error| {
+        format!(
+            "boxes-cut: boolean difference refused: {}",
+            describe_error(&error)
+        )
+    })?;
+    let third = 10.0 / 3.0;
+    v011_verify_step_reload(
+        "boxes_cut",
+        &solid,
+        MeasurementReference {
+            volume: Some(750.0),
+            surface_area: Some(550.0),
+            centroid: Some([third, third, 5.0]),
+        },
+    )
+}
+
+fn v011_boxes_union() -> Result<(), String> {
+    let a = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let b = cuboid([5.0, 5.0, 0.0], [15.0, 15.0, 10.0]);
+    let tolerance = v011_boolean_tolerance(&a, &b);
+    let solid = or(&a, &b, tolerance).map_err(|error| {
+        format!(
+            "boxes-union: boolean union refused: {}",
+            describe_error(&error)
+        )
+    })?;
+    v011_verify_step_reload(
+        "boxes_union",
+        &solid,
+        MeasurementReference {
+            volume: Some(1750.0),
+            surface_area: Some(950.0),
+            centroid: Some([7.5, 7.5, 5.0]),
+        },
+    )
+}
+
+fn v011_hemisphere() -> Result<(), String> {
+    let ball = v011_sphere([0.0, 0.0, 0.0], 5.0)?;
+    let below = cuboid([-10.0, -10.0, -10.0], [10.0, 10.0, 0.0]);
+    let tolerance = v011_boolean_tolerance(&ball, &below);
+    let solid = difference(&ball, &below, tolerance).map_err(|error| {
+        format!(
+            "hemisphere: boolean difference refused: {}",
+            describe_error(&error)
+        )
+    })?;
+    v011_verify_step_reload(
+        "hemisphere",
+        &solid,
+        MeasurementReference {
+            volume: Some(2.0 / 3.0 * PI * 125.0),
+            surface_area: Some(75.0 * PI),
+            centroid: Some([0.0, 0.0, 3.0 * 5.0 / 8.0]),
+        },
+    )
+}
+
+fn v011_half_torus() -> Result<(), String> {
+    let ring = v011_torus([0.0, 0.0, 0.0], 10.0, 2.0)?;
+    let half = cuboid([-20.0, -20.0, -10.0], [0.0, 20.0, 10.0]);
+    let tolerance = v011_boolean_tolerance(&ring, &half);
+    let solid = difference(&ring, &half, tolerance).map_err(|error| {
+        format!(
+            "half-torus: boolean difference refused: {}",
+            describe_error(&error)
+        )
+    })?;
+    let major = 10.0;
+    let minor = 2.0;
+    let centroid_x = (2.0 * major * major + 0.5 * minor * minor) / (PI * major);
+    v011_verify_step_reload(
+        "half_torus",
+        &solid,
+        MeasurementReference {
+            volume: Some(PI * PI * major * minor * minor),
+            surface_area: Some(40.0 * PI * PI + 8.0 * PI),
+            centroid: Some([centroid_x, 0.0, 0.0]),
+        },
+    )
+}
+
+fn v011_cone_frustum() -> Result<(), String> {
+    let solid = v011_cone_frustum_z(5.0, 2.0, 6.0);
+    let reference = MeasurementReference {
+        volume: Some(PI * 6.0 / 3.0 * (25.0 + 10.0 + 4.0)),
+        surface_area: Some(PI * 7.0 * 45.0_f64.sqrt() + PI * 29.0),
+        centroid: Some([0.0, 0.0, 6.0 * 57.0 / 156.0]),
+    };
+    v011_verify_step_reload("cone_frustum", &solid, reference)
+}
+
+fn v011_box_minus_through_cylinder() -> Result<(), String> {
+    let cube = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let drill = v011_cylinder([5.0, 5.0, -1.0], [0.0, 0.0, 1.0], 3.0, 12.0)?;
+    let tolerance = v011_boolean_tolerance(&cube, &drill);
+    let solid = difference(&cube, &drill, tolerance).map_err(|error| {
+        format!(
+            "box-minus-through-cylinder: boolean difference refused: {}",
+            describe_error(&error)
+        )
+    })?;
+    let reference = MeasurementReference {
+        volume: Some(1000.0 - 90.0 * PI),
+        surface_area: Some(600.0 + 42.0 * PI),
+        centroid: Some([5.0, 5.0, 5.0]),
+    };
+    v011_verify_step_reload("box_minus_through_cylinder", &solid, reference).map_err(
+        |error| {
+            format!(
+                "box-minus-through-cylinder: STEP read-back zero-region face loops cause the brep-bench 1.3e-5 volume/area drift: {error}"
+            )
+        },
+    )
+}
+
+fn v011_acid6_sphere_r500() -> Result<(), String> {
+    let ball = v011_sphere([0.0, 0.0, 0.0], 500.0)?;
+    let cap = cuboid([-1000.0, -1000.0, 499.99975], [1000.0, 1000.0, 1000.0]);
+    let tolerance = v011_boolean_tolerance(&ball, &cap);
+    let solid = difference(&ball, &cap, tolerance).map_err(|error| {
+        format!(
+            "acid-6 sphere R=500 pole cut refused: {}",
+            describe_error(&error)
+        )
+    })?;
+    v011_verify_step_reload(
+        "acid6_sphere_r500",
+        &solid,
+        MeasurementReference {
+            volume: Some(4.0 / 3.0 * PI * 500.0_f64.powi(3)),
+            surface_area: Some(4.0 * PI * 500.0 * 500.0),
+            centroid: Some([0.0, 0.0, 0.0]),
+        },
+    )
+}
+
+fn v011_acid7_revolved_cone() -> Result<(), String> {
+    let solid = v011_cone_frustum_z(100.0, 40.0, 200.0);
+    let slant = (200.0_f64.powi(2) + 60.0_f64.powi(2)).sqrt();
+    let reference = MeasurementReference {
+        volume: Some(PI * 200.0 / 3.0 * (10000.0 + 4000.0 + 1600.0)),
+        surface_area: Some(PI * 140.0 * slant + PI * (10000.0 + 1600.0)),
+        centroid: Some([0.0, 0.0, 200.0 * 22800.0 / 62400.0]),
+    };
+    v011_verify_step_reload("acid7_revolved_cone", &solid, reference)
 }
