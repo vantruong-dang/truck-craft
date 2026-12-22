@@ -15,8 +15,10 @@ mod measurement;
 pub use measurement::{
     MeasuredProperties, MeasurementAudit, MeasurementReference, STEP_MEASUREMENT_TOLERANCE,
     ZeroRegionLoop, audit_brep_measurements, audit_measurements, audit_step_measurements,
-    measure_triangle_mesh, zero_region_face_loops,
+    measure_triangle_mesh, zero_area_face_count, zero_region_face_loops,
 };
+mod triage;
+pub use triage::FailureTriage;
 mod metamorphic;
 pub use metamorphic::{
     METAMORPHIC_QUATERNION, METAMORPHIC_SCALES, METAMORPHIC_TRANSLATION, MetamorphicTransform,
