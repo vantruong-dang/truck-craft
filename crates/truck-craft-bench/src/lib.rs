@@ -332,6 +332,10 @@ pub const CANARY_IDS: &[&str] = &[
 #[cfg(not(target_arch = "wasm32"))]
 pub const CANARY_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Maximum concurrent canary workers so heavy cases keep whole cores.
+#[cfg(not(target_arch = "wasm32"))]
+const CANARY_WORKERS: usize = 8;
+
 /// All cases selected by `--canary`, in canonical order.
 pub fn canary_cases() -> Vec<BenchCase> {
     let mut cases: Vec<_> = all_cases()
@@ -346,27 +350,23 @@ pub fn canary_cases() -> Vec<BenchCase> {
 pub fn run_canary_isolated() -> Vec<CaseRecord> {
     #[cfg(not(target_arch = "wasm32"))]
     let mut records: Vec<_> = {
-        let handles: Vec<_> = canary_cases()
-            .into_iter()
-            .map(|case| {
-                let handle = std::thread::spawn(move || {
-                    run_case_isolated_with_timeout(&case, CANARY_TIMEOUT)
-                });
-                (case, handle)
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|(case, handle)| {
-                handle.join().unwrap_or_else(|_| {
-                    failed_record(
-                        &case,
-                        Duration::ZERO,
-                        "canary worker thread panicked".to_owned(),
-                    )
-                })
-            })
-            .collect()
+        use rayon::prelude::*;
+        let cases = canary_cases();
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(CANARY_WORKERS)
+            .build()
+        {
+            Ok(pool) => pool.install(|| {
+                cases
+                    .par_iter()
+                    .map(|case| run_case_isolated_with_timeout(case, CANARY_TIMEOUT))
+                    .collect()
+            }),
+            Err(_) => cases
+                .iter()
+                .map(|case| run_case_isolated_with_timeout(case, CANARY_TIMEOUT))
+                .collect(),
+        }
     };
     #[cfg(target_arch = "wasm32")]
     let mut records: Vec<_> = canary_cases().iter().map(run_case).collect();
