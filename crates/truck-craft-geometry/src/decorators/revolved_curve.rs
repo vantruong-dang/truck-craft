@@ -57,11 +57,10 @@ impl Revolution {
         let (p, q) = (p - self.origin, q - self.origin);
         let hp = (p - p.dot(self.axis) * self.axis).normalize();
         let hq = (q - q.dot(self.axis) * self.axis).normalize();
-        let t = f64::acos(f64::clamp(hp.dot(hq), -1.0, 1.0));
-        match hp.cross(hq).dot(self.axis) < 0.0 {
-            false => t,
-            true => 2.0 * PI - t,
-        }
+        let cross = hp.cross(hq).dot(self.axis);
+        let dot = hp.dot(hq);
+        let angle = cross.atan2(dot);
+        if angle < 0.0 { angle + 2.0 * PI } else { angle }
     }
 }
 
@@ -309,6 +308,73 @@ impl<C: ParametricCurve3D> ParametricCurveTrait for ProjectedCurve<C> {
 
 impl<C: ParametricCurve3D + BoundedCurve> BoundedCurve for ProjectedCurve<C> {}
 
+impl<C: ParametricCurve3D + BoundedCurve> ProjectedCurve<C> {
+    /// Finds the parameter nearest `point` without relying on the projected
+    /// derivative, which is singular where the profile curve meets the axis of
+    /// revolution. The coarse scan brackets the global minimum and golden-section
+    /// refinement converges to machine precision.
+    fn nearest_parameter_robust(&self, point: Point2) -> Option<f64> {
+        let (t0, t1) = self.range_tuple();
+        if !t0.is_finite() || !t1.is_finite() {
+            return None;
+        }
+        if t0 == t1 {
+            return Some(t0);
+        }
+        const DIVISION: usize = 128;
+        let span = t1 - t0;
+        let mut best_index = 0usize;
+        let mut best_distance = f64::INFINITY;
+        for index in 0..=DIVISION {
+            let t = t0 + span * index as f64 / DIVISION as f64;
+            let distance = (self.evaluate(t) - point).magnitude2();
+            if distance < best_distance {
+                best_distance = distance;
+                best_index = index;
+            }
+        }
+        if !best_distance.is_finite() {
+            return None;
+        }
+        let step = span / DIVISION as f64;
+        let mut a = if best_index == 0 {
+            t0
+        } else {
+            t0 + step * (best_index - 1) as f64
+        };
+        let mut b = if best_index == DIVISION {
+            t1
+        } else {
+            t0 + step * (best_index + 1) as f64
+        };
+        let distance = |t: f64| (self.evaluate(t) - point).magnitude2();
+        const INV_PHI: f64 = 0.6180339887498949;
+        let mut c = b - INV_PHI * (b - a);
+        let mut d = a + INV_PHI * (b - a);
+        let mut fc = distance(c);
+        let mut fd = distance(d);
+        for _ in 0..96 {
+            if (b - a).abs() <= 1.0e-15 * (1.0 + a.abs() + b.abs()) {
+                break;
+            }
+            if fc < fd {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - INV_PHI * (b - a);
+                fc = distance(c);
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + INV_PHI * (b - a);
+                fd = distance(d);
+            }
+        }
+        Some(0.5 * (a + b))
+    }
+}
+
 impl<C: ParametricCurve3D + BoundedCurve> SearchParameter<CurveParameter> for ProjectedCurve<C> {
     type Point = Point2;
     fn search_parameter<H: Into<SearchParameterHint1D>>(
@@ -326,7 +392,10 @@ impl<C: ParametricCurve3D + BoundedCurve> SearchParameter<CurveParameter> for Pr
                 algo::curve::presearch(self, point, self.range_tuple(), PRESEARCH_DIVISION)
             }
         };
-        algo::curve::search_parameter(self, point, hint, trials)
+        algo::curve::search_parameter(self, point, hint, trials).or_else(|| {
+            let t = self.nearest_parameter_robust(point)?;
+            self.evaluate(t).to_vec().near(&point.to_vec()).then_some(t)
+        })
     }
 }
 
@@ -350,6 +419,7 @@ impl<C: ParametricCurve3D + BoundedCurve> SearchNearestParameter<CurveParameter>
             }
         };
         algo::curve::search_nearest_parameter(self, point, hint, trials)
+            .or_else(|| self.nearest_parameter_robust(point))
     }
 }
 
@@ -449,6 +519,21 @@ impl<C: ParametricCurve3D + BoundedCurve> RevolutionSurface<C> {
         let scale = d0.magnitude().max(d1.magnitude()).max(1.0);
         (d1 - d0).magnitude() <= 1.0e-12 * scale
     }
+
+    fn point_on_axis(&self, point: Point3) -> bool {
+        let relative = point - self.revolution.origin;
+        let axial = self.revolution.axis * relative.dot(self.revolution.axis);
+        let radial = relative - axial;
+        radial.magnitude() <= 1.0e-10 * relative.magnitude().max(1.0)
+    }
+
+    fn hint_angle(hint: SearchParameterHint2D) -> f64 {
+        match hint {
+            SearchParameterHint2D::Parameter(_, angle) => angle,
+            SearchParameterHint2D::Range(_, (_, angle)) => angle,
+            SearchParameterHint2D::None => 0.0,
+        }
+    }
 }
 
 impl<C: ParametricCurve3D + BoundedCurve> SearchParameter<SurfaceParameter>
@@ -499,6 +584,13 @@ impl<C: ParametricCurve3D + BoundedCurve> SearchParameter<SurfaceParameter>
                 t.clamp(t0.min(t1), t0.max(t1))
             };
             let p = self.curve.evaluate(t);
+            if self.point_on_axis(point) && self.point_on_axis(p) {
+                let ang = Self::hint_angle(hint);
+                return match self.evaluate(t, ang).near(&point) {
+                    true => Some((t, ang)),
+                    false => None,
+                };
+            }
             let ang = align_revolution_angle(self.revolution.proj_angle(p, point), hint);
             match self.evaluate(t, ang).near(&point) {
                 true => Some((t, ang)),
@@ -557,6 +649,9 @@ impl<C: ParametricCurve3D + BoundedCurve> SearchNearestParameter<SurfaceParamete
                 t.clamp(t0.min(t1), t0.max(t1))
             };
             let p = self.curve.evaluate(t);
+            if self.point_on_axis(point) && self.point_on_axis(p) {
+                return Some((t, Self::hint_angle(hint)));
+            }
             Some((
                 t,
                 align_revolution_angle(self.revolution.proj_angle(p, point), hint),
@@ -672,16 +767,21 @@ where
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
         let curve_division = self.curve.parameter_division(urange, tol);
-        let max = curve_division
-            .1
-            .into_iter()
-            .fold(0.0, |max2, pt| {
-                let h = self.revolution.proj_point(pt).y;
-                f64::max(max2, h)
-            })
-            .sqrt();
-        let acos = f64::acos(1.0 - tol / max);
-        let div: usize = 1 + ((vrange.1 - vrange.0) / acos).floor() as usize;
+        let max_radius = curve_division.1.into_iter().fold(0.0, |max_radius, pt| {
+            let h = self.revolution.proj_point(pt).y;
+            f64::max(max_radius, h)
+        });
+        let chord_ratio = if max_radius > 0.0 {
+            (tol / max_radius).min(1.0)
+        } else {
+            1.0
+        };
+        let delta_angle = 2.0 * f64::acos(1.0 - chord_ratio);
+        let div = if delta_angle > 0.0 {
+            1 + ((vrange.1 - vrange.0) / delta_angle).floor() as usize
+        } else {
+            1
+        };
         let circle_division = (0..=div)
             .map(|j| vrange.0 + (vrange.1 - vrange.0) * j as f64 / div as f64)
             .collect();
