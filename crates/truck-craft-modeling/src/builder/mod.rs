@@ -911,6 +911,39 @@ where
     }
 
     let on_axis = |pt: Point3| (pt - origin).cross(axis).so_small();
+    // Revolving a profile edge that lies on the axis would produce a zero-area
+    // face; omit that edge and let the neighbouring faces collapse onto the
+    // shared axis vertex.
+    let edge_on_axis = |edge: &Edge<C>| {
+        let curve = edge.curve();
+        let (t0, t1) = curve.range_tuple();
+        (0..=4).all(|index| {
+            let t = t0 + (t1 - t0) * index as f64 / 4.0;
+            on_axis(curve.evaluate(t))
+        })
+    };
+    let edges: Vec<Edge<C>> = wire.edge_iter().cloned().collect();
+    let axis_flags: Vec<bool> = edges.iter().map(&edge_on_axis).collect();
+    if axis_flags.iter().any(|flag| *flag) {
+        if axis_flags.iter().all(|flag| *flag) {
+            return Shell::new();
+        }
+        let transitions = (0..edges.len())
+            .filter(|&index| axis_flags[index] && !axis_flags[(index + 1) % edges.len()])
+            .count();
+        if transitions == 1
+            && let Some(block_end) = (0..edges.len())
+                .find(|&index| axis_flags[index] && !axis_flags[(index + 1) % edges.len()])
+        {
+            let start = (block_end + 1) % edges.len();
+            wire = (0..edges.len())
+                .filter_map(|offset| {
+                    let index = (start + offset) % edges.len();
+                    (!axis_flags[index]).then(|| edges[index].clone())
+                })
+                .collect();
+        }
+    }
     let front_on_axis = on_axis(wire.front_vertex().unwrap().point());
     let back_on_axis = on_axis(wire.back_vertex().unwrap().point());
 

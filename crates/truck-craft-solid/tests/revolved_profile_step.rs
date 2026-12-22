@@ -119,6 +119,41 @@ fn revolved_sector() -> TSolid {
     solid
 }
 
+fn zero_area_face_count(solid: &TSolid) -> usize {
+    solid
+        .face_iter()
+        .filter(|face| {
+            face.boundaries().iter().any(|wire| {
+                let mut points = Vec::new();
+                for edge in wire.iter() {
+                    let curve = edge.oriented_curve();
+                    let (start, end) = curve.range_tuple();
+                    (0..8).for_each(|step| {
+                        let t = start + (end - start) * step as f64 / 8.0;
+                        points.push(curve.evaluate(t));
+                    });
+                }
+                if points.len() < 3 {
+                    return true;
+                }
+                let mut normal = Vector3::zero();
+                let mut perimeter = 0.0;
+                for index in 0..points.len() {
+                    let a = points[index];
+                    let b = points[(index + 1) % points.len()];
+                    normal += a.to_vec().cross(b.to_vec());
+                    perimeter += a.distance(b);
+                }
+                let area = 0.5 * normal.magnitude();
+                !(area.is_finite()
+                    && perimeter.is_finite()
+                    && perimeter > 0.0
+                    && area > 1.0e-12 * perimeter * perimeter)
+            })
+        })
+        .count()
+}
+
 #[test]
 fn revolved_straight_profile_solids_are_consistent_and_round_trip() {
     let cases: Vec<(&str, TSolid, f64)> = vec![
@@ -150,6 +185,11 @@ fn revolved_straight_profile_solids_are_consistent_and_round_trip() {
         );
         let solid = TSolid::try_new(solid.into_boundaries())
             .unwrap_or_else(|error| panic!("{name}: Solid::try_new failed: {error}"));
+        assert_eq!(
+            zero_area_face_count(&solid),
+            0,
+            "{name}: zero-area face loop"
+        );
         let volume = mesh_volume(&solid, 2.0e-3);
         assert!(
             (volume / expected - 1.0).abs() < 2.0e-3,
