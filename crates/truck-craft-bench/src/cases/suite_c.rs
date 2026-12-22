@@ -3,12 +3,12 @@
 use super::super::check::{PLANAR_TOL, assert_valid_solid, cuboid, cylinder_z, describe_error};
 use crate::BenchCase;
 use crate::Suite;
+use crate::check::{boolean_difference as difference, boolean_or as or};
 use std::f64::consts::PI;
 use std::result::Result;
 use truck_craft_modeling::{
     BoundedCurve, FilletOptions, InnerSpace, ParametricCurve, Vector3, fillet_edges,
 };
-use truck_craft_solid::{difference, or};
 
 /// Returns all Suite C cases.
 pub fn cases() -> Vec<BenchCase> {

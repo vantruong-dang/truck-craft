@@ -6,6 +6,7 @@
 //! and `wsl gmsh` (round-trip files live in `target/roundtrip_*.step`). The last
 //! two fillet a multi-edge chain and round-trip through STEP.
 use super::super::check::{audit_solid, cuboid, cylinder_z, describe_error, unique_edges};
+use crate::check::boolean_difference as difference;
 use crate::step_load::load_step_bodies;
 use crate::{BenchCase, Suite};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,6 @@ use std::result::Result;
 use truck_craft_io::step::load::Table;
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
-use truck_craft_solid::difference;
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {
@@ -373,6 +373,12 @@ fn step_token(name: &str) -> String {
 }
 
 pub(crate) fn write_step(name: &str, solid: &Solid) -> Result<PathBuf, String> {
+    crate::check::time_phase(crate::check::PhaseKind::StepRt, || {
+        write_step_inner(name, solid)
+    })
+}
+
+fn write_step_inner(name: &str, solid: &Solid) -> Result<PathBuf, String> {
     use truck_craft_io::step::save::{CompleteStepDisplay, StepHeaderDescriptor, StepModel};
     let compressed = solid.compress();
     let step = CompleteStepDisplay::new(

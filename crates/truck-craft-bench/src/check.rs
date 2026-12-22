@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::result::Result;
+use std::time::Instant;
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::ShapeOpsError;
@@ -11,6 +12,8 @@ use truck_craft_verify::{
     scale_relative_tolerance, self_intersection_count, shared_edge_watertightness,
     verify_shells_with_geometry, weld_triangle_mesh,
 };
+
+use crate::PhaseTimings;
 
 /// Cheap structural metrics captured from the audited output solid of one case.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,13 +26,104 @@ pub struct CaseMetrics {
     pub zero_area_face_count: usize,
 }
 
-thread_local! {
-    static CASE_METRICS: RefCell<Option<CaseMetrics>> = const { RefCell::new(None) };
+/// Case phase bucket accumulated on the worker thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhaseKind {
+    /// Building the input solids.
+    Build,
+    /// Boolean operations.
+    Boolean,
+    /// STEP export or clean re-import.
+    StepRt,
+    /// Tessellation and triangulation.
+    Tess,
+    /// Antipodal generalized-winding probes.
+    Gwn,
 }
 
-/// Clears metrics collected for the previous case on this thread.
+#[derive(Clone, Copy, Debug, Default)]
+struct PhaseAccumulator {
+    build_ms: Option<f64>,
+    boolean_ms: Option<f64>,
+    step_rt_ms: Option<f64>,
+    tess_ms: Option<f64>,
+    gwn_ms: Option<f64>,
+}
+
+impl PhaseAccumulator {
+    fn add(&mut self, kind: PhaseKind, elapsed_ms: f64) {
+        if !elapsed_ms.is_finite() {
+            return;
+        }
+        let slot = match kind {
+            PhaseKind::Build => &mut self.build_ms,
+            PhaseKind::Boolean => &mut self.boolean_ms,
+            PhaseKind::StepRt => &mut self.step_rt_ms,
+            PhaseKind::Tess => &mut self.tess_ms,
+            PhaseKind::Gwn => &mut self.gwn_ms,
+        };
+        *slot = Some(slot.unwrap_or(0.0) + elapsed_ms);
+    }
+
+    fn into_timings(self) -> Option<PhaseTimings> {
+        (self.build_ms.is_some()
+            || self.boolean_ms.is_some()
+            || self.step_rt_ms.is_some()
+            || self.tess_ms.is_some()
+            || self.gwn_ms.is_some())
+        .then_some(PhaseTimings {
+            build_ms: self.build_ms,
+            boolean_ms: self.boolean_ms,
+            step_rt_ms: self.step_rt_ms,
+            tess_ms: self.tess_ms,
+            gwn_ms: self.gwn_ms,
+        })
+    }
+}
+
+thread_local! {
+    static CASE_METRICS: RefCell<Option<CaseMetrics>> = const { RefCell::new(None) };
+    static CASE_PHASES: RefCell<PhaseAccumulator> =
+        const { RefCell::new(PhaseAccumulator {
+            build_ms: None,
+            boolean_ms: None,
+            step_rt_ms: None,
+            tess_ms: None,
+            gwn_ms: None,
+        }) };
+}
+
+/// Clears metrics and phase timers collected for the previous case on this thread.
 pub fn reset_case_metrics() {
     CASE_METRICS.with(|slot| *slot.borrow_mut() = None);
+    CASE_PHASES.with(|slot| *slot.borrow_mut() = PhaseAccumulator::default());
+}
+
+/// Takes the optional phase breakdown collected by the case that just ran.
+pub fn take_case_phases() -> Option<PhaseTimings> {
+    CASE_PHASES.with(|slot| slot.borrow_mut().into_timings())
+}
+
+/// Times one case phase and adds its elapsed milliseconds on drop.
+///
+/// Returning the guard's result through `run` keeps the phase recorded even
+/// when the timed closure returns early or panics.
+pub(crate) fn time_phase<T>(kind: PhaseKind, run: impl FnOnce() -> T) -> T {
+    struct PhaseGuard {
+        kind: PhaseKind,
+        started: Instant,
+    }
+    impl Drop for PhaseGuard {
+        fn drop(&mut self) {
+            let elapsed_ms = self.started.elapsed().as_secs_f64() * 1_000.0;
+            CASE_PHASES.with(|slot| slot.borrow_mut().add(self.kind, elapsed_ms));
+        }
+    }
+    let _guard = PhaseGuard {
+        kind,
+        started: Instant::now(),
+    };
+    run()
 }
 
 /// Takes the metrics collected by the case that just ran.
@@ -71,12 +165,39 @@ pub(crate) fn record_solid_metrics_parts(
 /// Boolean tolerance used by planar cases.
 pub const PLANAR_TOL: f64 = 0.05;
 
+/// Timed wrapper around intersection Boolean operations.
+pub fn boolean_and(left: &Solid, right: &Solid, tolerance: f64) -> Result<Solid, ShapeOpsError> {
+    time_phase(PhaseKind::Boolean, || {
+        truck_craft_solid::and(left, right, tolerance)
+    })
+}
+
+/// Timed wrapper around union Boolean operations.
+pub fn boolean_or(left: &Solid, right: &Solid, tolerance: f64) -> Result<Solid, ShapeOpsError> {
+    time_phase(PhaseKind::Boolean, || {
+        truck_craft_solid::or(left, right, tolerance)
+    })
+}
+
+/// Timed wrapper around difference Boolean operations.
+pub fn boolean_difference(
+    left: &Solid,
+    right: &Solid,
+    tolerance: f64,
+) -> Result<Solid, ShapeOpsError> {
+    time_phase(PhaseKind::Boolean, || {
+        truck_craft_solid::difference(left, right, tolerance)
+    })
+}
+
 /// Creates an axis-aligned box from two opposite corners.
 pub fn cuboid(min: [f64; 3], max: [f64; 3]) -> Solid {
-    primitive::cuboid(BoundingBox::from_iter([
-        Point3::new(min[0], min[1], min[2]),
-        Point3::new(max[0], max[1], max[2]),
-    ]))
+    time_phase(PhaseKind::Build, || {
+        primitive::cuboid(BoundingBox::from_iter([
+            Point3::new(min[0], min[1], min[2]),
+            Point3::new(max[0], max[1], max[2]),
+        ]))
+    })
 }
 
 /// Creates a sphere by revolving a meridian half circle around Z.
@@ -85,6 +206,10 @@ pub fn cuboid(min: [f64; 3], max: [f64; 3]) -> Solid {
 /// volume decides, and every face is flipped when it is negative, so callers
 /// always get an outward-oriented solid.
 pub fn sphere(center: Point3, radius: f64, divisions: usize) -> Result<Solid, String> {
+    time_phase(PhaseKind::Build, || sphere_inner(center, radius, divisions))
+}
+
+fn sphere_inner(center: Point3, radius: f64, divisions: usize) -> Result<Solid, String> {
     let north = builder::vertex(center + Vector3::unit_z() * radius);
     let south = builder::vertex(center - Vector3::unit_z() * radius);
     let arc: Edge = builder::circle_arc(&north, &south, Vector3::unit_x());
@@ -117,16 +242,18 @@ pub fn cylinder_z(
     height: f64,
     division: usize,
 ) -> Result<Solid, String> {
-    let origin = Point3::new(cx, cy, z0);
-    let rim: Wire = primitive::circle(
-        Point3::new(cx + radius, cy, z0),
-        origin,
-        Vector3::unit_z(),
-        division,
-    );
-    let base = builder::try_attach_plane(&[rim])
-        .map_err(|error| format!("failed to attach planar cap to Z cylinder: {error:?}"))?;
-    Ok(builder::extrude(&base, Vector3::unit_z() * height))
+    time_phase(PhaseKind::Build, || {
+        let origin = Point3::new(cx, cy, z0);
+        let rim: Wire = primitive::circle(
+            Point3::new(cx + radius, cy, z0),
+            origin,
+            Vector3::unit_z(),
+            division,
+        );
+        let base = builder::try_attach_plane(&[rim])
+            .map_err(|error| format!("failed to attach planar cap to Z cylinder: {error:?}"))?;
+        Ok(builder::extrude(&base, Vector3::unit_z() * height))
+    })
 }
 
 /// Creates an X-aligned cylinder starting at `x0`.
@@ -138,16 +265,18 @@ pub fn cylinder_x(
     height: f64,
     division: usize,
 ) -> Result<Solid, String> {
-    let origin = Point3::new(x0, cy, cz);
-    let rim: Wire = primitive::circle(
-        Point3::new(x0, cy + radius, cz),
-        origin,
-        Vector3::unit_x(),
-        division,
-    );
-    let base = builder::try_attach_plane(&[rim])
-        .map_err(|error| format!("failed to attach planar cap to X cylinder: {error:?}"))?;
-    Ok(builder::extrude(&base, Vector3::unit_x() * height))
+    time_phase(PhaseKind::Build, || {
+        let origin = Point3::new(x0, cy, cz);
+        let rim: Wire = primitive::circle(
+            Point3::new(x0, cy + radius, cz),
+            origin,
+            Vector3::unit_x(),
+            division,
+        );
+        let base = builder::try_attach_plane(&[rim])
+            .map_err(|error| format!("failed to attach planar cap to X cylinder: {error:?}"))?;
+        Ok(builder::extrude(&base, Vector3::unit_x() * height))
+    })
 }
 
 /// Checks topology, orientation, non-emptiness and tessellation volume.
@@ -186,7 +315,9 @@ pub fn audit_solid(label: &str, solid: &Solid, mesh_tolerance: f64) -> Result<So
             "{label}: boolean returned a solid with no boundary shells"
         ));
     }
-    let mesh = solid.triangulation(mesh_tolerance).to_polygon();
+    let mesh = time_phase(PhaseKind::Tess, || {
+        solid.triangulation(mesh_tolerance).to_polygon()
+    });
     let triangles = mesh.faces().triangle_iter().count();
     record_solid_metrics(solid, triangles);
     let triangle_mesh = TriangleMesh {
@@ -251,7 +382,9 @@ pub fn verified_volume(label: &str, solid: &Solid, mesh_tolerance: f64) -> Resul
 /// Tessellates a solid into the position-indexed triangle mesh used by the
 /// winding and watertightness checks.
 pub fn triangle_mesh(solid: &Solid, tolerance: f64) -> TriangleMesh {
-    let polygon = solid.triangulation(tolerance).to_polygon();
+    let polygon = time_phase(PhaseKind::Tess, || {
+        solid.triangulation(tolerance).to_polygon()
+    });
     TriangleMesh {
         vertices: polygon
             .positions()
@@ -278,7 +411,8 @@ pub fn audit_winding(
     tolerance: f64,
 ) -> Result<AntipodalWindingReport, String> {
     let tolerance = tolerance.min(scale_relative_tolerance(solid_extent(solid)));
-    let report = antipodal_winding_report(&triangle_mesh(solid, tolerance), 0.0, 256);
+    let mesh = triangle_mesh(solid, tolerance);
+    let report = time_phase(PhaseKind::Gwn, || antipodal_winding_report(&mesh, 0.0, 256));
     if report.is_consistent(0.05) {
         Ok(report)
     } else {
@@ -331,7 +465,7 @@ pub fn audit_vertex_blend(
     let solid_audit = audit_solid(label, solid, mesh_tolerance)?;
     let raw_mesh = triangle_mesh(solid, mesh_tolerance);
     let mesh = weld_triangle_mesh(&raw_mesh, mesh_tolerance * 0.05);
-    let winding = antipodal_winding_report(&mesh, 0.0, 256);
+    let winding = time_phase(PhaseKind::Gwn, || antipodal_winding_report(&mesh, 0.0, 256));
     if !winding.is_consistent(0.05) {
         return Err(format!("{label}: Antipodal GWN failed: {winding:?}"));
     }

@@ -21,7 +21,8 @@ mod triage;
 pub use triage::FailureTriage;
 mod metamorphic;
 pub use metamorphic::{
-    METAMORPHIC_QUATERNION, METAMORPHIC_SCALES, METAMORPHIC_TRANSLATION, MetamorphicTransform,
+    METAMORPHIC_EULER_DEGREES, METAMORPHIC_QUATERNION, METAMORPHIC_SCALES, METAMORPHIC_TRANSLATION,
+    MetamorphicTransform,
 };
 mod thickness;
 pub use thickness::{WallThicknessReport, audit_wall_thickness};
