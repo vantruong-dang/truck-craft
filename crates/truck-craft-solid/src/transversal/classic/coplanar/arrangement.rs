@@ -36,11 +36,13 @@ pub(super) fn same_place(a: &[Point3], b: &[Point3], tol: f64) -> bool {
 /// overlapping face it lies under, if any.
 pub(super) type Pieces<C, S> = Vec<(Face<Point3, C, S>, Option<usize>)>;
 
-pub(super) fn divide<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+type ArrangedPieces<C, S> = Vec<(Face<Point3, C, S>, Vec<Vec<Point2>>)>;
+
+fn arrange_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     face: &Face<Point3, C, S>,
-    others: &[&Face<Point3, C, S>],
+    cutters: &[Edge<Point3, C>],
     tol: f64,
-) -> Option<Pieces<C, S>> {
+) -> Option<ArrangedPieces<C, S>> {
     let plane = plane_of(face)?;
     let frame = Frame::new(plane);
     let own_outline = outline(face, &frame, tol);
@@ -81,51 +83,45 @@ pub(super) fn divide<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             boundary_points.push(points);
         }
     }
-    let mut seen = HashSet::new();
-    for other in others {
-        for edge in other.edge_iter() {
-            if !seen.insert(edge.id()) {
-                continue;
-            }
-            let curve = edge.curve();
-            let points: Vec<Point3> = samples(&curve, tol).into_iter().map(|(_, p)| p).collect();
-            if boundary_points.iter().any(|b| same_place(b, &points, tol)) {
-                continue;
-            }
-            let flat: Vec<Point2> = points.iter().map(|p| frame.flat(*p)).collect();
-            let n = flat.len();
-            let middle = if n > 2 {
-                flat[n / 2]
-            } else {
-                flat[0] + (flat[1] - flat[0]) * 0.5
-            };
-            if on_outline(&own_outline, middle, tol) || !inside(&own_outline, middle) {
-                continue;
-            }
-            let (front, back) = (edge.absolute_front().point(), edge.absolute_back().point());
-            let from = vertex_of(&mut vertices, front, None, tol);
-            let to = vertex_of(&mut vertices, back, None, tol);
-            let Ok(made) = Edge::try_new(&vertices[from], &vertices[to], curve) else {
-                continue;
-            };
-            halves.push(HalfEdge {
-                edge: made.clone(),
-                from,
-                to,
-                leave: direction(flat[0], flat[1]),
-                arrive: direction(flat[n - 1], flat[n - 2]),
-                flat: flat.clone(),
-            });
-            let reversed: Vec<Point2> = flat.iter().rev().copied().collect();
-            halves.push(HalfEdge {
-                edge: made.inverse(),
-                from: to,
-                to: from,
-                leave: direction(reversed[0], reversed[1]),
-                arrive: direction(reversed[n - 1], reversed[n - 2]),
-                flat: reversed,
-            });
+    for edge in cutters {
+        let curve = edge.curve();
+        let points: Vec<Point3> = samples(&curve, tol).into_iter().map(|(_, p)| p).collect();
+        if points.len() < 2 || boundary_points.iter().any(|b| same_place(b, &points, tol)) {
+            continue;
         }
+        let flat: Vec<Point2> = points.iter().map(|p| frame.flat(*p)).collect();
+        let n = flat.len();
+        let middle = if n > 2 {
+            flat[n / 2]
+        } else {
+            flat[0] + (flat[1] - flat[0]) * 0.5
+        };
+        if on_outline(&own_outline, middle, tol) || !inside(&own_outline, middle) {
+            continue;
+        }
+        let (front, back) = (edge.absolute_front().point(), edge.absolute_back().point());
+        let from = vertex_of(&mut vertices, front, None, tol);
+        let to = vertex_of(&mut vertices, back, None, tol);
+        let Ok(made) = Edge::try_new(&vertices[from], &vertices[to], curve) else {
+            continue;
+        };
+        halves.push(HalfEdge {
+            edge: made.clone(),
+            from,
+            to,
+            leave: direction(flat[0], flat[1]),
+            arrive: direction(flat[n - 1], flat[n - 2]),
+            flat: flat.clone(),
+        });
+        let reversed: Vec<Point2> = flat.iter().rev().copied().collect();
+        halves.push(HalfEdge {
+            edge: made.inverse(),
+            from: to,
+            to: from,
+            leave: direction(reversed[0], reversed[1]),
+            arrive: direction(reversed[n - 1], reversed[n - 2]),
+            flat: reversed,
+        });
     }
     let count = halves.len();
     let mut used = vec![false; count];
@@ -227,11 +223,6 @@ pub(super) fn divide<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .chain(holes_of[o].iter().copied())
             .map(|k| shapes[k].1.clone())
             .collect();
-        let point = interior_point(&polygons, tol)?;
-        let overlap = others.iter().position(|other| {
-            let theirs = outline(other, &frame, tol);
-            inside(&theirs, point) && !on_outline(&theirs, point, tol)
-        });
         let absolute: Vec<Wire<Point3, C>> = match face.orientation() {
             true => wires,
             false => wires.iter().map(Wire::inverse).collect(),
@@ -240,7 +231,52 @@ pub(super) fn divide<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         if !face.orientation() {
             piece.invert();
         }
+        out.push((piece, polygons));
+    }
+    Some(out)
+}
+
+/// The pieces of a face cut by the faces overlapping it, each with the index of the
+/// overlapping face it lies under, if any.
+pub(super) fn divide<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    face: &Face<Point3, C, S>,
+    others: &[&Face<Point3, C, S>],
+    tol: f64,
+) -> Option<Pieces<C, S>> {
+    let plane = plane_of(face)?;
+    let frame = Frame::new(plane);
+    let mut seen = HashSet::new();
+    let mut cutters: Vec<Edge<Point3, C>> = Vec::new();
+    for other in others {
+        for edge in other.edge_iter() {
+            if seen.insert(edge.id()) {
+                cutters.push(edge.absolute_clone());
+            }
+        }
+    }
+    let pieces = arrange_face(face, &cutters, tol)?;
+    let mut out = Vec::with_capacity(pieces.len());
+    for (piece, polygons) in pieces {
+        let point = interior_point(&polygons, tol)?;
+        let overlap = others.iter().position(|other| {
+            let theirs = outline(other, &frame, tol);
+            inside(&theirs, point) && !on_outline(&theirs, point, tol)
+        });
         out.push((piece, overlap));
     }
     Some(out)
+}
+
+/// The pieces of a face cut by explicit in-plane boundary edges.
+pub(super) fn divide_by_edges<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    face: &Face<Point3, C, S>,
+    cutters: &[Edge<Point3, C>],
+    tol: f64,
+) -> Option<Vec<Face<Point3, C, S>>> {
+    arrange_face(face, cutters, tol).map(|pieces| {
+        pieces
+            .into_iter()
+            .map(|(piece, _)| piece)
+            .collect::<Vec<_>>()
+    })
 }

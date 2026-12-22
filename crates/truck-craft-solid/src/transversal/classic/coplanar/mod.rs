@@ -6,6 +6,7 @@
 
 use super::super::integrate::{ShapeOpsCurve, ShapeOpsSurface};
 use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::FxHashSet as HashSet;
 use truck_craft_geometry::prelude::*;
 use truck_craft_topology::*;
 
@@ -281,76 +282,176 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             _ => false,
         })
         .collect();
-    if pairs.is_empty() {
+    let (base0, base1, overlap0, overlap1) = if pairs.is_empty() {
+        (
+            shell0.clone(),
+            shell1.clone(),
+            HashMap::default(),
+            HashMap::default(),
+        )
+    } else {
+        let (edges0, edges1) = (unique_edges(shell0), unique_edges(shell1));
+        let (splits0, splits1) = split_points(&edges0, &edges1, &pairs, &faces0, &faces1, tol);
+        let split0 = apply_splits(shell0, &edges0, &splits0);
+        let split1 = apply_splits(shell1, &edges1, &splits1);
+        let faces0: Vec<Face<Point3, C, S>> = split0.face_iter().cloned().collect();
+        let faces1: Vec<Face<Point3, C, S>> = split1.face_iter().cloned().collect();
+        let mut overlap0 = HashMap::default();
+        let mut overlap1 = HashMap::default();
+        let rebuild = |faces: &[Face<Point3, C, S>],
+                       others: &[Face<Point3, C, S>],
+                       partners: &dyn Fn(usize) -> Vec<usize>,
+                       planes: &[Option<PlaneOf>],
+                       other_planes: &[Option<PlaneOf>],
+                       overlaps: &mut HashMap<FaceId<S>, Overlap>|
+         -> Option<Shell<Point3, C, S>> {
+            let mut shell = Shell::new();
+            for (i, face) in faces.iter().enumerate() {
+                let mine = partners(i);
+                if mine.is_empty() {
+                    shell.push(face.clone());
+                    continue;
+                }
+                let theirs: Vec<&Face<Point3, C, S>> = mine.iter().map(|&j| &others[j]).collect();
+                for (piece, over) in divide(face, &theirs, tol)? {
+                    if let Some(k) = over {
+                        let same = match (planes[i], other_planes[mine[k]]) {
+                            (Some(a), Some(b)) => a.normal.dot(b.normal) > 0.0,
+                            _ => return None,
+                        };
+                        overlaps.insert(
+                            piece.id(),
+                            if same {
+                                Overlap::Same
+                            } else {
+                                Overlap::Opposite
+                            },
+                        );
+                    }
+                    shell.push(piece);
+                }
+            }
+            Some(shell)
+        };
+        let partners0 = |i: usize| pairs.iter().filter(|p| p.0 == i).map(|p| p.1).collect();
+        let partners1 = |j: usize| pairs.iter().filter(|p| p.1 == j).map(|p| p.0).collect();
+        let shell0 = rebuild(
+            &faces0,
+            &faces1,
+            &partners0,
+            &planes0,
+            &planes1,
+            &mut overlap0,
+        )?;
+        let shell1 = rebuild(
+            &faces1,
+            &faces0,
+            &partners1,
+            &planes1,
+            &planes0,
+            &mut overlap1,
+        )?;
+        (shell0, shell1, overlap0, overlap1)
+    };
+    let skip0: HashSet<FaceId<S>> = overlap0.keys().copied().collect();
+    let skip1: HashSet<FaceId<S>> = overlap1.keys().copied().collect();
+    let (shell0, shell1, edge_changed) =
+        split_planar_by_other_edges(&base0, &base1, tol, &skip0, &skip1)?;
+    if pairs.is_empty() && !edge_changed {
         return None;
     }
-    let (edges0, edges1) = (unique_edges(shell0), unique_edges(shell1));
-    let (splits0, splits1) = split_points(&edges0, &edges1, &pairs, &faces0, &faces1, tol);
-    let split0 = apply_splits(shell0, &edges0, &splits0);
-    let split1 = apply_splits(shell1, &edges1, &splits1);
-    let faces0: Vec<Face<Point3, C, S>> = split0.face_iter().cloned().collect();
-    let faces1: Vec<Face<Point3, C, S>> = split1.face_iter().cloned().collect();
-    let mut overlap0 = HashMap::default();
-    let mut overlap1 = HashMap::default();
-    let rebuild = |faces: &[Face<Point3, C, S>],
-                   others: &[Face<Point3, C, S>],
-                   partners: &dyn Fn(usize) -> Vec<usize>,
-                   planes: &[Option<PlaneOf>],
-                   other_planes: &[Option<PlaneOf>],
-                   overlaps: &mut HashMap<FaceId<S>, Overlap>|
-     -> Option<Shell<Point3, C, S>> {
-        let mut shell = Shell::new();
-        for (i, face) in faces.iter().enumerate() {
-            let mine = partners(i);
-            if mine.is_empty() {
-                shell.push(face.clone());
-                continue;
-            }
-            let theirs: Vec<&Face<Point3, C, S>> = mine.iter().map(|&j| &others[j]).collect();
-            for (piece, over) in divide(face, &theirs, tol)? {
-                if let Some(k) = over {
-                    let same = match (planes[i], other_planes[mine[k]]) {
-                        (Some(a), Some(b)) => a.normal.dot(b.normal) > 0.0,
-                        _ => return None,
-                    };
-                    overlaps.insert(
-                        piece.id(),
-                        if same {
-                            Overlap::Same
-                        } else {
-                            Overlap::Opposite
-                        },
-                    );
-                }
-                shell.push(piece);
-            }
-        }
-        Some(shell)
-    };
-    let partners0 = |i: usize| pairs.iter().filter(|p| p.0 == i).map(|p| p.1).collect();
-    let partners1 = |j: usize| pairs.iter().filter(|p| p.1 == j).map(|p| p.0).collect();
-    let shell0 = rebuild(
-        &faces0,
-        &faces1,
-        &partners0,
-        &planes0,
-        &planes1,
-        &mut overlap0,
-    )?;
-    let shell1 = rebuild(
-        &faces1,
-        &faces0,
-        &partners1,
-        &planes1,
-        &planes0,
-        &mut overlap1,
-    )?;
     Some(Imprinted {
         shell0,
         shell1,
         overlap0,
         overlap1,
     })
+}
+
+type ShellChange<C, S> = (Shell<Point3, C, S>, bool);
+type SplitShells<C, S> = (Shell<Point3, C, S>, Shell<Point3, C, S>, bool);
+
+/// Splits planar faces along boundary edges of the other shell that lie in
+/// their plane. This catches cuts whose plane coincides with a seam or
+/// meridian of a curved face, where the curved face's boundary edge -- not a
+/// coplanar face -- supplies the outline of the cap.
+fn split_planar_by_other_edges<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    shell0: &Shell<Point3, C, S>,
+    shell1: &Shell<Point3, C, S>,
+    tol: f64,
+    skip0: &HashSet<FaceId<S>>,
+    skip1: &HashSet<FaceId<S>>,
+) -> Option<SplitShells<C, S>> {
+    let edges0 = unique_edges(shell0);
+    let edges1 = unique_edges(shell1);
+    let split_shell = |shell: &Shell<Point3, C, S>,
+                       other_edges: &[Edge<Point3, C>],
+                       skip: &HashSet<FaceId<S>>|
+     -> Option<ShellChange<C, S>> {
+        let mut out = Shell::new();
+        let mut changed = false;
+        for face in shell.face_iter() {
+            if skip.contains(&face.id()) {
+                out.push(face.clone());
+                continue;
+            }
+            let Some(plane) = plane_of(face) else {
+                out.push(face.clone());
+                continue;
+            };
+            let frame = Frame::new(plane);
+            let own_outline = outline(face, &frame, tol);
+            let mut cutters = Vec::new();
+            for edge in other_edges {
+                let curve = edge.curve();
+                let (t0, t1) = curve.range_tuple();
+                let probes = [
+                    curve.evaluate(t0),
+                    curve.evaluate(t1),
+                    curve.evaluate((t0 + t1) * 0.5),
+                ];
+                if probes
+                    .iter()
+                    .any(|p| ((*p - plane.origin).dot(plane.normal)).abs() > tol)
+                {
+                    continue;
+                }
+                let points: Vec<Point3> =
+                    samples(&curve, tol).into_iter().map(|(_, p)| p).collect();
+                if points.len() < 2 {
+                    continue;
+                }
+                if points
+                    .iter()
+                    .any(|p| ((*p - plane.origin).dot(plane.normal)).abs() > tol)
+                {
+                    continue;
+                }
+                if points.iter().any(|p| {
+                    let flat = frame.flat(*p);
+                    !inside(&own_outline, flat) && !on_outline(&own_outline, flat, tol)
+                }) {
+                    continue;
+                }
+                cutters.push(edge.clone());
+            }
+            if cutters.is_empty() {
+                out.push(face.clone());
+                continue;
+            }
+            let pieces = divide_by_edges(face, &cutters, tol)?;
+            if pieces.len() > 1 {
+                changed = true;
+                out.extend(pieces);
+            } else {
+                out.push(face.clone());
+            }
+        }
+        Some((out, changed))
+    };
+    let (shell0, changed0) = split_shell(shell0, &edges1, skip0)?;
+    let (shell1, changed1) = split_shell(shell1, &edges0, skip1)?;
+    Some((shell0, shell1, changed0 || changed1))
 }
 
 #[cfg(test)]
