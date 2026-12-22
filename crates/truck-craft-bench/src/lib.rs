@@ -18,6 +18,7 @@
 //! invariant checks in [`check::assert_valid_solid`] and the expected volume
 //! or round-trip gate.
 
+mod brep_measure;
 pub mod cases;
 pub mod check;
 mod diff;

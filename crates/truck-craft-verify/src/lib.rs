@@ -11,6 +11,12 @@ pub use geometry::{
     mesh_dihedral_gaps, self_intersection_count, shared_edge_watertightness, triangle_quality,
     unmatched_triangle_edge_count, weld_triangle_mesh,
 };
+mod measurement;
+pub use measurement::{
+    MeasuredProperties, MeasurementAudit, MeasurementReference, STEP_MEASUREMENT_TOLERANCE,
+    ZeroRegionLoop, audit_brep_measurements, audit_measurements, audit_step_measurements,
+    measure_triangle_mesh, zero_region_face_loops,
+};
 mod metamorphic;
 pub use metamorphic::{
     METAMORPHIC_QUATERNION, METAMORPHIC_SCALES, METAMORPHIC_TRANSLATION, MetamorphicTransform,
