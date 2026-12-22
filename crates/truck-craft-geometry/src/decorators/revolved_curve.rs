@@ -57,9 +57,13 @@ impl Revolution {
         let (p, q) = (p - self.origin, q - self.origin);
         let hp = (p - p.dot(self.axis) * self.axis).normalize();
         let hq = (q - q.dot(self.axis) * self.axis).normalize();
-        let cross = hp.cross(hq).dot(self.axis);
         let dot = hp.dot(hq);
-        let angle = cross.atan2(dot);
+        // Opposite radial directions have the unique angle `PI`; keep `atan2`
+        // rounding from moving it below `PI`.
+        if dot <= -1.0 {
+            return PI;
+        }
+        let angle = hp.cross(hq).dot(self.axis).atan2(dot);
         if angle < 0.0 { angle + 2.0 * PI } else { angle }
     }
 }
