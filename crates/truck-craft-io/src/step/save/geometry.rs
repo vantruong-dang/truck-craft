@@ -970,7 +970,24 @@ impl StepLength for ModelingCurve {
     }
 }
 
-impl StepCurve for ModelingCurve {}
+impl StepCurve for ModelingCurve {
+    fn step_points(&self) -> Option<Vec<Point3>> {
+        let (t0, t1) = self.range_tuple();
+        if !t0.is_finite() || !t1.is_finite() || t0 == t1 {
+            return None;
+        }
+        let p0 = self.evaluate(t0);
+        let p1 = self.evaluate(t1);
+        let pm = self.evaluate((t0 + t1) * 0.5);
+        let scale = p0.distance(p1).max(p0.distance(pm)).max(TOLERANCE);
+        let (_, points) = self.parameter_division((t0, t1), (scale * 1.0e-2).max(TOLERANCE));
+        Some(if points.len() >= 2 {
+            points
+        } else {
+            vec![p0, p1]
+        })
+    }
+}
 
 impl StepFormat for Plane {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {

@@ -20,5 +20,10 @@ license.workspace = true
 [dependencies]
 truck-craft-io = { workspace = true, features = ["step"] }
 
+[dev-dependencies]
+truck-craft-meshing = { workspace = true }
+truck-craft-modeling = { workspace = true }
+truck-craft-solid = { workspace = true }
+
 [lints]
 workspace = true

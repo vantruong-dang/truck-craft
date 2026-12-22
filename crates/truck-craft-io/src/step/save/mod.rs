@@ -282,6 +282,16 @@ pub trait StepCurve {
     fn same_sense(&self) -> bool {
         true
     }
+
+    /// Returns sampled points along the curve in its natural parameter direction.
+    ///
+    /// The STEP solid-orientation check uses these samples to estimate the
+    /// signed volume of a shell from its actual boundary curves. Returning
+    /// `None` falls back to the polygon of edge endpoints.
+    #[inline(always)]
+    fn step_points(&self) -> Option<Vec<Point3>> {
+        None
+    }
 }
 
 impl<T: StepCurve> StepCurve for &T {
@@ -289,12 +299,22 @@ impl<T: StepCurve> StepCurve for &T {
     fn same_sense(&self) -> bool {
         (*self).same_sense()
     }
+
+    #[inline(always)]
+    fn step_points(&self) -> Option<Vec<Point3>> {
+        (*self).step_points()
+    }
 }
 
 impl<T: StepCurve> StepCurve for Box<T> {
     #[inline(always)]
     fn same_sense(&self) -> bool {
         self.as_ref().same_sense()
+    }
+
+    #[inline(always)]
+    fn step_points(&self) -> Option<Vec<Point3>> {
+        self.as_ref().step_points()
     }
 }
 

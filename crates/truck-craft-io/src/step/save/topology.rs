@@ -57,25 +57,50 @@ fn loop_points<P, C>(
 ) -> Option<Vec<Point3>>
 where
     P: StepFormat + Copy,
+    C: StepCurve,
 {
-    let mut points: Vec<Point3> = Vec::with_capacity(wire.len());
+    let mut points: Vec<Point3> = Vec::new();
+    let push = |points: &mut Vec<Point3>, point: Point3| {
+        if points
+            .last()
+            .is_none_or(|last| last.distance2(point) > 1.0e-24)
+        {
+            points.push(point);
+        }
+    };
     for edge_use in wire {
         let edge = edges.get(edge_use.index)?;
-        let vertex_index = if edge_use.orientation {
-            edge.vertices.0
+        let (start_index, end_index) = if edge_use.orientation {
+            edge.vertices
         } else {
-            edge.vertices.1
+            (edge.vertices.1, edge.vertices.0)
         };
-        let point = vertices.get(vertex_index)?.step_point()?;
-        if points.last().is_none_or(|last| last.distance2(point) > 0.0) {
-            points.push(point);
+        let start = vertices.get(start_index)?.step_point()?;
+        let end = vertices.get(end_index)?.step_point()?;
+        match edge.curve.step_points() {
+            Some(mut samples) if samples.len() >= 2 => {
+                let first = *samples.first()?;
+                let last = *samples.last()?;
+                let forward = first.distance2(start) + last.distance2(end);
+                let reverse = first.distance2(end) + last.distance2(start);
+                if reverse < forward {
+                    samples.reverse();
+                }
+                samples
+                    .into_iter()
+                    .for_each(|point| push(&mut points, point));
+            }
+            _ => {
+                push(&mut points, start);
+                push(&mut points, end);
+            }
         }
     }
     if points.len() >= 2
         && points
             .first()
             .zip(points.last())
-            .is_some_and(|(first, last)| first.distance2(*last) <= 0.0)
+            .is_some_and(|(first, last)| first.distance2(*last) <= 1.0e-24)
     {
         points.pop();
     }
@@ -89,6 +114,7 @@ fn signed_volume_of_loops<'a, P, C, I, J>(
 ) -> Option<f64>
 where
     P: StepFormat + Copy,
+    C: StepCurve,
     I: Iterator<Item = (bool, J)>,
     J: Iterator<Item = &'a [CompressedEdgeIndex]>,
 {
@@ -97,17 +123,12 @@ where
         let sign = if orientation { 1.0 } else { -1.0 };
         for wire in wires {
             let points = loop_points(vertices, edges, wire)?;
-            let count = points.len() as f64;
-            let mut area = Vector3::zero();
-            let mut centroid = Vector3::zero();
-            for (index, &a) in points.iter().enumerate() {
-                let b = points[(index + 1) % points.len()];
-                area += (a - Point3::origin()).cross(b - Point3::origin());
-                centroid += a - Point3::origin();
+            let p0 = points[0];
+            for index in 1..points.len() - 1 {
+                let p1 = points[index];
+                let p2 = points[index + 1];
+                total += sign * p0.to_vec().dot(p1.to_vec().cross(p2.to_vec())) / 6.0;
             }
-            area *= 0.5;
-            centroid /= count;
-            total += sign * centroid.dot(area) / 3.0;
         }
     }
     Some(total)
@@ -186,6 +207,10 @@ where
     fn same_sense(&self) -> bool {
         self.leader.same_sense()
     }
+
+    fn step_points(&self) -> Option<Vec<Point3>> {
+        self.leader.step_points()
+    }
 }
 
 enum StepEdgeGeometry<'a, C> {
@@ -225,6 +250,13 @@ where
         match self {
             Self::Curve(curve) => curve.same_sense(),
             Self::SurfaceCurve(curve) => curve.same_sense(),
+        }
+    }
+
+    fn step_points(&self) -> Option<Vec<Point3>> {
+        match self {
+            Self::Curve(curve) => curve.step_points(),
+            Self::SurfaceCurve(curve) => curve.step_points(),
         }
     }
 }
