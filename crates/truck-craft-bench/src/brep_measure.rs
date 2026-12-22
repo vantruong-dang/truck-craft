@@ -141,18 +141,105 @@ fn gauss_over_intervals(
     }
 }
 
-fn planar_face(face: &Face) -> Option<FaceContribution> {
-    let surface = face.surface();
-    let Surface::Plane(plane) = surface else {
-        return None;
+fn curve_tangent(curve: &Curve, t: f64) -> Vector3 {
+    let derivative = match curve {
+        Curve::IntersectionCurve(intersection) => curve_tangent(intersection.leader().as_ref(), t),
+        _ => curve.derivative(t),
     };
-    let mut normal = plane.normal();
-    if !face.orientation() {
-        normal = -normal;
+    if derivative.x.is_finite() && derivative.y.is_finite() && derivative.z.is_finite() {
+        return derivative;
     }
+    let (start, end) = curve.range_tuple();
+    let (low, high) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let span = (high - low).abs().max(1.0);
+    let step = 1.0e-6 * span;
+    let a = (t - step).max(low);
+    let b = (t + step).min(high);
+    if b > a {
+        (curve.evaluate(b) - curve.evaluate(a)) / (b - a)
+    } else {
+        Vector3::zero()
+    }
+}
+
+fn boundary_loops(face: &Face) -> Vec<Vec<Point3>> {
+    let mut loops = Vec::new();
+    for wire in face.boundaries() {
+        let mut points = Vec::new();
+        for edge in wire.iter() {
+            let curve = edge.oriented_curve();
+            let (start, end) = curve.range_tuple();
+            for step in 0..16 {
+                let t = start + (end - start) * step as f64 / 16.0;
+                points.push(curve.evaluate(t));
+            }
+        }
+        if !points.is_empty() {
+            loops.push(points);
+        }
+    }
+    loops
+}
+
+fn loops_newell_vector(loops: &[Vec<Point3>]) -> Vector3 {
+    let mut vector = Vector3::zero();
+    for points in loops {
+        for index in 0..points.len() {
+            let a = points[index].to_vec();
+            let b = points[(index + 1) % points.len()].to_vec();
+            vector += a.cross(b);
+        }
+    }
+    vector
+}
+
+fn loops_perimeter(loops: &[Vec<Point3>]) -> f64 {
+    loops
+        .iter()
+        .map(|points| {
+            (0..points.len())
+                .map(|index| (points[(index + 1) % points.len()] - points[index]).magnitude())
+                .sum::<f64>()
+        })
+        .sum()
+}
+
+fn loops_scale(loops: &[Vec<Point3>]) -> f64 {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for point in loops.iter().flatten() {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    ((max[0] - min[0]).powi(2) + (max[1] - min[1]).powi(2) + (max[2] - min[2]).powi(2)).sqrt()
+}
+
+fn loops_are_planar(loops: &[Vec<Point3>], normal: Vector3, scale: f64) -> bool {
+    let Some(reference) = loops.first().and_then(|points| points.first()) else {
+        return false;
+    };
+    let tolerance = 1.0e-7 * scale.max(1.0e-12);
+    loops
+        .iter()
+        .flatten()
+        .all(|point| ((*point - *reference).dot(normal)).abs() <= tolerance)
+}
+
+fn planar_contribution(face: &Face, origin: Point3, normal: Vector3) -> FaceContribution {
     let normal = normal.normalize();
-    let origin = plane.origin();
-    let e1 = plane.axis_u().normalize();
+    let mut e1 = Vector3::unit_x();
+    e1 = e1 - normal * e1.dot(normal);
+    if e1.magnitude2() <= 1.0e-20 {
+        e1 = Vector3::unit_y();
+        e1 = e1 - normal * e1.dot(normal);
+    }
+    let e1 = e1.normalize();
     let e2 = normal.cross(e1).normalize();
     let (nodes, weights) = gauss_legendre(16);
     let mut signed_area = 0.0_f64;
@@ -165,10 +252,9 @@ fn planar_face(face: &Face) -> Option<FaceContribution> {
             let breaks = curve_breaks(&curve, start, end);
             gauss_over_intervals(&breaks, &nodes, &weights, |t, dt| {
                 let point = curve.evaluate(t);
-                let tangent = curve.derivative(t);
-                let relative = point - origin;
-                let x = relative.dot(e1);
-                let y = relative.dot(e2);
+                let tangent = curve_tangent(&curve, t);
+                let x = point.to_vec().dot(e1);
+                let y = point.to_vec().dot(e2);
                 let dx = tangent.dot(e1);
                 let dy = tangent.dot(e2);
                 signed_area += 0.5 * (x * dy - y * dx) * dt;
@@ -179,20 +265,58 @@ fn planar_face(face: &Face) -> Option<FaceContribution> {
     }
     let orientation_sign = if signed_area >= 0.0 { 1.0 } else { -1.0 };
     let area = signed_area.abs();
-    let projected_first = e1 * (first_x * orientation_sign) + e2 * (first_y * orientation_sign);
-    let first_moment = origin.to_vec() * area + projected_first;
     let plane_offset = origin.to_vec().dot(normal);
+    let first_moment = e1 * (first_x * orientation_sign)
+        + e2 * (first_y * orientation_sign)
+        + normal * (plane_offset * area);
     let moment = first_moment * (plane_offset / 4.0);
-    Some(FaceContribution {
+    FaceContribution {
         volume: plane_offset * area / 3.0,
         area,
         moment: [moment.x, moment.y, moment.z],
-    })
+    }
+}
+
+fn zero_face_contribution() -> FaceContribution {
+    FaceContribution {
+        volume: 0.0,
+        area: 0.0,
+        moment: [0.0; 3],
+    }
+}
+
+fn natural_surface_ranges(surface: &Surface) -> Option<((f64, f64), (f64, f64))> {
+    let knots = match surface {
+        Surface::BsplineSurface(surface) => (
+            surface.knot_vector_u().iter().copied().collect::<Vec<_>>(),
+            surface.knot_vector_v().iter().copied().collect::<Vec<_>>(),
+        ),
+        Surface::NurbsSurface(surface) => (
+            surface.knot_vector_u().iter().copied().collect::<Vec<_>>(),
+            surface.knot_vector_v().iter().copied().collect::<Vec<_>>(),
+        ),
+        _ => return None,
+    };
+    let range = |values: &[f64]| {
+        let first = *values.first()?;
+        let last = *values.last()?;
+        (last > first).then_some((first, last))
+    };
+    Some((range(&knots.0)?, range(&knots.1)?))
+}
+
+fn surface_u_period(surface: &Surface) -> Option<f64> {
+    match surface {
+        Surface::RevolutionSurface(_) => Some(std::f64::consts::TAU),
+        _ => None,
+    }
 }
 
 fn face_parameter_rectangle(face: &Face) -> Option<(f64, f64, f64, f64)> {
     let surface = face.surface();
-    let mut samples = Vec::new();
+    let u_period = surface_u_period(&surface);
+    let mut samples: Vec<(f64, f64)> = Vec::new();
+    let mut previous_u: Option<f64> = None;
     for wire in face.boundaries() {
         for edge in wire.iter() {
             let curve = edge.oriented_curve();
@@ -204,55 +328,47 @@ fn face_parameter_rectangle(face: &Face) -> Option<(f64, f64, f64, f64)> {
                 let uv = surface
                     .search_parameter(point, hint, 128)
                     .or_else(|| surface.search_parameter(point, None, 512));
-                if let Some((u, v)) = uv {
+                if let Some((mut u, v)) = uv {
+                    if let Some(period) = u_period
+                        && let Some(previous) = previous_u
+                    {
+                        while u - previous > 0.5 * period {
+                            u -= period;
+                        }
+                        while previous - u > 0.5 * period {
+                            u += period;
+                        }
+                    }
+                    previous_u = Some(u);
                     hint = Some((u, v));
                     samples.push((u, v));
                 }
             }
         }
     }
-    if samples.len() < 8 {
+    if samples.len() < 4 {
         return None;
     }
-    let umin = samples.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
-    let umax = samples
+    let mut umin = samples.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+    let mut umax = samples
         .iter()
         .map(|s| s.0)
         .fold(f64::NEG_INFINITY, f64::max);
-    let vmin = samples.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
-    let vmax = samples
+    let mut vmin = samples.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+    let mut vmax = samples
         .iter()
         .map(|s| s.1)
         .fold(f64::NEG_INFINITY, f64::max);
-    let urange = umax - umin;
-    let vrange = vmax - vmin;
-    if !(urange > 1.0e-9 && vrange > 1.0e-9) {
+    if let Some(((nu0, nu1), (nv0, nv1))) = natural_surface_ranges(&surface) {
+        umin = umin.max(nu0);
+        umax = umax.min(nu1);
+        vmin = vmin.max(nv0);
+        vmax = vmax.min(nv1);
+    }
+    if !(umin.is_finite() && umax.is_finite() && vmin.is_finite() && vmax.is_finite()) {
         return None;
     }
-    let tolerance = 1.0e-4 * urange.max(vrange);
-    let mut sides = [0usize; 4];
-    for &(u, v) in &samples {
-        let on_u_min = (u - umin).abs() <= tolerance;
-        let on_u_max = (u - umax).abs() <= tolerance;
-        let on_v_min = (v - vmin).abs() <= tolerance;
-        let on_v_max = (v - vmax).abs() <= tolerance;
-        if on_u_min {
-            sides[0] += 1;
-        }
-        if on_u_max {
-            sides[1] += 1;
-        }
-        if on_v_min {
-            sides[2] += 1;
-        }
-        if on_v_max {
-            sides[3] += 1;
-        }
-        if !(on_u_min || on_u_max || on_v_min || on_v_max) {
-            return None;
-        }
-    }
-    if sides.contains(&0) {
+    if umax - umin <= 1.0e-9 || vmax - vmin <= 1.0e-9 {
         return None;
     }
     Some((umin, umax, vmin, vmax))
@@ -336,10 +452,24 @@ pub fn measure_brep_solid(solid: &Solid) -> Option<MeasuredProperties> {
     let mut area = 0.0_f64;
     let mut moment = [0.0_f64; 3];
     for face in solid.face_iter() {
-        let contribution = if matches!(face.surface(), Surface::Plane(_)) {
-            planar_face(face)?
+        let loops = boundary_loops(face);
+        let newell = loops_newell_vector(&loops);
+        let perimeter = loops_perimeter(&loops);
+        let scale = loops_scale(&loops);
+        let area_magnitude = 0.5 * newell.magnitude();
+        if !(area_magnitude.is_finite() && perimeter.is_finite() && scale.is_finite()) {
+            return None;
+        }
+        let contribution = if area_magnitude <= 1.0e-12 * perimeter.max(1.0e-12).powi(2) {
+            zero_face_contribution()
         } else {
-            rectangular_face(face)?
+            let normal = newell.normalize();
+            if loops_are_planar(&loops, normal, scale) {
+                let origin = loops[0][0];
+                planar_contribution(face, origin, normal)
+            } else {
+                rectangular_face(face)?
+            }
         };
         volume += contribution.volume;
         area += contribution.area;
@@ -401,14 +531,16 @@ pub fn parameter_space_zero_region_loops(solid: &Solid) -> Vec<ParameterLoopIssu
             continue;
         };
         let region_scale = (outer_perimeter * outer_perimeter).max(1.0e-18);
-        if outer_area < -1.0e-9 * region_scale {
+        let expected_sign = if face.orientation() { 1.0 } else { -1.0 };
+        let oriented_area = outer_area * expected_sign;
+        if oriented_area < -1.0e-9 * region_scale {
             issues.push(ParameterLoopIssue {
                 face_index,
                 wire_index: outer_wire,
                 signed_area: outer_area,
                 perimeter: outer_perimeter,
                 face_orientation: face.orientation(),
-                detail: "outer boundary loop runs clockwise in surface parameter space (zero-region face loop)".to_owned(),
+                detail: "outer boundary loop runs counter to the face orientation in surface parameter space (zero-region face loop)".to_owned(),
             });
         } else if outer_area.abs() <= 1.0e-10 * region_scale {
             issues.push(ParameterLoopIssue {

@@ -1140,14 +1140,14 @@ fn v011_boxes_cut() -> Result<(), String> {
             describe_error(&error)
         )
     })?;
-    let third = 10.0 / 3.0;
+    let centroid_xy = 25.0 / 6.0;
     v011_verify_step_reload(
         "boxes_cut",
         &solid,
         MeasurementReference {
             volume: Some(750.0),
             surface_area: Some(550.0),
-            centroid: Some([third, third, 5.0]),
+            centroid: Some([centroid_xy, centroid_xy, 5.0]),
         },
     )
 }
