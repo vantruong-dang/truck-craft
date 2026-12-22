@@ -53,6 +53,7 @@ proptest = { workspace = true }
 rand = { workspace = true }
 serde_json = { workspace = true }
 truck-craft-modeling = { workspace = true, features = ["fillet"] }
+truck-craft-healing = { workspace = true }
 # Path-only ON PURPOSE: this crate publishes BEFORE truck-craft-io, so a
 # versioned dev-dependency could not resolve. cargo strips path-only
 # dev-dependencies at publish; local `cargo test` is unaffected.
