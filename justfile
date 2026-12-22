@@ -4,7 +4,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 cpu_crates := "-p truck-craft-core -p truck-craft-traits -p truck-craft-geometry -p truck-craft-topology -p truck-craft-mesh -p truck-craft-meshing -p truck-craft-modeling -p truck-craft-solid -p truck-craft-healing -p truck-craft-fillet -p truck-craft-io"
 
 # Crates exercised by `test-gpu`.
-gpu_crates := "-p truck-craft-gpu -p truck-craft-render"
+gpu_crates := "-p truck-craft-gpu"
 
 # RUSTFLAGS required for the wasm32 target. The 8 MiB stack matches
 # `.cargo/config.toml`; it is repeated here because `RUSTFLAGS` takes
@@ -71,7 +71,7 @@ webgl-build:
 # Build and run the JS/Deno tests for `truck-craft-wasm`.
 wasm-js-test:
     RUSTFLAGS='--cfg=getrandom_backend="wasm_js" -C link-arg=-zstack-size=8388608' bash -c '\
-        cd truck-craft-wasm && \
+        cd crates/truck-craft-wasm && \
         wasm-pack build --target web && \
         deno test -A tests/'
 
@@ -81,7 +81,7 @@ wasm-test: wasm-build webgl-build wasm-js-test
 # Build the ad-hoc viewer (wasm-pack + bootstrap files).
 adhoc-viewer:
     RUSTFLAGS='--cfg=getrandom_backend="wasm_js" -C link-arg=-zstack-size=8388608' bash -c '\
-        cd truck-craft-wasm && \
+        cd crates/truck-craft-wasm && \
         wasm-pack build --target web && \
         cp examples/index.html pkg/ && \
         cp examples/bootstrap.js pkg/ && \
@@ -112,7 +112,7 @@ doc:
 rdme_version := "2.1.0"
 
 # Crates whose README is generated from their crate-level docs by `cargo rdme`.
-rdme_crates := "truck-craft truck-craft-assembly truck-craft-core truck-craft-derive truck-craft-fillet truck-craft-geometry truck-craft-gpu truck-craft-healing truck-craft-io truck-craft-mesh truck-craft-meshing truck-craft-modeling truck-craft-render truck-craft-solid truck-craft-step truck-craft-topology truck-craft-traits truck-craft-wasm"
+rdme_crates := "truck-craft truck-craft-assembly truck-craft-core truck-craft-derive truck-craft-fillet truck-craft-geometry truck-craft-gpu truck-craft-healing truck-craft-io truck-craft-mesh truck-craft-meshing truck-craft-modeling truck-craft-solid truck-craft-step truck-craft-topology truck-craft-traits truck-craft-wasm"
 
 # Regenerate every generated README from its crate-level docs.
 #

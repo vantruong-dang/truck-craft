@@ -15,6 +15,11 @@
 # waits/retries on HTTP 429 as well.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$WORKSPACE_ROOT"
+CRATES_DIR="crates"
+
 DRY_RUN=true
 if [[ "${1:-}" == "--exec" ]]; then
     DRY_RUN=false
@@ -22,8 +27,7 @@ fi
 
 # Topological order (leaves first, dependents later). This includes internal
 # normal and versioned dev-dependencies, so publishing each crate only needs
-# crates already present in the list above it. `truck-craft-render` stays
-# `publish = false`, so the published facade does not reference it.
+# crates already present in the list above it. Crates live under `crates/`.
 CRATES=(
     truck-craft-core
     truck-craft-derive
@@ -40,7 +44,6 @@ CRATES=(
     truck-craft-solid
     truck-craft-io
     truck-craft-step
-    # truck-craft-render is `publish = false` (legacy wgpu fixture); not released.
     truck-craft-wasm
     truck-craft
 )
@@ -140,6 +143,10 @@ publish_crate() {
 
 for crate in "${CRATES[@]}"; do
     echo "=== Publishing $crate ==="
+    if [[ ! -d "$CRATES_DIR/$crate" ]]; then
+        echo "  FAILED: expected crate directory $CRATES_DIR/$crate does not exist."
+        exit 1
+    fi
     if $DRY_RUN; then
         cargo publish -p "$crate" --dry-run
     else
