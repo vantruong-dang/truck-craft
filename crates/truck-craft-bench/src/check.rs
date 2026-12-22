@@ -1,5 +1,6 @@
 //! Shared invariant checks and solid constructors for benchmark cases.
 
+use std::cell::RefCell;
 use std::result::Result;
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
@@ -10,6 +11,62 @@ use truck_craft_verify::{
     scale_relative_tolerance, self_intersection_count, shared_edge_watertightness,
     verify_shells_with_geometry, weld_triangle_mesh,
 };
+
+/// Cheap structural metrics captured from the audited output solid of one case.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaseMetrics {
+    /// Number of B-Rep faces on the audited solid.
+    pub output_face_count: usize,
+    /// Number of tessellation triangles on the audited solid, when measured.
+    pub output_triangle_count: Option<usize>,
+    /// Number of faces carrying at least one zero-region boundary loop.
+    pub zero_area_face_count: usize,
+}
+
+thread_local! {
+    static CASE_METRICS: RefCell<Option<CaseMetrics>> = const { RefCell::new(None) };
+}
+
+/// Clears metrics collected for the previous case on this thread.
+pub fn reset_case_metrics() {
+    CASE_METRICS.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// Takes the metrics collected by the case that just ran.
+pub fn take_case_metrics() -> Option<CaseMetrics> {
+    CASE_METRICS.with(|slot| slot.borrow_mut().take())
+}
+
+/// Records metrics from one audited solid, overwriting earlier snapshots.
+pub fn record_solid_metrics(solid: &Solid, triangle_count: usize) {
+    let face_count = solid.face_iter().count();
+    let zero_area_face_count = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        truck_craft_verify::zero_area_face_count(solid.boundaries(), 8)
+    }))
+    .unwrap_or(0);
+    CASE_METRICS.with(|slot| {
+        *slot.borrow_mut() = Some(CaseMetrics {
+            output_face_count: face_count,
+            output_triangle_count: Some(triangle_count),
+            zero_area_face_count,
+        });
+    });
+}
+
+/// Records an already-counted snapshot, normally from STEP reload audits.
+pub(crate) fn record_solid_metrics_parts(
+    output_face_count: usize,
+    output_triangle_count: Option<usize>,
+    zero_area_face_count: usize,
+) {
+    CASE_METRICS.with(|slot| {
+        *slot.borrow_mut() = Some(CaseMetrics {
+            output_face_count,
+            output_triangle_count,
+            zero_area_face_count,
+        });
+    });
+}
 
 /// Boolean tolerance used by planar cases.
 pub const PLANAR_TOL: f64 = 0.05;
@@ -130,6 +187,8 @@ pub fn audit_solid(label: &str, solid: &Solid, mesh_tolerance: f64) -> Result<So
         ));
     }
     let mesh = solid.triangulation(mesh_tolerance).to_polygon();
+    let triangles = mesh.faces().triangle_iter().count();
+    record_solid_metrics(solid, triangles);
     let triangle_mesh = TriangleMesh {
         vertices: mesh
             .positions()
@@ -165,7 +224,6 @@ pub fn audit_solid(label: &str, solid: &Solid, mesh_tolerance: f64) -> Result<So
             ));
         }
     }
-    let triangles = mesh.faces().triangle_iter().count();
     if triangles == 0 {
         return Err(format!("{label}: tessellation produced no triangles"));
     }

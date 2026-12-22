@@ -141,6 +141,18 @@ where
     loops
 }
 
+/// Counts faces that carry at least one zero-region boundary loop.
+pub fn zero_area_face_count<C, S>(shells: &[Shell<Point3, C, S>], divisions: usize) -> usize
+where
+    C: BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3> + Invertible,
+{
+    let mut faces = std::collections::BTreeSet::new();
+    for loop_info in zero_region_face_loops(shells, divisions) {
+        faces.insert(loop_info.face_index);
+    }
+    faces.len()
+}
+
 /// Measures volume, surface area and volume centroid of a triangle mesh in a
 /// translation-stable frame.
 pub fn measure_triangle_mesh(mesh: &TriangleMesh) -> Option<MeasuredProperties> {

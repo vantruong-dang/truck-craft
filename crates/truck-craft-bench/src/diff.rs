@@ -2,11 +2,33 @@
 
 use serde_json::Value;
 use std::collections::BTreeMap;
+use truck_craft_verify::FailureTriage;
 
 /// Minimum absolute runtime change that can be flagged as a perf delta.
 const PERF_MIN_ABSOLUTE_MS: f64 = 20.0;
 /// Minimum relative runtime change that can be flagged as a perf delta.
 const PERF_MIN_PERCENT: f64 = 15.0;
+/// Minimum slowdown ratio for a severe perf regression.
+const SEVERE_PERF_RATIO: f64 = 2.5;
+/// Minimum absolute slowdown for a severe perf regression.
+const SEVERE_PERF_MIN_DELTA_MS: f64 = 25.0;
+/// Factor above which counted geometry is considered bloated.
+const BLOAT_RATIO: f64 = 2.0;
+/// Minimum triangle growth before Bloat Guard flags it.
+const BLOAT_MIN_TRIANGLE_GROWTH: u64 = 100;
+/// Minimum face growth before Bloat Guard flags it.
+const BLOAT_MIN_FACE_GROWTH: u64 = 10;
+
+/// Structured diff result with gate-relevant counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffReport {
+    /// Rendered Markdown report.
+    pub markdown: String,
+    /// Number of cases that crossed the severe perf gate.
+    pub severe_perf_regressions: usize,
+    /// Number of bloat warnings emitted.
+    pub bloat_warnings: usize,
+}
 
 /// Returns `(delta_ms, percent_change)` only when both the absolute and the
 /// relative noise gates are met.
@@ -18,6 +40,16 @@ fn perf_delta(base_ms: f64, new_ms: f64) -> Option<(f64, f64)> {
     let percent = delta_ms / base_ms * 100.0;
     (delta_ms.abs() >= PERF_MIN_ABSOLUTE_MS && percent.abs() >= PERF_MIN_PERCENT)
         .then_some((delta_ms, percent))
+}
+
+/// Returns `(delta_ms, ratio)` when a case slowed by more than 2.5x and 25 ms.
+fn severe_perf_regression(base_ms: f64, new_ms: f64) -> Option<(f64, f64)> {
+    if !(base_ms.is_finite() && new_ms.is_finite() && base_ms > 0.0 && new_ms > 0.0) {
+        return None;
+    }
+    let delta_ms = new_ms - base_ms;
+    let ratio = new_ms / base_ms;
+    (ratio > SEVERE_PERF_RATIO && delta_ms > SEVERE_PERF_MIN_DELTA_MS).then_some((delta_ms, ratio))
 }
 
 fn read_json(path: &str) -> Result<Value, String> {
@@ -36,9 +68,42 @@ fn duration_ms(value: &Value) -> Option<f64> {
     Some(secs * 1000.0 + nanos / 1_000_000.0)
 }
 
+#[derive(Clone, Debug)]
+struct CaseSnapshot {
+    outcome: String,
+    detail: String,
+    duration: Option<f64>,
+    output_face_count: Option<u64>,
+    output_triangle_count: Option<u64>,
+    zero_area_face_count: Option<u64>,
+}
+
+impl CaseSnapshot {
+    fn from_value(case: &Value) -> Option<Self> {
+        let id = case.get("id").and_then(Value::as_str)?;
+        let _ = id;
+        Some(Self {
+            outcome: case
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            detail: case
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            duration: duration_ms(case),
+            output_face_count: case.get("output_face_count").and_then(Value::as_u64),
+            output_triangle_count: case.get("output_triangle_count").and_then(Value::as_u64),
+            zero_area_face_count: case.get("zero_area_face_count").and_then(Value::as_u64),
+        })
+    }
+}
+
 fn collect_outcomes(
     root: &Value,
-    cases: &mut BTreeMap<String, (String, Option<f64>)>,
+    cases: &mut BTreeMap<String, CaseSnapshot>,
     ssi: &mut BTreeMap<String, String>,
     oracles: &mut BTreeMap<String, String>,
 ) {
@@ -47,12 +112,9 @@ fn collect_outcomes(
             let Some(id) = case.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            let outcome = case
-                .get("outcome")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            cases.insert(id.to_owned(), (outcome, duration_ms(case)));
+            if let Some(snapshot) = CaseSnapshot::from_value(case) {
+                cases.insert(id.to_owned(), snapshot);
+            }
         }
     }
     if let Some(array) = root.get("ssi_corpus").and_then(Value::as_array) {
@@ -165,17 +227,72 @@ fn vertex_audit_table(
     }
 }
 
-/// Compares two reports and returns a compact Markdown diff.
-pub fn diff_files(base_path: &str, head_path: &str) -> Result<String, String> {
-    let base = read_json(base_path)?;
-    let head = read_json(head_path)?;
-    Ok(diff_reports(&base, &head))
+fn bloat_rows(
+    base_cases: &BTreeMap<String, CaseSnapshot>,
+    head_cases: &BTreeMap<String, CaseSnapshot>,
+) -> Vec<String> {
+    let mut rows = Vec::new();
+    for (id, base) in base_cases {
+        let Some(head) = head_cases.get(id) else {
+            continue;
+        };
+        if let (Some(before), Some(after)) =
+            (base.output_triangle_count, head.output_triangle_count)
+            && before > 0
+            && after >= before.saturating_add(BLOAT_MIN_TRIANGLE_GROWTH)
+            && after as f64 > BLOAT_RATIO * before as f64
+        {
+            rows.push(format!(
+                "| `{id}` | `output_triangle_count` | {before} | {after} | {:.2}x (+{}) |",
+                after as f64 / before as f64,
+                after - before
+            ));
+        }
+        if let (Some(before), Some(after)) = (base.output_face_count, head.output_face_count)
+            && before > 0
+            && after >= before.saturating_add(BLOAT_MIN_FACE_GROWTH)
+            && after as f64 > BLOAT_RATIO * before as f64
+        {
+            rows.push(format!(
+                "| `{id}` | `output_face_count` | {before} | {after} | {:.2}x (+{}) |",
+                after as f64 / before as f64,
+                after - before
+            ));
+        }
+        if let Some(after) = head.zero_area_face_count {
+            let before = base.zero_area_face_count;
+            let before_value = before.unwrap_or(0);
+            if after > before_value {
+                let before_label =
+                    before.map_or_else(|| "absent".to_owned(), |value| value.to_string());
+                rows.push(format!(
+                    "| `{id}` | `zero_area_face_count` | {before_label} | {after} | +{} |",
+                    after - before_value
+                ));
+            }
+        }
+    }
+    rows
 }
 
-fn diff_reports(base: &Value, head: &Value) -> String {
+fn short_detail(detail: &str) -> String {
+    let cleaned = detail.replace(['|', '\n', '\r'], " ");
+    let mut chars = cleaned.chars();
+    let head: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
     let mut fixed: Vec<String> = Vec::new();
     let mut regressed: Vec<String> = Vec::new();
     let mut perf: Vec<String> = Vec::new();
+    let mut severe_perf: Vec<String> = Vec::new();
+    let mut bloat: Vec<String> = Vec::new();
+    let mut triage: Vec<String> = Vec::new();
     let mut filtered_perf = 0usize;
 
     if base.is_array() && head.is_array() {
@@ -196,11 +313,11 @@ fn diff_reports(base: &Value, head: &Value) -> String {
         collect_outcomes(head, &mut head_cases, &mut head_ssi, &mut head_oracles);
         let base_outcomes: BTreeMap<String, String> = base_cases
             .iter()
-            .map(|(id, (outcome, _))| (id.clone(), outcome.clone()))
+            .map(|(id, snapshot)| (id.clone(), snapshot.outcome.clone()))
             .collect();
         let head_outcomes: BTreeMap<String, String> = head_cases
             .iter()
-            .map(|(id, (outcome, _))| (id.clone(), outcome.clone()))
+            .map(|(id, snapshot)| (id.clone(), snapshot.outcome.clone()))
             .collect();
         classify_transitions(
             "",
@@ -217,18 +334,39 @@ fn diff_reports(base: &Value, head: &Value) -> String {
             &mut fixed,
             &mut regressed,
         );
-        for (id, (_, base_duration)) in &base_cases {
-            let Some((_, Some(head_duration))) = head_cases.get(id) else {
+        bloat = bloat_rows(&base_cases, &head_cases);
+        for (id, head_case) in &head_cases {
+            if head_case.outcome == "fail" {
+                let label = FailureTriage::classify(
+                    &head_case.detail,
+                    head_case.zero_area_face_count.map(|value| value as usize),
+                );
+                triage.push(format!(
+                    "| `{id}` | `{}` | {} |",
+                    label.code(),
+                    short_detail(&head_case.detail)
+                ));
+            }
+        }
+        for (id, base_case) in &base_cases {
+            let Some(head_case) = head_cases.get(id) else {
                 continue;
             };
-            let Some(base_duration) = base_duration else {
+            let (Some(base_duration), Some(head_duration)) =
+                (base_case.duration, head_case.duration)
+            else {
                 continue;
             };
-            match perf_delta(*base_duration, *head_duration) {
+            if let Some((delta_ms, ratio)) = severe_perf_regression(base_duration, head_duration) {
+                severe_perf.push(format!(
+                    "| `{id}` | {base_duration:.1} | {head_duration:.1} | {delta_ms:+.1} | {ratio:.2}x |"
+                ));
+            }
+            match perf_delta(base_duration, head_duration) {
                 Some((_, delta)) => perf.push(format!(
                     "| `{id}` | {base_duration:.1} | {head_duration:.1} | {delta:+.1}% |"
                 )),
-                None if (*head_duration - *base_duration).abs() > 0.0 => filtered_perf += 1,
+                None if (head_duration - base_duration).abs() > 0.0 => filtered_perf += 1,
                 None => {}
             }
         }
@@ -255,6 +393,28 @@ fn diff_reports(base: &Value, head: &Value) -> String {
             output.push('\n');
         });
     }
+    output.push_str("\n## Failure Triage\n\n");
+    if triage.is_empty() {
+        output.push_str("_(none)_\n");
+    } else {
+        output.push_str("| Case | Triage | Detail |\n| --- | --- | --- |\n");
+        triage.iter().for_each(|row| {
+            output.push_str(row);
+            output.push('\n');
+        });
+    }
+    output.push_str("\n## Bloat\n\n");
+    if bloat.is_empty() {
+        output.push_str("_(none)_\n");
+    } else {
+        output.push_str(
+            "| Case | Metric | Before | After | Change |\n| --- | --- | ---: | ---: | ---: |\n",
+        );
+        bloat.iter().for_each(|row| {
+            output.push_str(row);
+            output.push('\n');
+        });
+    }
     output.push_str(&format!(
         "\n## Perf Delta (>= {PERF_MIN_ABSOLUTE_MS:.1} ms and >= {PERF_MIN_PERCENT:.1}%)\n\n"
     ));
@@ -268,9 +428,44 @@ fn diff_reports(base: &Value, head: &Value) -> String {
         });
     }
     output.push_str(&format!(
+        "\n## Severe Perf Regression (>{SEVERE_PERF_RATIO:.1}x and >{SEVERE_PERF_MIN_DELTA_MS:.1} ms)\n\n"
+    ));
+    if severe_perf.is_empty() {
+        output.push_str("_(none)_\n");
+    } else {
+        output.push_str(
+            "| Case | Base ms | New ms | Delta ms | Ratio |\n| --- | ---: | ---: | ---: | ---: |\n",
+        );
+        severe_perf.iter().for_each(|row| {
+            output.push_str(row);
+            output.push('\n');
+        });
+    }
+    output.push_str(&format!(
         "\n_{filtered_perf} perf delta(s) filtered below the {PERF_MIN_ABSOLUTE_MS:.1} ms / {PERF_MIN_PERCENT:.1}% noise gate._\n"
     ));
-    output
+    DiffReport {
+        markdown: output,
+        severe_perf_regressions: severe_perf.len(),
+        bloat_warnings: bloat.len(),
+    }
+}
+
+#[cfg(test)]
+fn diff_reports(base: &Value, head: &Value) -> String {
+    build_diff_report(base, head).markdown
+}
+
+/// Compares two reports and returns the compact Markdown diff.
+pub fn diff_files(base_path: &str, head_path: &str) -> Result<String, String> {
+    diff_files_report(base_path, head_path).map(|report| report.markdown)
+}
+
+/// Compares two reports and returns the Markdown plus gate-relevant counts.
+pub fn diff_files_report(base_path: &str, head_path: &str) -> Result<DiffReport, String> {
+    let base = read_json(base_path)?;
+    let head = read_json(head_path)?;
+    Ok(build_diff_report(&base, &head))
 }
 
 #[cfg(test)]
@@ -283,6 +478,23 @@ mod tests {
             "id": id,
             "outcome": "pass",
             "duration": {"secs": millis / 1000, "nanos": (millis % 1000) * 1_000_000}
+        })
+    }
+
+    fn case_with_metrics(
+        id: &str,
+        millis: u64,
+        faces: u64,
+        triangles: u64,
+        zero_area: u64,
+    ) -> Value {
+        json!({
+            "id": id,
+            "outcome": "pass",
+            "duration": {"secs": millis / 1000, "nanos": (millis % 1000) * 1_000_000},
+            "output_face_count": faces,
+            "output_triangle_count": triangles,
+            "zero_area_face_count": zero_area
         })
     }
 
@@ -299,6 +511,18 @@ mod tests {
         assert_eq!(perf_delta(400.0, 459.0), None);
         assert_eq!(perf_delta(100.0, 100.0), None);
         assert_eq!(perf_delta(0.0, 100.0), None);
+    }
+
+    #[test]
+    fn severe_perf_regression_requires_ratio_and_delta() {
+        assert_eq!(severe_perf_regression(10.0, 40.0), Some((30.0, 4.0)));
+        assert_eq!(severe_perf_regression(10.0, 25.0), None);
+        assert_eq!(severe_perf_regression(20.0, 75.0), Some((55.0, 3.75)));
+        assert_eq!(severe_perf_regression(20.0, 50.0), None);
+        assert_eq!(severe_perf_regression(100.0, 200.0), None);
+        assert_eq!(severe_perf_regression(100.0, 250.0), None);
+        assert_eq!(severe_perf_regression(0.0, 100.0), None);
+        assert_eq!(severe_perf_regression(100.0, 0.0), None);
     }
 
     #[test]
@@ -342,5 +566,129 @@ mod tests {
         assert!(!report.contains("`a/unchanged`"));
         assert!(report.contains("4 perf delta(s) filtered"));
         assert!(report.contains("## Perf Delta (>= 20.0 ms and >= 15.0%)"));
+    }
+
+    #[test]
+    fn diff_report_flags_bloat_and_counts_warnings() {
+        let base = json!({
+            "cases": [
+                case_with_metrics("a/triangles", 10, 10, 100, 0),
+                case_with_metrics("a/faces", 10, 10, 200, 0),
+                case_with_metrics("a/zero_area", 10, 10, 200, 0),
+                case_with_metrics("a/stable", 10, 10, 200, 0),
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let head = json!({
+            "cases": [
+                case_with_metrics("a/triangles", 10, 10, 250, 0),
+                case_with_metrics("a/faces", 10, 25, 210, 0),
+                case_with_metrics("a/zero_area", 10, 10, 200, 3),
+                case_with_metrics("a/stable", 10, 19, 299, 0),
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let report = build_diff_report(&base, &head);
+        assert_eq!(report.bloat_warnings, 3);
+        assert_eq!(report.severe_perf_regressions, 0);
+        assert!(
+            report
+                .markdown
+                .contains("| `a/triangles` | `output_triangle_count` | 100 | 250 | 2.50x (+150) |")
+        );
+        assert!(
+            report
+                .markdown
+                .contains("| `a/faces` | `output_face_count` | 10 | 25 | 2.50x (+15) |")
+        );
+        assert!(
+            report
+                .markdown
+                .contains("| `a/zero_area` | `zero_area_face_count` | 0 | 3 | +3 |")
+        );
+        assert!(!report.markdown.contains("`a/stable`"));
+    }
+
+    #[test]
+    fn diff_report_handles_legacy_reports_without_bloat_fields() {
+        let base = json!({
+            "cases": [case("a/legacy", 10)],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let head = json!({
+            "cases": [case_with_metrics("a/legacy", 10, 12, 300, 0)],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let report = build_diff_report(&base, &head);
+        assert_eq!(report.bloat_warnings, 0);
+        assert!(report.markdown.contains("## Bloat"));
+    }
+
+    #[test]
+    fn diff_report_lists_failure_triage_for_head_failures() {
+        let base = json!({
+            "cases": [{"id": "a/old", "outcome": "pass", "duration": {"secs": 0, "nanos": 10_000_000}}],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let head = json!({
+            "cases": [
+                {"id": "a/old", "outcome": "fail", "detail": "invalid output shell for `or`: no boundary shells", "duration": {"secs": 0, "nanos": 10_000_000}},
+                {"id": "a/inv", "outcome": "fail", "detail": "its STEP's solid is inside out", "duration": {"secs": 0, "nanos": 10_000_000}},
+                {"id": "a/zero", "outcome": "fail", "detail": "STEP reload measurement audit failed", "zero_area_face_count": 4, "duration": {"secs": 0, "nanos": 10_000_000}},
+                {"id": "a/panic", "outcome": "fail", "detail": "[ORACLE_PANIC] tolerance must be no less than 1e-6", "duration": {"secs": 0, "nanos": 10_000_000}}
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let report = build_diff_report(&base, &head);
+        assert!(report.markdown.contains("## Failure Triage"));
+        assert!(
+            report
+                .markdown
+                .contains("| `a/old` | `BOOLEAN_NO_BOUNDARY` |")
+        );
+        assert!(report.markdown.contains("| `a/inv` | `STEP_INVERTED` |"));
+        assert!(
+            report
+                .markdown
+                .contains("| `a/zero` | `DEGENERATE_AXIS_FACE` |")
+        );
+        assert!(report.markdown.contains("| `a/panic` | `ORACLE_PANIC` |"));
+    }
+
+    #[test]
+    fn diff_report_flags_severe_perf_regression() {
+        let base = json!({
+            "cases": [case("a/slow", 20), case("a/fast", 10)],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let head = json!({
+            "cases": [case("a/slow", 80), case("a/fast", 20)],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let report = build_diff_report(&base, &head);
+        assert_eq!(report.severe_perf_regressions, 1);
+        assert!(
+            report
+                .markdown
+                .contains("| `a/slow` | 20.0 | 80.0 | +60.0 | 4.00x |")
+        );
+        assert!(
+            !report
+                .markdown
+                .contains("| `a/fast` | 10.0 | 20.0 | +10.0 | 2.00x |")
+        );
+        assert!(
+            report
+                .markdown
+                .contains("## Severe Perf Regression (>2.5x and >25.0 ms)")
+        );
     }
 }

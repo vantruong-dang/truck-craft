@@ -16,13 +16,37 @@ const DISCRETIZATION_LIMIT: f64 = 2.5e-3;
 /// Gmsh curvature-adaptive mesh sizing (elements per `2 pi` curvature radius).
 const CURVATURE_ELEMENTS: usize = 12;
 
+fn guarded_oracle(oracle: &str, step: &str, run: impl FnOnce() -> OracleRecord) -> OracleRecord {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(record) => record,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
+                .unwrap_or_else(|| "non-string panic payload".to_owned());
+            failed(
+                oracle,
+                step,
+                &format!("[ORACLE_PANIC] oracle panicked: {message}"),
+            )
+        }
+    }
+}
+
 pub(super) fn run(step_files: &[String]) -> Vec<OracleRecord> {
     step_files
         .iter()
         .flat_map(|step| {
-            let solidcraft_record = solidcraft(step);
-            let mut gmsh_linear_record = gmsh(step, 1, false);
-            let mut gmsh_order2_record = gmsh(step, 2, false);
+            let solidcraft_record = guarded_oracle("solidcraft-cli", step, || solidcraft(step));
+            let mut gmsh_linear_record =
+                guarded_oracle("wsl-gmsh-linear", step, || gmsh(step, 1, false));
+            let mut gmsh_order2_record =
+                guarded_oracle("wsl-gmsh-order2", step, || gmsh(step, 2, false));
             compare_volumes(&solidcraft_record, &mut gmsh_linear_record, "linear");
             compare_volumes(&solidcraft_record, &mut gmsh_order2_record, "order-2");
             if let (Some(reference), Some(linear), Some(order2)) = (
@@ -35,7 +59,7 @@ pub(super) fn run(step_files: &[String]) -> Vec<OracleRecord> {
                 if order2_delta > AGREEMENT_LIMIT && order2_delta >= linear_delta {
                     // Curved faces need curvature-driven sizing before the
                     // order-2 result can be classified as discretization.
-                    let refined = gmsh(step, 2, true);
+                    let refined = guarded_oracle("wsl-gmsh-order2", step, || gmsh(step, 2, true));
                     if let Some(refined_volume) = refined.volume
                         && relative_delta(reference, refined_volume) < order2_delta
                     {
@@ -56,7 +80,7 @@ pub(super) fn run(step_files: &[String]) -> Vec<OracleRecord> {
                     &mut gmsh_order2_record,
                 );
             }
-            let winding_record = antipodal_winding(step);
+            let winding_record = guarded_oracle("antipodal-gwn", step, || antipodal_winding(step));
             [
                 solidcraft_record,
                 gmsh_linear_record,
@@ -136,7 +160,7 @@ fn antipodal_winding(step: &str) -> OracleRecord {
             failed(
                 "antipodal-gwn",
                 step,
-                &format!("[PANIC] STEP re-import/tessellation panicked: {message}"),
+                &format!("[ORACLE_PANIC] STEP re-import/tessellation panicked: {message}"),
             )
         }
     }

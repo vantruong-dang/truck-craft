@@ -1,0 +1,160 @@
+//! One-line structured triage labels for failed benchmark cases.
+//!
+//! The label is a stable uppercase code that can be parsed from both JSON
+//! detail strings and terminal output without guessing from free-form errors.
+
+use serde::Serialize;
+
+/// Structural failure category attached to a failed case or oracle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FailureTriage {
+    /// An oracle or sub-check panicked instead of returning a verdict.
+    OraclePanic,
+    /// The STEP round-trip inverted a solid whose in-memory volume is positive.
+    StepInverted,
+    /// A degenerate axis/pole face produced a zero-region or zero-area loop.
+    DegenerateAxisFace,
+    /// In-memory trimming or TCB verification cracked while STEP still parsed.
+    InMemTrimCrack,
+    /// The case failed because of a budget timeout or excessive bloat.
+    PerfBloat,
+    /// A Boolean result had no boundary shells at all.
+    BooleanNoBoundary,
+    /// A Boolean result had an open or inconsistently oriented shell.
+    BooleanOpenShell,
+    /// No more specific structural label matched.
+    Unclassified,
+}
+
+impl FailureTriage {
+    /// Stable uppercase label emitted in details and reports.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::OraclePanic => "ORACLE_PANIC",
+            Self::StepInverted => "STEP_INVERTED",
+            Self::DegenerateAxisFace => "DEGENERATE_AXIS_FACE",
+            Self::InMemTrimCrack => "IN_MEM_TRIM_CRACK",
+            Self::PerfBloat => "PERF_BLOAT",
+            Self::BooleanNoBoundary => "BOOLEAN_NO_BOUNDARY",
+            Self::BooleanOpenShell => "BOOLEAN_OPEN_SHELL",
+            Self::Unclassified => "UNCLASSIFIED",
+        }
+    }
+
+    /// Classifies a failure detail and optional B-Rep metric snapshot.
+    pub fn classify(detail: &str, zero_area_face_count: Option<usize>) -> Self {
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("panicked") || lower.contains("[panic]") || lower.contains("oracle_panic")
+        {
+            Self::OraclePanic
+        } else if lower.contains("inside out")
+            || lower.contains("inside-out")
+            || lower.contains("is inverted")
+            || lower.contains("faces face into it")
+        {
+            Self::StepInverted
+        } else if lower.contains("zero-region")
+            || lower.contains("zero area")
+            || lower.contains("zero-area")
+            || zero_area_face_count.is_some_and(|count| count > 0)
+        {
+            Self::DegenerateAxisFace
+        } else if lower.contains("tcb geometric verification failed")
+            || lower.contains("in-memory trim")
+            || lower.contains("trim crack")
+            || (lower.contains("in-memory")
+                && (lower.contains("open")
+                    || lower.contains("non-manifold")
+                    || lower.contains("t-junction")))
+        {
+            Self::InMemTrimCrack
+        } else if lower.contains("timeout")
+            || lower.contains("exceeded")
+            || lower.contains("budget")
+            || lower.contains("quadratic slowdown")
+        {
+            Self::PerfBloat
+        } else if lower.contains("no boundary shell") {
+            Self::BooleanNoBoundary
+        } else if lower.contains("invalid output shell")
+            || lower.contains("not oriented and closed")
+            || lower.contains("open shell")
+            || lower.contains("not closed")
+        {
+            Self::BooleanOpenShell
+        } else {
+            Self::Unclassified
+        }
+    }
+
+    /// Prefixes `detail` once with its structural tag.
+    pub fn tag_detail(self, detail: &str) -> String {
+        let prefix = format!("[{}]", self.code());
+        if self == Self::Unclassified || detail.starts_with(&prefix) {
+            detail.to_owned()
+        } else {
+            format!("{prefix} {detail}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_all_triage_labels() {
+        assert_eq!(
+            FailureTriage::classify("[PANIC] tolerance must be no less than 1e-6", None),
+            FailureTriage::OraclePanic
+        );
+        assert_eq!(
+            FailureTriage::classify("its STEP's solid is inside out", None),
+            FailureTriage::StepInverted
+        );
+        assert_eq!(
+            FailureTriage::classify("STEP reload measurement audit failed", Some(4)),
+            FailureTriage::DegenerateAxisFace
+        );
+        assert_eq!(
+            FailureTriage::classify("zero-region face loop: face 2 wire 0", None),
+            FailureTriage::DegenerateAxisFace
+        );
+        assert_eq!(
+            FailureTriage::classify("TCB geometric verification failed: max deviation", None),
+            FailureTriage::InMemTrimCrack
+        );
+        assert_eq!(
+            FailureTriage::classify("case exceeded 15 second timeout", None),
+            FailureTriage::PerfBloat
+        );
+        assert_eq!(
+            FailureTriage::classify("invalid output shell for and: no boundary shells", None),
+            FailureTriage::BooleanNoBoundary
+        );
+        assert_eq!(
+            FailureTriage::classify(
+                "invalid output shell for or: This shell is not oriented and closed.",
+                None
+            ),
+            FailureTriage::BooleanOpenShell
+        );
+        assert_eq!(
+            FailureTriage::classify("something unexpected", None),
+            FailureTriage::Unclassified
+        );
+    }
+
+    #[test]
+    fn tags_detail_once() {
+        let tagged = FailureTriage::BooleanNoBoundary
+            .tag_detail("invalid output shell for and: no boundary shells");
+        assert_eq!(
+            tagged,
+            "[BOOLEAN_NO_BOUNDARY] invalid output shell for and: no boundary shells"
+        );
+        assert_eq!(FailureTriage::BooleanNoBoundary.tag_detail(&tagged), tagged);
+        assert_eq!(FailureTriage::Unclassified.tag_detail("plain"), "plain");
+    }
+}

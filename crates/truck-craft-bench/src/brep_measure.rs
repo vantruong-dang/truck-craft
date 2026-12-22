@@ -10,6 +10,7 @@
 use truck_craft_geometry::prelude::{
     BoundedCurve, InnerSpace, ParametricCurve, ParametricSurface, SearchParameter,
 };
+use truck_craft_meshing::prelude::{MeshableShape, MeshedShape};
 use truck_craft_modeling::*;
 use truck_craft_verify::{
     MeasuredProperties, MeasurementAudit, MeasurementReference, audit_brep_measurements,
@@ -563,6 +564,21 @@ pub fn audit_solid_measurements(
     reference: &MeasurementReference,
     tolerance: f64,
 ) -> MeasurementAudit {
+    let face_count = solid.face_iter().count();
+    let zero_area_face_count = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        truck_craft_verify::zero_area_face_count(solid.boundaries(), 8)
+    }))
+    .unwrap_or(0);
+    let triangle_count = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        solid
+            .triangulation(0.01)
+            .to_polygon()
+            .faces()
+            .triangle_iter()
+            .count()
+    }))
+    .ok();
+    crate::check::record_solid_metrics_parts(face_count, triangle_count, zero_area_face_count);
     let mut audit = match measure_brep_solid(solid) {
         Some(measured) => {
             audit_brep_measurements(solid.boundaries(), &measured, reference, tolerance, 16)

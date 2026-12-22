@@ -31,7 +31,7 @@ mod ssi_nurbs;
 mod step_load;
 pub mod vertex_audit;
 
-pub use diff::diff_files;
+pub use diff::{DiffReport, diff_files, diff_files_report};
 
 use serde::Serialize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -164,6 +164,15 @@ pub struct CaseRecord {
     pub detail: String,
     /// Wall-clock time spent in the case body.
     pub duration: Duration,
+    /// Number of B-Rep faces on the audited output solid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_face_count: Option<usize>,
+    /// Number of tessellation triangles on the audited output solid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_triangle_count: Option<usize>,
+    /// Number of faces with a zero-area or zero-region boundary loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_area_face_count: Option<usize>,
 }
 
 /// Result of one optional external oracle invocation.
@@ -270,6 +279,89 @@ pub fn run_suites_isolated(suites: &[Suite]) -> Vec<CaseRecord> {
     records
 }
 
+/// Canary cases selected for the pre-push smoke gate.
+pub const CANARY_IDS: &[&str] = &[
+    "g/abc_0006_boolean_cut",
+    "k/acid_loft_cut_recut",
+    "c/near_miss_overlap_1e4",
+    "a/coplanar_gap_2e16",
+    "d/repeat_union_determinism",
+    "i/v011_boxes_common",
+    "i/v011_boxes_cut",
+    "i/v011_boxes_union",
+    "i/v011_hemisphere",
+    "i/v011_half_torus",
+    "i/v011_cone_frustum",
+    "i/v011_box_minus_through_cylinder",
+    "i/v011_acid6_sphere_r500",
+    "i/v011_acid7_revolved_cone",
+    "h/fillet_box_3edge_unequal_3_5_8",
+    "h/shelling_nurbs_curved",
+    "m/cut_spherical_dome_roof",
+    "c/cylinder_cross_seam",
+    "i/curved_grid_boolean_stress",
+];
+
+/// Per-case wall-clock budget of the canary smoke gate.
+#[cfg(not(target_arch = "wasm32"))]
+pub const CANARY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// All cases selected by `--canary`, in canonical order.
+pub fn canary_cases() -> Vec<BenchCase> {
+    let mut cases: Vec<_> = all_cases()
+        .into_iter()
+        .filter(|case| CANARY_IDS.contains(&case.id))
+        .collect();
+    cases.sort_by_key(|case| case.id);
+    cases
+}
+
+/// Runs the canary smoke gate in parallel with a tight per-case timeout.
+pub fn run_canary_isolated() -> Vec<CaseRecord> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut records: Vec<_> = {
+        let handles: Vec<_> = canary_cases()
+            .into_iter()
+            .map(|case| {
+                let handle = std::thread::spawn(move || {
+                    run_case_isolated_with_timeout(&case, CANARY_TIMEOUT)
+                });
+                (case, handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(case, handle)| {
+                handle.join().unwrap_or_else(|_| {
+                    failed_record(
+                        &case,
+                        Duration::ZERO,
+                        "canary worker thread panicked".to_owned(),
+                    )
+                })
+            })
+            .collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut records: Vec<_> = canary_cases().iter().map(run_case).collect();
+    records.sort_by_key(|record| record.id);
+    records
+}
+
+/// Tags a failed detail string with its structured triage label.
+pub fn triage_detail(
+    outcome: Outcome,
+    detail: String,
+    zero_area_face_count: Option<usize>,
+) -> String {
+    if outcome == Outcome::Fail {
+        let triage = truck_craft_verify::FailureTriage::classify(&detail, zero_area_face_count);
+        triage.tag_detail(&detail)
+    } else {
+        detail
+    }
+}
+
 /// Runs one case by stable identifier for the subprocess worker entry point.
 pub fn run_case_by_id(id: &str) -> Option<CaseRecord> {
     all_cases()
@@ -279,11 +371,18 @@ pub fn run_case_by_id(id: &str) -> Option<CaseRecord> {
 }
 
 fn run_case(case: &BenchCase) -> CaseRecord {
+    check::reset_case_metrics();
     let started = Instant::now();
     let result = catch_unwind(AssertUnwindSafe(case.run))
         .unwrap_or_else(|payload| Err(format!("case panicked: {}", panic_detail(payload))));
+    let metrics = check::take_case_metrics();
     let duration = started.elapsed();
     let (outcome, detail) = classify(result);
+    let detail = triage_detail(
+        outcome,
+        detail,
+        metrics.map(|metrics| metrics.zero_area_face_count),
+    );
     CaseRecord {
         id: case.id,
         suite: case.suite,
@@ -291,11 +390,19 @@ fn run_case(case: &BenchCase) -> CaseRecord {
         outcome,
         detail,
         duration,
+        output_face_count: metrics.map(|metrics| metrics.output_face_count),
+        output_triangle_count: metrics.and_then(|metrics| metrics.output_triangle_count),
+        zero_area_face_count: metrics.map(|metrics| metrics.zero_area_face_count),
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_case_isolated(case: &BenchCase) -> CaseRecord {
+    run_case_isolated_with_timeout(case, Duration::from_secs(120))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_case_isolated_with_timeout(case: &BenchCase, timeout: Duration) -> CaseRecord {
     let started = Instant::now();
     let child = Command::new(std::env::current_exe().unwrap_or_default())
         .arg("--case-worker")
@@ -305,7 +412,7 @@ fn run_case_isolated(case: &BenchCase) -> CaseRecord {
         .spawn();
     match child {
         Ok(mut child) => {
-            let deadline = Instant::now() + Duration::from_secs(120);
+            let deadline = Instant::now() + timeout;
             let exit_status = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break Ok(status),
@@ -315,7 +422,8 @@ fn run_case_isolated(case: &BenchCase) -> CaseRecord {
                     Ok(None) => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        break Err("case exceeded 120 second timeout".to_owned());
+                        let seconds = timeout.as_secs_f64();
+                        break Err(format!("case exceeded {seconds:.0} second timeout"));
                     }
                     Err(error) => {
                         let _ = child.kill();
@@ -338,6 +446,9 @@ fn run_case_isolated(case: &BenchCase) -> CaseRecord {
                                 outcome: result.outcome,
                                 detail: result.detail,
                                 duration: result.duration,
+                                output_face_count: result.output_face_count,
+                                output_triangle_count: result.output_triangle_count,
+                                zero_area_face_count: result.zero_area_face_count,
                             },
                             Err(error) => failed_record(
                                 case,
@@ -370,9 +481,19 @@ pub struct WorkerCaseResult {
     pub detail: String,
     /// Time spent executing the case body, excluding process startup.
     pub duration: Duration,
+    /// Optional B-Rep face count.
+    #[serde(default)]
+    pub output_face_count: Option<usize>,
+    /// Optional tessellation triangle count.
+    #[serde(default)]
+    pub output_triangle_count: Option<usize>,
+    /// Optional zero-area face count.
+    #[serde(default)]
+    pub zero_area_face_count: Option<usize>,
 }
 
 fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRecord {
+    let detail = triage_detail(Outcome::Fail, detail, None);
     CaseRecord {
         id: case.id,
         suite: case.suite,
@@ -380,6 +501,9 @@ fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRe
         outcome: Outcome::Fail,
         detail,
         duration,
+        output_face_count: None,
+        output_triangle_count: None,
+        zero_area_face_count: None,
     }
 }
 
@@ -646,6 +770,44 @@ mod tests {
                 "boolean result is not deterministic across repeats"
             )
         });
+    }
+
+    #[test]
+    fn canary_selection_is_complete_and_compact() {
+        let cases = canary_cases();
+        assert!((15..=20).contains(&cases.len()), "{} canaries", cases.len());
+        let ids: Vec<_> = cases.iter().map(|case| case.id).collect();
+        for wanted in CANARY_IDS {
+            assert!(ids.contains(wanted), "canary {wanted} is not registered");
+        }
+        assert!(cases.windows(2).all(|window| window[0].id <= window[1].id));
+    }
+
+    #[test]
+    fn case_record_metrics_are_optional_in_json() {
+        let record = CaseRecord {
+            id: "a/test",
+            suite: Suite::A,
+            description: "test",
+            outcome: Outcome::Pass,
+            detail: String::new(),
+            duration: Duration::from_millis(1),
+            output_face_count: None,
+            output_triangle_count: None,
+            zero_area_face_count: None,
+        };
+        let value = serde_json::to_value(&record).expect("serialize");
+        assert!(value.get("output_face_count").is_none());
+        let record = CaseRecord {
+            output_face_count: Some(12),
+            output_triangle_count: Some(250),
+            zero_area_face_count: Some(1),
+            ..record
+        };
+        let value = serde_json::to_value(&record).expect("serialize");
+        assert_eq!(value["output_face_count"], 12);
+        assert_eq!(value["output_triangle_count"], 250);
+        assert_eq!(value["zero_area_face_count"], 1);
     }
 
     #[test]

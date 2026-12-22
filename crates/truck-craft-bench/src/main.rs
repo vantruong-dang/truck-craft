@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
+use truck_craft_bench::run_canary_isolated;
+#[cfg(not(target_arch = "wasm32"))]
 use truck_craft_bench::run_suites_isolated;
 use truck_craft_bench::{
     Outcome, SsiCaseRecord, Suite, WorkerCaseResult, json_report, markdown_report, run_case_by_id,
@@ -26,6 +28,9 @@ fn main() -> std::process::ExitCode {
             outcome: record.outcome,
             detail: record.detail,
             duration: record.duration,
+            output_face_count: record.output_face_count,
+            output_triangle_count: record.output_triangle_count,
+            zero_area_face_count: record.zero_area_face_count,
         };
         return match serde_json::to_string(&response) {
             Ok(json) => {
@@ -43,6 +48,7 @@ fn main() -> std::process::ExitCode {
     let mut ssi_requested = false;
     let mut scaling = false;
     let mut vertex_audit = false;
+    let mut canary = false;
     let mut diff_paths: Option<(String, String)> = None;
     let mut arguments = raw_arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -59,6 +65,7 @@ fn main() -> std::process::ExitCode {
             "--ssi-corpus" => ssi_requested = true,
             "--scaling" => scaling = true,
             "--vertex-audit" => vertex_audit = true,
+            "--canary" => canary = true,
             "--diff" => {
                 let Some(base) = arguments.next() else {
                     eprintln!("--diff requires <base.json> <head.json>");
@@ -95,10 +102,18 @@ fn main() -> std::process::ExitCode {
         }
     }
     if let Some((base, head)) = diff_paths {
-        return match truck_craft_bench::diff_files(&base, &head) {
+        return match truck_craft_bench::diff_files_report(&base, &head) {
             Ok(report) => {
-                println!("{report}");
-                std::process::ExitCode::SUCCESS
+                println!("{}", report.markdown);
+                if strict && report.severe_perf_regressions > 0 {
+                    eprintln!(
+                        "strict diff gate: {} severe perf regression(s)",
+                        report.severe_perf_regressions
+                    );
+                    std::process::ExitCode::FAILURE
+                } else {
+                    std::process::ExitCode::SUCCESS
+                }
             }
             Err(error) => {
                 eprintln!("diff failed: {error}");
@@ -156,25 +171,31 @@ fn main() -> std::process::ExitCode {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let mut records = run_suites_isolated(if suites.is_empty() {
-        &[
-            Suite::A,
-            Suite::B,
-            Suite::C,
-            Suite::D,
-            Suite::E,
-            Suite::F,
-            Suite::G,
-            Suite::H,
-            Suite::I,
-            Suite::M,
-            Suite::K,
-        ]
+    let mut records = if canary {
+        run_canary_isolated()
     } else {
-        &suites
-    });
+        run_suites_isolated(if suites.is_empty() {
+            &[
+                Suite::A,
+                Suite::B,
+                Suite::C,
+                Suite::D,
+                Suite::E,
+                Suite::F,
+                Suite::G,
+                Suite::H,
+                Suite::I,
+                Suite::M,
+                Suite::K,
+            ]
+        } else {
+            &suites
+        })
+    };
     #[cfg(target_arch = "wasm32")]
-    let mut records = if suites.is_empty() {
+    let mut records = if canary {
+        truck_craft_bench::run_canary_isolated()
+    } else if suites.is_empty() {
         run_all()
     } else {
         run_suites(&suites)
@@ -382,13 +403,15 @@ fn discover_roundtrip_steps() -> Vec<String> {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K ...] [--strict] [--json PATH] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW]\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K ...] [--strict] [--json PATH] [--canary] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW]\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\
          and `--oracle-step STEP` supplies a STEP file (repeatable).\n\
+         `--canary` runs a compact parallel smoke selection; `--strict` exits non-zero\n\
+         when any case fails or a strict `--diff` sees a severe perf regression.\n\
          Without explicit STEP inputs `--oracles` checks every round-trip export written to\n\
          `target/roundtrip_*.step` by the suites.\n\
-         With no suite labels every suite runs. `--strict` exits non-zero when any case fails."
+         With no suite labels every suite runs."
     );
 }
