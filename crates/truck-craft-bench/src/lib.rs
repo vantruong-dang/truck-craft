@@ -149,6 +149,29 @@ pub enum Outcome {
     Skip,
 }
 
+/// Optional wall-clock phase breakdown for one benchmark case.
+///
+/// Every field records only a phase that actually executed on the case worker
+/// thread; missing phases stay `None` so old reports remain readable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct PhaseTimings {
+    /// Constructing the input solids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_ms: Option<f64>,
+    /// Boolean operations (`and`, `or`, `difference`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boolean_ms: Option<f64>,
+    /// STEP export and clean re-import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_rt_ms: Option<f64>,
+    /// Tessellation and triangulation for audits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tess_ms: Option<f64>,
+    /// Antipodal generalized-winding-number probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gwn_ms: Option<f64>,
+}
+
 /// Recorded result for one case.
 #[derive(Clone, Debug, Serialize)]
 pub struct CaseRecord {
@@ -173,6 +196,9 @@ pub struct CaseRecord {
     /// Number of faces with a zero-area or zero-region boundary loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_area_face_count: Option<usize>,
+    /// Optional per-phase timing breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_ms: Option<PhaseTimings>,
 }
 
 /// Result of one optional external oracle invocation.
@@ -376,6 +402,7 @@ fn run_case(case: &BenchCase) -> CaseRecord {
     let result = catch_unwind(AssertUnwindSafe(case.run))
         .unwrap_or_else(|payload| Err(format!("case panicked: {}", panic_detail(payload))));
     let metrics = check::take_case_metrics();
+    let phases = check::take_case_phases();
     let duration = started.elapsed();
     let (outcome, detail) = classify(result);
     let detail = triage_detail(
@@ -393,6 +420,7 @@ fn run_case(case: &BenchCase) -> CaseRecord {
         output_face_count: metrics.map(|metrics| metrics.output_face_count),
         output_triangle_count: metrics.and_then(|metrics| metrics.output_triangle_count),
         zero_area_face_count: metrics.map(|metrics| metrics.zero_area_face_count),
+        phase_ms: phases,
     }
 }
 
@@ -449,6 +477,7 @@ fn run_case_isolated_with_timeout(case: &BenchCase, timeout: Duration) -> CaseRe
                                 output_face_count: result.output_face_count,
                                 output_triangle_count: result.output_triangle_count,
                                 zero_area_face_count: result.zero_area_face_count,
+                                phase_ms: result.phase_ms,
                             },
                             Err(error) => failed_record(
                                 case,
@@ -490,6 +519,9 @@ pub struct WorkerCaseResult {
     /// Optional zero-area face count.
     #[serde(default)]
     pub zero_area_face_count: Option<usize>,
+    /// Optional phase breakdown.
+    #[serde(default)]
+    pub phase_ms: Option<PhaseTimings>,
 }
 
 fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRecord {
@@ -504,6 +536,7 @@ fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRe
         output_face_count: None,
         output_triangle_count: None,
         zero_area_face_count: None,
+        phase_ms: None,
     }
 }
 
@@ -795,19 +828,46 @@ mod tests {
             output_face_count: None,
             output_triangle_count: None,
             zero_area_face_count: None,
+            phase_ms: None,
         };
         let value = serde_json::to_value(&record).expect("serialize");
         assert!(value.get("output_face_count").is_none());
+        assert!(value.get("phase_ms").is_none());
         let record = CaseRecord {
             output_face_count: Some(12),
             output_triangle_count: Some(250),
             zero_area_face_count: Some(1),
+            phase_ms: Some(PhaseTimings {
+                build_ms: Some(1.5),
+                boolean_ms: Some(12.25),
+                ..PhaseTimings::default()
+            }),
             ..record
         };
         let value = serde_json::to_value(&record).expect("serialize");
         assert_eq!(value["output_face_count"], 12);
         assert_eq!(value["output_triangle_count"], 250);
         assert_eq!(value["zero_area_face_count"], 1);
+        assert_eq!(value["phase_ms"]["build_ms"], 1.5);
+        assert!(value["phase_ms"].get("tess_ms").is_none());
+    }
+
+    #[test]
+    fn legacy_worker_json_without_phase_or_bloat_fields_deserializes() {
+        let legacy: WorkerCaseResult = serde_json::from_str(
+            r#"{"outcome":"pass","detail":"","duration":{"secs":1,"nanos":0}}"#,
+        )
+        .expect("legacy worker JSON must deserialize");
+        assert_eq!(legacy.outcome, Outcome::Pass);
+        assert!(legacy.output_face_count.is_none());
+        assert!(legacy.output_triangle_count.is_none());
+        assert!(legacy.zero_area_face_count.is_none());
+        assert!(legacy.phase_ms.is_none());
+        let partial: PhaseTimings =
+            serde_json::from_str(r#"{"build_ms":2.5}"#).expect("partial phase JSON");
+        assert_eq!(partial.build_ms, Some(2.5));
+        assert!(partial.boolean_ms.is_none());
+        assert!(partial.gwn_ms.is_none());
     }
 
     #[test]

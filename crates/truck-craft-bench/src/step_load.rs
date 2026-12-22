@@ -21,6 +21,12 @@ const HEALING_TOLERANCES: [f64; 4] = [1.0e-4, 1.0e-3, 1.0e-5, 1.0e-6];
 ///
 /// Each body is verified to be a closed oriented shell before it is returned.
 pub fn load_step_bodies(path: &std::path::Path) -> std::result::Result<Vec<Solid>, String> {
+    crate::check::time_phase(crate::check::PhaseKind::StepRt, || {
+        load_step_bodies_inner(path)
+    })
+}
+
+fn load_step_bodies_inner(path: &std::path::Path) -> std::result::Result<Vec<Solid>, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|error| format!("could not read STEP {path:?}: {error}"))?;
     let table = Table::from_step(&source)
@@ -69,6 +75,12 @@ pub fn load_step_bodies(path: &std::path::Path) -> std::result::Result<Vec<Solid
 /// the compressed solid directly avoids repeating the expensive healing search
 /// at every audit stage.
 pub fn load_step_bodies_clean(path: &std::path::Path) -> std::result::Result<Vec<Solid>, String> {
+    crate::check::time_phase(crate::check::PhaseKind::StepRt, || {
+        load_step_bodies_clean_inner(path)
+    })
+}
+
+fn load_step_bodies_clean_inner(path: &std::path::Path) -> std::result::Result<Vec<Solid>, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|error| format!("could not read STEP {path:?}: {error}"))?;
     let table = Table::from_step(&source)

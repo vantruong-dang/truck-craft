@@ -16,7 +16,7 @@ use truck_craft_verify::{
     self_intersection_count, shared_edge_watertightness, weld_triangle_mesh,
 };
 
-use crate::check::{audit_solid, audit_vertex_blend, triangle_mesh};
+use crate::check::{PhaseKind, audit_solid, audit_vertex_blend, time_phase, triangle_mesh};
 
 /// Complete independent audit of one shelled solid.
 pub struct ShellingAudit {
@@ -234,7 +234,7 @@ pub fn audit_shelled(
     let solid_audit = audit_solid(label, shelled, options.mesh_tolerance)?;
     let raw_mesh = triangle_mesh(shelled, options.mesh_tolerance);
     let mesh = weld_triangle_mesh(&raw_mesh, options.mesh_tolerance * 0.05);
-    let winding = antipodal_winding_report(&mesh, 0.0, 256);
+    let winding = time_phase(PhaseKind::Gwn, || antipodal_winding_report(&mesh, 0.0, 256));
     let watertightness = shared_edge_watertightness(&mesh, options.mesh_tolerance);
     let intersections = self_intersection_count(&mesh, options.mesh_tolerance);
     let (outer_mesh, inner_mesh) = split_shelled_meshes(source, shelled, options.wall_tolerance)?;

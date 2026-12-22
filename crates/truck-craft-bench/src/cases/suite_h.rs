@@ -7,6 +7,7 @@ use super::super::check::{
     PLANAR_TOL, assert_valid_solid, audit_solid, audit_vertex_blend, cuboid, cylinder_z,
     describe_error, unique_edges,
 };
+use crate::check::{boolean_difference as difference, boolean_or as or};
 use crate::shelling_audit::{
     ShellingAudit, ShellingAuditOptions, audit_shelled, step_roundtrip, top_open_face,
 };
@@ -18,7 +19,7 @@ use std::time::Instant;
 use truck_craft_geometry::prelude::{InnerSpace, Point3, Vector3};
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
-use truck_craft_solid::{ShellError, difference, or, shell_solid};
+use truck_craft_solid::{ShellError, shell_solid};
 use truck_craft_topology::FaceId;
 
 macro_rules! case {

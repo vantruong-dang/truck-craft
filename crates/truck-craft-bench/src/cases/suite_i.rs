@@ -18,6 +18,7 @@ use super::super::check::{
     sphere, triangle_mesh, unique_edges, with_time_budget,
 };
 use crate::brep_measure::audit_solid_measurements;
+use crate::check::{boolean_and as and, boolean_difference as difference, boolean_or as or};
 use crate::step_load::load_step_bodies_clean;
 use crate::{BenchCase, Suite};
 use std::f64::consts::{PI, TAU};
@@ -29,7 +30,6 @@ use truck_craft_geometry::prelude::{
 };
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
-use truck_craft_solid::{and, difference, or};
 use truck_craft_verify::{
     MeasurementReference, STEP_MEASUREMENT_TOLERANCE, antipodal_winding_report,
     self_intersection_count, shared_edge_watertightness,

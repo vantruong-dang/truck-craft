@@ -6,10 +6,10 @@ use super::super::check::{
 };
 use crate::BenchCase;
 use crate::Suite;
+use crate::check::{boolean_and as and, boolean_or as or};
 use std::f64::consts::PI;
 use std::result::Result;
 use truck_craft_modeling::*;
-use truck_craft_solid::{and, or};
 
 macro_rules! tangent_case {
     ($name:literal, $description:literal, $offset:expr) => {

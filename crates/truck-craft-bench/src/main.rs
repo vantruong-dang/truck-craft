@@ -31,6 +31,7 @@ fn main() -> std::process::ExitCode {
             output_face_count: record.output_face_count,
             output_triangle_count: record.output_triangle_count,
             zero_area_face_count: record.zero_area_face_count,
+            phase_ms: record.phase_ms,
         };
         return match serde_json::to_string(&response) {
             Ok(json) => {

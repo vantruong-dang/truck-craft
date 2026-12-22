@@ -1,5 +1,6 @@
 //! Regression and performance diff between two benchmark JSON reports.
 
+use crate::PhaseTimings;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use truck_craft_verify::FailureTriage;
@@ -76,12 +77,12 @@ struct CaseSnapshot {
     output_face_count: Option<u64>,
     output_triangle_count: Option<u64>,
     zero_area_face_count: Option<u64>,
+    phase_ms: Option<PhaseTimings>,
 }
 
 impl CaseSnapshot {
     fn from_value(case: &Value) -> Option<Self> {
-        let id = case.get("id").and_then(Value::as_str)?;
-        let _ = id;
+        case.get("id").and_then(Value::as_str)?;
         Some(Self {
             outcome: case
                 .get("outcome")
@@ -97,8 +98,96 @@ impl CaseSnapshot {
             output_face_count: case.get("output_face_count").and_then(Value::as_u64),
             output_triangle_count: case.get("output_triangle_count").and_then(Value::as_u64),
             zero_area_face_count: case.get("zero_area_face_count").and_then(Value::as_u64),
+            phase_ms: case
+                .get("phase_ms")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<PhaseTimings>(value).ok()),
         })
     }
+}
+
+const PHASE_LABELS: [&str; 5] = ["build", "bool", "step", "tess", "gwn"];
+
+fn phase_values(phase: &PhaseTimings) -> [Option<f64>; 5] {
+    [
+        phase.build_ms,
+        phase.boolean_ms,
+        phase.step_rt_ms,
+        phase.tess_ms,
+        phase.gwn_ms,
+    ]
+}
+
+fn phase_breakdown(phase: &PhaseTimings) -> String {
+    let mut parts: Vec<(f64, &'static str)> = phase_values(phase)
+        .into_iter()
+        .zip(PHASE_LABELS)
+        .filter_map(|(value, label)| {
+            value
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .map(|value| (value, label))
+        })
+        .collect();
+    parts.sort_by(|left, right| right.0.total_cmp(&left.0));
+    parts
+        .into_iter()
+        .map(|(value, label)| format!("{label}={value:.1}ms"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn dominant_phase(totals: &[f64; PHASE_LABELS.len()]) -> Option<&'static str> {
+    let mut best_label = None;
+    let mut best_value = 0.0_f64;
+    for (total, label) in totals.iter().zip(PHASE_LABELS) {
+        if total.is_finite() && *total > best_value {
+            best_value = *total;
+            best_label = Some(label);
+        }
+    }
+    best_label
+}
+
+fn cluster_family(case_id: &str) -> &'static str {
+    let name = case_id.rsplit('/').next().unwrap_or(case_id);
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("near_miss") {
+        "near_miss"
+    } else if lower.contains("seed") {
+        "seed"
+    } else if lower.contains("chain_union") {
+        "chain_union"
+    } else if lower.contains("tangent_cylinder") {
+        "tangent_cylinder"
+    } else if lower.contains("shelling") {
+        "shelling"
+    } else if lower.contains("tess") {
+        "tess"
+    } else if lower.contains("coplanar") {
+        "coplanar"
+    } else {
+        "other"
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ClusterStats {
+    count: usize,
+    max_ratio: f64,
+    total_delta_ms: f64,
+    phase_totals: [f64; PHASE_LABELS.len()],
+    has_phase: bool,
+}
+
+#[derive(Clone, Debug)]
+struct SeverePerfCase {
+    id: String,
+    base_ms: f64,
+    new_ms: f64,
+    delta_ms: f64,
+    ratio: f64,
+    head_phase: Option<PhaseTimings>,
+    base_phase: Option<PhaseTimings>,
 }
 
 fn collect_outcomes(
@@ -290,9 +379,10 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
     let mut fixed: Vec<String> = Vec::new();
     let mut regressed: Vec<String> = Vec::new();
     let mut perf: Vec<String> = Vec::new();
-    let mut severe_perf: Vec<String> = Vec::new();
+    let mut severe_perf: Vec<SeverePerfCase> = Vec::new();
     let mut bloat: Vec<String> = Vec::new();
     let mut triage: Vec<String> = Vec::new();
+    let mut base_has_bloat_fields = false;
     let mut filtered_perf = 0usize;
 
     if base.is_array() && head.is_array() {
@@ -311,6 +401,11 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
         let mut head_oracles = BTreeMap::new();
         collect_outcomes(base, &mut base_cases, &mut base_ssi, &mut base_oracles);
         collect_outcomes(head, &mut head_cases, &mut head_ssi, &mut head_oracles);
+        base_has_bloat_fields = base_cases.values().any(|case| {
+            case.output_face_count.is_some()
+                || case.output_triangle_count.is_some()
+                || case.zero_area_face_count.is_some()
+        });
         let base_outcomes: BTreeMap<String, String> = base_cases
             .iter()
             .map(|(id, snapshot)| (id.clone(), snapshot.outcome.clone()))
@@ -358,9 +453,15 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
                 continue;
             };
             if let Some((delta_ms, ratio)) = severe_perf_regression(base_duration, head_duration) {
-                severe_perf.push(format!(
-                    "| `{id}` | {base_duration:.1} | {head_duration:.1} | {delta_ms:+.1} | {ratio:.2}x |"
-                ));
+                severe_perf.push(SeverePerfCase {
+                    id: id.clone(),
+                    base_ms: base_duration,
+                    new_ms: head_duration,
+                    delta_ms,
+                    ratio,
+                    head_phase: head_case.phase_ms,
+                    base_phase: base_case.phase_ms,
+                });
             }
             match perf_delta(base_duration, head_duration) {
                 Some((_, delta)) => perf.push(format!(
@@ -368,6 +469,24 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
                 )),
                 None if (head_duration - base_duration).abs() > 0.0 => filtered_perf += 1,
                 None => {}
+            }
+        }
+    }
+
+    let mut clusters: BTreeMap<String, ClusterStats> = BTreeMap::new();
+    for case in &severe_perf {
+        let stats = clusters
+            .entry(cluster_family(&case.id).to_owned())
+            .or_default();
+        stats.count += 1;
+        stats.max_ratio = stats.max_ratio.max(case.ratio);
+        stats.total_delta_ms += case.delta_ms;
+        if let Some(phase) = case.head_phase.as_ref().or(case.base_phase.as_ref()) {
+            stats.has_phase = true;
+            for (total, value) in stats.phase_totals.iter_mut().zip(phase_values(phase)) {
+                if let Some(value) = value.filter(|value| value.is_finite() && *value > 0.0) {
+                    *total += value;
+                }
             }
         }
     }
@@ -404,7 +523,9 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
         });
     }
     output.push_str("\n## Bloat\n\n");
-    if bloat.is_empty() {
+    if !base_has_bloat_fields {
+        output.push_str("Bloat: N/A (baseline lacks bloat metric fields)\n");
+    } else if bloat.is_empty() {
         output.push_str("_(none)_\n");
     } else {
         output.push_str(
@@ -434,12 +555,34 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
         output.push_str("_(none)_\n");
     } else {
         output.push_str(
-            "| Case | Base ms | New ms | Delta ms | Ratio |\n| --- | ---: | ---: | ---: | ---: |\n",
+            "### Cluster Summary\n\n| Cluster | Cases | Max ratio | Total delta ms | Dominant phase |\n| --- | ---: | ---: | ---: | --- |\n",
         );
-        severe_perf.iter().for_each(|row| {
-            output.push_str(row);
-            output.push('\n');
-        });
+        for (cluster, stats) in &clusters {
+            let phase = if stats.has_phase {
+                dominant_phase(&stats.phase_totals).unwrap_or("n/a")
+            } else {
+                "n/a"
+            };
+            output.push_str(&format!(
+                "| `{cluster}` | {} | {:.2}x | {:+.1} | {phase} |\n",
+                stats.count, stats.max_ratio, stats.total_delta_ms
+            ));
+        }
+        output.push_str(
+            "\n### Cases\n\n| Case | Base ms | New ms | Delta ms | Ratio | Phase breakdown |\n| --- | ---: | ---: | ---: | ---: | --- |\n",
+        );
+        for case in &severe_perf {
+            let phases = case
+                .head_phase
+                .as_ref()
+                .map(phase_breakdown)
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| "?".to_owned());
+            output.push_str(&format!(
+                "| `{}` | {:.1} | {:.1} | {:+.1} | {:.2}x | {phases} |\n",
+                case.id, case.base_ms, case.new_ms, case.delta_ms, case.ratio
+            ));
+        }
     }
     output.push_str(&format!(
         "\n_{filtered_perf} perf delta(s) filtered below the {PERF_MIN_ABSOLUTE_MS:.1} ms / {PERF_MIN_PERCENT:.1}% noise gate._\n"
@@ -626,6 +769,121 @@ mod tests {
         let report = build_diff_report(&base, &head);
         assert_eq!(report.bloat_warnings, 0);
         assert!(report.markdown.contains("## Bloat"));
+        assert!(
+            report
+                .markdown
+                .contains("Bloat: N/A (baseline lacks bloat metric fields)")
+        );
+        assert!(!report.markdown.contains("Bloat\n\n_(none)_"));
+    }
+
+    #[test]
+    fn legacy_case_json_without_phase_or_bloat_fields_deserializes() {
+        let legacy = case("a/legacy", 10);
+        let snapshot = CaseSnapshot::from_value(&legacy).expect("snapshot");
+        assert!(snapshot.phase_ms.is_none());
+        assert!(snapshot.output_face_count.is_none());
+        assert!(snapshot.output_triangle_count.is_none());
+        assert!(snapshot.zero_area_face_count.is_none());
+        let partial: PhaseTimings =
+            serde_json::from_str(r#"{"boolean_ms":12.5}"#).expect("partial phase JSON");
+        assert_eq!(partial.boolean_ms, Some(12.5));
+        assert!(partial.build_ms.is_none());
+        assert!(partial.step_rt_ms.is_none());
+        let with_phase = json!({
+            "id": "a/phase",
+            "outcome": "pass",
+            "duration": {"secs": 0, "nanos": 25_000_000},
+            "phase_ms": {"boolean_ms": 12.5, "tess_ms": 4.0}
+        });
+        let snapshot = CaseSnapshot::from_value(&with_phase).expect("snapshot");
+        assert_eq!(snapshot.phase_ms.unwrap().boolean_ms, Some(12.5));
+    }
+
+    #[test]
+    fn cluster_family_groups_known_prefixes_and_falls_back_to_other() {
+        assert_eq!(cluster_family("c/near_miss_overlap_1e4"), "near_miss");
+        assert_eq!(cluster_family("f/seed_5eed0008"), "seed");
+        assert_eq!(cluster_family("e/chain_union_10"), "chain_union");
+        assert_eq!(cluster_family("b/tangent_cylinder_101"), "tangent_cylinder");
+        assert_eq!(cluster_family("h/shelling_near_overflow"), "shelling");
+        assert_eq!(cluster_family("i/tess_non_monotone_boundary"), "tess");
+        assert_eq!(cluster_family("a/coplanar_gap_2e16"), "coplanar");
+        assert_eq!(cluster_family("d/repeat_union_determinism"), "other");
+    }
+
+    #[test]
+    fn severe_perf_clusters_are_sorted_and_show_phase_breakdown() {
+        let base = json!({
+            "cases": [
+                phase_case("c/near_miss_overlap_1e4", 10, None),
+                phase_case("c/near_miss_gap_1e4", 20, None),
+                phase_case("f/seed_5eed0008", 10, None),
+                phase_case("d/repeat_union_determinism", 10, None),
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let head = json!({
+            "cases": [
+                phase_case("c/near_miss_overlap_1e4", 100, Some((5.0, 85.0, None, None, None))),
+                phase_case("c/near_miss_gap_1e4", 110, Some((1.0, 70.0, None, Some(15.0), None))),
+                phase_case("f/seed_5eed0008", 60, Some((2.0, 40.0, None, None, None))),
+                phase_case("d/repeat_union_determinism", 50, Some((0.0, 30.0, Some(5.0), Some(2.0), Some(0.5)))),
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let report = build_diff_report(&base, &head);
+        assert_eq!(report.severe_perf_regressions, 4);
+        let markdown = report.markdown;
+        assert!(markdown.contains("### Cluster Summary"));
+        assert!(markdown.contains("| `near_miss` | 2 | 10.00x | +180.0 | bool |"));
+        assert!(markdown.contains("| `seed` | 1 | 6.00x | +50.0 | bool |"));
+        assert!(markdown.contains("| `other` | 1 | 5.00x | +40.0 | bool |"));
+        let near = markdown.find("| `near_miss` |").expect("near_miss cluster");
+        let other = markdown.find("| `other` |").expect("other cluster");
+        let seed = markdown.find("| `seed` |").expect("seed cluster");
+        assert!(near < other && other < seed);
+        assert!(markdown.contains(
+            "| `c/near_miss_overlap_1e4` | 10.0 | 100.0 | +90.0 | 10.00x | bool=85.0ms, build=5.0ms |"
+        ));
+        assert!(markdown.contains(
+            "| `c/near_miss_gap_1e4` | 20.0 | 110.0 | +90.0 | 5.50x | bool=70.0ms, tess=15.0ms, build=1.0ms |"
+        ));
+        assert!(markdown.contains(
+            "| `d/repeat_union_determinism` | 10.0 | 50.0 | +40.0 | 5.00x | bool=30.0ms, step=5.0ms, tess=2.0ms, gwn=0.5ms |"
+        ));
+    }
+
+    type PhaseTuple = (f64, f64, Option<f64>, Option<f64>, Option<f64>);
+
+    fn phase_case(id: &str, millis: u64, phases: Option<PhaseTuple>) -> Value {
+        let mut value = json!({
+            "id": id,
+            "outcome": "pass",
+            "duration": {"secs": millis / 1000, "nanos": (millis % 1000) * 1_000_000}
+        });
+        if let Some((build, boolean, step, tess, gwn)) = phases {
+            let mut phase = serde_json::Map::new();
+            if build > 0.0 {
+                phase.insert("build_ms".to_owned(), json!(build));
+            }
+            if boolean > 0.0 {
+                phase.insert("boolean_ms".to_owned(), json!(boolean));
+            }
+            if let Some(step) = step {
+                phase.insert("step_rt_ms".to_owned(), json!(step));
+            }
+            if let Some(tess) = tess {
+                phase.insert("tess_ms".to_owned(), json!(tess));
+            }
+            if let Some(gwn) = gwn {
+                phase.insert("gwn_ms".to_owned(), json!(gwn));
+            }
+            value["phase_ms"] = Value::Object(phase);
+        }
+        value
     }
 
     #[test]
@@ -678,7 +936,12 @@ mod tests {
         assert!(
             report
                 .markdown
-                .contains("| `a/slow` | 20.0 | 80.0 | +60.0 | 4.00x |")
+                .contains("| `a/slow` | 20.0 | 80.0 | +60.0 | 4.00x | ? |")
+        );
+        assert!(
+            report
+                .markdown
+                .contains("| `other` | 1 | 4.00x | +60.0 | n/a |")
         );
         assert!(
             !report

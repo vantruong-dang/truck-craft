@@ -570,12 +570,14 @@ pub fn audit_solid_measurements(
     }))
     .unwrap_or(0);
     let triangle_count = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        solid
-            .triangulation(0.01)
-            .to_polygon()
-            .faces()
-            .triangle_iter()
-            .count()
+        crate::check::time_phase(crate::check::PhaseKind::Tess, || {
+            solid
+                .triangulation(0.01)
+                .to_polygon()
+                .faces()
+                .triangle_iter()
+                .count()
+        })
     }))
     .ok();
     crate::check::record_solid_metrics_parts(face_count, triangle_count, zero_area_face_count);

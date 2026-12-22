@@ -16,6 +16,21 @@ pub const METAMORPHIC_QUATERNION: [f64; 4] = [0.5, -0.5, 0.5, 0.5];
 /// Uniform scales probed by the standard metamorphic harness.
 pub const METAMORPHIC_SCALES: [f64; 3] = [0.01, 1.0, 100.0];
 
+/// Non-axis-aligned Euler angles (degrees, applied X then Y then Z).
+pub const METAMORPHIC_EULER_DEGREES: [f64; 3] = [37.0, 53.0, 19.0];
+
+/// Hamilton product of two quaternions stored as `[x, y, z, w]`.
+fn quaternion_mul(left: [f64; 4], right: [f64; 4]) -> [f64; 4] {
+    let [lx, ly, lz, lw] = left;
+    let [rx, ry, rz, rw] = right;
+    [
+        lw * rx + lx * rw + ly * rz - lz * ry,
+        lw * ry - lx * rz + ly * rw + lz * rx,
+        lw * rz + lx * ry - ly * rx + lz * rw,
+        lw * rw - lx * rx - ly * ry - lz * rz,
+    ]
+}
+
 /// One deterministic translation, quaternion rotation and uniform scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MetamorphicTransform {
@@ -44,6 +59,34 @@ impl MetamorphicTransform {
             rotation: METAMORPHIC_QUATERNION,
             scale,
         }
+    }
+
+    /// Creates a transform from X-then-Y-then-Z Euler degrees.
+    ///
+    /// Returns `None` when an angle or the scale is not finite, or the scale
+    /// is not positive.
+    pub fn from_euler_degrees(
+        translation: [f64; 3],
+        rotation_degrees: [f64; 3],
+        scale: f64,
+    ) -> Option<Self> {
+        if !rotation_degrees.iter().all(|angle| angle.is_finite())
+            || !scale.is_finite()
+            || scale <= 0.0
+            || !translation.iter().all(|value| value.is_finite())
+        {
+            return None;
+        }
+        let [rx, ry, rz] = rotation_degrees.map(f64::to_radians);
+        let qx = [(rx * 0.5).sin(), 0.0, 0.0, (rx * 0.5).cos()];
+        let qy = [0.0, (ry * 0.5).sin(), 0.0, (ry * 0.5).cos()];
+        let qz = [0.0, 0.0, (rz * 0.5).sin(), (rz * 0.5).cos()];
+        let rotation = quaternion_mul(quaternion_mul(qz, qy), qx);
+        Some(Self {
+            translation,
+            rotation,
+            scale,
+        })
     }
 
     /// Returns the unit quaternion, or `None` when the stored rotation is not
@@ -194,6 +237,34 @@ mod tests {
         assert_eq!(
             MetamorphicTransform::new([0.0; 3], [0.0; 4], 1.0).matrix(),
             None
+        );
+    }
+
+    #[test]
+    fn euler_degrees_build_an_unnormalized_but_half_turn_free_transform() {
+        let identity = MetamorphicTransform::from_euler_degrees([0.0; 3], [0.0; 3], 1.0)
+            .expect("identity Euler transform");
+        assert_eq!(identity.apply_point([1.0, 2.0, 3.0]), Some([1.0, 2.0, 3.0]));
+        let quarter_z = MetamorphicTransform::from_euler_degrees([0.0; 3], [0.0, 0.0, 90.0], 1.0)
+            .expect("90 degree Z transform");
+        let mapped = quarter_z.apply_point([1.0, 0.0, 0.0]).expect("mapped");
+        assert!(mapped[0].abs() < 1.0e-12);
+        assert!((mapped[1] - 1.0).abs() < 1.0e-12);
+        assert!(mapped[2].abs() < 1.0e-12);
+        let arbitrary = MetamorphicTransform::from_euler_degrees(
+            [10.0, -2.0, 3.0],
+            METAMORPHIC_EULER_DEGREES,
+            2.0,
+        )
+        .expect("arbitrary Euler transform");
+        let matrix = arbitrary.matrix().expect("matrix");
+        let origin = matrix.transform_point(Point3::new(0.0, 0.0, 0.0));
+        assert!((origin.x - 10.0).abs() < 1.0e-12);
+        assert!((origin.y + 2.0).abs() < 1.0e-12);
+        assert!((origin.z - 3.0).abs() < 1.0e-12);
+        assert!(MetamorphicTransform::from_euler_degrees([0.0; 3], [0.0; 3], 0.0).is_none());
+        assert!(
+            MetamorphicTransform::from_euler_degrees([0.0; 3], [f64::NAN, 0.0, 0.0], 1.0).is_none()
         );
     }
 

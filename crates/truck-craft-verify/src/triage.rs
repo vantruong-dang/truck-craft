@@ -13,6 +13,10 @@ pub enum FailureTriage {
     OraclePanic,
     /// The STEP round-trip inverted a solid whose in-memory volume is positive.
     StepInverted,
+    /// The second STEP pass drifted in volume, surface area or face count.
+    StepRtDrift,
+    /// The STEP round-trip changed orientation or created degenerate faces.
+    StepRtOrientation,
     /// A degenerate axis/pole face produced a zero-region or zero-area loop.
     DegenerateAxisFace,
     /// In-memory trimming or TCB verification cracked while STEP still parsed.
@@ -33,6 +37,8 @@ impl FailureTriage {
         match self {
             Self::OraclePanic => "ORACLE_PANIC",
             Self::StepInverted => "STEP_INVERTED",
+            Self::StepRtDrift => "STEP_RT_DRIFT",
+            Self::StepRtOrientation => "STEP_RT_ORIENTATION",
             Self::DegenerateAxisFace => "DEGENERATE_AXIS_FACE",
             Self::InMemTrimCrack => "IN_MEM_TRIM_CRACK",
             Self::PerfBloat => "PERF_BLOAT",
@@ -48,6 +54,10 @@ impl FailureTriage {
         if lower.contains("panicked") || lower.contains("[panic]") || lower.contains("oracle_panic")
         {
             Self::OraclePanic
+        } else if lower.contains("step_rt_drift") {
+            Self::StepRtDrift
+        } else if lower.contains("step_rt_orientation") {
+            Self::StepRtOrientation
         } else if lower.contains("inside out")
             || lower.contains("inside-out")
             || lower.contains("is inverted")
@@ -139,6 +149,14 @@ mod tests {
                 None
             ),
             FailureTriage::BooleanOpenShell
+        );
+        assert_eq!(
+            FailureTriage::classify("[STEP_RT_DRIFT] pass 2 volume drifted", None),
+            FailureTriage::StepRtDrift
+        );
+        assert_eq!(
+            FailureTriage::classify("[STEP_RT_ORIENTATION] pass 2 zero-region faces", None),
+            FailureTriage::StepRtOrientation
         );
         assert_eq!(
             FailureTriage::classify("something unexpected", None),
