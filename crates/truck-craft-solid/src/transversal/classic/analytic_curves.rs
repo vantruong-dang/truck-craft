@@ -948,6 +948,8 @@ where
             continue;
         };
         let (t0, t1) = curve.range_tuple();
+        let (lo, hi) = (t0.min(t1), t0.max(t1));
+        t = t.clamp(lo, hi);
         for _ in 0..32 {
             let q = curve.evaluate(t);
             let parameter2 = if let Some(map) = other_fast {

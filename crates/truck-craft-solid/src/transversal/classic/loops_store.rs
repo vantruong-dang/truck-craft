@@ -1073,19 +1073,23 @@ where
             _ => true,
         })
         .collect();
-    // Analytic trimming applies when both carriers are canonical and the pair
-    // is not plane-plane; plane-plane stays on the coplanar imprint path.
+    // Analytic trimming applies when both carriers are canonical. Plane-plane
+    // pairs that are coplanar were already filtered above; non-coplanar
+    // plane-plane pairs are clipped from the exact line of intersection once
+    // the planar imprint is active.
     // Non-analytic NURBS/B-spline pairs use the same trimming machinery through
     // the exact `nurbs_ssi` backend when both carriers convert to homogeneous
     // patches.
+    let flat_imprint = flat.is_some();
     let plane_plane_pair = |&(i, j): &(usize, usize)| {
         matches!(canonical0[i], Some(CanonicalSurface::Plane(_)))
             && matches!(canonical1[j], Some(CanonicalSurface::Plane(_)))
     };
-    let exact_pair = |&(i, j): &(usize, usize)| {
-        if plane_plane_pair(&(i, j)) {
+    let exact_pair = |pair: &(usize, usize)| {
+        if plane_plane_pair(pair) && !flat_imprint {
             return false;
         }
+        let (i, j) = *pair;
         (canonical0[i].is_some() && canonical1[j].is_some())
             || (nurbs_capable0[i] && nurbs_capable1[j])
     };
@@ -1127,10 +1131,10 @@ where
             })
         };
     let curves_of = |&(face_index0, face_index1): &(usize, usize)| {
-        let plane_plane = plane_plane_pair(&(face_index0, face_index1));
         let surface0 = geom_shell0[face_index0].surface();
         let surface1 = geom_shell1[face_index1].surface();
-        let analytic = if plane_plane {
+        let analytic_disabled = !flat_imprint && plane_plane_pair(&(face_index0, face_index1));
+        let analytic = if analytic_disabled {
             None
         } else {
             match (
@@ -1157,7 +1161,7 @@ where
         let (is_analytic, curves) = if let Some(curves) = analytic {
             (true, curves)
         } else {
-            let nurbs = if plane_plane {
+            let nurbs = if analytic_disabled {
                 None
             } else {
                 match (trims0[face_index0].as_ref(), trims1[face_index1].as_ref()) {
