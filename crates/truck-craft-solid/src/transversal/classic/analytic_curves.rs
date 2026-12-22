@@ -948,8 +948,6 @@ where
             continue;
         };
         let (t0, t1) = curve.range_tuple();
-        let (lo, hi) = (t0.min(t1), t0.max(t1));
-        t = t.clamp(lo, hi);
         for _ in 0..32 {
             let q = curve.evaluate(t);
             let parameter2 = if let Some(map) = other_fast {
@@ -1289,6 +1287,219 @@ where
     Some(curves)
 }
 
+fn cross2_parameter(a: Vector2, b: Vector2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+fn point_on_trim_boundary(trim: &FaceTrim, point: Point2) -> bool {
+    trim.loops.iter().any(|polygon| {
+        let n = polygon.len();
+        (0..n).any(|index| {
+            let a = polygon[index];
+            let b = polygon[(index + 1) % n];
+            let along = b - a;
+            let t = ((point - a).dot(along) / along.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
+            within_parameter_tolerance(a + along * t - point, trim.param_tol)
+        })
+    })
+}
+
+fn point_in_trim_strict(trim: &FaceTrim, point: Point2) -> bool {
+    if point_on_trim_boundary(trim, point) {
+        return false;
+    }
+    let mut inside = false;
+    for polygon in &trim.loops {
+        let n = polygon.len();
+        for index in 0..n {
+            let a = polygon[index];
+            let b = polygon[(index + 1) % n];
+            if (a.y > point.y) != (b.y > point.y) {
+                let x = a.x + (point.y - a.y) / (b.y - a.y) * (b.x - a.x);
+                if x > point.x {
+                    inside = !inside;
+                }
+            }
+        }
+    }
+    inside
+}
+
+struct PlaneLineIntervals {
+    closed: Vec<(f64, f64)>,
+    strict: Vec<(f64, f64)>,
+}
+
+fn plane_line_intervals<S>(
+    trim: &FaceTrim,
+    surface: &S,
+    origin: Point3,
+    direction: Vector3,
+) -> Option<PlaneLineIntervals>
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let uv0 = point_parameter_fast(surface, trim.fast.as_ref(), origin, None, TOLERANCE * 100.0)?;
+    let uv1 = point_parameter_fast(
+        surface,
+        trim.fast.as_ref(),
+        origin + direction,
+        None,
+        TOLERANCE * 100.0,
+    )?;
+    let delta = uv1 - uv0;
+    let delta2 = delta.magnitude2();
+    if !delta2.is_finite() || delta2 <= 1.0e-24 {
+        return None;
+    }
+    let delta_len = delta.magnitude();
+    let scale = (uv0.to_vec().magnitude() + uv1.to_vec().magnitude() + 1.0).max(1.0);
+    let mut cuts: Vec<f64> = Vec::new();
+    for polygon in &trim.loops {
+        let n = polygon.len();
+        for index in 0..n {
+            let a = polygon[index];
+            let b = polygon[(index + 1) % n];
+            let along = b - a;
+            let denom = cross2_parameter(delta, along);
+            let w = a - uv0;
+            if denom.abs() <= 1.0e-14 * delta_len * along.magnitude().max(1.0e-300) {
+                let distance = cross2_parameter(w, delta).abs() / delta_len;
+                if distance <= trim.param_tol.x.max(trim.param_tol.y) {
+                    cuts.push(w.dot(delta) / delta2);
+                    cuts.push((b - uv0).dot(delta) / delta2);
+                }
+                continue;
+            }
+            let t = cross2_parameter(w, along) / denom;
+            let s = cross2_parameter(w, delta) / denom;
+            if (-1.0e-10..=1.0 + 1.0e-10).contains(&s) {
+                cuts.push(t);
+            }
+        }
+    }
+    if cuts.is_empty() {
+        return Some(PlaneLineIntervals {
+            closed: Vec::new(),
+            strict: Vec::new(),
+        });
+    }
+    cuts.sort_by(|lhs, rhs| lhs.total_cmp(rhs));
+    let mut unique: Vec<f64> = Vec::new();
+    for cut in cuts {
+        if unique
+            .last()
+            .is_none_or(|previous| (cut - previous).abs() > 1.0e-12 * scale)
+        {
+            unique.push(cut);
+        }
+    }
+    let mut closed = Vec::new();
+    let mut strict = Vec::new();
+    for window in unique.windows(2) {
+        let (start, end) = (window[0], window[1]);
+        if end <= start {
+            continue;
+        }
+        let middle = 0.5 * (start + end);
+        let point = uv0 + delta * middle;
+        if point_on_trim_boundary(trim, point) {
+            closed.push((start, end));
+        } else if point_in_trim_strict(trim, point) {
+            closed.push((start, end));
+            strict.push((start, end));
+        }
+    }
+    Some(PlaneLineIntervals { closed, strict })
+}
+
+fn clipped_plane_plane_curves<S>(
+    first: Plane,
+    second: Plane,
+    trim0: &FaceTrim,
+    trim1: &FaceTrim,
+    surface0: &S,
+    surface1: &S,
+) -> Option<Vec<ClippedCurve<S>>>
+where
+    S: Clone
+        + ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let (normal0, normal1) = (first.normal(), second.normal());
+    let direction = normal0.cross(normal1);
+    if direction.magnitude() <= 1.0e-10 {
+        return Some(Vec::new());
+    }
+    let direction = direction.normalize();
+    let d0 = normal0.dot(first.origin().to_vec());
+    let d1 = normal1.dot(second.origin().to_vec());
+    let origin = Point3::from_vec(
+        (normal1.cross(direction) * d0 + direction.cross(normal0) * d1) / direction.magnitude2(),
+    );
+    let PlaneLineIntervals {
+        closed: closed0,
+        strict: strict0,
+    } = plane_line_intervals(trim0, surface0, origin, direction)?;
+    let PlaneLineIntervals {
+        closed: closed1,
+        strict: strict1,
+    } = plane_line_intervals(trim1, surface1, origin, direction)?;
+    let scale = trim0
+        .bounds
+        .diameter()
+        .max(trim1.bounds.diameter())
+        .max(1.0);
+    let minimum_length = 1.0e-9 * scale;
+    let mut raw_intervals: Vec<(f64, f64)> = Vec::new();
+    for &(start0, end0) in &closed0 {
+        for &(start1, end1) in &closed1 {
+            let start = start0.max(start1);
+            let end = end0.min(end1);
+            if end - start <= minimum_length {
+                continue;
+            }
+            for &(strict_start, strict_end) in strict0.iter().chain(strict1.iter()) {
+                let valid_start = start.max(strict_start);
+                let valid_end = end.min(strict_end);
+                if valid_end - valid_start > minimum_length {
+                    raw_intervals.push((valid_start, valid_end));
+                }
+            }
+        }
+    }
+    raw_intervals.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in raw_intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1 + minimum_length
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    let mut curves = Vec::new();
+    for (start, end) in merged {
+        if end - start <= minimum_length {
+            continue;
+        }
+        let points: Vec<Point3> = (0..=8)
+            .map(|index| {
+                let t = start + (end - start) * index as f64 / 8.0;
+                origin + direction * t
+            })
+            .collect();
+        let polyline = PolylineCurve(points);
+        let curve = IntersectionCurve::new(surface0.clone(), surface1.clone(), polyline.clone());
+        curves.push((polyline, curve));
+    }
+    Some(curves)
+}
+
 /// Returns `Some` when the carrier pair is in the analytic table. The returned
 /// curves (possibly empty after trimming) replace marching for that pair.
 #[allow(clippy::too_many_arguments)]
@@ -1312,6 +1523,11 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
+    if let (CanonicalSurface::Plane(first), CanonicalSurface::Plane(second)) =
+        (canonical0, canonical1)
+    {
+        return clipped_plane_plane_curves(first, second, trim0, trim1, surface0, surface1);
+    }
     let result = intersect_canonical(canonical0, canonical1)?;
     if result.branches.is_empty() && result.singular_points.is_empty() {
         return Some(Vec::new());
