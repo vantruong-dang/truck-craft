@@ -23,6 +23,11 @@ impl StepFormat for Point3 {
             coordinates = SliceDisplay(AsRef::<[f64; 3]>::as_ref(self)),
         ))
     }
+
+    #[inline(always)]
+    fn step_point(&self) -> Option<Point3> {
+        Some(*self)
+    }
 }
 impl_const_step_length!(Point3, 1);
 
@@ -999,6 +1004,7 @@ struct CylindricalSurfaceData {
     axis: Vector3,
     ref_direction: Vector3,
     radius: f64,
+    same_sense: bool,
 }
 
 impl StepFormat for CylindricalSurfaceData {
@@ -1026,6 +1032,7 @@ struct ConicalSurfaceData {
     ref_direction: Vector3,
     radius: f64,
     semi_angle: f64,
+    same_sense: bool,
 }
 
 impl StepFormat for ConicalSurfaceData {
@@ -1091,12 +1098,18 @@ fn conical_surface_from_revolution(
     if !(-std::f64::consts::FRAC_PI_2..std::f64::consts::FRAC_PI_2).contains(&semi_angle) {
         return None;
     }
+    let det_sign = if transform.determinant() < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
     Some(ConicalSurfaceData {
         location: foot,
         axis,
         ref_direction,
         radius,
         semi_angle,
+        same_sense: det_sign < 0.0,
     })
 }
 
@@ -1131,11 +1144,18 @@ fn cylindrical_surface_from_revolution(
     }
     let foot = revolution.origin() + axis * offset.dot(axis);
     let radial = transform.transform_vector(radial);
+    let det_sign = if transform.determinant() < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let direction_sign = if direction.dot(axis) < 0.0 { -1.0 } else { 1.0 };
     Some(CylindricalSurfaceData {
         location: transform.transform_point(foot),
         axis: transform.transform_vector(axis).normalize(),
         ref_direction: radial.normalize(),
         radius: radial.magnitude(),
+        same_sense: -det_sign * direction_sign > 0.0,
     })
 }
 
@@ -1209,4 +1229,21 @@ impl StepLength for ModelingSurface {
     }
 }
 
-impl StepSurface for ModelingSurface {}
+impl StepSurface for ModelingSurface {
+    fn same_sense(&self) -> bool {
+        match self {
+            ModelingSurface::RevolutionSurface(surface) => {
+                if let Some(cylinder) = cylindrical_surface_from_revolution(surface) {
+                    cylinder.same_sense
+                } else if let Some(cone) = conical_surface_from_revolution(surface) {
+                    cone.same_sense
+                } else if surface.try_into_homogeneous_bspline_surface().is_some() {
+                    true
+                } else {
+                    !surface.orientation()
+                }
+            }
+            _ => true,
+        }
+    }
+}

@@ -868,6 +868,48 @@ where
         return Shell::new();
     }
 
+    // Drop zero-length profile edges, such as the duplicate apex vertex of a
+    // pointed cone profile, and stitch the neighbouring edges to the same
+    // vertex. A zero-length `LINE` cannot be represented in STEP and would
+    // otherwise write a NaN direction.
+    let mut cleaned_edges: Vec<Edge<C>> = Vec::with_capacity(wire.len());
+    for edge in wire.edge_iter() {
+        let front = edge.front();
+        let back = edge.back();
+        if front.point().distance2(back.point()) <= TOLERANCE * TOLERANCE {
+            continue;
+        }
+        let mut new_front = front.clone();
+        let new_back = back.clone();
+        if let Some(previous) = cleaned_edges.last()
+            && previous.back().point().distance2(new_front.point()) <= TOLERANCE * TOLERANCE
+        {
+            new_front = previous.back().clone();
+        }
+        cleaned_edges.push(Edge::new_unchecked(
+            &new_front,
+            &new_back,
+            edge.oriented_curve(),
+        ));
+    }
+    if let Some(first_front) = cleaned_edges.first().map(|edge| edge.front().clone())
+        && let Some(last) = cleaned_edges.last()
+        && last.back().point().distance2(first_front.point()) <= TOLERANCE * TOLERANCE
+        && last.back() != &first_front
+    {
+        let last_index = cleaned_edges.len() - 1;
+        let last_edge = cleaned_edges[last_index].clone();
+        cleaned_edges[last_index] = Edge::new_unchecked(
+            &last_edge.front().clone(),
+            &first_front,
+            last_edge.oriented_curve(),
+        );
+    }
+    wire = cleaned_edges.into_iter().collect();
+    if wire.is_empty() {
+        return Shell::new();
+    }
+
     let on_axis = |pt: Point3| (pt - origin).cross(axis).so_small();
     let front_on_axis = on_axis(wire.front_vertex().unwrap().point());
     let back_on_axis = on_axis(wire.back_vertex().unwrap().point());

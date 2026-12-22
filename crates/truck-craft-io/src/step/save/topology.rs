@@ -50,6 +50,69 @@ struct StepFace<'a, S> {
     surface: &'a S,
 }
 
+fn loop_points<P, C>(
+    vertices: &[P],
+    edges: &[CompressedEdge<C>],
+    wire: &[CompressedEdgeIndex],
+) -> Option<Vec<Point3>>
+where
+    P: StepFormat + Copy,
+{
+    let mut points: Vec<Point3> = Vec::with_capacity(wire.len());
+    for edge_use in wire {
+        let edge = edges.get(edge_use.index)?;
+        let vertex_index = if edge_use.orientation {
+            edge.vertices.0
+        } else {
+            edge.vertices.1
+        };
+        let point = vertices.get(vertex_index)?.step_point()?;
+        if points.last().is_none_or(|last| last.distance2(point) > 0.0) {
+            points.push(point);
+        }
+    }
+    if points.len() >= 2
+        && points
+            .first()
+            .zip(points.last())
+            .is_some_and(|(first, last)| first.distance2(*last) <= 0.0)
+    {
+        points.pop();
+    }
+    (points.len() >= 3).then_some(points)
+}
+
+fn signed_volume_of_loops<'a, P, C, I, J>(
+    vertices: &[P],
+    edges: &[CompressedEdge<C>],
+    faces: I,
+) -> Option<f64>
+where
+    P: StepFormat + Copy,
+    I: Iterator<Item = (bool, J)>,
+    J: Iterator<Item = &'a [CompressedEdgeIndex]>,
+{
+    let mut total = 0.0;
+    for (orientation, wires) in faces {
+        let sign = if orientation { 1.0 } else { -1.0 };
+        for wire in wires {
+            let points = loop_points(vertices, edges, wire)?;
+            let count = points.len() as f64;
+            let mut area = Vector3::zero();
+            let mut centroid = Vector3::zero();
+            for (index, &a) in points.iter().enumerate() {
+                let b = points[(index + 1) % points.len()];
+                area += (a - Point3::origin()).cross(b - Point3::origin());
+                centroid += a - Point3::origin();
+            }
+            area *= 0.5;
+            centroid /= count;
+            total += sign * centroid.dot(area) / 3.0;
+        }
+    }
+    Some(total)
+}
+
 /// An edge-to-geometry association captured before surface entity indices are
 /// assigned. [`StepShell::from_parts`] resolves each [`Self::FaceSurface`] to a
 /// [`StepAssociatedGeometry::SurfaceRef`] once the face surface indices exist,
@@ -403,13 +466,13 @@ where
     }
 }
 
-impl<P, C, S> Display for StepShell<'_, P, C, S>
+impl<P, C, S> StepShell<'_, P, C, S>
 where
     P: StepFormat + Copy,
     C: StepFormat + StepLength + StepCurve,
     S: StepFormat + StepLength + StepSurface,
 {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result {
+    fn fmt_with_flip(&self, formatter: &mut Formatter<'_>, flip: bool) -> Result {
         let StepShell {
             vertices,
             edges,
@@ -455,7 +518,7 @@ where
             // `CompressedFace` orientation.
             formatter.write_fmt(format_args!(
                 "#{idx} = ADVANCED_FACE('', {face_bound}, #{face_geometry}, {same_sense});\n",
-                same_sense = BooleanDisplay(f.orientation == f.surface.same_sense()),
+                same_sense = BooleanDisplay((f.orientation != flip) == f.surface.same_sense()),
                 face_bound = IndexSliceDisplay(face_bounds.clone()),
             ))?;
             cursor = idx + 1;
@@ -491,7 +554,7 @@ where
                     //
                     // This used to be an unconditional `.T.`, which round-tripped
                     // only because the LOADER dropped the same composition.
-                    orientation = BooleanDisplay(f.orientation),
+                    orientation = BooleanDisplay(f.orientation != flip),
                     oriented_edge_indices =
                         IndexSliceDisplay(ep_oriented_edges..ep_oriented_edges + b.len()),
                 ))?;
@@ -536,6 +599,17 @@ where
             .iter()
             .enumerate()
             .try_for_each(|(i, v)| Display::fmt(&StepDisplay::new(*v, ep_points + i), formatter))
+    }
+}
+
+impl<P, C, S> Display for StepShell<'_, P, C, S>
+where
+    P: StepFormat + Copy,
+    C: StepFormat + StepLength + StepCurve,
+    S: StepFormat + StepLength + StepSurface,
+{
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result {
+        self.fmt_with_flip(formatter, false)
     }
 }
 
@@ -617,6 +691,21 @@ where
 {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let StepSolid { idx, boundaries } = self;
+        let mut total = 0.0;
+        let mut orientation_known = true;
+        for shell in boundaries {
+            let faces = shell
+                .faces
+                .iter()
+                .map(|face| (face.orientation, face.boundaries.iter().map(Vec::as_slice)));
+            if let Some(volume) = signed_volume_of_loops(shell.vertices, shell.edges, faces) {
+                total += volume;
+            } else {
+                orientation_known = false;
+                break;
+            }
+        }
+        let flip = orientation_known && total < 0.0;
         match boundaries.len() {
             0 => {
                 f.pad("empty solid!")?;
@@ -628,7 +717,7 @@ where
                 f.write_fmt(format_args!(
                     "#{idx} = MANIFOLD_SOLID_BREP('', #{shell_idx});\n"
                 ))?;
-                Display::fmt(step_shell, f)
+                step_shell.fmt_with_flip(f, flip)
             }
             _ => {
                 let first_shell_idx = boundaries[0].face_indices[0] - 1;
@@ -640,14 +729,14 @@ where
                             .map(|step_shell| step_shell.face_indices[0] - 2)
                     ),
                 ))?;
-                Display::fmt(&boundaries[0], f)?;
+                boundaries[0].fmt_with_flip(f, flip)?;
                 boundaries[1..].iter().try_for_each(|step_shell| {
                     let oriented_shell_idx = step_shell.face_indices[0] - 2;
                     let shell_idx = step_shell.face_indices[0] - 1;
                     f.write_fmt(format_args!(
                     "#{oriented_shell_idx} = ORIENTED_CLOSED_SHELL('', *, #{shell_idx}, .T.);\n",
                 ))?;
-                    Display::fmt(step_shell, f)
+                    step_shell.fmt_with_flip(f, flip)
                 })
             }
         }

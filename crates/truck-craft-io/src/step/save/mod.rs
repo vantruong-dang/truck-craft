@@ -1,5 +1,8 @@
 use std::fmt::{Debug, Display, Formatter, Result};
 
+use truck_craft_geometry::prelude::{
+    EuclideanSpace, InnerSpace, MetricSpace, Point3, Vector3, Zero,
+};
 use truck_craft_topology::compress::*;
 
 use self::topology::PreStepModel;
@@ -152,6 +155,15 @@ impl<I: Clone + IntoIterator<Item = usize>> Display for SliceDisplay<'_, IndexSl
 pub trait StepFormat {
     /// Write the STEP encoding of `self` rooted at entity index `idx`.
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result;
+
+    /// Returns the 3-D position when this value is a STEP point.
+    ///
+    /// The writer uses this to orient a closed solid outward without
+    /// constraining the generic point type of [`StepModel`].
+    #[inline(always)]
+    fn step_point(&self) -> Option<Point3> {
+        None
+    }
 }
 
 impl<T: StepFormat> StepFormat for &T {
