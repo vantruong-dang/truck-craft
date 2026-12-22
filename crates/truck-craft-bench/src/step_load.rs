@@ -127,6 +127,7 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
+            .join("..")
             .join("truck-craft")
             .join("resources")
             .join("step")

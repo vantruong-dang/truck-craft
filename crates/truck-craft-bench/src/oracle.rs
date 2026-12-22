@@ -117,25 +117,41 @@ fn antipodal_winding(step: &str) -> OracleRecord {
     if !input.is_file() {
         return skipped("antipodal-gwn", step, "STEP input file does not exist");
     }
-    let solids = match load_step_bodies(input) {
-        Ok(solids) => solids,
-        Err(error) => {
-            return failed(
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        antipodal_winding_inner(input)
+    }));
+    match outcome {
+        Ok(Ok(record)) => record,
+        Ok(Err(error)) => failed("antipodal-gwn", step, &error),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
+                .unwrap_or_else(|| "non-string panic payload".to_owned());
+            failed(
                 "antipodal-gwn",
                 step,
-                &format!("[BROKEN_STEP] STEP re-import failed: {error}"),
-            );
+                &format!("[PANIC] STEP re-import/tessellation panicked: {message}"),
+            )
         }
-    };
+    }
+}
+
+fn antipodal_winding_inner(input: &Path) -> Result<OracleRecord, String> {
+    let step = input.to_string_lossy().into_owned();
+    let solids = load_step_bodies(input)
+        .map_err(|error| format!("[BROKEN_STEP] STEP re-import failed: {error}"))?;
     let diagonal = solids
         .iter()
         .map(crate::check::solid_extent)
         .fold(0.0_f64, f64::max);
     let tolerance = truck_craft_verify::scale_relative_tolerance(diagonal);
-    let mesh = match merged_triangle_mesh(&solids, tolerance) {
-        Ok(mesh) => mesh,
-        Err(error) => return failed("antipodal-gwn", step, &error),
-    };
+    let mesh = merged_triangle_mesh(&solids, tolerance)?;
     let report = antipodal_winding_report(&mesh, 0.0, 256);
     let detail = format!(
         "Antipodal GWN on re-imported STEP at scale-relative chord {tolerance:.3e} mm (extent {diagonal:.3e} mm): triangles={}, sampled_faces={}, min_w={:.6}, max_w={:.6}, integer_defect={:.3e}, pair_jump_defect={:.3e}, flipped={}, open={}, nested={}",
@@ -149,9 +165,9 @@ fn antipodal_winding(step: &str) -> OracleRecord {
         report.open_samples,
         report.nested_samples,
     );
-    OracleRecord {
+    Ok(OracleRecord {
         oracle: "antipodal-gwn".to_owned(),
-        input: Some(step.to_owned()),
+        input: Some(step),
         outcome: if report.is_consistent(0.05) {
             "pass"
         } else {
@@ -161,7 +177,7 @@ fn antipodal_winding(step: &str) -> OracleRecord {
         detail,
         volume: None,
         watertight: None,
-    }
+    })
 }
 
 /// Tessellates every solid body into one position-indexed triangle mesh.
