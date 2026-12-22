@@ -617,7 +617,7 @@ fn parameter_curve_as_step_bspline(
     curve: &ParameterCurve<ModelingCurve2D, Box<ModelingSurface>>,
 ) -> BsplineCurve<Point3> {
     let range = curve.range_tuple();
-    let samples = 17usize;
+    let samples = 64usize;
     let points: Vec<Point3> = (0..=samples)
         .map(|index| {
             let t = range.0 + (range.1 - range.0) * index as f64 / samples as f64;
@@ -633,9 +633,9 @@ fn parameter_curve_as_step_bspline(
         |acc, p| Point3::new(acc.x.max(p.x), acc.y.max(p.y), acc.z.max(p.z)),
     );
     let scale = (max - min).magnitude().max(1.0e-9);
-    let p_tol = scale * 1.0e-7;
-    let d_tol = scale * 1.0e-5;
-    if let Some(bspline) = BsplineCurve::cubic_approximation(curve, range, p_tol, d_tol, 14) {
+    let p_tol = scale * 1.0e-9;
+    let d_tol = scale * 1.0e-7;
+    if let Some(bspline) = BsplineCurve::cubic_approximation(curve, range, p_tol, d_tol, 18) {
         return bspline;
     }
     let denom = samples as f64;
@@ -648,15 +648,292 @@ fn parameter_curve_as_step_bspline(
     BsplineCurve::new(knot_vec, points)
 }
 
+/// Exact STEP `CIRCLE` geometry recovered from a circular modeling curve.
+struct CircleData {
+    center: Point3,
+    axis: Vector3,
+    ref_direction: Vector3,
+    radius: f64,
+}
+
+impl StepFormat for CircleData {
+    fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
+        let position_idx = idx + 1;
+        let location_idx = idx + 2;
+        let axis_idx = idx + 3;
+        let ref_direction_idx = idx + 4;
+        let radius = FloatDisplay(self.radius);
+        f.write_fmt(format_args!(
+            "#{idx} = CIRCLE('', #{position_idx}, {radius});
+#{position_idx} = AXIS2_PLACEMENT_3D('', #{location_idx}, #{axis_idx}, #{ref_direction_idx});\n"
+        ))?;
+        StepFormat::fmt(&self.center, location_idx, f)?;
+        StepFormat::fmt(&VectorAsDirection(self.axis), axis_idx, f)?;
+        StepFormat::fmt(&VectorAsDirection(self.ref_direction), ref_direction_idx, f)
+    }
+}
+impl_const_step_length!(CircleData, 5);
+
+fn solve_3x3(mut matrix: [[f64; 3]; 3], mut rhs: [f64; 3]) -> Option<[f64; 3]> {
+    for column in 0..3 {
+        let mut pivot = column;
+        for row in column + 1..3 {
+            if matrix[row][column].abs() > matrix[pivot][column].abs() {
+                pivot = row;
+            }
+        }
+        if matrix[pivot][column].abs() <= 1.0e-18 {
+            return None;
+        }
+        if pivot != column {
+            matrix.swap(pivot, column);
+            rhs.swap(pivot, column);
+        }
+        let diagonal = matrix[column][column];
+        for row in column + 1..3 {
+            let factor = matrix[row][column] / diagonal;
+            for entry in column..3 {
+                matrix[row][entry] -= factor * matrix[column][entry];
+            }
+            rhs[row] -= factor * rhs[column];
+        }
+    }
+    let mut solution = [0.0; 3];
+    for row in (0..3).rev() {
+        let mut sum = rhs[row];
+        for column in row + 1..3 {
+            sum -= matrix[row][column] * solution[column];
+        }
+        solution[row] = sum / matrix[row][row];
+    }
+    Some(solution)
+}
+
+fn sample_curve_parameters(curve: &ModelingCurve) -> Option<Vec<f64>> {
+    let knots = match curve {
+        ModelingCurve::BsplineCurve(curve) => {
+            let degree = curve.degree();
+            let (knots, _) = curve.knot_vector().to_single_multi();
+            if degree == 1 {
+                return Some(knots);
+            }
+            Some(knots)
+        }
+        ModelingCurve::NurbsCurve(curve) => {
+            let degree = curve.degree();
+            let (knots, _) = curve.knot_vector().to_single_multi();
+            if degree == 1 {
+                return Some(knots);
+            }
+            Some(knots)
+        }
+        ModelingCurve::ParameterCurve(curve) => match curve.curve() {
+            ModelingCurve2D::BsplineCurve(curve) => {
+                let (knots, _) = curve.knot_vector().to_single_multi();
+                Some(knots)
+            }
+            ModelingCurve2D::NurbsCurve(curve) => {
+                let (knots, _) = curve.knot_vector().to_single_multi();
+                Some(knots)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let (t0, t1) = curve.range_tuple();
+    if !t0.is_finite() || !t1.is_finite() || t0 == t1 {
+        return None;
+    }
+    let Some(knots) = knots else {
+        return Some(
+            (0..=16)
+                .map(|index| t0 + (t1 - t0) * index as f64 / 16.0)
+                .collect(),
+        );
+    };
+    let mut parameters: Vec<f64> = knots
+        .iter()
+        .copied()
+        .filter(|t| *t >= t0 && *t <= t1)
+        .collect();
+    if parameters.is_empty() {
+        parameters = vec![t0, t1];
+    }
+    if parameters.len() < 5 {
+        parameters = (0..=8)
+            .map(|index| t0 + (t1 - t0) * index as f64 / 8.0)
+            .collect();
+    } else {
+        let mut with_midpoints = Vec::with_capacity(parameters.len() * 2);
+        for window in parameters.windows(2) {
+            with_midpoints.push(window[0]);
+            with_midpoints.push(0.5 * (window[0] + window[1]));
+        }
+        if let Some(&last) = parameters.last() {
+            with_midpoints.push(last);
+        }
+        parameters = with_midpoints;
+    }
+    Some(parameters)
+}
+
+fn circle_data_for_modeling_curve(curve: &ModelingCurve) -> Option<CircleData> {
+    let parameters = sample_curve_parameters(curve)?;
+    if parameters.len() < 3 {
+        return None;
+    }
+    let mut points: Vec<Point3> = parameters.into_iter().map(|t| curve.evaluate(t)).collect();
+    if points
+        .iter()
+        .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
+    {
+        return None;
+    }
+    let bounds = BoundingBox::from_iter(points.iter().copied());
+    let scale = bounds.diameter();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    points.dedup_by(|lhs, rhs| lhs.distance2(*rhs) <= (scale * 1.0e-12).powi(2));
+    if points.len() >= 2
+        && points
+            .last()
+            .is_some_and(|last| points[0].distance2(*last) <= (scale * 1.0e-12).powi(2))
+    {
+        points.pop();
+    }
+    if points.len() < 3 {
+        return None;
+    }
+    let mut newell = Vector3::zero();
+    for (index, &a) in points.iter().enumerate() {
+        let b = points[(index + 1) % points.len()];
+        newell += (a - Point3::origin()).cross(b - Point3::origin());
+    }
+    if newell.magnitude() <= scale * scale * 1.0e-12 {
+        return None;
+    }
+    let mut axis = newell.normalize();
+    let origin = points
+        .iter()
+        .fold(Vector3::zero(), |sum, p| sum + (p - Point3::origin()))
+        / points.len() as f64;
+    let mut e1 = points[0] - Point3::from_vec(origin);
+    e1 -= axis * e1.dot(axis);
+    if e1.magnitude2() <= scale * scale * 1.0e-24 {
+        return None;
+    }
+    let e1 = e1.normalize();
+    let e2 = axis.cross(e1).normalize();
+    let mut matrix = [[0.0; 3]; 3];
+    let mut rhs = [0.0; 3];
+    for &point in &points {
+        let relative = point - Point3::origin() - origin;
+        let x = relative.dot(e1);
+        let y = relative.dot(e2);
+        let row = [2.0 * x, 2.0 * y, 1.0];
+        let value = x * x + y * y;
+        for i in 0..3 {
+            rhs[i] += row[i] * value;
+            for j in 0..3 {
+                matrix[i][j] += row[i] * row[j];
+            }
+        }
+    }
+    let solution = solve_3x3(matrix, rhs)?;
+    let radius_squared = solution[2] + solution[0] * solution[0] + solution[1] * solution[1];
+    if !radius_squared.is_finite() || radius_squared <= 0.0 {
+        return None;
+    }
+    let radius = radius_squared.sqrt();
+    let center = Point3::from_vec(origin + e1 * solution[0] + e2 * solution[1]);
+    let tolerance = 1.0e-7 * radius.max(scale).max(1.0);
+    let planar_and_round = points.iter().all(|&point| {
+        let offset = point - center;
+        ((offset.magnitude() - radius).abs() <= tolerance) && (offset.dot(axis).abs() <= tolerance)
+    });
+    if !planar_and_round {
+        return None;
+    }
+    let ref_direction = (points[0] - center).normalize();
+    let mut y = axis.cross(ref_direction).normalize();
+    let mut total_angle = 0.0;
+    let mut previous_angle = 0.0;
+    for &point in points.iter().skip(1) {
+        let offset = point - center;
+        let angle = offset.dot(y).atan2(offset.dot(ref_direction));
+        let mut delta = angle - previous_angle;
+        while delta <= -std::f64::consts::PI {
+            delta += 2.0 * std::f64::consts::PI;
+        }
+        while delta > std::f64::consts::PI {
+            delta -= 2.0 * std::f64::consts::PI;
+        }
+        if delta < -1.0e-3 {
+            total_angle = -1.0;
+            break;
+        }
+        total_angle += delta;
+        previous_angle = angle;
+    }
+    if total_angle < 0.0 {
+        axis = -axis;
+        y = -y;
+        total_angle = 0.0;
+        previous_angle = 0.0;
+        for &point in points.iter().skip(1) {
+            let offset = point - center;
+            let angle = offset.dot(y).atan2(offset.dot(ref_direction));
+            let mut delta = angle - previous_angle;
+            while delta <= -std::f64::consts::PI {
+                delta += 2.0 * std::f64::consts::PI;
+            }
+            while delta > std::f64::consts::PI {
+                delta -= 2.0 * std::f64::consts::PI;
+            }
+            if delta < -1.0e-3 {
+                return None;
+            }
+            total_angle += delta;
+            previous_angle = angle;
+        }
+    }
+    if total_angle <= 1.0e-9 || total_angle > 2.0 * std::f64::consts::PI + 1.0e-4 {
+        return None;
+    }
+    Some(CircleData {
+        center,
+        axis,
+        ref_direction,
+        radius,
+    })
+}
+
 impl StepFormat for ModelingCurve {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
         match self {
             ModelingCurve::Line(x) => StepFormat::fmt(x, idx, f),
-            ModelingCurve::BsplineCurve(x) => StepFormat::fmt(x, idx, f),
-            ModelingCurve::NurbsCurve(x) => StepFormat::fmt(x, idx, f),
+            ModelingCurve::BsplineCurve(x) => {
+                if let Some(circle) = circle_data_for_modeling_curve(self) {
+                    StepFormat::fmt(&circle, idx, f)
+                } else {
+                    StepFormat::fmt(x, idx, f)
+                }
+            }
+            ModelingCurve::NurbsCurve(x) => {
+                if let Some(circle) = circle_data_for_modeling_curve(self) {
+                    StepFormat::fmt(&circle, idx, f)
+                } else {
+                    StepFormat::fmt(x, idx, f)
+                }
+            }
             ModelingCurve::ParameterCurve(x) => {
-                let bspline = parameter_curve_as_step_bspline(x);
-                StepFormat::fmt(&bspline, idx, f)
+                if let Some(circle) = circle_data_for_modeling_curve(self) {
+                    StepFormat::fmt(&circle, idx, f)
+                } else {
+                    let bspline = parameter_curve_as_step_bspline(x);
+                    StepFormat::fmt(&bspline, idx, f)
+                }
             }
             ModelingCurve::IntersectionCurve(x) => StepFormat::fmt(x, idx, f),
         }
@@ -667,9 +944,27 @@ impl StepLength for ModelingCurve {
     fn step_length(&self) -> usize {
         match self {
             ModelingCurve::Line(_) => Line::<Point3>::LENGTH,
-            ModelingCurve::BsplineCurve(x) => x.step_length(),
-            ModelingCurve::NurbsCurve(x) => x.step_length(),
-            ModelingCurve::ParameterCurve(x) => parameter_curve_as_step_bspline(x).step_length(),
+            ModelingCurve::BsplineCurve(x) => {
+                if circle_data_for_modeling_curve(self).is_some() {
+                    CircleData::LENGTH
+                } else {
+                    x.step_length()
+                }
+            }
+            ModelingCurve::NurbsCurve(x) => {
+                if circle_data_for_modeling_curve(self).is_some() {
+                    CircleData::LENGTH
+                } else {
+                    x.step_length()
+                }
+            }
+            ModelingCurve::ParameterCurve(x) => {
+                if circle_data_for_modeling_curve(self).is_some() {
+                    CircleData::LENGTH
+                } else {
+                    parameter_curve_as_step_bspline(x).step_length()
+                }
+            }
             ModelingCurve::IntersectionCurve(x) => x.step_length(),
         }
     }
