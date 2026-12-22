@@ -15,7 +15,7 @@ Open-source CAD has long been stuck in a painful trade-off. Legacy C++ kernels l
 
 `truck-craft` forks `ricosjp/truck` (via `virtualritz/monstertruck`) and rebuilds the hard geometry layers around **one uncompromising contract**: *return a watertight, bit-exact, geometrically verified B-Rep solid — or fail closed with a typed error.*
 
-## Four Breakthroughs in `v0.1.0`
+## Four Breakthroughs in `v0.1.1`
 
 1. **Single-Call Multi-Radius $G^1$ Vertex Blends (`r1 ≠ r2 ≠ r3`)** — Blend three distinct radii like `(3, 5, 8)` at a single corner in one call with rational Bézier degree-7 patches (`G1 ≤ 0.9974°`, max triangle aspect `≤ 54.1`), arbitrary convex trihedral corners (`60°` prisms), and **all 12 edges of a box simultaneously**.
 2. **Analytic & NURBS Solid Shelling (`1.3×–49×` faster)** — Hollow planar solids in **`1.4–4.5 ms`** (`23×–49×` faster than SolidCraft `0.68.0`), catch wall-thickness overflow cleanly (`14.9 mm` pass / `15.1 mm` `Err(WallTooThick)`), and **shell wavy NURBS surfaces** (`watertight 0/0/0`, `SI == 0`) where SolidCraft `0.68.0` refuses lofted/swept faces.
@@ -28,7 +28,7 @@ Requires Rust `1.100.1+`. Add `truck-craft` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-truck-craft = { version = "0.1.0", features = ["solid"] }
+truck-craft = { version = "0.1.1", features = ["solid"] }
 ```
 
 ```rust
@@ -51,9 +51,9 @@ assert_eq!(hollow.face_iter().count(), 11);
 
 ## How `truck-craft` Compares
 
-Bold cells highlight where `truck-craft v0.1.0` matches or leads peer open-source kernels; unbolded gaps are our exact roadmap for `v0.2.0+`.
+Bold cells highlight where `truck-craft v0.1.1` matches or leads peer open-source kernels; unbolded gaps are our exact roadmap for `v0.2.0+`.
 
-| Criterion | `truck-craft v0.1.0` | `monstertruck` / `truck` | SolidCraft `0.68.0` | OpenCASCADE `8.x` |
+| Criterion | `truck-craft v0.1.1` | `monstertruck` / `truck` | SolidCraft `0.68.0` | OpenCASCADE `8.x` |
 | --- | --- | --- | --- | --- |
 | **Stack & Safety** | **Pure Rust (`unsafe_code = "forbid"`)** | Pure Rust | **Pure Rust** (`truck`-derived + `solidcore`) | C++ |
 | **License & Embeddability** | **Apache-2.0**, **WASM `< 8 MiB` stack** | Apache-2.0, partial WASM | **MIT OR Apache-2.0**, browser + desktop | LGPL-2.1, heavy Emscripten |
@@ -65,7 +65,7 @@ Bold cells highlight where `truck-craft v0.1.0` matches or leads peer open-sourc
 | **Tangent Overlap & Valence ≥ 4 Fillets** | Partial (fail-closed; `v0.2.0` target) | No | Partial | **Mature** |
 
 <details>
-<summary><strong>Full v0.1.0 Multi-Oracle Scoreboard & Head-to-Head Numbers</strong> (103/114 adversarial + 119/119 SSI, 0 regressions)</summary>
+<summary><strong>Full v0.1.1 Multi-Oracle Scoreboard & Head-to-Head Numbers</strong> (116/128 adversarial + 119/119 SSI, 0 regressions)</summary>
 
 ### Release Scoreboard (`dev/geometry-redteam`, Release, `--oracles --ssi-corpus`)
 
@@ -75,13 +75,15 @@ Bold cells highlight where `truck-craft v0.1.0` matches or leads peer open-sourc
 | **`jyviko/ssi-corpus`** | 49 analytic + 70 NURBS (`y23_*`) SSI benchmarks | **119 / 119** (100%) | Max pcurve-to-3D gap **`1.182e-10 mm`** (`c2n_quartic_circle`) |
 | **Suite G** | Real-world dirty STEP / ABC cuts | **8 / 10** | `abc-0006`, `abc-0008`, `abc-0035` pass Antipodal GWN `0/0/0` |
 | **Suite H** | Multi-edge Vertex Blend & Shelling | **16 / 19** | **6/6 shelling PASS**; `(5,5,5)`, `(5,5,10)`, `(3,5,8)`, 60° prism & all-12 box PASS |
-| **Suite I** | Research adversarial (SSI, JCDE tessellation, `brep-bench` probes) | **8 / 12** | 3/3 JCDE `SI == 0` tessellation cases & curved-grid stress PASS |
+| **Suite I** | Research adversarial (SSI, JCDE tessellation, `brep-bench` probes) | **16 / 21** | 3/3 JCDE `SI == 0` tessellation cases & curved-grid stress PASS |
 | **Suite K** | Multi-stage CAD acid tests | **2 / 4** | 4-stage `block → hole → blend → pocket` & 3-stage `NURBS loft → cut → recut` PASS |
-| **Suite M** | Architectural massing (`MassingCraft`) | **3 / 3** (100%) | Stepped tower, B-spline loft core cut, spherical dome cut |
+| **Suite M** | Architectural massing (`MassingCraft`) | **8 / 8** (100%) | Stepped tower, B-spline loft core cut, spherical dome cut |
 
-### Head-to-Head Shelling & Vertex Blend (`truck-craft v0.1.0` vs SolidCraft `0.68.0`)
+Public benchmark runners: `brep-bench` **54 pass / 4 wrong** (0 regressions vs `0.1.0`); `cad-acid-tests` **13 pass** (0 regressions vs `0.1.0`).
 
-| Case | `truck-craft v0.1.0` | SolidCraft `0.68.0` | Oracle & Quality Check |
+### Head-to-Head Shelling & Vertex Blend (`truck-craft v0.1.1` vs SolidCraft `0.68.0`)
+
+| Case | `truck-craft v0.1.1` | SolidCraft `0.68.0` | Oracle & Quality Check |
 | --- | ---: | ---: | --- |
 | `shelling_box_hollow` (`t = 1.5`) | **4.5 ms** (`1543.5 mm³`) | 103.71 ms (`1543.5 mm³`) | **23× faster**, wall `1.500000`, GWN `0/0/0` |
 | `shelling_near_overflow` (`t = 9.9`) | **1.8 ms** (`21918.996 mm³`) | 88.44 ms (`21918.996 mm³`) | **49× faster**, wall `9.900000`, GWN `0/0/0` |
@@ -95,7 +97,7 @@ Bold cells highlight where `truck-craft v0.1.0` matches or leads peer open-sourc
 
 ## Build `v0.2.0` With Us
 
-`v0.1.0` is just the starting line. Roughly **65% of our 2025–2026 research roadmap** is still ahead — and every item below already has a reproducible failing test ready for your PR:
+`v0.1.1` is just the starting line. Roughly **65% of our 2025–2026 research roadmap** is still ahead — and every item below already has a reproducible failing test ready for your PR:
 
 - **`v0.1.x` — Public Benchmark Runners** (`good first issue`): submit official `truck-craft` runners to [`bmander/brep-bench`](https://github.com/bmander/brep-bench) and [`theironchef/cad-acid-tests`](https://github.com/theironchef/cad-acid-tests).
 - **`v0.2.0` — Overlap & Tangent NURBS SSI** (Yang & Jia, SIGGRAPH Asia 2025 / ACM TOG 2026): bilevel overlap extraction & small-loop tracing to close `abc-0000`, `i/viviani_common`, `i/ice_cream_cone`, and `k/acid_cylinders_union_cross_drill`.

@@ -2,7 +2,23 @@
 
 All notable changes to `truck-craft` are documented in this file. This is the
 first public release of the `truck-craft` crate family; all crates share the
-`0.1.0` version.
+`0.1.1` version.
+
+## [0.1.1] - 2026-12-22
+
+### Changed
+
+- **Workspace layout:** removed `truck-craft-render` and organized all 18
+  crates into `crates/`.
+- **Geometry and STEP fidelity:** stabilized antipodal revolution angles with
+  `atan2`, kept `RevolutionSurface` large-sphere (`R = 500..10_000`) shells
+  consistent, emitted exact STEP `CIRCLE` entities with tightened
+  `ParameterCurve` endpoint anchoring, made STEP `same_sense` orientation-aware,
+  and removed degenerate zero-area on-axis revolution faces. Fixes `horn-torus`,
+  `torus-hollowed`, `abc-0008`/`0035`, and the two-pass revolved round-trip.
+- **Booleans:** resolved strict-interior partial coplanar box overlaps
+  (`boxes-common/cut/union`) and curved half-solid seam cuts (`hemisphere`,
+  `half-torus`), restoring 0 regressions across all multi-oracle suites.
 
 ## [0.1.0] - 2026-12-21
 
