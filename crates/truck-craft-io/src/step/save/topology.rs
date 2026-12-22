@@ -53,11 +53,11 @@ struct StepFace<'a, S> {
 fn loop_points<P, C>(
     vertices: &[P],
     edges: &[CompressedEdge<C>],
+    samples: &[Option<Vec<Point3>>],
     wire: &[CompressedEdgeIndex],
 ) -> Option<Vec<Point3>>
 where
     P: StepFormat + Copy,
-    C: StepCurve,
 {
     let mut points: Vec<Point3> = Vec::new();
     let push = |points: &mut Vec<Point3>, point: Point3| {
@@ -77,18 +77,20 @@ where
         };
         let start = vertices.get(start_index)?.step_point()?;
         let end = vertices.get(end_index)?.step_point()?;
-        match edge.curve.step_points() {
-            Some(mut samples) if samples.len() >= 2 => {
+        match samples.get(edge_use.index).and_then(Option::as_ref) {
+            Some(samples) if samples.len() >= 2 => {
                 let first = *samples.first()?;
                 let last = *samples.last()?;
                 let forward = first.distance2(start) + last.distance2(end);
                 let reverse = first.distance2(end) + last.distance2(start);
                 if reverse < forward {
-                    samples.reverse();
+                    samples
+                        .iter()
+                        .rev()
+                        .for_each(|point| push(&mut points, *point));
+                } else {
+                    samples.iter().for_each(|point| push(&mut points, *point));
                 }
-                samples
-                    .into_iter()
-                    .for_each(|point| push(&mut points, point));
             }
             _ => {
                 push(&mut points, start);
@@ -118,11 +120,16 @@ where
     I: Iterator<Item = (bool, J)>,
     J: Iterator<Item = &'a [CompressedEdgeIndex]>,
 {
+    // Shared edges occur in two faces, so sample each boundary curve once.
+    let samples = edges
+        .iter()
+        .map(|edge| edge.curve.step_points())
+        .collect::<Vec<_>>();
     let mut total = 0.0;
     for (orientation, wires) in faces {
         let sign = if orientation { 1.0 } else { -1.0 };
         for wire in wires {
-            let points = loop_points(vertices, edges, wire)?;
+            let points = loop_points(vertices, edges, &samples, wire)?;
             let p0 = points[0];
             for index in 1..points.len() - 1 {
                 let p1 = points[index];

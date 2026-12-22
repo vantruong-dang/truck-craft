@@ -617,6 +617,8 @@ fn parameter_curve_as_step_bspline(
     curve: &ParameterCurve<ModelingCurve2D, Box<ModelingSurface>>,
 ) -> BsplineCurve<Point3> {
     let range = curve.range_tuple();
+    let start = curve.evaluate(range.0);
+    let end = curve.evaluate(range.1);
     let samples = 64usize;
     let points: Vec<Point3> = (0..=samples)
         .map(|index| {
@@ -635,7 +637,15 @@ fn parameter_curve_as_step_bspline(
     let scale = (max - min).magnitude().max(1.0e-9);
     let p_tol = scale * 1.0e-9;
     let d_tol = scale * 1.0e-7;
-    if let Some(bspline) = BsplineCurve::cubic_approximation(curve, range, p_tol, d_tol, 18) {
+    // `cubic_approximation` may optimize knots within tolerance and drift the
+    // end control points; restore the exact endpoints so STEP vertices match.
+    if let Some(mut bspline) = BsplineCurve::cubic_approximation(curve, range, p_tol, d_tol, 18)
+        && bspline.is_clamped()
+        && !bspline.control_points().is_empty()
+    {
+        let last = bspline.control_points().len() - 1;
+        *bspline.control_point_mut(0) = start;
+        *bspline.control_point_mut(last) = end;
         return bspline;
     }
     let denom = samples as f64;
@@ -645,6 +655,13 @@ fn parameter_curve_as_step_bspline(
             .chain(std::iter::once(1.0))
             .collect::<Vec<_>>(),
     );
+    let mut points = points;
+    if let Some(first) = points.first_mut() {
+        *first = start;
+    }
+    if let Some(last) = points.last_mut() {
+        *last = end;
+    }
     BsplineCurve::new(knot_vec, points)
 }
 
@@ -847,6 +864,11 @@ fn circle_data_for_modeling_curve(curve: &ModelingCurve) -> Option<CircleData> {
     }
     let radius = radius_squared.sqrt();
     let center = Point3::from_vec(origin + e1 * solution[0] + e2 * solution[1]);
+    // Do not promote a nearly straight arc of huge radius to a STEP `CIRCLE`;
+    // keep the circle fit only when its radius is commensurate with the curve.
+    if radius > scale * 1.0e2 {
+        return None;
+    }
     let tolerance = 1.0e-7 * radius.max(scale).max(1.0);
     let planar_and_round = points.iter().all(|&point| {
         let offset = point - center;
@@ -1415,13 +1437,14 @@ fn conical_surface_from_revolution(
     } else {
         1.0
     };
+    let base_same_sense = det_sign < 0.0;
     Some(ConicalSurfaceData {
         location: foot,
         axis,
         ref_direction,
         radius,
         semi_angle,
-        same_sense: det_sign < 0.0,
+        same_sense: base_same_sense == surface.orientation(),
     })
 }
 
@@ -1462,12 +1485,13 @@ fn cylindrical_surface_from_revolution(
         1.0
     };
     let direction_sign = if direction.dot(axis) < 0.0 { -1.0 } else { 1.0 };
+    let base_same_sense = -det_sign * direction_sign > 0.0;
     Some(CylindricalSurfaceData {
         location: transform.transform_point(foot),
         axis: transform.transform_vector(axis).normalize(),
         ref_direction: radial.normalize(),
         radius: radial.magnitude(),
-        same_sense: -det_sign * direction_sign > 0.0,
+        same_sense: base_same_sense == surface.orientation(),
     })
 }
 
