@@ -164,6 +164,20 @@ impl Transformed<Matrix4> for Curve {
     }
 }
 
+/// Knot parameters of a non-linear spline lying in `range`.
+fn spline_knot_parameters(curve: &Curve, range: (f64, f64)) -> Option<Vec<f64>> {
+    let knots = match curve {
+        Curve::BsplineCurve(curve) if curve.degree() > 1 => curve.knot_vector().to_single_multi().0,
+        Curve::NurbsCurve(curve) if curve.degree() > 1 => curve.knot_vector().to_single_multi().0,
+        _ => return None,
+    };
+    let parameters: Vec<f64> = knots
+        .into_iter()
+        .filter(|knot| *knot >= range.0 && *knot <= range.1)
+        .collect();
+    (parameters.len() >= 2).then_some(parameters)
+}
+
 impl ParameterDivision1D for Curve {
     type Point = Point3;
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
@@ -177,7 +191,28 @@ impl ParameterDivision1D for Curve {
             Curve::NurbsCurve(curve) => curve.parameter_division(range, tol),
             Curve::ParameterCurve(curve) => curve.parameter_division(range, tol),
             Curve::IntersectionCurve(curve) => {
-                thin_division(curve.leader().parameter_division(range, tol), tol)
+                let leader = curve.leader().as_ref();
+                let (mut parameters, mut points) = leader.parameter_division(range, tol);
+                // A smooth leader's adaptive division can drop high-curvature
+                // spans at coarse tolerances; include its own knot samples
+                // before chord thinning so the tessellation stays no coarser
+                // than the polyline leader's knot spacing.
+                if let Some(knot_parameters) = spline_knot_parameters(leader, range) {
+                    let mut samples: Vec<(f64, Point3)> = parameters
+                        .into_iter()
+                        .zip(points)
+                        .chain(
+                            knot_parameters
+                                .into_iter()
+                                .map(|parameter| (parameter, leader.evaluate(parameter))),
+                        )
+                        .collect();
+                    samples.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+                    let scale = (range.1 - range.0).abs().max(1.0);
+                    samples.dedup_by(|lhs, rhs| (lhs.0 - rhs.0).abs() <= 1.0e-12 * scale);
+                    (parameters, points) = samples.into_iter().unzip();
+                }
+                thin_division((parameters, points), tol)
             }
         };
         if debug_profile {

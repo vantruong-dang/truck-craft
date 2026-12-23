@@ -1128,6 +1128,114 @@ where
     Some(normal0.cross(derivative).dot(normal1) > 0.0)
 }
 
+const MAX_INTERPOLATION_SAMPLES: usize = 128;
+
+/// Selects at most `max_points` samples spaced in chord length, keeping both
+/// endpoints. Cubic interpolation stays fourth-order accurate in the sample
+/// spacing, and bounding the count keeps the interpolation solve cheap when a
+/// trace returns hundreds of closely spaced nodes.
+fn decimate_by_chord_length(points: &[Point3], max_points: usize) -> Vec<Point3> {
+    if points.len() <= max_points || max_points < 2 {
+        return points.to_vec();
+    }
+    let mut cumulative = Vec::with_capacity(points.len());
+    let mut total = 0.0;
+    cumulative.push(0.0);
+    for window in points.windows(2) {
+        total += window[0].distance(window[1]);
+        cumulative.push(total);
+    }
+    if !(total.is_finite() && total > 0.0) {
+        return points.to_vec();
+    }
+    let step = total / (max_points - 1) as f64;
+    let mut selected = Vec::with_capacity(max_points);
+    selected.push(points[0]);
+    let mut next_target = step;
+    for (index, &point) in points.iter().enumerate().take(points.len() - 1).skip(1) {
+        if cumulative[index] >= next_target && selected.len() < max_points - 1 {
+            selected.push(point);
+            while next_target <= cumulative[index] {
+                next_target += step;
+            }
+        }
+    }
+    selected.push(*points.last().expect("points has at least two entries"));
+    selected
+}
+
+/// Chord-length parameters of a sampled curve, normalized to `[0, 1]`.
+///
+/// A cubic B-spline interpolant of a smooth sampled curve converges at fourth
+/// order in the sample spacing, while a linear B-spline through the same
+/// samples keeps the polyline's chord error. Chord length tracks Euclidean
+/// arc length on the physical curve rather than the sampler's internal
+/// parameter, so the interpolant stays well-conditioned across variable speed.
+fn chord_length_parameters(points: &[Point3]) -> Option<Vec<f64>> {
+    let mut parameters = Vec::with_capacity(points.len());
+    let mut total = 0.0;
+    parameters.push(0.0);
+    for window in points.windows(2) {
+        let step = window[0].distance(window[1]);
+        if !step.is_finite() {
+            return None;
+        }
+        total += step;
+        parameters.push(total);
+    }
+    if !(total.is_finite() && total > 0.0) {
+        return None;
+    }
+    parameters.iter_mut().for_each(|t| *t /= total);
+    Some(parameters)
+}
+
+/// Clamped interpolation knot vector for `parameters` and `degree`.
+fn interpolation_knot_vector(parameters: &[f64], degree: usize) -> Option<KnotVector> {
+    let n = parameters.len();
+    if degree == 0 || n <= degree {
+        return None;
+    }
+    let mut knots = Vec::with_capacity(n + degree + 1);
+    knots.extend(std::iter::repeat_n(parameters[0], degree + 1));
+    for index in 1..n - degree {
+        let average = parameters[index..index + degree].iter().sum::<f64>() / degree as f64;
+        knots.push(average);
+    }
+    knots.extend(std::iter::repeat_n(*parameters.last()?, degree + 1));
+    if knots.windows(2).any(|pair| pair[0] > pair[1]) {
+        return None;
+    }
+    Some(KnotVector::from(knots))
+}
+
+/// Interpolates `points` with a clamped rational-free B-spline of up to cubic
+/// degree in the supplied chord-length parameters.
+fn interpolating_bspline(
+    points: &[Point3],
+    parameters: &[f64],
+    knot_vec: &KnotVector,
+    degree: usize,
+) -> Option<BsplineCurve<Point3>> {
+    if points.len() != parameters.len() || points.len() <= degree {
+        return None;
+    }
+    let mut samples: Vec<(f64, Point3)> = parameters
+        .iter()
+        .copied()
+        .zip(points.iter().copied())
+        .collect();
+    let curve = BsplineCurve::try_interpolate(knot_vec.clone(), &mut samples).ok()?;
+    if curve
+        .control_points()
+        .iter()
+        .any(|point| !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite())
+    {
+        return None;
+    }
+    Some(curve)
+}
+
 /// Converts a classic intersection-curve seed into the pipeline curve carrier,
 /// preserving exact face-local parameter trims when available.
 pub(super) fn curve_from_intersection<C, S>(
@@ -1155,6 +1263,7 @@ where
     if points.len() < 2 {
         return None;
     }
+    points = decimate_by_chord_length(&points, MAX_INTERPOLATION_SAMPLES);
     let simplify_uv = |points: Vec<Point2>| -> Vec<Point2> {
         if points.len() <= 2 {
             return points;
@@ -1175,14 +1284,31 @@ where
     };
     let uv0 = polyline_parameters(&surface0, &points).map(simplify_uv);
     let uv1 = polyline_parameters(&surface1, &points).map(simplify_uv);
-    let denominator = (points.len() - 1) as f64;
-    let knot_vec = KnotVector::from(
-        std::iter::once(0.0)
-            .chain((0..points.len()).map(|index| index as f64 / denominator))
-            .chain(std::iter::once(1.0))
-            .collect::<Vec<_>>(),
-    );
-    let bspline = BsplineCurve::new(knot_vec, points);
+    // The traced points lie on both carrier surfaces; interpolating them with
+    // a smooth cubic spline keeps the trace's surface accuracy instead of the
+    // polyline's chord error.
+    let parameters = chord_length_parameters(&points);
+    let degree = points.len().saturating_sub(1).min(3);
+    let smooth = parameters.as_ref().and_then(|parameters| {
+        let knots = interpolation_knot_vector(parameters, degree)?;
+        let curve = interpolating_bspline(&points, parameters, &knots, degree)?;
+        Some((parameters.clone(), knots, curve))
+    });
+    let bspline = match &smooth {
+        Some((_, _, curve)) => curve.clone(),
+        None => {
+            let denominator = (points.len() - 1) as f64;
+            let knot_vec = KnotVector::from(
+                std::iter::once(0.0)
+                    .chain((0..points.len()).map(|index| index as f64 / denominator))
+                    .chain(std::iter::once(1.0))
+                    .collect::<Vec<_>>(),
+            );
+            BsplineCurve::new(knot_vec, points)
+        }
+    };
+    let smooth_parameters = smooth.as_ref().map(|(parameters, _, _)| parameters);
+    let smooth_knots = smooth.as_ref().map(|(_, knots, _)| knots);
     let make_boundary = |surface: &S, uv: Vec<Point2>| {
         if uv.len() < 2 {
             return None;
@@ -1192,6 +1318,19 @@ where
                 BoundaryCurve2D::Line(Line(uv[0], uv[1])),
                 surface.clone(),
             ));
+        }
+        if let (Some(parameters), Some(knots)) = (smooth_parameters, smooth_knots)
+            && uv.len() == parameters.len()
+            && uv.len() > degree
+        {
+            let mut samples: Vec<(f64, Point2)> =
+                parameters.iter().copied().zip(uv.iter().copied()).collect();
+            if let Ok(curve) = BsplineCurve::try_interpolate(knots.clone(), &mut samples) {
+                return Some(ParameterCurve::new(
+                    BoundaryCurve2D::BsplineCurve(curve),
+                    surface.clone(),
+                ));
+            }
         }
         let denominator = (uv.len() - 1) as f64;
         let knots = KnotVector::from(
