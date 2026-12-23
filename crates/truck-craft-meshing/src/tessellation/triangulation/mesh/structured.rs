@@ -1,0 +1,579 @@
+//! Structured interior plus constrained boundary-band tessellation.
+//!
+//! A non-planar trimmed face keeps its parameter grid. Cells wholly inside the
+//! trim and untouched by a trim segment are emitted directly as two triangles;
+//! the boundary band around them is triangulated by the constrained Delaunay
+//! triangulator with trim and grid-interface constraints. The two regions share
+//! the exact grid vertices and interface edges, so the mesh stays watertight
+//! while the expensive CDT insertion is limited to the boundary band.
+//!
+//! Invariants: every safe cell has all four corners inside the trim and no
+//! trim segment intersects its closed parameter-space rectangle; every band
+//! cell registers all included corners; the interface edges get grid
+//! constraints; and every triangle uses the same UV winding sign. A failure to
+//! build the band returns `None` so the caller falls back to the full CDT.
+
+use std::collections::hash_map::Entry;
+
+use super::*;
+
+fn cell_span(divisions: &[f64], min: f64, max: f64, cell_count: usize) -> (usize, usize) {
+    let first = divisions
+        .partition_point(|value| *value <= min)
+        .saturating_sub(1)
+        .min(cell_count - 1);
+    let last = divisions
+        .partition_point(|value| *value < max)
+        .saturating_sub(1)
+        .min(cell_count - 1);
+    (first.saturating_sub(1), (last + 1).min(cell_count - 1))
+}
+
+fn segment_intersects_rect(
+    p0: Point2,
+    p1: Point2,
+    xmin: f64,
+    xmax: f64,
+    ymin: f64,
+    ymax: f64,
+) -> bool {
+    let dx = p1.x - p0.x;
+    let dy = p1.y - p0.y;
+    let checks = [
+        (-dx, p0.x - xmin),
+        (dx, xmax - p0.x),
+        (-dy, p0.y - ymin),
+        (dy, ymax - p0.y),
+    ];
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in checks {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+fn mark_segment_cells(
+    p0: Point2,
+    p1: Point2,
+    udiv: &[f64],
+    vdiv: &[f64],
+    nu_cells: usize,
+    nv_cells: usize,
+    cells: &mut [bool],
+) {
+    let (i0, i1) = cell_span(udiv, p0.x.min(p1.x), p0.x.max(p1.x), nu_cells);
+    let (j0, j1) = cell_span(vdiv, p0.y.min(p1.y), p0.y.max(p1.y), nv_cells);
+    // A boundary segment can sit one ulp outside the parameter division range;
+    // widening the cell test by a relative margin keeps the trimmed strip in
+    // the band instead of admitting a direct cell that grazes the trim.
+    let span = (udiv[nu_cells] - udiv[0])
+        .abs()
+        .max((vdiv[nv_cells] - vdiv[0]).abs())
+        .max(f64::MIN_POSITIVE);
+    let margin = span * 1.0e-12;
+    for i in i0..=i1 {
+        for j in j0..=j1 {
+            if segment_intersects_rect(
+                p0,
+                p1,
+                udiv[i] - margin,
+                udiv[i + 1] + margin,
+                vdiv[j] - margin,
+                vdiv[j + 1] + margin,
+            ) {
+                cells[i * nv_cells + j] = true;
+            }
+        }
+    }
+}
+
+pub(super) fn try_structured_tessellation<S>(
+    surface: &S,
+    polyboundary: &PolyBoundary,
+    tolerance: f64,
+    face_idx: usize,
+) -> Option<PolygonMesh>
+where
+    S: PreMeshableSurface,
+{
+    if surface_is_nearly_planar(surface, polyboundary) {
+        return None;
+    }
+    let range = (
+        (polyboundary.uv_min.x, polyboundary.uv_max.x),
+        (polyboundary.uv_min.y, polyboundary.uv_max.y),
+    );
+    let division_start = Instant::now();
+    let (udiv, vdiv) = densify_surface_divisions(
+        surface,
+        range,
+        surface.parameter_division(range, tolerance),
+        tolerance,
+    );
+    let (nu, nv) = (udiv.len(), vdiv.len());
+    if nu < 2 || nv < 2 {
+        return None;
+    }
+    let (nu_cells, nv_cells) = (nu - 1, nv - 1);
+    log_mesh_trace(
+        face_idx,
+        "parameter_division",
+        format!(
+            "range=({:.6},{:.6})x({:.6},{:.6}) udiv={} vdiv={} structured=true",
+            range.0.0, range.0.1, range.1.0, range.1.1, nu, nv,
+        ),
+        division_start,
+    );
+
+    let total_grid = nu * nv;
+    let total_boundary = polyboundary.loops.iter().map(Vec::len).sum::<usize>();
+    let mut uvs = Vec::<Point2>::with_capacity(total_grid + total_boundary);
+    let mut boundary_positions = Vec::<Option<Point3>>::with_capacity(total_grid + total_boundary);
+    let mut seen = HashMap::<(u64, u64), usize>::default();
+    let mut boundary_ids = Vec::<usize>::new();
+    let mut boundary_loops = Vec::<Vec<Option<usize>>>::with_capacity(polyboundary.loops.len());
+    for curve in &polyboundary.loops {
+        let mut row = Vec::with_capacity(curve.len());
+        for point in curve {
+            let x = spade_round(point.x);
+            let y = spade_round(point.y);
+            let key = (canonical_coord_bits(x), canonical_coord_bits(y));
+            let id = match seen.entry(key) {
+                Entry::Occupied(_) => None,
+                Entry::Vacant(entry) => {
+                    let id = uvs.len();
+                    entry.insert(id);
+                    uvs.push(Point2::new(x, y));
+                    boundary_positions.push(Some(point.point));
+                    boundary_ids.push(id);
+                    Some(id)
+                }
+            };
+            row.push(id);
+        }
+        boundary_loops.push(row);
+    }
+
+    let grid_index = |i: usize, j: usize| i * nv + j;
+    let cell_index = |i: usize, j: usize| i * nv_cells + j;
+    let mut inside = vec![false; nu * nv];
+    let mut grid_ids = vec![usize::MAX; nu * nv];
+    for (i, &u) in udiv.iter().enumerate() {
+        for (j, &v) in vdiv.iter().enumerate() {
+            let uv = Point2::new(u, v);
+            let included = polyboundary.include(uv);
+            if !included {
+                continue;
+            }
+            let key = (canonical_coord_bits(u), canonical_coord_bits(v));
+            let id = match seen.get(&key) {
+                Some(&id) => id,
+                None => {
+                    let id = uvs.len();
+                    uvs.push(uv);
+                    boundary_positions.push(None);
+                    id
+                }
+            };
+            inside[grid_index(i, j)] = true;
+            grid_ids[grid_index(i, j)] = id;
+        }
+    }
+
+    let mut boundary_cells = vec![false; nu_cells * nv_cells];
+    for curve in &polyboundary.loops {
+        let Some(mut p0) = curve.last().map(|point| point.uv) else {
+            continue;
+        };
+        for point in curve {
+            let p1 = point.uv;
+            mark_segment_cells(
+                p0,
+                p1,
+                &udiv,
+                &vdiv,
+                nu_cells,
+                nv_cells,
+                &mut boundary_cells,
+            );
+            p0 = p1;
+        }
+    }
+
+    // Grid samples that land on a trim segment are not extra topological
+    // boundary vertices: excluding them keeps a shared edge's vertex list
+    // identical to the adjacent face that owns the same edge.
+    let boundary_segments = polyboundary
+        .loops
+        .iter()
+        .flat_map(|curve| {
+            let mut segments = Vec::with_capacity(curve.len());
+            if let Some(mut previous) = curve.last().map(|point| point.uv) {
+                for point in curve {
+                    let current = point.uv;
+                    segments.push((previous, current));
+                    previous = current;
+                }
+            }
+            segments
+        })
+        .collect::<Vec<_>>();
+    let boundary_eps = 1.0e-9;
+    let boundary_eps2 = boundary_eps * boundary_eps;
+    let mut grid_on_boundary = vec![false; nu * nv];
+    for &(a, b) in &boundary_segments {
+        let (min_x, max_x) = (a.x.min(b.x) - boundary_eps, a.x.max(b.x) + boundary_eps);
+        let (min_y, max_y) = (a.y.min(b.y) - boundary_eps, a.y.max(b.y) + boundary_eps);
+        let i0 = udiv.partition_point(|value| *value < min_x);
+        let i1 = udiv.partition_point(|value| *value <= max_x);
+        let j0 = vdiv.partition_point(|value| *value < min_y);
+        let j1 = vdiv.partition_point(|value| *value <= max_y);
+        if i0 >= i1 || j0 >= j1 {
+            continue;
+        }
+        let segment = b - a;
+        let length2 = segment.dot(segment);
+        for (offset_i, &u) in udiv[i0..i1].iter().enumerate() {
+            let i = i0 + offset_i;
+            for (offset_j, &v) in vdiv[j0..j1].iter().enumerate() {
+                let j = j0 + offset_j;
+                let index = grid_index(i, j);
+                if grid_on_boundary[index] {
+                    continue;
+                }
+                let point = Point2::new(u, v);
+                let distance2 = if length2 <= 1.0e-30 {
+                    point.distance2(a)
+                } else {
+                    let parameter = ((point - a).dot(segment) / length2).clamp(0.0, 1.0);
+                    point.distance2(a + segment * parameter)
+                };
+                if distance2 <= boundary_eps2 {
+                    grid_on_boundary[index] = true;
+                }
+            }
+        }
+    }
+    for index in 0..nu * nv {
+        if grid_on_boundary[index] && inside[index] {
+            inside[index] = false;
+            grid_ids[index] = usize::MAX;
+        }
+    }
+
+    let mut safe = vec![false; nu_cells * nv_cells];
+    let mut band = vec![false; nu_cells * nv_cells];
+    for i in 0..nu_cells {
+        for j in 0..nv_cells {
+            let a = inside[grid_index(i, j)];
+            let b = inside[grid_index(i + 1, j)];
+            let c = inside[grid_index(i + 1, j + 1)];
+            let d = inside[grid_index(i, j + 1)];
+            let index = cell_index(i, j);
+            if a && b && c && d && !boundary_cells[index] {
+                safe[index] = true;
+            } else if a || b || c || d || boundary_cells[index] {
+                band[index] = true;
+            }
+        }
+    }
+
+    let mut global_to_local = vec![None::<usize>; uvs.len()];
+    let mut local_to_global = Vec::<usize>::new();
+    let mut register = |id: usize| {
+        if global_to_local[id].is_none() {
+            global_to_local[id] = Some(local_to_global.len());
+            local_to_global.push(id);
+        }
+    };
+    boundary_ids.iter().copied().for_each(&mut register);
+    for i in 0..nu_cells {
+        for j in 0..nv_cells {
+            if !band[cell_index(i, j)] {
+                continue;
+            }
+            for (ci, cj) in [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)] {
+                let id = grid_ids[grid_index(ci, cj)];
+                if id != usize::MAX {
+                    register(id);
+                }
+            }
+        }
+    }
+    if local_to_global.len() < 3 {
+        return None;
+    }
+    let band_points = local_to_global
+        .iter()
+        .map(|&id| {
+            let uv = uvs[id];
+            SPoint2::new(uv.x, uv.y)
+        })
+        .collect::<Vec<_>>();
+    let mut triangulation = Cdt::bulk_load_cdt(band_points, Vec::new()).ok()?;
+
+    let mut band_loops = Vec::<Vec<Option<FixedVertexHandle>>>::with_capacity(boundary_loops.len());
+    for row in &boundary_loops {
+        band_loops.push(
+            row.iter()
+                .map(|id| {
+                    id.and_then(|id| global_to_local[id])
+                        .map(FixedVertexHandle::from_index)
+                })
+                .collect(),
+        );
+    }
+    let mut split_y = boundary_ids
+        .iter()
+        .map(|&id| {
+            let local = global_to_local[id].expect("boundary vertex is in the band");
+            SplitVertex {
+                handle: FixedVertexHandle::from_index(local),
+                point: uvs[id],
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut split_x = split_y.clone();
+    split_x.sort_by(|lhs, rhs| lhs.point.x.total_cmp(&rhs.point.x));
+    split_y.sort_by(|lhs, rhs| lhs.point.y.total_cmp(&rhs.point.y));
+    let mut chain = Vec::<(f64, FixedVertexHandle)>::new();
+    let mut constraint_counts = (0usize, 0usize);
+    let boundary_start = Instant::now();
+    band_loops.iter().for_each(|row| {
+        let len = row.len();
+        let mut previous = None::<usize>;
+        (0..len).for_each(|i| {
+            let j = (i + 1) % len;
+            let Some(back) = row[j] else { return };
+            if let Some(previous_index) = previous {
+                let Some(front) = row[previous_index] else {
+                    return;
+                };
+                if add_boundary_constraint_through_existing_vertices(
+                    &mut triangulation,
+                    &split_x,
+                    &split_y,
+                    &mut chain,
+                    front,
+                    back,
+                    &mut constraint_counts,
+                ) {
+                    previous = None;
+                }
+            } else {
+                let Some(front) = row[i] else { return };
+                if !add_boundary_constraint_through_existing_vertices(
+                    &mut triangulation,
+                    &split_x,
+                    &split_y,
+                    &mut chain,
+                    front,
+                    back,
+                    &mut constraint_counts,
+                ) {
+                    previous = Some(i);
+                }
+            }
+        });
+    });
+    log_mesh_trace(
+        face_idx,
+        "cdt_boundary",
+        format!(
+            "loops={} boundary_vertices={} constraints={} skipped_constraints={} structured=true",
+            polyboundary.loops.len(),
+            boundary_ids.len(),
+            constraint_counts.0,
+            constraint_counts.1,
+        ),
+        boundary_start,
+    );
+
+    let band_handle = |id: usize| {
+        let local = global_to_local[id].expect("band grid vertex is registered");
+        FixedVertexHandle::from_index(local)
+    };
+    let mut add_grid_edge = |triangulation: &mut Cdt, a: Option<usize>, b: Option<usize>| {
+        let (Some(a), Some(b)) = (a, b) else {
+            return;
+        };
+        let (a, b) = (grid_ids[a], grid_ids[b]);
+        if a == usize::MAX || b == usize::MAX {
+            return;
+        }
+        let (ha, hb) = (band_handle(a), band_handle(b));
+        if ha == hb {
+            return;
+        }
+        let ua = uvs[a];
+        let ub = uvs[b];
+        add_constraint_through_existing_vertices(
+            triangulation,
+            &split_x,
+            &split_y,
+            &mut chain,
+            (ha, ua),
+            (hb, ub),
+        );
+    };
+    for i in 0..nu_cells {
+        for j in 0..nv {
+            let below = j > 0 && band[cell_index(i, j - 1)];
+            let above = j < nv_cells && band[cell_index(i, j)];
+            if below || above {
+                add_grid_edge(
+                    &mut triangulation,
+                    Some(grid_index(i, j)),
+                    Some(grid_index(i + 1, j)),
+                );
+            }
+        }
+    }
+    for i in 0..nu {
+        for j in 0..nv_cells {
+            let left = i > 0 && band[cell_index(i - 1, j)];
+            let right = i < nu_cells && band[cell_index(i, j)];
+            if left || right {
+                add_grid_edge(
+                    &mut triangulation,
+                    Some(grid_index(i, j)),
+                    Some(grid_index(i, j + 1)),
+                );
+            }
+        }
+    }
+    let emit_start = Instant::now();
+    let mut triangles = Vec::<[usize; 3]>::new();
+    let mut orientation_sign = None::<f64>;
+    for face in triangulation.inner_faces() {
+        let vertices = face.vertices();
+        let a = vertices[0].position();
+        let b = vertices[1].position();
+        let c = vertices[2].position();
+        let signed_area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if signed_area.so_small2() {
+            continue;
+        }
+        let center = Point2::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0);
+        let cell_u = udiv
+            .partition_point(|value| *value <= center.x)
+            .saturating_sub(1)
+            .min(nu_cells - 1);
+        let cell_v = vdiv
+            .partition_point(|value| *value <= center.y)
+            .saturating_sub(1)
+            .min(nv_cells - 1);
+        let cell = cell_index(cell_u, cell_v);
+        if !band[cell] {
+            continue;
+        }
+        if !polyboundary.include(center) {
+            continue;
+        }
+        if orientation_sign.is_none() {
+            orientation_sign = Some(signed_area.signum());
+        }
+        triangles.push([
+            local_to_global[vertices[0].fix().index()],
+            local_to_global[vertices[1].fix().index()],
+            local_to_global[vertices[2].fix().index()],
+        ]);
+    }
+    let positive = orientation_sign.unwrap_or(1.0) > 0.0;
+    for i in 0..nu_cells {
+        for j in 0..nv_cells {
+            if !safe[cell_index(i, j)] {
+                continue;
+            }
+            let a = grid_ids[grid_index(i, j)];
+            let b = grid_ids[grid_index(i + 1, j)];
+            let c = grid_ids[grid_index(i + 1, j + 1)];
+            let d = grid_ids[grid_index(i, j + 1)];
+            // Use the lower-right to upper-left diagonal for each structured
+            // cell, matching the tie choice of the constrained grid
+            // triangulation so downstream Boolean meshes stay compatible.
+            if positive {
+                triangles.push([a, b, d]);
+                triangles.push([b, c, d]);
+            } else {
+                triangles.push([a, d, b]);
+                triangles.push([b, d, c]);
+            }
+        }
+    }
+    let mut used = vec![false; uvs.len()];
+    for triangle in &triangles {
+        for &id in triangle {
+            used[id] = true;
+        }
+    }
+    let mut remap = vec![usize::MAX; uvs.len()];
+    let mut used_ids = Vec::new();
+    for (id, &is_used) in used.iter().enumerate() {
+        if is_used {
+            remap[id] = used_ids.len();
+            used_ids.push(id);
+        }
+    }
+    let mut positions = Vec::with_capacity(used_ids.len());
+    let mut uv_coords = Vec::with_capacity(used_ids.len());
+    let mut normals = Vec::with_capacity(used_ids.len());
+    for &id in &used_ids {
+        let uv = uvs[id];
+        let (evaluated, normal) = surface.evaluate_with_normal(uv.x, uv.y);
+        positions.push(boundary_positions[id].unwrap_or(evaluated));
+        uv_coords.push(Vector2::new(uv.x, uv.y));
+        normals.push(normal);
+    }
+    let tri_faces = triangles
+        .iter()
+        .map(|triangle| {
+            [
+                [remap[triangle[0]]; 3].into(),
+                [remap[triangle[1]]; 3].into(),
+                [remap[triangle[2]]; 3].into(),
+            ]
+        })
+        .collect::<Vec<[StandardVertex; 3]>>();
+    let mesh = PolygonMesh::debug_new(
+        StandardAttributes {
+            positions,
+            uv_coords,
+            normals,
+        },
+        Faces::from_tri_and_quad_faces(tri_faces, Vec::new()),
+    );
+    log_mesh_trace(
+        face_idx,
+        "trimmed",
+        format!(
+            "tris={} quads=0 structured=true safe_cells={} band_cells={}",
+            mesh.tri_faces().len(),
+            safe.iter().filter(|flag| **flag).count(),
+            band.iter().filter(|flag| **flag).count(),
+        ),
+        emit_start,
+    );
+    Some(mesh)
+}

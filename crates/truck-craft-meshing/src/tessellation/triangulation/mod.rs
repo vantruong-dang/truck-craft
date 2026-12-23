@@ -1223,7 +1223,13 @@ fn shell_create_polygon<S: PreMeshableSurface>(
             .collect::<Option<Vec<_>>>();
         preboundary.map(|preboundary| {
             let boundary = PolyBoundary::new(preboundary, &surface, tolerance);
-            trimming_tessellation(surface, &boundary, tolerance, primitive_config, usize::MAX)
+            trimming_tessellation(
+                surface,
+                &boundary,
+                tolerance,
+                primitive_config,
+                face_idx.unwrap_or(usize::MAX),
+            )
         })
     };
     let loops = wires.len();

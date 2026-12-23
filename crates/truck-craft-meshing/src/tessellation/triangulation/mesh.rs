@@ -1,7 +1,9 @@
+mod structured;
+
 use std::iter;
 
 use super::*;
-use boundary::{PolyBoundary, UvKey, boundary_segment_parameter, uv_key};
+use boundary::{PolyBoundary, boundary_segment_parameter};
 
 const MAX_SURFACE_SPAN_INTERVALS: usize = 32;
 const SURFACE_SPAN_TOLERANCE_FACTOR: f64 = 8.0;
@@ -67,36 +69,177 @@ pub(super) fn spade_round(x: f64) -> f64 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SplitVertex {
+    handle: FixedVertexHandle,
+    point: Point2,
+}
+
+const SPLIT_BBOX_MARGIN: f64 = 1.0e-8;
+
 fn add_constraint_through_existing_vertices(
     triangulation: &mut Cdt,
-    split_vertices: &[(FixedVertexHandle, Point2)],
+    split_x: &[SplitVertex],
+    split_y: &[SplitVertex],
+    chain: &mut Vec<(f64, FixedVertexHandle)>,
     front: (FixedVertexHandle, Point2),
     back: (FixedVertexHandle, Point2),
 ) {
     if front.0 == back.0 {
         return;
     }
-    let mut chain = split_vertices
-        .iter()
-        .filter_map(|(handle, point)| {
-            if *handle == front.0 || *handle == back.0 {
-                None
-            } else {
-                boundary_segment_parameter(*point, front.1, back.1)
-                    .map(|parameter| (parameter, *handle))
-            }
-        })
-        .collect::<Vec<_>>();
-    chain.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
-    let handles = iter::once(front.0)
-        .chain(chain.into_iter().map(|(_, handle)| handle))
-        .chain(iter::once(back.0))
-        .collect::<Vec<_>>();
-    handles.windows(2).for_each(|window| {
-        if window[0] != window[1] && triangulation.can_add_constraint(window[0], window[1]) {
-            triangulation.add_constraint(window[0], window[1]);
+    let (ax, ay) = (front.1.x, front.1.y);
+    let (bx, by) = (back.1.x, back.1.y);
+    let use_y = (ax - bx).abs() < (ay - by).abs();
+    let min = if use_y { ay.min(by) } else { ax.min(bx) };
+    let max = if use_y { ay.max(by) } else { ax.max(bx) };
+    let (min_x, max_x) = (
+        ax.min(bx) - SPLIT_BBOX_MARGIN,
+        ax.max(bx) + SPLIT_BBOX_MARGIN,
+    );
+    let (min_y, max_y) = (
+        ay.min(by) - SPLIT_BBOX_MARGIN,
+        ay.max(by) + SPLIT_BBOX_MARGIN,
+    );
+    let sorted = if use_y { split_y } else { split_x };
+    let range_start = sorted.partition_point(|vertex| {
+        let coord = if use_y {
+            vertex.point.y
+        } else {
+            vertex.point.x
+        };
+        coord < min - SPLIT_BBOX_MARGIN
+    });
+    let range_end = sorted.partition_point(|vertex| {
+        let coord = if use_y {
+            vertex.point.y
+        } else {
+            vertex.point.x
+        };
+        coord <= max + SPLIT_BBOX_MARGIN
+    });
+    chain.clear();
+    sorted[range_start..range_end].iter().for_each(|vertex| {
+        let point = vertex.point;
+        if point.x < min_x || point.x > max_x || point.y < min_y || point.y > max_y {
+            return;
+        }
+        if vertex.handle == front.0 || vertex.handle == back.0 {
+            return;
+        }
+        if let Some(parameter) = boundary_segment_parameter(point, front.1, back.1) {
+            chain.push((parameter, vertex.handle));
         }
     });
+    chain.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+    let mut previous = front.0;
+    for &(_, handle) in chain.iter() {
+        if previous != handle && triangulation.can_add_constraint(previous, handle) {
+            triangulation.add_constraint(previous, handle);
+        }
+        previous = handle;
+    }
+    if previous != back.0 && triangulation.can_add_constraint(previous, back.0) {
+        triangulation.add_constraint(previous, back.0);
+    }
+}
+
+fn canonical_coord_bits(value: f64) -> u64 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+fn add_direct_boundary_constraint(
+    triangulation: &mut Cdt,
+    front: FixedVertexHandle,
+    back: FixedVertexHandle,
+    counts: &mut (usize, usize),
+) -> bool {
+    if front == back || !triangulation.can_add_constraint(front, back) {
+        counts.1 += 1;
+        false
+    } else {
+        let constraints = triangulation.add_constraint_and_split(front, back, |point| point);
+        if constraints.is_empty() {
+            counts.1 += 1;
+            false
+        } else {
+            counts.0 += constraints.len();
+            true
+        }
+    }
+}
+
+fn add_boundary_constraint_through_existing_vertices(
+    triangulation: &mut Cdt,
+    split_x: &[SplitVertex],
+    split_y: &[SplitVertex],
+    chain: &mut Vec<(f64, FixedVertexHandle)>,
+    front: FixedVertexHandle,
+    back: FixedVertexHandle,
+    counts: &mut (usize, usize),
+) -> bool {
+    if front == back {
+        return false;
+    }
+    let front_position = triangulation.vertex(front).position();
+    let back_position = triangulation.vertex(back).position();
+    let front_point = Point2::new(front_position.x, front_position.y);
+    let back_point = Point2::new(back_position.x, back_position.y);
+    let (ax, ay) = (front_point.x, front_point.y);
+    let (bx, by) = (back_point.x, back_point.y);
+    let use_y = (ax - bx).abs() < (ay - by).abs();
+    let min = if use_y { ay.min(by) } else { ax.min(bx) };
+    let max = if use_y { ay.max(by) } else { ax.max(bx) };
+    let (min_x, max_x) = (
+        ax.min(bx) - SPLIT_BBOX_MARGIN,
+        ax.max(bx) + SPLIT_BBOX_MARGIN,
+    );
+    let (min_y, max_y) = (
+        ay.min(by) - SPLIT_BBOX_MARGIN,
+        ay.max(by) + SPLIT_BBOX_MARGIN,
+    );
+    let sorted = if use_y { split_y } else { split_x };
+    let range_start = sorted.partition_point(|vertex| {
+        let coord = if use_y {
+            vertex.point.y
+        } else {
+            vertex.point.x
+        };
+        coord < min - SPLIT_BBOX_MARGIN
+    });
+    let range_end = sorted.partition_point(|vertex| {
+        let coord = if use_y {
+            vertex.point.y
+        } else {
+            vertex.point.x
+        };
+        coord <= max + SPLIT_BBOX_MARGIN
+    });
+    chain.clear();
+    sorted[range_start..range_end].iter().for_each(|vertex| {
+        let point = vertex.point;
+        if point.x < min_x || point.x > max_x || point.y < min_y || point.y > max_y {
+            return;
+        }
+        if vertex.handle == front || vertex.handle == back {
+            return;
+        }
+        if let Some(parameter) = boundary_segment_parameter(point, front_point, back_point) {
+            chain.push((parameter, vertex.handle));
+        }
+    });
+    chain.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+    let mut previous = front;
+    for &(_, handle) in chain.iter() {
+        if previous != handle {
+            add_direct_boundary_constraint(triangulation, previous, handle, counts);
+        }
+        previous = handle;
+    }
+    if previous != back {
+        add_direct_boundary_constraint(triangulation, previous, back, counts);
+    }
+    true
 }
 
 fn surface_is_nearly_planar(surface: &impl PreMeshableSurface, boundary: &PolyBoundary) -> bool {
@@ -221,6 +364,21 @@ fn cdt_trimming_tessellation<S>(
 where
     S: PreMeshableSurface,
 {
+    structured::try_structured_tessellation(surface, polyboundary, tolerance, face_idx)
+        .unwrap_or_else(|| {
+            cdt_trimming_tessellation_incremental(surface, polyboundary, tolerance, face_idx)
+        })
+}
+
+fn cdt_trimming_tessellation_incremental<S>(
+    surface: &S,
+    polyboundary: &PolyBoundary,
+    tolerance: f64,
+    face_idx: usize,
+) -> PolygonMesh
+where
+    S: PreMeshableSurface,
+{
     let mut triangulation = Cdt::new();
     let mut boundary_map = HashMap::<FixedVertexHandle, Point3>::default();
     let insert_boundary_start = Instant::now();
@@ -255,6 +413,7 @@ where
     triangulation_into_polymesh(
         triangulation.vertices(),
         triangulation.inner_faces(),
+        triangulation.num_vertices(),
         surface,
         polyboundary,
         &boundary_map,
@@ -896,44 +1055,79 @@ fn insert_surface(
         division_start,
     );
     let insert_start = Instant::now();
-    let split_vertices = triangulation
+    let mut split_x = triangulation
         .vertices()
         .map(|vertex| {
             let point = *vertex.as_ref();
-            (vertex.fix(), Point2::new(point.x, point.y))
+            SplitVertex {
+                handle: vertex.fix(),
+                point: Point2::new(point.x, point.y),
+            }
         })
         .collect::<Vec<_>>();
-    let insert_res: Vec<Vec<Option<_>>> = udiv
+    let mut split_y = split_x.clone();
+    split_x.sort_by(|lhs, rhs| lhs.point.x.total_cmp(&rhs.point.x));
+    split_y.sort_by(|lhs, rhs| lhs.point.y.total_cmp(&rhs.point.y));
+    let mut chain = Vec::<(f64, FixedVertexHandle)>::new();
+    let vcount = vdiv.len();
+    let insert_res: Vec<Vec<Option<(FixedVertexHandle, Point2)>>> = udiv
         .into_iter()
-        .map(|u| {
-            vdiv.iter()
-                .map(|v| {
-                    let uv = Point2::new(u, *v);
-                    match polyline.include(uv) {
-                        true => triangulation
-                            .insert(SPoint2::new(u, *v))
-                            .ok()
-                            .map(|handle| (handle, uv)),
-                        false => None,
-                    }
-                })
-                .collect()
+        .enumerate()
+        .map(|(u_index, u)| {
+            let mut row = vec![None; vcount];
+            let reversed = u_index % 2 == 1;
+            (0..vcount).for_each(|step| {
+                let v_index = match reversed {
+                    true => vcount - 1 - step,
+                    false => step,
+                };
+                let v = vdiv[v_index];
+                let uv = Point2::new(u, v);
+                if polyline.include(uv) {
+                    row[v_index] = triangulation
+                        .insert(SPoint2::new(u, v))
+                        .ok()
+                        .map(|handle| (handle, uv));
+                }
+            });
+            row
         })
         .collect();
     insert_res.windows(2).for_each(|vec| {
         vec[0].windows(2).zip(&vec[1]).for_each(|(a, z)| {
             if let Some(x) = a[0] {
                 if let Some(y) = a[1] {
-                    add_constraint_through_existing_vertices(triangulation, &split_vertices, x, y);
+                    add_constraint_through_existing_vertices(
+                        triangulation,
+                        &split_x,
+                        &split_y,
+                        &mut chain,
+                        x,
+                        y,
+                    );
                 }
                 if let Some(z) = z {
-                    add_constraint_through_existing_vertices(triangulation, &split_vertices, x, *z);
+                    add_constraint_through_existing_vertices(
+                        triangulation,
+                        &split_x,
+                        &split_y,
+                        &mut chain,
+                        x,
+                        *z,
+                    );
                 }
             }
         });
         let idx = vec[0].len() - 1;
         if let (Some(x), Some(y)) = (vec[0][idx], vec[1][idx]) {
-            add_constraint_through_existing_vertices(triangulation, &split_vertices, x, y);
+            add_constraint_through_existing_vertices(
+                triangulation,
+                &split_x,
+                &split_y,
+                &mut chain,
+                x,
+                y,
+            );
         }
     });
     let inserted_points = insert_res
@@ -953,38 +1147,41 @@ fn insert_surface(
 fn triangulation_into_polymesh<'a>(
     vertices: VertexIterator<'a, SPoint2, (), CdtEdge<()>, ()>,
     triangles: InnerFaceIterator<'a, SPoint2, (), CdtEdge<()>, ()>,
+    num_vertices: usize,
     surface: &impl ParametricSurface3D,
     polyline: &PolyBoundary,
     boundary_map: &HashMap<FixedVertexHandle, Point3>,
 ) -> PolygonMesh {
-    let mut positions = Vec::<Point3>::new();
-    let mut uv_coords = Vec::<Vector2>::new();
-    let mut normals = Vec::<Vector3>::new();
-    let mut surface_point_cache = HashMap::<UvKey, Point3>::default();
-    let mut normal_cache = HashMap::<UvKey, Vector3>::default();
-    let vmap: HashMap<_, _> = vertices
-        .enumerate()
-        .map(|(i, v)| {
-            let p = *v.as_ref();
-            let uv = Point2::new(p.x, p.y);
-            let key = uv_key(uv);
-            let idx = v.fix();
-            let point = match boundary_map.get(&idx) {
-                Some(point) => *point,
-                None => *surface_point_cache
-                    .entry(key)
-                    .or_insert_with(|| surface.subs(p.x, p.y)),
-            };
-            let normal = *normal_cache
-                .entry(key)
-                .or_insert_with(|| surface.normal(p.x, p.y));
-            positions.push(point);
-            uv_coords.push(Vector2::new(p.x, p.y));
-            normals.push(normal);
-            (idx, i)
-        })
-        .collect();
-    let tri_faces: Vec<[StandardVertex; 3]> = triangles
+    let mut positions = Vec::<Point3>::with_capacity(num_vertices);
+    let mut uv_coords = Vec::<Vector2>::with_capacity(num_vertices);
+    let mut normals = Vec::<Vector3>::with_capacity(num_vertices);
+    let mut boundary_points = vec![None::<Point3>; num_vertices];
+    for (&handle, &point) in boundary_map {
+        boundary_points[handle.index()] = Some(point);
+    }
+    let mut vmap = vec![
+        StandardVertex {
+            pos: 0,
+            uv: None,
+            nor: None,
+        };
+        num_vertices
+    ];
+    for (index, vertex) in vertices.enumerate() {
+        let p = *vertex.as_ref();
+        let handle = vertex.fix();
+        let (evaluated, normal) = surface.evaluate_with_normal(p.x, p.y);
+        let point = boundary_points[handle.index()].unwrap_or(evaluated);
+        positions.push(point);
+        uv_coords.push(Vector2::new(p.x, p.y));
+        normals.push(normal);
+        vmap[handle.index()] = StandardVertex {
+            pos: index,
+            uv: Some(index),
+            nor: Some(index),
+        };
+    }
+    let filtered: Vec<_> = triangles
         .map(|tri| tri.vertices())
         .filter(|tri| {
             fn sp2cg(p: SPoint2) -> Point2 {
@@ -996,10 +1193,10 @@ fn triangulation_into_polymesh<'a>(
             let area = a.x * b.y - a.y * b.x;
             polyline.include(c) && !area.so_small2()
         })
-        .map(|tri| {
-            let idcs = array![i => vmap[&tri[i].fix()]; 3];
-            array![i => [idcs[i], idcs[i], idcs[i]].into(); 3]
-        })
+        .collect();
+    let tri_faces: Vec<[StandardVertex; 3]> = filtered
+        .into_iter()
+        .map(|tri| array![i => vmap[tri[i].fix().index()]; 3])
         .collect();
     PolygonMesh::debug_new(
         StandardAttributes {
