@@ -21,6 +21,7 @@
 mod brep_measure;
 pub mod cases;
 pub mod check;
+mod confirm;
 mod diff;
 
 #[cfg(test)]
@@ -31,7 +32,10 @@ mod ssi_nurbs;
 mod step_load;
 pub mod vertex_audit;
 
-pub use diff::{DiffReport, diff_files, diff_files_report};
+pub use confirm::{
+    CONFIRM_REPEATS, PerfConfirmation, confirm_report_suspects, confirmation_markdown,
+};
+pub use diff::{DiffReport, SeverePerfRegression, diff_files, diff_files_report};
 
 use serde::Serialize;
 use std::panic::{AssertUnwindSafe, catch_unwind};

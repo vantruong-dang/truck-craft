@@ -50,11 +50,13 @@ fn main() -> std::process::ExitCode {
     let mut scaling = false;
     let mut vertex_audit = false;
     let mut canary = false;
+    let mut confirm_suspect = false;
     let mut diff_paths: Option<(String, String)> = None;
     let mut arguments = raw_arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--strict" => strict = true,
+            "--confirm-suspect" => confirm_suspect = true,
             "--json" => match arguments.next() {
                 Some(path) => json_path = Some(PathBuf::from(path)),
                 None => {
@@ -102,15 +104,44 @@ fn main() -> std::process::ExitCode {
             },
         }
     }
+    if confirm_suspect && diff_paths.is_none() {
+        eprintln!("--confirm-suspect requires --diff <base.json> <head.json>");
+        return std::process::ExitCode::from(2);
+    }
     if let Some((base, head)) = diff_paths {
         return match truck_craft_bench::diff_files_report(&base, &head) {
             Ok(report) => {
-                println!("{}", report.markdown);
-                if strict && report.severe_perf_regressions > 0 {
-                    eprintln!(
-                        "strict diff gate: {} severe perf regression(s)",
-                        report.severe_perf_regressions
-                    );
+                let (markdown, severe_perf_regressions) = if confirm_suspect {
+                    match truck_craft_bench::confirm_report_suspects(&report.suspected_perf) {
+                        Ok(confirmations) => (
+                            format!(
+                                "{}{}",
+                                report.markdown,
+                                truck_craft_bench::confirmation_markdown(&confirmations)
+                            ),
+                            confirmations.iter().filter(|entry| entry.confirmed).count(),
+                        ),
+                        Err(error) => {
+                            println!("{}", report.markdown);
+                            eprintln!("perf confirmation failed: {error}");
+                            return std::process::ExitCode::FAILURE;
+                        }
+                    }
+                } else {
+                    (report.markdown, report.severe_perf_regressions)
+                };
+                println!("{markdown}");
+                if strict && severe_perf_regressions > 0 {
+                    if confirm_suspect {
+                        eprintln!(
+                            "strict diff gate: {severe_perf_regressions} confirmed severe perf regression(s)"
+                        );
+                    } else {
+                        eprintln!(
+                            "strict diff gate: {} severe perf regression(s)",
+                            report.severe_perf_regressions
+                        );
+                    }
                     std::process::ExitCode::FAILURE
                 } else {
                     std::process::ExitCode::SUCCESS
@@ -404,13 +435,16 @@ fn discover_roundtrip_steps() -> Vec<String> {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K ...] [--strict] [--json PATH] [--canary] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW]\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K ...] [--strict] [--json PATH] [--canary] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW] [--confirm-suspect]\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\
          and `--oracle-step STEP` supplies a STEP file (repeatable).\n\
          `--canary` runs a compact parallel smoke selection; `--strict` exits non-zero\n\
          when any case fails or a strict `--diff` sees a severe perf regression.\n\
+         `--confirm-suspect` with `--diff` rechecks suspected severe perf cases\n\
+         sequentially in isolated single-threaded workers (3x median) and only fails\n\
+         a strict diff gate for regressions that remain severe.\n\
          Without explicit STEP inputs `--oracles` checks every round-trip export written to\n\
          `target/roundtrip_*.step` by the suites.\n\
          With no suite labels every suite runs."

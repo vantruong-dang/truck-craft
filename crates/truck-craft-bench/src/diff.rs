@@ -20,8 +20,19 @@ const BLOAT_MIN_TRIANGLE_GROWTH: u64 = 100;
 /// Minimum face growth before Bloat Guard flags it.
 const BLOAT_MIN_FACE_GROWTH: u64 = 10;
 
+/// One case that crossed the severe perf gate in a report diff.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeverePerfRegression {
+    /// Stable case identifier.
+    pub id: String,
+    /// Baseline duration in milliseconds.
+    pub base_ms: f64,
+    /// Head duration in milliseconds.
+    pub new_ms: f64,
+}
+
 /// Structured diff result with gate-relevant counts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DiffReport {
     /// Rendered Markdown report.
     pub markdown: String,
@@ -29,6 +40,8 @@ pub struct DiffReport {
     pub severe_perf_regressions: usize,
     /// Number of bloat warnings emitted.
     pub bloat_warnings: usize,
+    /// Suspected severe perf regressions in canonical case order.
+    pub suspected_perf: Vec<SeverePerfRegression>,
 }
 
 /// Returns `(delta_ms, percent_change)` only when both the absolute and the
@@ -44,7 +57,7 @@ fn perf_delta(base_ms: f64, new_ms: f64) -> Option<(f64, f64)> {
 }
 
 /// Returns `(delta_ms, ratio)` when a case slowed by more than 2.5x and 25 ms.
-fn severe_perf_regression(base_ms: f64, new_ms: f64) -> Option<(f64, f64)> {
+pub(crate) fn severe_perf_regression(base_ms: f64, new_ms: f64) -> Option<(f64, f64)> {
     if !(base_ms.is_finite() && new_ms.is_finite() && base_ms > 0.0 && new_ms > 0.0) {
         return None;
     }
@@ -591,6 +604,14 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
         markdown: output,
         severe_perf_regressions: severe_perf.len(),
         bloat_warnings: bloat.len(),
+        suspected_perf: severe_perf
+            .iter()
+            .map(|case| SeverePerfRegression {
+                id: case.id.clone(),
+                base_ms: case.base_ms,
+                new_ms: case.new_ms,
+            })
+            .collect(),
     }
 }
 
@@ -933,6 +954,14 @@ mod tests {
         });
         let report = build_diff_report(&base, &head);
         assert_eq!(report.severe_perf_regressions, 1);
+        assert_eq!(
+            report.suspected_perf,
+            vec![SeverePerfRegression {
+                id: "a/slow".to_owned(),
+                base_ms: 20.0,
+                new_ms: 80.0,
+            }]
+        );
         assert!(
             report
                 .markdown
