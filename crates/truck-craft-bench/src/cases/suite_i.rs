@@ -30,6 +30,7 @@ use truck_craft_geometry::prelude::{
 };
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
+use truck_craft_solid::shell_solid;
 use truck_craft_verify::{
     MeasurementReference, STEP_MEASUREMENT_TOLERANCE, antipodal_winding_report,
     self_intersection_count, shared_edge_watertightness,
@@ -153,6 +154,31 @@ pub fn cases() -> Vec<BenchCase> {
             "v011_acid7_revolved_cone",
             "acid-7 repro: revolved cone frustum r=100..40 h=200",
             v011_acid7_revolved_cone
+        ),
+        case!(
+            "brep410_l_block_open_step_sharp",
+            "brep-bench PR #410 repro: L-block shelled 1 inward open at its step (1e-6 exact measure)",
+            brep410_l_block_open_step_sharp
+        ),
+        case!(
+            "brep410_plate_cross_drilled",
+            "brep-bench PR #410 repro: plate with two z-holes and cross bore (1e-6 exact measure)",
+            brep410_plate_cross_drilled
+        ),
+        case!(
+            "brep410_steinmetz_union",
+            "brep-bench PR #410 repro: union of two perpendicular r=5 L=30 cylinders (1e-6 exact measure)",
+            brep410_steinmetz_union
+        ),
+        case!(
+            "brep410_fillet_box_all_edges",
+            "brep-bench PR #410 repro: 10-cube with all 12 edges rounded r=1 (1e-6 exact measure)",
+            brep410_fillet_box_all_edges
+        ),
+        case!(
+            "brep410_elliptic_hole",
+            "brep-bench PR #410 repro: 24x16x8 block with an elliptic through hole (1e-6 exact measure)",
+            brep410_elliptic_hole
         ),
     ]
 }
@@ -1282,4 +1308,181 @@ fn v011_acid7_revolved_cone() -> Result<(), String> {
         centroid: Some([0.0, 0.0, 200.0 * 22800.0 / 62400.0]),
     };
     v011_verify_step_reload("acid7_revolved_cone", &solid, reference)
+}
+
+fn brep410_verify_step_reload(
+    label: &str,
+    name: &str,
+    solid: &Solid,
+    reference: MeasurementReference,
+) -> Result<(), String> {
+    let path = super::suite_g::write_step(&format!("brep410_{name}"), solid)?;
+    let bodies = load_step_bodies_clean(&path)?;
+    if bodies.len() != 1 {
+        return Err(format!(
+            "{label}: STEP reload produced {} bodies, expected 1",
+            bodies.len()
+        ));
+    }
+    let audit = audit_solid_measurements(&bodies[0], &reference, STEP_MEASUREMENT_TOLERANCE);
+    if audit.passed {
+        Ok(())
+    } else {
+        let measured = audit.measured.map_or_else(
+            || "unmeasured".to_owned(),
+            |measured| {
+                format!(
+                    "volume={:.12}, area={:.12}",
+                    measured.volume, measured.surface_area
+                )
+            },
+        );
+        Err(format!(
+            "{label}: STEP reload measurement audit failed at relative tolerance {:.0e} ({measured}; expected volume={:.12}, area={:.12}): {}",
+            audit.tolerance,
+            reference.volume.unwrap_or_default(),
+            reference.surface_area.unwrap_or_default(),
+            audit.failures.join("; ")
+        ))
+    }
+}
+
+fn brep410_l_block_open_step_sharp() -> Result<(), String> {
+    let points = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 20.0],
+        [15.0, 20.0],
+        [15.0, 5.0],
+        [0.0, 5.0],
+    ];
+    let vertices: Vec<Vertex> = points
+        .iter()
+        .map(|point| builder::vertex(Point3::new(point[0], point[1], 0.0)))
+        .collect();
+    let edges: Vec<Edge> = (0..vertices.len())
+        .map(|index| builder::line(&vertices[index], &vertices[(index + 1) % vertices.len()]))
+        .collect();
+    let wire: Wire = Wire::from(edges);
+    let native: Solid =
+        profile::solid_from_planar_profile(vec![wire], Vector3::new(0.0, 0.0, 20.0))
+            .map_err(|error| format!("l-block extrusion failed: {error}"))?;
+    let step = native
+        .boundaries()
+        .first()
+        .and_then(|shell| {
+            shell
+                .face_iter()
+                .find(|face| {
+                    face.vertex_iter()
+                        .all(|vertex| (vertex.point().y - 5.0).abs() < 1.0e-6)
+                })
+                .map(|face| face.id())
+        })
+        .ok_or_else(|| "l-block: no face at y=5 found".to_owned())?;
+    let shelled = shell_solid(&native, &[step], 1.0)
+        .map_err(|error| format!("l-block: shell_solid refused: {error}"))?;
+    brep410_verify_step_reload(
+        "brep410 l-block",
+        "l_block_open_step_sharp",
+        &shelled,
+        MeasurementReference {
+            volume: Some(1448.0),
+            surface_area: Some(2970.0),
+            centroid: None,
+        },
+    )
+}
+
+fn brep410_plate_cross_drilled() -> Result<(), String> {
+    let mut plate = cuboid([0.0, 0.0, 0.0], [14.0, 8.0, 4.0]);
+    let first_hole = v011_cylinder([3.5, 4.0, -1.0], [0.0, 0.0, 1.0], 1.25, 6.0)?;
+    let tolerance = v011_boolean_tolerance(&plate, &first_hole);
+    plate = difference(&plate, &first_hole, tolerance)
+        .map_err(|error| format!("plate first hole refused: {}", describe_error(&error)))?;
+    let second_hole = v011_cylinder([10.5, 4.0, -1.0], [0.0, 0.0, 1.0], 1.25, 6.0)?;
+    let tolerance = v011_boolean_tolerance(&plate, &second_hole);
+    plate = difference(&plate, &second_hole, tolerance)
+        .map_err(|error| format!("plate second hole refused: {}", describe_error(&error)))?;
+    let bore = v011_cylinder([-1.0, 4.5, 2.0], [1.0, 0.0, 0.0], 1.4, 16.0)?;
+    let tolerance = v011_boolean_tolerance(&plate, &bore);
+    let solid = difference(&plate, &bore, tolerance)
+        .map_err(|error| format!("plate cross bore refused: {}", describe_error(&error)))?;
+    brep410_verify_step_reload(
+        "brep410 plate cross-drilled",
+        "plate_cross_drilled",
+        &solid,
+        MeasurementReference {
+            volume: Some(343.842_328_308_811_2),
+            surface_area: Some(501.599_810_538_018),
+            centroid: None,
+        },
+    )
+}
+
+fn brep410_steinmetz_union() -> Result<(), String> {
+    let along_x = v011_cylinder([-15.0, 0.0, 0.0], [1.0, 0.0, 0.0], 5.0, 30.0)?;
+    let along_y = v011_cylinder([0.0, -15.0, 0.0], [0.0, 1.0, 0.0], 5.0, 30.0)?;
+    let tolerance = v011_boolean_tolerance(&along_x, &along_y);
+    let solid = or(&along_x, &along_y, tolerance)
+        .map_err(|error| format!("steinmetz union refused: {}", describe_error(&error)))?;
+    brep410_verify_step_reload(
+        "brep410 steinmetz union",
+        "steinmetz_union",
+        &solid,
+        MeasurementReference {
+            volume: Some(4045.722313718023),
+            surface_area: Some(1799.114857512855),
+            centroid: None,
+        },
+    )
+}
+
+fn brep410_fillet_box_all_edges() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let mut shell = block
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| "fillet box: cube has no boundary shell".to_owned())?;
+    let edges = unique_edges(&shell);
+    if edges.len() != 12 {
+        return Err(format!(
+            "fillet box: expected 12 edges, found {}",
+            edges.len()
+        ));
+    }
+    fillet_edges(&mut shell, &edges, Some(&FilletOptions::constant(1.0)))
+        .map_err(|error| format!("fillet box: fillet_edges failed: {error}"))?;
+    let solid = Solid::try_new(vec![shell])
+        .map_err(|error| format!("fillet box: filleted solid invalid: {error:?}"))?;
+    brep410_verify_step_reload(
+        "brep410 fillet box",
+        "fillet_box_all_edges",
+        &solid,
+        MeasurementReference {
+            volume: Some(975.5870138909414),
+            surface_area: Some(547.3628179866693),
+            centroid: None,
+        },
+    )
+}
+
+fn brep410_elliptic_hole() -> Result<(), String> {
+    let block = cuboid([-12.0, -8.0, 0.0], [12.0, 8.0, 8.0]);
+    let round = v011_cylinder([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], 1.0, 10.0)?;
+    let elliptic = builder::scaled(&round, Point3::origin(), Vector3::new(6.0, 3.0, 1.0));
+    let tolerance = v011_boolean_tolerance(&block, &elliptic);
+    let solid = difference(&block, &elliptic, tolerance)
+        .map_err(|error| format!("elliptic hole refused: {}", describe_error(&error)))?;
+    brep410_verify_step_reload(
+        "brep410 elliptic hole",
+        "elliptic_hole",
+        &solid,
+        MeasurementReference {
+            volume: Some(2619.61065788307),
+            surface_area: Some(1527.4254217639116),
+            centroid: None,
+        },
+    )
 }
