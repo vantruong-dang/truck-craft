@@ -543,7 +543,19 @@ where
             Some(face_idx),
         )
     };
-    shell.face_par_iter().enumerate().map(create_face).collect()
+    // Fan out by face only above a small threshold; tiny shells keep their
+    // per-face work serial and still collect in the same indexed order.
+    const MIN_PARALLEL_FACES: usize = 8;
+    if shell.face_iter().count() < MIN_PARALLEL_FACES {
+        shell.face_iter().enumerate().map(create_face).collect()
+    } else {
+        let faces: Vec<_> = shell
+            .face_par_iter()
+            .enumerate()
+            .map(create_face)
+            .collect::<Vec<_>>();
+        faces.into_iter().collect()
+    }
 }
 
 /// Tessellates faces.

@@ -7,7 +7,7 @@
 
 use super::*;
 use mesh::spade_round;
-use std::{f64::consts::TAU, iter, mem};
+use std::mem;
 
 const ISOPARAM_BOUNDARY_SEARCH_ITERATIONS: usize = 32;
 
@@ -322,30 +322,30 @@ impl PolyBoundary {
         {
             return false;
         }
-        let t = TAU * HashGen::hash1(c);
-        let r = Vector2::new(f64::cos(t), f64::sin(t));
-        self.loops
-            .iter()
-            .flat_map(|vec| vec.iter().circular_tuple_windows())
-            .try_fold(0_i32, move |counter, (p0, p1)| {
-                let a = **p0 - c;
-                let b = **p1 - c;
-                let s0 = r.x * a.y - r.y * a.x; // v times a.
-                let s1 = r.x * b.y - r.y * b.x; // v times b.
-                let s2 = a.x * b.y - a.y * b.x; // a times b.
-                let x = s2 / (s1 - s0);
-                if x.so_small() && s0 * s1 < 0.0 {
-                    None
-                } else if x > 0.0 && s0 <= 0.0 && s1 > 0.0 {
-                    Some(counter + 1)
-                } else if x > 0.0 && s0 >= 0.0 && s1 < 0.0 {
-                    Some(counter - 1)
-                } else {
-                    Some(counter)
+        let mut counter = 0_i32;
+        for curve in &self.loops {
+            let Some(mut p0) = curve.last().map(|point| point.uv) else {
+                continue;
+            };
+            for point in curve {
+                let p1 = point.uv;
+                if p0.y <= c.y {
+                    if p1.y > c.y {
+                        let is_left = (p1.x - p0.x) * (c.y - p0.y) - (c.x - p0.x) * (p1.y - p0.y);
+                        if is_left > 0.0 {
+                            counter += 1;
+                        }
+                    }
+                } else if p1.y <= c.y {
+                    let is_left = (p1.x - p0.x) * (c.y - p0.y) - (c.x - p0.x) * (p1.y - p0.y);
+                    if is_left < 0.0 {
+                        counter -= 1;
+                    }
                 }
-            })
-            .map(|counter| counter > 0)
-            .unwrap_or(false)
+                p0 = p1;
+            }
+        }
+        counter > 0
     }
 
     pub(in crate::tessellation::triangulation) fn isoparametric_curves<S: PreMeshableSurface>(
@@ -501,13 +501,18 @@ impl PolyBoundary {
                 }
             })
             .collect();
-        let split_vertices = triangulation
+        let mut split_x = triangulation
             .vertices()
             .map(|vertex| {
                 let point = vertex.position();
                 (vertex.fix(), Point2::new(point.x, point.y))
             })
             .collect::<Vec<_>>();
+        let mut split_y = split_x.clone();
+        split_x.sort_by(|lhs, rhs| lhs.1.x.total_cmp(&rhs.1.x));
+        split_y.sort_by(|lhs, rhs| lhs.1.y.total_cmp(&rhs.1.y));
+        let mut chain = Vec::<(f64, FixedVertexHandle)>::new();
+        let mut handles = Vec::<FixedVertexHandle>::new();
         let mut counter = 0;
         let mut added_constraints = 0usize;
         let mut skipped_constraints = 0usize;
@@ -519,22 +524,45 @@ impl PolyBoundary {
                 let back_point = triangulation.vertex(back).position();
                 let front_point = Point2::new(front_point.x, front_point.y);
                 let back_point = Point2::new(back_point.x, back_point.y);
-                let mut chain = split_vertices
+                let (ax, ay) = (front_point.x, front_point.y);
+                let (bx, by) = (back_point.x, back_point.y);
+                let use_y = (ax - bx).abs() < (ay - by).abs();
+                let min = if use_y { ay.min(by) } else { ax.min(bx) };
+                let max = if use_y { ay.max(by) } else { ax.max(bx) };
+                let margin = 1.0e-8;
+                let (min_x, max_x) = (ax.min(bx) - margin, ax.max(bx) + margin);
+                let (min_y, max_y) = (ay.min(by) - margin, ay.max(by) + margin);
+                let sorted = if use_y { &split_y } else { &split_x };
+                let range_start = sorted.partition_point(|vertex| {
+                    let coord = if use_y { vertex.1.y } else { vertex.1.x };
+                    coord < min - margin
+                });
+                let range_end = sorted.partition_point(|vertex| {
+                    let coord = if use_y { vertex.1.y } else { vertex.1.x };
+                    coord <= max + margin
+                });
+                chain.clear();
+                sorted[range_start..range_end]
                     .iter()
-                    .filter_map(|(handle, point)| {
-                        if *handle == front || *handle == back {
-                            None
-                        } else {
-                            boundary_segment_parameter(*point, front_point, back_point)
-                                .map(|parameter| (parameter, *handle))
+                    .for_each(|&(handle, point)| {
+                        if point.x < min_x || point.x > max_x || point.y < min_y || point.y > max_y
+                        {
+                            return;
                         }
-                    })
-                    .collect::<Vec<_>>();
+                        if handle == front || handle == back {
+                            return;
+                        }
+                        if let Some(parameter) =
+                            boundary_segment_parameter(point, front_point, back_point)
+                        {
+                            chain.push((parameter, handle));
+                        }
+                    });
                 chain.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
-                let handles = iter::once(front)
-                    .chain(chain.into_iter().map(|(_, handle)| handle))
-                    .chain(iter::once(back))
-                    .collect::<Vec<_>>();
+                handles.clear();
+                handles.push(front);
+                handles.extend(chain.iter().map(|&(_, handle)| handle));
+                handles.push(back);
                 let mut handled = false;
                 handles.windows(2).for_each(|window| {
                     if window[0] != window[1] {
