@@ -5,9 +5,9 @@
 //! thickness and STEP round-trip checks for shelling.
 use super::super::check::{
     PLANAR_TOL, assert_valid_solid, audit_solid, audit_vertex_blend, cuboid, cylinder_z,
-    describe_error, unique_edges,
+    describe_error, sphere, unique_edges, verify_step_reload_audit,
 };
-use crate::check::{boolean_difference as difference, boolean_or as or};
+use crate::check::{boolean_and as and, boolean_difference as difference, boolean_or as or};
 use crate::shelling_audit::{
     ShellingAudit, ShellingAuditOptions, audit_shelled, step_roundtrip, top_open_face,
 };
@@ -21,6 +21,9 @@ use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::{ShellError, shell_solid};
 use truck_craft_topology::FaceId;
+use truck_craft_verify::{
+    BoundaryCandidate, MeasurementReference, STEP_MEASUREMENT_TOLERANCE, audit_fail_closed_sweep,
+};
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {
@@ -131,7 +134,224 @@ pub fn cases() -> Vec<BenchCase> {
             "plate with 64 sequential holes: O(n^2) stress and timing mark",
             plate_grid_holes_64
         ),
+        case!(
+            "shell_adjacent_and_opposite_open",
+            "brep-bench shell repro: box open at top+front and at opposite top+bottom with exact volume/area",
+            shell_adjacent_and_opposite_open
+        ),
+        case!(
+            "shell_sphere_cone_open",
+            "brep-bench shell repro: hemisphere open at its base and cone open at its base with analytic measures",
+            shell_sphere_cone_open
+        ),
+        case!(
+            "shell_thickness_boundary_sweep",
+            "shelling thickness boundary sweep at 0.01, 0.5, 0.99 and 1.01 of the limit (fail-closed)",
+            shelling_thickness_boundary_sweep
+        ),
     ]
+}
+
+fn planar_face_on_plane(
+    solid: &Solid,
+    label: &str,
+    axis: usize,
+    value: f64,
+) -> Result<FaceId<Surface>, String> {
+    solid
+        .face_iter()
+        .find(|face| {
+            matches!(face.surface(), Surface::Plane(_))
+                && face.vertex_iter().all(|vertex| {
+                    let point = vertex.point();
+                    let coordinate = match axis {
+                        0 => point.x,
+                        1 => point.y,
+                        _ => point.z,
+                    };
+                    (coordinate - value).abs() <= 1.0e-7
+                })
+        })
+        .map(|face| face.id())
+        .ok_or_else(|| format!("{label}: no planar face lies on axis {axis} = {value}"))
+}
+
+fn verify_shell_measure(
+    label: &str,
+    name: &str,
+    source: &Solid,
+    open_faces: &[FaceId<Surface>],
+    thickness: f64,
+    reference: MeasurementReference,
+) -> Result<(), String> {
+    let shelled = shell_solid(source, open_faces, thickness)
+        .map_err(|error| format!("{label}: shell_solid failed: {error}"))?;
+    verify_step_reload_audit(
+        label,
+        name,
+        &shelled,
+        &reference,
+        STEP_MEASUREMENT_TOLERANCE,
+    )
+}
+
+fn shell_adjacent_and_opposite_open() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
+    let top = planar_face_on_plane(&block, "box top", 2, 6.0)?;
+    let front = planar_face_on_plane(&block, "box front", 1, 0.0)?;
+    let bottom = planar_face_on_plane(&block, "box bottom", 2, 0.0)?;
+    // Adjacent open faces top+front leave u=2 walls across x and v=1
+    // across y: cavity a = 10-2t = 8, b = 8-t = 7, c = 6-t = 5.
+    // V = 480 - 8*7*5 = 200; A = 2(80+48+60) + 2(7*5) = 446.
+    verify_shell_measure(
+        "shell box open top and front",
+        "h_shell_open_top_front",
+        &block,
+        &[top, front],
+        1.0,
+        MeasurementReference {
+            volume: Some(200.0),
+            surface_area: Some(446.0),
+            centroid: None,
+        },
+    )?;
+    // Opposite open faces top/bottom leave four side walls with rims at both ends:
+    // V = 480 - 8*6*6 = 192; A = 2(10*6 + 8*6) + 2(8*6 + 6*6) + 2(80 - 48) = 448.
+    verify_shell_measure(
+        "shell box open top and bottom",
+        "h_shell_open_top_bottom",
+        &block,
+        &[top, bottom],
+        1.0,
+        MeasurementReference {
+            volume: Some(192.0),
+            surface_area: Some(448.0),
+            centroid: None,
+        },
+    )
+}
+
+fn open_cone_solid(radius: f64, height: f64, division: usize) -> Result<Solid, String> {
+    let apex = builder::vertex(Point3::new(0.0, 0.0, height));
+    let rim = builder::vertex(Point3::new(radius, 0.0, 0.0));
+    let base_axis = builder::vertex(Point3::origin());
+    let wire: Wire = vec![builder::line(&apex, &rim), builder::line(&rim, &base_axis)].into();
+    let mut shell: Shell = builder::revolve_wire(
+        &wire,
+        Point3::origin(),
+        Vector3::unit_z(),
+        builder::SweepAngle::Closed,
+        division,
+    );
+    let mut solid = Solid::try_new(vec![shell.clone()])
+        .map_err(|error| format!("open cone shell is invalid: {error:?}"))?;
+    if solid.triangulation(0.01).to_polygon().volume() < 0.0 {
+        shell.iter_mut().for_each(|face| {
+            face.invert();
+        });
+        solid = Solid::try_new(vec![shell])
+            .map_err(|error| format!("inverted open cone shell is invalid: {error:?}"))?;
+    }
+    Ok(solid)
+}
+
+fn shell_sphere_cone_open() -> Result<(), String> {
+    let radius = 5.0_f64;
+    let thickness = 1.0_f64;
+    let height = radius;
+    let inner = radius - thickness;
+    let inner_height = (height - thickness).min(2.0 * inner);
+    // hemisphere-open: outer cap minus inner spherical cap; flat annular rim area.
+    let hemisphere_volume = PI * height * height * (3.0 * radius - height) / 3.0
+        - PI * inner_height * inner_height * (3.0 * inner - inner_height) / 3.0;
+    let hemisphere_area = 2.0 * PI * radius * height
+        + 2.0 * PI * inner * inner_height
+        + PI * (height * (2.0 * radius - height) - inner_height * (2.0 * inner - inner_height));
+    let ball = sphere(Point3::origin(), radius, 16)?;
+    let lower_half_space = cuboid([-6.0, -6.0, -6.0], [6.0, 6.0, 0.0]);
+    let hemisphere = and(&ball, &lower_half_space, PLANAR_TOL)
+        .map_err(|error| format!("hemisphere-open cut refused: {}", describe_error(&error)))?;
+    let flat = planar_face_on_plane(&hemisphere, "hemisphere flat face", 2, 0.0)?;
+    verify_shell_measure(
+        "shell hemisphere open at base",
+        "h_shell_hemisphere_open",
+        &hemisphere,
+        &[flat],
+        thickness,
+        MeasurementReference {
+            volume: Some(hemisphere_volume),
+            surface_area: Some(hemisphere_area),
+            centroid: None,
+        },
+    )?;
+
+    // cone-open-base: outer cone R=6,H=8,L=10; inward normal offset 1 gives
+    // inner cone r = R - t/cos(alpha) = 4.75 and h = H - t/sin(alpha) = 19/3,
+    // with slant 95/12; solid volume/area are outer minus inner plus base rim.
+    let cone_radius = 6.0_f64;
+    let cone_height = 8.0_f64;
+    let slant = (cone_radius * cone_radius + cone_height * cone_height).sqrt();
+    let cos_alpha = cone_height / slant;
+    let sin_alpha = cone_radius / slant;
+    let inner_radius = cone_radius - thickness / cos_alpha;
+    let inner_height = cone_height - thickness / sin_alpha;
+    let inner_slant = (inner_radius * inner_radius + inner_height * inner_height).sqrt();
+    let cone_volume = PI * cone_radius * cone_radius * cone_height / 3.0
+        - PI * inner_radius * inner_radius * inner_height / 3.0;
+    let cone_area = PI * cone_radius * slant
+        + PI * inner_radius * inner_slant
+        + PI * (cone_radius * cone_radius - inner_radius * inner_radius);
+    let cone = open_cone_solid(cone_radius, cone_height, 16)?;
+    let base = planar_face_on_plane(&cone, "cone base face", 2, 0.0)?;
+    verify_shell_measure(
+        "shell cone open at base",
+        "h_shell_cone_open",
+        &cone,
+        &[base],
+        thickness,
+        MeasurementReference {
+            volume: Some(cone_volume),
+            surface_area: Some(cone_area),
+            centroid: None,
+        },
+    )
+}
+
+fn shelling_thickness_boundary_sweep() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
+    let top = planar_face_on_plane(&block, "sweep box top", 2, 6.0)?;
+    let limit = 4.0_f64;
+    let points = [0.01 * limit, 0.5 * limit, 0.99 * limit, 1.01 * limit];
+    let report = audit_fail_closed_sweep(&points, 1.0e-6, |thickness| {
+        let a = 10.0 - 2.0 * thickness;
+        let b = 8.0 - 2.0 * thickness;
+        let c = 6.0 - thickness;
+        let expected_volume = 480.0 - a * b * c;
+        let expected_area = 376.0 + 2.0 * b * c + 2.0 * c * a;
+        let expected = (expected_volume, expected_area);
+        let shelled = match shell_solid(&block, &[top], thickness) {
+            Ok(shelled) => shelled,
+            Err(error) => {
+                return Err(format!(
+                    "thickness={thickness}: shell_solid refused: {error}"
+                ));
+            }
+        };
+        let name = format!(
+            "h_shell_thickness_sweep_{}",
+            (thickness * 1000.0).round() as i64
+        );
+        match crate::check::step_reload_boundary_candidate(
+            &format!("shell thickness sweep t={thickness}"),
+            &name,
+            &shelled,
+            expected,
+        ) {
+            Ok(candidate) => Ok(candidate),
+            Err(_) => Ok((BoundaryCandidate::new(f64::NAN, f64::NAN, false), expected)),
+        }
+    })?;
+    report.into_result("shell thickness boundary sweep")
 }
 
 /// Fillets three cube edges that meet at one vertex with equal radius and runs

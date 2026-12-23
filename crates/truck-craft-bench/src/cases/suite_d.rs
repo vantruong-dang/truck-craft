@@ -1,16 +1,21 @@
 //! Suite D: STEP round-trip, determinism and fail-closed gates.
 
-use super::super::check::{PLANAR_TOL, assert_valid_solid, cuboid, cylinder_z, describe_error};
+use super::super::check::{
+    PLANAR_TOL, assert_valid_solid, audit_solid, cuboid, cylinder_z, describe_error, triangle_mesh,
+    unique_edges,
+};
 use crate::BenchCase;
 use crate::Suite;
 use crate::check::{boolean_difference as difference, boolean_or as or};
 use std::f64::consts::PI;
 use std::result::Result;
+use truck_craft_geometry::prelude::Point3;
 use truck_craft_io::step::load::Table;
 use truck_craft_io::step::save::{CompleteStepDisplay, StepHeaderDescriptor, StepModel};
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
-use truck_craft_solid::ShapeOpsError;
+use truck_craft_solid::{ShapeOpsError, shell_solid};
+use truck_craft_verify::{TriangleMesh, measure_triangle_mesh};
 
 /// Returns all Suite D cases.
 pub fn cases() -> Vec<BenchCase> {
@@ -38,6 +43,12 @@ pub fn cases() -> Vec<BenchCase> {
             suite: Suite::D,
             description: "repeating the same union gives identical counts and volume",
             run: repeat_union_determinism,
+        },
+        BenchCase {
+            id: "d/bit_exact_parallel_parity",
+            suite: Suite::D,
+            description: "Boolean/fillet/shell/tessellation signatures are bit-exact between 1-thread and 4-thread rayon pools",
+            run: bit_exact_parallel_parity,
         },
     ]
 }
@@ -153,4 +164,177 @@ fn union_once(a: &Solid, b: &Solid, label: &str) -> Result<Solid, String> {
         .map_err(|error| format!("{label} union failed: {}", describe_error(&error)))?;
     assert_valid_solid(label, &solid, 2000.0, 1.0e-6, 0.01)?;
     Ok(solid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParitySignature {
+    volume_bits: u64,
+    area_bits: u64,
+    vertex_hash: u64,
+    triangle_hash: u64,
+    triangles: usize,
+}
+
+fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn mesh_parts_hash(mesh: &TriangleMesh) -> (u64, u64) {
+    let vertex_hash = mesh
+        .vertices
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, vertex| {
+            vertex.iter().fold(hash, |hash, coordinate| {
+                fnv_bytes(hash, &coordinate.to_bits().to_le_bytes())
+            })
+        });
+    let triangle_hash = mesh
+        .triangles
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, triangle| {
+            triangle.iter().fold(hash, |hash, index| {
+                fnv_bytes(hash, &(*index as u64).to_le_bytes())
+            })
+        });
+    (vertex_hash, triangle_hash)
+}
+
+fn parity_task(task: fn() -> Result<Solid, String>) -> Result<ParitySignature, String> {
+    let solid = task()?;
+    audit_solid("parallel parity", &solid, 0.01)?;
+    let mesh = triangle_mesh(&solid, 0.01);
+    let measured = measure_triangle_mesh(&mesh)
+        .ok_or_else(|| "parallel parity mesh could not be measured".to_owned())?;
+    let (vertex_hash, triangle_hash) = mesh_parts_hash(&mesh);
+    Ok(ParitySignature {
+        volume_bits: measured.volume.to_bits(),
+        area_bits: measured.surface_area.to_bits(),
+        vertex_hash,
+        triangle_hash,
+        triangles: mesh.triangles.len(),
+    })
+}
+
+fn parity_boolean() -> Result<Solid, String> {
+    let a = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let b = cuboid([5.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
+    or(&a, &b, PLANAR_TOL)
+        .map_err(|error| format!("parity union failed: {}", describe_error(&error)))
+}
+
+fn parity_fillet() -> Result<Solid, String> {
+    let cube = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let mut shell = cube
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| "parity fillet cube has no shell".to_owned())?;
+    let corner = Point3::origin();
+    let edges: Vec<Edge> = unique_edges(&shell)
+        .into_iter()
+        .filter(|edge| {
+            let (a, b) = (edge.front().point(), edge.back().point());
+            (a - corner).magnitude() < 1.0e-9 || (b - corner).magnitude() < 1.0e-9
+        })
+        .collect();
+    if edges.len() != 3 {
+        return Err(format!("parity fillet found {} corner edges", edges.len()));
+    }
+    fillet_edges(&mut shell, &edges, Some(&FilletOptions::constant(1.0)))
+        .map_err(|error| format!("parity fillet failed: {error}"))?;
+    Solid::try_new(vec![shell]).map_err(|error| format!("parity fillet solid invalid: {error:?}"))
+}
+
+fn parity_shell() -> Result<Solid, String> {
+    let block = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    let open = crate::shelling_audit::top_open_face(&block, 5.0)?;
+    shell_solid(&block, &[open], 1.5).map_err(|error| format!("parity shell failed: {error}"))
+}
+
+fn parity_tessellation() -> Result<Solid, String> {
+    cylinder_z(0.0, 0.0, 0.0, 3.0, 8.0, 12)
+}
+
+type ParityTaskFn = fn() -> Result<Solid, String>;
+
+fn parity_tasks() -> [(&'static str, ParityTaskFn); 4] {
+    [
+        ("boolean_union", parity_boolean),
+        ("fillet_corner", parity_fillet),
+        ("shell_box", parity_shell),
+        ("tessellate_cylinder", parity_tessellation),
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_parity_pool(threads: usize) -> Result<Vec<(&'static str, ParitySignature)>, String> {
+    use rayon::prelude::*;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|error| format!("could not build {threads}-thread pool: {error}"))?;
+    let tasks = parity_tasks();
+    let results: Vec<(&'static str, Result<ParitySignature, String>)> = pool.install(|| {
+        tasks
+            .par_iter()
+            .map(|(name, task)| (*name, parity_task(*task)))
+            .collect()
+    });
+    let mut records = Vec::with_capacity(results.len());
+    for (name, result) in results {
+        records.push((name, result?));
+    }
+    records.sort_by_key(|(name, _)| *name);
+    Ok(records)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn run_parity_pool(_threads: usize) -> Result<Vec<(&'static str, ParitySignature)>, String> {
+    let mut records = Vec::new();
+    for (name, task) in parity_tasks() {
+        records.push((name, parity_task(task)?));
+    }
+    records.sort_by_key(|(name, _)| *name);
+    Ok(records)
+}
+
+fn bit_exact_parallel_parity() -> Result<(), String> {
+    let single = run_parity_pool(1)?;
+    let parallel = run_parity_pool(4)?;
+    if single.len() != parallel.len() {
+        return Err(format!(
+            "parallel parity task count differs: {} vs {}",
+            single.len(),
+            parallel.len()
+        ));
+    }
+    for ((name, left), (other_name, right)) in single.iter().zip(&parallel) {
+        if name != other_name {
+            return Err(format!(
+                "parallel parity task order differs: {name} vs {other_name}"
+            ));
+        }
+        if left != right {
+            return Err(format!(
+                "parallel parity mismatch for {name}: jobs=1 {left:?} vs jobs=4 {right:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_parity_is_bit_exact() {
+        if let Err(error) = bit_exact_parallel_parity() {
+            panic!("{error}");
+        }
+    }
 }

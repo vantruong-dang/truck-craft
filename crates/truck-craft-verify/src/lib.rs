@@ -19,6 +19,10 @@ pub use measurement::{
 };
 mod triage;
 pub use triage::FailureTriage;
+mod sweep;
+pub use sweep::{
+    BoundaryCandidate, BoundarySweepOutcome, BoundarySweepReport, audit_fail_closed_sweep,
+};
 mod metamorphic;
 pub use metamorphic::{
     METAMORPHIC_EULER_DEGREES, METAMORPHIC_QUATERNION, METAMORPHIC_SCALES, METAMORPHIC_TRANSLATION,

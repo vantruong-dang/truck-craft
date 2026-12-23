@@ -32,8 +32,8 @@ use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::shell_solid;
 use truck_craft_verify::{
-    MeasurementReference, STEP_MEASUREMENT_TOLERANCE, antipodal_winding_report,
-    self_intersection_count, shared_edge_watertightness,
+    BoundaryCandidate, MeasurementReference, STEP_MEASUREMENT_TOLERANCE, antipodal_winding_report,
+    audit_fail_closed_sweep, self_intersection_count, shared_edge_watertightness,
 };
 
 macro_rules! case {
@@ -179,6 +179,16 @@ pub fn cases() -> Vec<BenchCase> {
             "brep410_elliptic_hole",
             "brep-bench PR #410 repro: 24x16x8 block with an elliptic through hole (1e-6 exact measure)",
             brep410_elliptic_hole
+        ),
+        case!(
+            "brep410_aslant_drill_turn90",
+            "brep-bench holdout repro: 10-cube drilled aslant at tilt 18 deg, turn 90/89.99991/90.00009 deg (1e-6 STEP measure + GWN)",
+            brep410_aslant_drill_turn90
+        ),
+        case!(
+            "brep410_two_balls_common_tiny",
+            "brep-bench holdout repro: two-balls common at two thin-lens probes (1e-6 STEP measure, orientation and boundary sweep)",
+            brep410_two_balls_common_tiny
         ),
     ]
 }
@@ -1485,4 +1495,119 @@ fn brep410_elliptic_hole() -> Result<(), String> {
             centroid: None,
         },
     )
+}
+
+fn brep410_aslant_drill_turn90() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let tilt_deg = 18.0_f64;
+    let tilt = tilt_deg.to_radians();
+    let radius = 1.926_118_566_f64;
+    let height = 10.0_f64;
+    let length = 2.0 * ((height / 2.0 + radius * tilt.sin()) / tilt.cos() + 1.0);
+    let center = [5.0_f64, 5.0, height / 2.0];
+    for (probe_index, turn_deg) in [90.0_f64, 89.999_91, 90.000_09].into_iter().enumerate() {
+        let turn = turn_deg.to_radians();
+        let axis = [tilt.sin() * turn.cos(), tilt.sin() * turn.sin(), tilt.cos()];
+        let origin = [
+            center[0] - axis[0] * length / 2.0,
+            center[1] - axis[1] * length / 2.0,
+            center[2] - axis[2] * length / 2.0,
+        ];
+        let drill = v011_cylinder(origin, axis, radius, length)
+            .map_err(|error| format!("aslant drill turn {turn_deg:.5} cylinder failed: {error}"))?;
+        let tolerance = v011_boolean_tolerance(&block, &drill);
+        let solid = difference(&block, &drill, tolerance).map_err(|error| {
+            format!(
+                "aslant drill turn {turn_deg:.5}: Boolean cut refused: {}",
+                describe_error(&error)
+            )
+        })?;
+        crate::check::verify_step_reload_audit(
+            &format!("brep410 aslant drill turn {turn_deg:.5}"),
+            &format!("brep410_aslant_drill_turn90_{probe_index}"),
+            &solid,
+            &MeasurementReference {
+                volume: Some(877.455_154_69),
+                surface_area: Some(702.742_310_765),
+                centroid: None,
+            },
+            STEP_MEASUREMENT_TOLERANCE,
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TwoBallsProbe {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+const TWO_BALLS_PROBES: [TwoBallsProbe; 2] = [
+    TwoBallsProbe {
+        x: -8.810_344,
+        y: 0.249_710_436_1,
+        z: 0.191_082_142_2,
+    },
+    TwoBallsProbe {
+        x: 4.231,
+        y: 7.748_030_903,
+        z: 0.005_933_128_256,
+    },
+];
+
+fn two_balls_expected(probe: TwoBallsProbe) -> (f64, f64) {
+    let outer_radius = 5.511_f64;
+    let inner_radius = 3.317_f64;
+    let distance = (probe.x * probe.x + probe.y * probe.y + probe.z * probe.z).sqrt();
+    let t = (distance * distance + outer_radius * outer_radius - inner_radius * inner_radius)
+        / (2.0 * distance.max(1.0e-12));
+    let h1 = (outer_radius - t).clamp(0.0, 2.0 * outer_radius);
+    let h2 = (inner_radius - (distance - t)).clamp(0.0, 2.0 * inner_radius);
+    let volume = PI * h1 * h1 * (3.0 * outer_radius - h1) / 3.0
+        + PI * h2 * h2 * (3.0 * inner_radius - h2) / 3.0;
+    let area = 2.0 * PI * outer_radius * h1 + 2.0 * PI * inner_radius * h2;
+    (volume, area)
+}
+
+fn brep410_two_balls_common_tiny() -> Result<(), String> {
+    let outer = v011_sphere([0.0, 0.0, 0.0], 5.511)?;
+    let parameters: Vec<f64> = TWO_BALLS_PROBES.iter().map(|probe| probe.x).collect();
+    let report = audit_fail_closed_sweep(&parameters, 1.0e-6, |x| {
+        let (probe_index, probe) = TWO_BALLS_PROBES
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, probe)| probe.x.to_bits() == x.to_bits())
+            .ok_or_else(|| format!("unknown two-balls probe x={x}"))?;
+        let expected = two_balls_expected(probe);
+        let inner = v011_sphere([probe.x, probe.y, probe.z], 3.317)?;
+        let tolerance = v011_boolean_tolerance(&outer, &inner);
+        let solid = match and(&outer, &inner, tolerance) {
+            Ok(solid) => solid,
+            Err(error) => {
+                let reason = format!(
+                    "two-balls probe {probe_index} intersection refused: {}",
+                    describe_error(&error)
+                );
+                if probe_index == 0 {
+                    // The orientation probe must build a solid and survive
+                    // STEP reload; a refusal is not enough for acceptance.
+                    return Ok((BoundaryCandidate::new(f64::NAN, f64::NAN, false), expected));
+                }
+                return Err(reason);
+            }
+        };
+        match crate::check::step_reload_boundary_candidate(
+            &format!("brep410 two-balls probe {probe_index}"),
+            &format!("brep410_two_balls_probe_{probe_index}"),
+            &solid,
+            expected,
+        ) {
+            Ok(candidate) => Ok(candidate),
+            Err(_) => Ok((BoundaryCandidate::new(f64::NAN, f64::NAN, false), expected)),
+        }
+    })?;
+    report.into_result("brep410 two-balls common tiny")
 }
