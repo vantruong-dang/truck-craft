@@ -295,6 +295,21 @@ where
     }
 }
 
+fn transformed_normal<T>(transform: &T, normal: Vector3) -> Vector3
+where
+    T: Transform<Point3>,
+{
+    // For linear map M, M^{-T} n is proportional to the cofactor matrix
+    // applied to n. The normalized direction therefore needs only the
+    // three linear-image basis vectors, avoiding a matrix inverse and
+    // determinant per vertex.
+    let c0 = transform.transform_vector(Vector3::unit_x());
+    let c1 = transform.transform_vector(Vector3::unit_y());
+    let c2 = transform.transform_vector(Vector3::unit_z());
+    let cofactor_n = c1.cross(c2) * normal.x + c2.cross(c0) * normal.y + c0.cross(c1) * normal.z;
+    cofactor_n.normalize()
+}
+
 impl<S, T> ParametricSurface3D for Processor<S, T>
 where
     S: ParametricSurface3D,
@@ -302,15 +317,26 @@ where
 {
     #[inline(always)]
     fn normal(&self, u: f64, v: f64) -> Self::Vector {
-        let transtrans = self.transform.transpose();
         let n = match self.orientation {
             true => self.entity.normal(u, v),
             false => -self.entity.normal(v, u),
         };
-        let n = transtrans
-            .inverse_transform_vector(n)
-            .expect("invalid transform");
-        (n / self.transform.determinant()).normalize()
+        transformed_normal(&self.transform, n)
+    }
+
+    #[inline(always)]
+    fn evaluate_with_normal(&self, u: f64, v: f64) -> (Point3, Vector3) {
+        let (point, normal) = match self.orientation {
+            true => self.entity.evaluate_with_normal(u, v),
+            false => {
+                let (point, normal) = self.entity.evaluate_with_normal(v, u);
+                (point, -normal)
+            }
+        };
+        (
+            self.transform.transform_point(point),
+            transformed_normal(&self.transform, normal),
+        )
     }
 }
 

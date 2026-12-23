@@ -136,29 +136,29 @@ impl<C: ParametricCurve3D> ParametricSurface for RevolutionSurface<C> {
 impl<C: ParametricCurve3D + BoundedCurve> ParametricSurface3D for RevolutionSurface<C> {
     #[inline(always)]
     fn normal(&self, u: f64, v: f64) -> Vector3 {
+        self.evaluate_with_normal(u, v).1
+    }
+
+    #[inline(always)]
+    fn evaluate_with_normal(&self, u: f64, v: f64) -> (Point3, Vector3) {
+        let origin = self.origin();
+        let rotation = self.revolution.rotation_matrix(v);
+        let curve_point = self.curve.evaluate(u);
+        let radial = curve_point - origin;
+        let point = origin + rotation * radial;
+        let mut uder = rotation * self.curve.derivative(u);
+        let mut vder = from_axis_angle_derivation(1, self.axis(), Rad(v)) * radial;
         let (u0, u1) = self.curve.range_tuple();
-        let (uder, vder) = if u.near(&u0) {
-            let pt = self.curve.evaluate(u);
-            let radius = self.axis().cross(pt - self.origin());
-            if radius.so_small() {
-                let uder = self.curve.derivative(u);
-                (uder, self.axis().cross(uder))
-            } else {
-                (self.derivative_u(u, v), self.derivative_v(u, v))
-            }
-        } else if u.near(&u1) {
-            let pt = self.curve.evaluate(u);
-            let radius = self.axis().cross(pt - self.origin());
-            if radius.so_small() {
-                let uder = self.curve.derivative(u);
-                (uder, uder.cross(self.axis()))
-            } else {
-                (self.derivative_u(u, v), self.derivative_v(u, v))
-            }
-        } else {
-            (self.derivative_u(u, v), self.derivative_v(u, v))
-        };
-        uder.cross(vder).normalize()
+        if u.near(&u0) && self.axis().cross(radial).so_small() {
+            let derivative = self.curve.derivative(u);
+            uder = derivative;
+            vder = self.axis().cross(derivative);
+        } else if u.near(&u1) && self.axis().cross(radial).so_small() {
+            let derivative = self.curve.derivative(u);
+            uder = derivative;
+            vder = derivative.cross(self.axis());
+        }
+        (point, uder.cross(vder).normalize())
     }
 }
 

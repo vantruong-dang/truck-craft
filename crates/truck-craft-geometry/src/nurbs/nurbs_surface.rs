@@ -1,5 +1,6 @@
 use super::*;
 use algo::surface::{SearchNearestParameterVector, SearchParameterVector};
+use truck_craft_core::newton::{self, CalcOutput};
 
 impl<V> NurbsSurface<V> {
     /// constructor
@@ -729,11 +730,39 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> ParametricSurfa
     }
     #[inline(always)]
     fn derivative_u(&self, u: f64, v: f64) -> Self::Vector {
-        rational_derivative(&[self.0.evaluate(u, v), self.0.derivative_u(u, v)])
+        let (degree_u, degree_v) = self.0.degrees();
+        let (knot_u, knot_v) = &self.0.knot_vecs;
+        if degree_u == 0
+            || degree_v == 0
+            || knot_u[0] == knot_u[knot_u.len() - 1]
+            || knot_v[0] == knot_v[knot_v.len() - 1]
+        {
+            rational_derivative(&[self.0.evaluate(u, v), self.0.derivative_u(u, v)])
+        } else {
+            let (basis_u0, basis_u1) = knot_u.bspline_basis_and_derivative(degree_u, u);
+            let basis_v0 = knot_v.bspline_basis_functions(degree_v, 0, v);
+            let point = self.0.combine_basis(&basis_u0, &basis_v0);
+            let derivative = self.0.combine_basis(&basis_u1, &basis_v0);
+            rational_derivative(&[point, derivative])
+        }
     }
     #[inline(always)]
     fn derivative_v(&self, u: f64, v: f64) -> <V::Point as EuclideanSpace>::Diff {
-        rational_derivative(&[self.0.evaluate(u, v), self.0.derivative_v(u, v)])
+        let (degree_u, degree_v) = self.0.degrees();
+        let (knot_u, knot_v) = &self.0.knot_vecs;
+        if degree_u == 0
+            || degree_v == 0
+            || knot_u[0] == knot_u[knot_u.len() - 1]
+            || knot_v[0] == knot_v[knot_v.len() - 1]
+        {
+            rational_derivative(&[self.0.evaluate(u, v), self.0.derivative_v(u, v)])
+        } else {
+            let basis_u0 = knot_u.bspline_basis_functions(degree_u, 0, u);
+            let (basis_v0, basis_v1) = knot_v.bspline_basis_and_derivative(degree_v, v);
+            let point = self.0.combine_basis(&basis_u0, &basis_v0);
+            let derivative = self.0.combine_basis(&basis_u0, &basis_v1);
+            rational_derivative(&[point, derivative])
+        }
     }
     #[inline(always)]
     fn derivative_uu(&self, u: f64, v: f64) -> <V::Point as EuclideanSpace>::Diff {
@@ -766,12 +795,33 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> ParametricSurfa
 
 impl ParametricSurface3D for NurbsSurface<Vector4> {
     fn normal(&self, u: f64, v: f64) -> Vector3 {
-        let pt = self.0.evaluate(u, v);
-        let ud = self.0.derivative_u(u, v);
-        let vd = self.0.derivative_v(u, v);
+        self.evaluate_with_normal(u, v).1
+    }
+
+    fn evaluate_with_normal(&self, u: f64, v: f64) -> (Point3, Vector3) {
+        let (degree_u, degree_v) = self.0.degrees();
+        let (knot_u, knot_v) = &self.0.knot_vecs;
+        let u_degenerate = knot_u[0] == knot_u[knot_u.len() - 1];
+        let v_degenerate = knot_v[0] == knot_v[knot_v.len() - 1];
+        let (pt, ud, vd) = if u_degenerate || v_degenerate || degree_u == 0 || degree_v == 0 {
+            (
+                self.0.evaluate(u, v),
+                self.0.derivative_u(u, v),
+                self.0.derivative_v(u, v),
+            )
+        } else {
+            let (basis_u0, basis_u1) = knot_u.bspline_basis_and_derivative(degree_u, u);
+            let (basis_v0, basis_v1) = knot_v.bspline_basis_and_derivative(degree_v, v);
+            (
+                self.0.combine_basis(&basis_u0, &basis_v0),
+                self.0.combine_basis(&basis_u1, &basis_v0),
+                self.0.combine_basis(&basis_u0, &basis_v1),
+            )
+        };
+        let point = pt.to_point();
         let n = rational_derivative(&[pt, ud]).cross(rational_derivative(&[pt, vd]));
         if n.magnitude2() > TOLERANCE2 {
-            return n.normalize();
+            return (point, n.normalize());
         }
         // Degenerate point (e.g. pole of a revolution surface).
         // Sample nearby non-degenerate points and average their normals.
@@ -799,11 +849,12 @@ impl ParametricSurface3D for NurbsSurface<Vector4> {
                 count += 1;
             }
         }
-        if count > 0 {
+        let normal = if count > 0 {
             (sum / count as f64).normalize()
         } else {
             Vector3::unit_z()
-        }
+        };
+        (point, normal)
     }
 }
 
@@ -1085,7 +1136,40 @@ where
                 self.presearch_separable(point, self.range_tuple(), PRESEARCH_DIVISION)
             }
         };
-        algo::surface::search_parameter(self, point, hint, trials)
+        let (degree_u, degree_v) = self.0.degrees();
+        let (knot_u, knot_v) = &self.0.knot_vecs;
+        if degree_u == 0
+            || degree_v == 0
+            || knot_u[0] == knot_u[knot_u.len() - 1]
+            || knot_v[0] == knot_v[knot_v.len() - 1]
+        {
+            return algo::surface::search_parameter(self, point, hint, trials);
+        }
+        let function = |param: Vector2| {
+            let (basis_u0, basis_u1) = knot_u.bspline_basis_and_derivative(degree_u, param.x);
+            let (basis_v0, basis_v1) = knot_v.bspline_basis_and_derivative(degree_v, param.y);
+            let homogeneous = self.0.combine_basis(&basis_u0, &basis_v0);
+            let homogeneous_u = self.0.combine_basis(&basis_u1, &basis_v0);
+            let homogeneous_v = self.0.combine_basis(&basis_u0, &basis_v1);
+            let diff = homogeneous.to_point() - point;
+            let derivative_u = rational_derivative(&[homogeneous, homogeneous_u]);
+            let derivative_v = rational_derivative(&[homogeneous, homogeneous_v]);
+            CalcOutput {
+                value: Vector2::new(derivative_u.dot(diff), derivative_v.dot(diff)),
+                derivation: Matrix2::new(
+                    derivative_u.dot(derivative_u),
+                    derivative_u.dot(derivative_v),
+                    derivative_u.dot(derivative_v),
+                    derivative_v.dot(derivative_v),
+                ),
+            }
+        };
+        newton::solve(function, Vector2::new(hint.0, hint.1), trials)
+            .ok()
+            .and_then(|param| {
+                let (u, v) = (param.x, param.y);
+                self.subs(u, v).near(&point).then_some((u, v))
+            })
     }
 }
 

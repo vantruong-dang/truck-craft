@@ -309,6 +309,90 @@ impl KnotVector {
         Ok(BasisWindow::new(start, eval, n - degree))
     }
 
+    /// Computes the value and first-derivative basis windows together.
+    ///
+    /// The recurrence is split at degree `degree - 1`, so both outputs use the
+    /// same arithmetic as two separate rank-0 and rank-1 calls.
+    pub(crate) fn bspline_basis_and_derivative(
+        &self,
+        degree: usize,
+        t: f64,
+    ) -> (BasisWindow, BasisWindow) {
+        match self.try_bspline_basis_and_derivative(degree, t) {
+            Ok(got) => got,
+            Err(error) => panic!("{}", error),
+        }
+    }
+
+    fn try_bspline_basis_and_derivative(
+        &self,
+        degree: usize,
+        t: f64,
+    ) -> Result<(BasisWindow, BasisWindow)> {
+        if degree == 0 {
+            let value = self.try_bspline_basis_functions(degree, 0, t)?;
+            return Ok((value, BasisWindow::empty(self.len() - 1 - degree)));
+        }
+        let n = self.len() - 1;
+        if self[0] == self[n] {
+            return Err(Error::ZeroRange);
+        } else if n < degree {
+            return Err(Error::TooLargeDegree(n + 1, degree));
+        }
+        let idx = {
+            let idx = self
+                .floor(t)
+                // SAFETY: `self[0]` is always in the knot vector, so `floor` succeeds.
+                .unwrap_or_else(|| self.floor(self[0]).unwrap());
+            if idx == n {
+                n.saturating_sub(self.strict_multiplicity(n))
+            } else {
+                idx
+            }
+        };
+        let start = idx.saturating_sub(degree);
+        let mut eval: SmallVec<[f64; 32]> = smallvec::smallvec![0.0; degree + 2];
+        eval[idx - start] = 1.0;
+        for k in 1..degree {
+            let base = idx.saturating_sub(k);
+            let delta = self[base + k] - self[base];
+            let mut a = inv_or_zero_strict(delta) * (t - self[base]);
+            for i in base..=usize::min(idx, n - k - 1) {
+                let delta = self[i + k + 1] - self[i + 1];
+                let b = inv_or_zero_strict(delta) * (self[i + k + 1] - t);
+                let j = i - start;
+                eval[j] = a * eval[j] + b * eval[j + 1];
+                a = 1.0 - b;
+            }
+        }
+        let mut der = eval.clone();
+        let base = idx.saturating_sub(degree);
+        let delta = self[base + degree] - self[base];
+        let mut a = inv_or_zero_strict(delta);
+        for i in base..=usize::min(idx, n - degree - 1) {
+            let delta = self[i + degree + 1] - self[i + 1];
+            let b = inv_or_zero_strict(delta);
+            let j = i - start;
+            der[j] = (a * der[j] - b * der[j + 1]) * degree as f64;
+            a = b;
+        }
+        let mut a = inv_or_zero_strict(delta) * (t - self[base]);
+        for i in base..=usize::min(idx, n - degree - 1) {
+            let delta = self[i + degree + 1] - self[i + 1];
+            let b = inv_or_zero_strict(delta) * (self[i + degree + 1] - t);
+            let j = i - start;
+            eval[j] = a * eval[j] + b * eval[j + 1];
+            a = 1.0 - b;
+        }
+        let len = usize::min(degree + 1, (n - degree) - start);
+        eval.truncate(len);
+        der.truncate(len);
+        Ok((
+            BasisWindow::new(start, eval, n - degree),
+            BasisWindow::new(start, der, n - degree),
+        ))
+    }
+
     #[doc(hidden)]
     pub fn maximum_points(&self, degree: usize) -> Vec<f64> {
         let n = self.len();

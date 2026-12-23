@@ -232,6 +232,15 @@ pub trait ParametricSurface3D: ParametricSurface<Point = Point3, Vector = Vector
             .cross(self.derivative_v(u, v))
             .normalize()
     }
+    /// Returns both the surface point and its unit normal at `(u, v)`.
+    ///
+    /// The default implementation calls [`Self::evaluate`] and [`Self::normal`].
+    /// Tensor-product and transformed carriers override this to share the basis
+    /// windows or transform work between the two results.
+    #[inline]
+    fn evaluate_with_normal(&self, u: f64, v: f64) -> (Point3, Vector3) {
+        (self.evaluate(u, v), self.normal(u, v))
+    }
     /// Returns the derivation by `u` of the normal vector at `(u, v)`.
     fn normal_uder(&self, u: f64, v: f64) -> Vector3 {
         let uder = self.derivative_u(u, v);

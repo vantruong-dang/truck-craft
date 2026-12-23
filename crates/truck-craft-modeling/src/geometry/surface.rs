@@ -73,6 +73,11 @@ impl ParametricSurface3D for Surface {
     fn normal(&self, u: f64, v: f64) -> Vector3 {
         derive_surface_method!(self, ParametricSurface3D::normal, u, v)
     }
+
+    #[inline(always)]
+    fn evaluate_with_normal(&self, u: f64, v: f64) -> (Point3, Vector3) {
+        derive_surface_method!(self, ParametricSurface3D::evaluate_with_normal, u, v)
+    }
 }
 
 /// Trials the analytic containment test allows its inverse map, matching
