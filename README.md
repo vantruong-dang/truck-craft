@@ -79,7 +79,7 @@ Bold cells highlight where `truck-craft v0.1.1` matches or leads peer open-sourc
 | **Suite K** | Multi-stage CAD acid tests | **2 / 4** | 4-stage `block → hole → blend → pocket` & 3-stage `NURBS loft → cut → recut` PASS |
 | **Suite M** | Architectural massing (`MassingCraft`) | **8 / 8** (100%) | Stepped tower, B-spline loft core cut, spherical dome cut |
 
-Public benchmark runners: `brep-bench` **54 pass / 4 wrong** (0 regressions vs `0.1.0`); `cad-acid-tests` **13 pass** (0 regressions vs `0.1.0`).
+External benchmark runners on `truck-craft 0.1.1` (crates.io): [`bmander/brep-bench`](https://github.com/bmander/brep-bench/pull/410) **83 pass / 5 wrong / 34 refused** on 122 implemented cases (582 stubs, 1 locked on the 705-case suite; baseline was 30 pass / 20 wrong on 75 cases at `0.1.0`, and 54 pass / 4 wrong on the same 75 cases at `0.1.1`); [`theironchef/cad-acid-tests`](https://github.com/theironchef/cad-acid-tests/pull/3) **15 / 72 stages pass**, up from 13/72 at `0.1.0` (`acid-6` stage 1 and `acid-7` stage 1 now pass).
 
 ### Head-to-Head Shelling & Vertex Blend (`truck-craft v0.1.1` vs SolidCraft `0.68.0`)
 
