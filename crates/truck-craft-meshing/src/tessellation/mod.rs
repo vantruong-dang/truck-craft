@@ -154,6 +154,10 @@ pub struct CompressedShellTessellation {
 pub trait MeshedShape {
     /// Converts tessellated shape into polygon.
     fn to_polygon(&self) -> PolygonMesh;
+    /// Appends this shape's polygons into an existing polygon mesh.
+    fn append_to_polygon(&self, polygon: &mut PolygonMesh) {
+        polygon.merge(self.to_polygon());
+    }
 }
 
 pub use triangulation::ExactTrimBoundary2D;
@@ -272,25 +276,44 @@ pub fn shell_to_polygon_strict<C: PolylineableCurve, S: MeshableSurface>(
 impl MeshedShape for Shell<Point3, PolylineCurve, PolygonMesh> {
     fn to_polygon(&self) -> PolygonMesh {
         let mut polygon = PolygonMesh::default();
-        self.face_iter().for_each(|face| {
-            polygon.merge(face.oriented_surface());
-        });
+        self.append_to_polygon(&mut polygon);
         polygon
+    }
+
+    fn append_to_polygon(&self, polygon: &mut PolygonMesh) {
+        self.face_iter().for_each(|face| {
+            if face.orientation() {
+                face.with_surface(|surface| polygon.merge_ref(surface));
+            } else {
+                face.with_surface(|surface| polygon.merge_inverted_ref(surface));
+            }
+        });
     }
 }
 
 impl MeshedShape for Shell<Point3, PolylineCurve, Option<PolygonMesh>> {
     fn to_polygon(&self) -> PolygonMesh {
         let mut polygon = PolygonMesh::default();
+        self.append_to_polygon(&mut polygon);
+        polygon
+    }
+
+    fn append_to_polygon(&self, polygon: &mut PolygonMesh) {
         self.face_iter().for_each(|face| {
-            if let Some(mut poly) = face.surface() {
-                if !face.orientation() {
-                    poly.invert();
-                }
-                polygon.merge(poly);
+            if face.orientation() {
+                face.with_surface(|surface| {
+                    if let Some(poly) = surface {
+                        polygon.merge_ref(poly);
+                    }
+                });
+            } else {
+                face.with_surface(|surface| {
+                    if let Some(poly) = surface {
+                        polygon.merge_inverted_ref(poly);
+                    }
+                });
             }
         });
-        polygon
     }
 }
 
@@ -300,36 +323,48 @@ where
 {
     fn to_polygon(&self) -> PolygonMesh {
         let mut polygon = PolygonMesh::default();
-        self.boundaries().iter().for_each(|shell| {
-            polygon.merge(shell.to_polygon());
-        });
+        self.append_to_polygon(&mut polygon);
         polygon
+    }
+
+    fn append_to_polygon(&self, polygon: &mut PolygonMesh) {
+        self.boundaries()
+            .iter()
+            .for_each(|shell| shell.append_to_polygon(polygon));
     }
 }
 
 impl MeshedShape for CompressedShell<Point3, PolylineCurve, PolygonMesh> {
     fn to_polygon(&self) -> PolygonMesh {
         let mut polygon = PolygonMesh::default();
-        self.faces.iter().for_each(|face| match face.orientation {
-            true => polygon.merge(face.surface.clone()),
-            false => polygon.merge(face.surface.inverse()),
-        });
+        self.append_to_polygon(&mut polygon);
         polygon
+    }
+
+    fn append_to_polygon(&self, polygon: &mut PolygonMesh) {
+        self.faces.iter().for_each(|face| match face.orientation {
+            true => polygon.merge_ref(&face.surface),
+            false => polygon.merge_inverted_ref(&face.surface),
+        });
     }
 }
 
 impl MeshedShape for CompressedShell<Point3, PolylineCurve, Option<PolygonMesh>> {
     fn to_polygon(&self) -> PolygonMesh {
         let mut polygon = PolygonMesh::default();
+        self.append_to_polygon(&mut polygon);
+        polygon
+    }
+
+    fn append_to_polygon(&self, polygon: &mut PolygonMesh) {
         self.faces.iter().for_each(|face| {
             if let Some(surface) = &face.surface {
                 match face.orientation {
-                    true => polygon.merge(surface.clone()),
-                    false => polygon.merge(surface.inverse()),
+                    true => polygon.merge_ref(surface),
+                    false => polygon.merge_inverted_ref(surface),
                 }
             }
         });
-        polygon
     }
 }
 
@@ -339,10 +374,14 @@ where
 {
     fn to_polygon(&self) -> PolygonMesh {
         let mut polygon = PolygonMesh::default();
-        self.boundaries.iter().for_each(|shell| {
-            polygon.merge(shell.to_polygon());
-        });
+        self.append_to_polygon(&mut polygon);
         polygon
+    }
+
+    fn append_to_polygon(&self, polygon: &mut PolygonMesh) {
+        self.boundaries
+            .iter()
+            .for_each(|shell| shell.append_to_polygon(polygon));
     }
 }
 

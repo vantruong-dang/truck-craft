@@ -137,6 +137,84 @@ impl PolygonMesh {
         self.attributes.normals.extend(mesh.attributes.normals);
         self.faces.naive_concat(mesh.faces);
     }
+
+    /// Appends a copy of `mesh` to `self`, offsetting its indices.
+    pub fn merge_ref(&mut self, mesh: &PolygonMesh) {
+        self.merge_ref_impl(mesh, false);
+    }
+
+    /// Appends a reversed copy of `mesh` to `self`, offsetting its indices.
+    pub fn merge_inverted_ref(&mut self, mesh: &PolygonMesh) {
+        self.merge_ref_impl(mesh, true);
+    }
+
+    fn merge_ref_impl(&mut self, mesh: &PolygonMesh, invert: bool) {
+        let n_pos = self.positions().len();
+        let n_uv = self.uv_coords().len();
+        let n_nor = self.normals().len();
+        let shift = |v: &mut StandardVertex| {
+            v.pos += n_pos;
+            v.uv = v.uv.map(|uv| uv + n_uv);
+            v.nor = v.nor.map(|nor| nor + n_nor);
+        };
+        self.attributes
+            .positions
+            .reserve(mesh.attributes.positions.len());
+        self.attributes
+            .positions
+            .extend_from_slice(&mesh.attributes.positions);
+        self.attributes
+            .uv_coords
+            .reserve(mesh.attributes.uv_coords.len());
+        self.attributes
+            .uv_coords
+            .extend_from_slice(&mesh.attributes.uv_coords);
+        let nor_start = self.attributes.normals.len();
+        self.attributes
+            .normals
+            .extend_from_slice(&mesh.attributes.normals);
+        if invert {
+            self.attributes.normals[nor_start..]
+                .iter_mut()
+                .for_each(|normal| *normal = -*normal);
+        }
+        let tri_start = self.faces.tri_faces.len();
+        self.faces
+            .tri_faces
+            .extend_from_slice(&mesh.faces.tri_faces);
+        self.faces.tri_faces[tri_start..]
+            .iter_mut()
+            .for_each(|face| {
+                face.iter_mut().for_each(&shift);
+                if invert {
+                    face.reverse();
+                }
+            });
+        let quad_start = self.faces.quad_faces.len();
+        self.faces
+            .quad_faces
+            .extend_from_slice(&mesh.faces.quad_faces);
+        self.faces.quad_faces[quad_start..]
+            .iter_mut()
+            .for_each(|face| {
+                face.iter_mut().for_each(&shift);
+                if invert {
+                    face.reverse();
+                }
+            });
+        let other_start = self.faces.other_faces.len();
+        self.faces
+            .other_faces
+            .extend(mesh.faces.other_faces.iter().cloned());
+        self.faces.other_faces[other_start..]
+            .iter_mut()
+            .for_each(|face| {
+                face.iter_mut().for_each(&shift);
+                if invert {
+                    face.reverse();
+                }
+            });
+    }
     /// Creates the bounding box of the polygon mesh.
     #[inline(always)]
     pub fn bounding_box(&self) -> BoundingBox<Point3> {
