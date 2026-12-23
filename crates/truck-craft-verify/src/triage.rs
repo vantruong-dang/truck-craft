@@ -21,6 +21,8 @@ pub enum FailureTriage {
     DegenerateAxisFace,
     /// In-memory trimming or TCB verification cracked while STEP still parsed.
     InMemTrimCrack,
+    /// A boundary sweep point returned Ok but failed sign, measure or shell checks.
+    SilentWrongBoundary,
     /// The case failed because of a budget timeout or excessive bloat.
     PerfBloat,
     /// A Boolean result had no boundary shells at all.
@@ -41,6 +43,7 @@ impl FailureTriage {
             Self::StepRtOrientation => "STEP_RT_ORIENTATION",
             Self::DegenerateAxisFace => "DEGENERATE_AXIS_FACE",
             Self::InMemTrimCrack => "IN_MEM_TRIM_CRACK",
+            Self::SilentWrongBoundary => "SILENT_WRONG_BOUNDARY",
             Self::PerfBloat => "PERF_BLOAT",
             Self::BooleanNoBoundary => "BOOLEAN_NO_BOUNDARY",
             Self::BooleanOpenShell => "BOOLEAN_OPEN_SHELL",
@@ -58,6 +61,8 @@ impl FailureTriage {
             Self::StepRtDrift
         } else if lower.contains("step_rt_orientation") {
             Self::StepRtOrientation
+        } else if lower.contains("silent_wrong_boundary") {
+            Self::SilentWrongBoundary
         } else if lower.contains("inside out")
             || lower.contains("inside-out")
             || lower.contains("is inverted")
@@ -157,6 +162,10 @@ mod tests {
         assert_eq!(
             FailureTriage::classify("[STEP_RT_ORIENTATION] pass 2 zero-region faces", None),
             FailureTriage::StepRtOrientation
+        );
+        assert_eq!(
+            FailureTriage::classify("[SILENT_WRONG_BOUNDARY] point returned Ok", None),
+            FailureTriage::SilentWrongBoundary
         );
         assert_eq!(
             FailureTriage::classify("something unexpected", None),

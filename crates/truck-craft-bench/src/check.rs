@@ -1,5 +1,6 @@
 //! Shared invariant checks and solid constructors for benchmark cases.
 
+use crate::brep_measure::audit_solid_measurements;
 use std::cell::RefCell;
 use std::result::Result;
 use std::time::Instant;
@@ -8,9 +9,10 @@ use truck_craft_modeling::*;
 use truck_craft_solid::ShapeOpsError;
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_verify::{
-    AntipodalWindingReport, TriangleMesh, WatertightnessReport, antipodal_winding_report,
-    scale_relative_tolerance, self_intersection_count, shared_edge_watertightness,
-    verify_shells_with_geometry, weld_triangle_mesh,
+    AntipodalWindingReport, BoundaryCandidate, MeasurementReference, STEP_MEASUREMENT_TOLERANCE,
+    TriangleMesh, WatertightnessReport, antipodal_winding_report, scale_relative_tolerance,
+    self_intersection_count, shared_edge_watertightness, verify_shells_with_geometry,
+    weld_triangle_mesh,
 };
 
 use crate::PhaseTimings;
@@ -554,6 +556,122 @@ where
     E: std::fmt::Display,
 {
     task().map_err(|error| format!("{label}: {error}"))
+}
+
+/// Writes one solid to STEP and re-imports it without the healing sweep.
+pub(crate) fn step_roundtrip_clean(name: &str, solid: &Solid) -> Result<Solid, String> {
+    let path = crate::cases::suite_g::write_step(name, solid)?;
+    let bodies = crate::step_load::load_step_bodies_clean(&path)?;
+    if bodies.len() != 1 {
+        return Err(format!(
+            "{name}: STEP reload produced {} bodies, expected 1",
+            bodies.len()
+        ));
+    }
+    bodies
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("{name}: STEP reload produced no body"))
+}
+
+/// Checks that the scale-relative Antipodal winding probes are clean and non-negative.
+pub(crate) fn antipodal_is_clean(solid: &Solid) -> bool {
+    let tolerance = 0.01_f64.min(scale_relative_tolerance(solid_extent(solid)));
+    let mesh = triangle_mesh(solid, tolerance);
+    let report = time_phase(PhaseKind::Gwn, || antipodal_winding_report(&mesh, 0.0, 256));
+    report.is_consistent(0.05) && report.min_winding >= -1.0e-6 && report.sampled_faces > 0
+}
+
+fn format_measurement_failure(
+    label: &str,
+    stage: &str,
+    audit: &truck_craft_verify::MeasurementAudit,
+) -> String {
+    let measured = audit.measured.map_or_else(
+        || "unmeasured".to_owned(),
+        |measured| {
+            format!(
+                "volume={:.12}, area={:.12}",
+                measured.volume, measured.surface_area
+            )
+        },
+    );
+    format!(
+        "{label}: {stage} measurement audit failed at relative tolerance {:.0e} ({measured}): {}",
+        audit.tolerance,
+        audit.failures.join("; ")
+    )
+}
+
+/// Runs the 1e-6 measurement audit on the solid and its clean STEP reload, plus GWN.
+pub(crate) fn verify_step_reload_audit(
+    label: &str,
+    name: &str,
+    solid: &Solid,
+    reference: &MeasurementReference,
+    tolerance: f64,
+) -> Result<(), String> {
+    let original = audit_solid_measurements(solid, reference, tolerance);
+    if !original.passed {
+        return Err(format_measurement_failure(label, "in-memory", &original));
+    }
+    if original
+        .measured
+        .is_some_and(|measured| !(measured.volume.is_finite() && measured.volume > 0.0))
+    {
+        return Err(format!("{label}: in-memory signed_volume is not positive"));
+    }
+    if !antipodal_is_clean(solid) {
+        return Err(format!("{label}: in-memory antipodal-gwn is not clean"));
+    }
+    let reloaded = step_roundtrip_clean(name, solid)?;
+    let audit = audit_solid_measurements(&reloaded, reference, tolerance);
+    if !audit.passed {
+        return Err(format_measurement_failure(label, "STEP reload", &audit));
+    }
+    if audit
+        .measured
+        .is_some_and(|measured| !(measured.volume.is_finite() && measured.volume > 0.0))
+    {
+        return Err(format!(
+            "{label}: STEP reload signed_volume is not positive"
+        ));
+    }
+    if !antipodal_is_clean(&reloaded) {
+        return Err(format!("{label}: STEP reload antipodal-gwn is not clean"));
+    }
+    Ok(())
+}
+
+/// Measures a clean STEP reload as a fail-closed sweep candidate.
+///
+/// A STEP export/reload error is returned as `Err` (the caller may map it to
+/// a silent-wrong candidate when the in-memory build returned `Ok`).
+pub(crate) fn step_reload_boundary_candidate(
+    label: &str,
+    name: &str,
+    solid: &Solid,
+    expected: (f64, f64),
+) -> Result<(BoundaryCandidate, (f64, f64)), String> {
+    let reloaded =
+        step_roundtrip_clean(name, solid).map_err(|error| format!("{label}: {error}"))?;
+    let reference = MeasurementReference {
+        volume: Some(expected.0),
+        surface_area: Some(expected.1),
+        centroid: None,
+    };
+    let audit = audit_solid_measurements(&reloaded, &reference, STEP_MEASUREMENT_TOLERANCE);
+    let candidate = audit.measured.map_or_else(
+        || BoundaryCandidate::new(f64::NAN, f64::NAN, false),
+        |measured| {
+            BoundaryCandidate::new(
+                measured.volume,
+                measured.surface_area,
+                audit.zero_region_face_loops == 0 && antipodal_is_clean(&reloaded),
+            )
+        },
+    );
+    Ok((candidate, expected))
 }
 
 /// Returns a skip result with a stable reason.
