@@ -137,6 +137,58 @@ impl MetamorphicTransform {
         Some([transformed.x, transformed.y, transformed.z])
     }
 
+    /// Returns the largest relative violation of volume, area or centroid
+    /// invariance between a base mesh and its transformed copy.
+    ///
+    /// The scale checks compare against `scale^3` for volume and `scale^2`
+    /// for area; the centroid must match the transformed base centroid within
+    /// a characteristic length normalized distance.
+    pub fn scale_rigid_invariant_error(
+        &self,
+        base: &TriangleMesh,
+        transformed: &TriangleMesh,
+    ) -> Option<f64> {
+        let base_measure = crate::measure_triangle_mesh(base)?;
+        let moved_measure = crate::measure_triangle_mesh(transformed)?;
+        let expected_volume = base_measure.volume * self.scale.powi(3);
+        let expected_area = base_measure.surface_area * self.scale * self.scale;
+        if !(expected_volume.is_finite()
+            && expected_volume.abs() > f64::MIN_POSITIVE
+            && expected_area.is_finite()
+            && expected_area.abs() > f64::MIN_POSITIVE)
+        {
+            return None;
+        }
+        let volume_error = (moved_measure.volume - expected_volume).abs() / expected_volume.abs();
+        let area_error = (moved_measure.surface_area - expected_area).abs() / expected_area.abs();
+        let expected_centroid = self.apply_point(base_measure.centroid)?;
+        let moved_centroid = moved_measure.centroid;
+        let centroid_distance = ((moved_centroid[0] - expected_centroid[0]).powi(2)
+            + (moved_centroid[1] - expected_centroid[1]).powi(2)
+            + (moved_centroid[2] - expected_centroid[2]).powi(2))
+        .sqrt();
+        let (min, max) = base.vertices.iter().fold(
+            ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+            |(mut min, mut max), point| {
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(point[axis]);
+                    max[axis] = max[axis].max(point[axis]);
+                }
+                (min, max)
+            },
+        );
+        let extent =
+            ((max[0] - min[0]).powi(2) + (max[1] - min[1]).powi(2) + (max[2] - min[2]).powi(2))
+                .sqrt()
+                * self.scale;
+        let centroid_error = if extent.is_finite() && extent > 0.0 {
+            centroid_distance / extent
+        } else {
+            f64::INFINITY
+        };
+        Some(volume_error.max(area_error).max(centroid_error))
+    }
+
     /// Maps every vertex of a triangle mesh through the transform while
     /// preserving the triangle indices.
     pub fn apply_mesh(&self, mesh: &TriangleMesh) -> Option<TriangleMesh> {

@@ -42,6 +42,8 @@ pub struct DiffReport {
     pub bloat_warnings: usize,
     /// Suspected severe perf regressions in canonical case order.
     pub suspected_perf: Vec<SeverePerfRegression>,
+    /// Number of head failure signatures absent from the baseline failures.
+    pub new_failure_signatures: usize,
 }
 
 /// Returns `(delta_ms, percent_change)` only when both the absolute and the
@@ -388,6 +390,205 @@ fn short_detail(detail: &str) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FailureSignature {
+    triage: &'static str,
+    stage: &'static str,
+    prefix: String,
+}
+
+#[derive(Clone, Debug)]
+struct FailureCluster {
+    count: usize,
+    representative: String,
+    representative_ms: Option<f64>,
+}
+
+fn failing_stage(detail: &str) -> &'static str {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("silent_wrong_boundary") {
+        "boundary-sweep"
+    } else if lower.contains("step reload") || lower.contains("step re-import") {
+        "step-reload"
+    } else if lower.contains("in-memory measurement") {
+        "in-memory-measurement"
+    } else if lower.contains("measurement audit") {
+        "measurement"
+    } else if lower.contains("antipodal") || lower.contains("gwn") || lower.contains("winding") {
+        "gwn"
+    } else if lower.contains("invalid output shell") || lower.contains("boolean") {
+        "boolean"
+    } else if lower.contains("shell_solid") || lower.contains("shelling") {
+        "shell"
+    } else if lower.contains("fillet") {
+        "fillet"
+    } else if lower.contains("tessellation") || lower.contains("triangul") {
+        "tessellation"
+    } else if lower.contains("step") {
+        "step"
+    } else {
+        "general"
+    }
+}
+
+fn canonical_error_prefix(lower: &str) -> Option<&'static str> {
+    if lower.contains("not oriented and closed") {
+        Some("boolean invalid output shell not oriented and closed")
+    } else if lower.contains("no boundary shells") {
+        Some("boolean invalid output shell no boundary shells")
+    } else if lower.contains("three or more filleted edges meet at a vertex") {
+        Some("fillet vertex blend unsupported")
+    } else if lower.contains("fillet produced no geometry change") {
+        Some("fillet produced no geometry change")
+    } else if lower.contains("silent_wrong_boundary") {
+        if lower.contains("signed_volume=") {
+            Some("silent wrong boundary signed volume not positive")
+        } else if lower.contains("volume relative error") {
+            Some("silent wrong boundary volume mismatch")
+        } else if lower.contains("area relative error") {
+            Some("silent wrong boundary area mismatch")
+        } else if lower.contains("expected measures are invalid") {
+            Some("silent wrong boundary invalid expected measures")
+        } else {
+            Some("silent wrong boundary invariant")
+        }
+    } else if lower.contains("in-memory measurement audit failed") {
+        Some("measurement audit in-memory failed")
+    } else if lower.contains("step reload measurement audit failed") {
+        Some("measurement audit step reload failed")
+    } else if lower.contains("adjacent open faces") {
+        Some("shelling adjacent open faces unsupported")
+    } else if lower.contains("point projection onto offset surface failed") {
+        Some("shelling offset surface projection failed")
+    } else if lower.contains("wall may be too thick") {
+        Some("shelling wall too thick")
+    } else {
+        None
+    }
+}
+
+fn normalize_error_prefix(detail: &str) -> String {
+    let trimmed = detail.trim();
+    if let Some(canonical) = canonical_error_prefix(&trimmed.to_ascii_lowercase()) {
+        return canonical.to_owned();
+    }
+    let without_tag = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.find(']').map(|end| &rest[end + 1..]))
+        .unwrap_or(trimmed);
+    let mut tokens: Vec<String> = Vec::new();
+    for raw in without_tag.split_whitespace() {
+        let cleaned = raw.trim_matches(|character: char| {
+            matches!(
+                character,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ':' | ';' | ',' | '.' | '!' | '?'
+            )
+        });
+        if cleaned.is_empty() {
+            continue;
+        }
+        let token = if cleaned.chars().any(|character| character.is_ascii_digit())
+            || cleaned.starts_with('#')
+            || cleaned.contains("target\\")
+            || cleaned.contains("target/")
+        {
+            "<n>".to_owned()
+        } else {
+            cleaned
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+                        character.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        if token == "<n>" && tokens.last().is_some_and(|previous| previous == "<n>") {
+            continue;
+        }
+        if !token.is_empty() {
+            tokens.push(token);
+        }
+        if tokens.len() >= 8 {
+            break;
+        }
+    }
+    let prefix = if tokens.is_empty() {
+        "<empty>".to_owned()
+    } else {
+        tokens.join(" ")
+    };
+    prefix.chars().take(96).collect()
+}
+
+fn failure_signature(snapshot: &CaseSnapshot) -> FailureSignature {
+    let triage = FailureTriage::classify(
+        &snapshot.detail,
+        snapshot.zero_area_face_count.map(|value| value as usize),
+    );
+    FailureSignature {
+        triage: triage.code(),
+        stage: failing_stage(&snapshot.detail),
+        prefix: normalize_error_prefix(&snapshot.detail),
+    }
+}
+
+fn collect_failure_clusters(
+    cases: &BTreeMap<String, CaseSnapshot>,
+) -> BTreeMap<FailureSignature, FailureCluster> {
+    let mut clusters: BTreeMap<FailureSignature, FailureCluster> = BTreeMap::new();
+    for (id, snapshot) in cases {
+        if snapshot.outcome != "fail" {
+            continue;
+        }
+        let signature = failure_signature(snapshot);
+        let cluster = clusters.entry(signature).or_insert_with(|| FailureCluster {
+            count: 0,
+            representative: id.clone(),
+            representative_ms: snapshot.duration,
+        });
+        cluster.count += 1;
+        let faster = snapshot
+            .duration
+            .zip(cluster.representative_ms)
+            .is_some_and(|(new, old)| new < old);
+        if faster
+            || (snapshot.duration.is_some() && cluster.representative_ms.is_none())
+            || (cluster.representative_ms.is_none()
+                && snapshot.duration.is_none()
+                && id < &cluster.representative)
+        {
+            cluster.representative = id.clone();
+            cluster.representative_ms = snapshot.duration;
+        }
+    }
+    clusters
+}
+
+fn failure_clusters_markdown(clusters: &BTreeMap<FailureSignature, FailureCluster>) -> String {
+    let mut output = String::new();
+    if clusters.is_empty() {
+        output.push_str("_(none)_\n");
+    } else {
+        output.push_str(
+            "| Triage | Stage | Normalized error prefix | Cases | Representative |\n| --- | --- | --- | ---: | --- |\n",
+        );
+        for (signature, cluster) in clusters {
+            let representative = match cluster.representative_ms {
+                Some(ms) => format!("`{}` ({ms:.1} ms)", cluster.representative),
+                None => format!("`{}`", cluster.representative),
+            };
+            output.push_str(&format!(
+                "| `{}` | `{}` | `{}` | {} | {representative} |\n",
+                signature.triage, signature.stage, signature.prefix, cluster.count
+            ));
+        }
+    }
+    output
+}
+
 fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
     let mut fixed: Vec<String> = Vec::new();
     let mut regressed: Vec<String> = Vec::new();
@@ -395,6 +596,8 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
     let mut severe_perf: Vec<SeverePerfCase> = Vec::new();
     let mut bloat: Vec<String> = Vec::new();
     let mut triage: Vec<String> = Vec::new();
+    let mut failure_clusters: BTreeMap<FailureSignature, FailureCluster> = BTreeMap::new();
+    let mut new_failure_signatures: Vec<FailureSignature> = Vec::new();
     let mut base_has_bloat_fields = false;
     let mut filtered_perf = 0usize;
 
@@ -414,6 +617,14 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
         let mut head_oracles = BTreeMap::new();
         collect_outcomes(base, &mut base_cases, &mut base_ssi, &mut base_oracles);
         collect_outcomes(head, &mut head_cases, &mut head_ssi, &mut head_oracles);
+        failure_clusters = collect_failure_clusters(&head_cases);
+        let base_signatures: std::collections::BTreeSet<FailureSignature> =
+            collect_failure_clusters(&base_cases).into_keys().collect();
+        new_failure_signatures = failure_clusters
+            .keys()
+            .filter(|signature| !base_signatures.contains(*signature))
+            .cloned()
+            .collect();
         base_has_bloat_fields = base_cases.values().any(|case| {
             case.output_face_count.is_some()
                 || case.output_triangle_count.is_some()
@@ -516,6 +727,29 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
         });
     }
     output.push_str("\n## Regressed\n\n");
+    output.push_str("### NEW_SIGNATURE\n\n");
+    if new_failure_signatures.is_empty() {
+        output.push_str("_NEW_SIGNATURE: (none)_\n");
+    } else {
+        output.push_str(&format!(
+            "**NEW_SIGNATURE: {} new failure root-cause signature(s) absent from baseline.**\n\n",
+            new_failure_signatures.len()
+        ));
+        output.push_str("| Label | Triage | Stage | Normalized error prefix | Cases | Representative |\n| --- | --- | --- | --- | ---: | --- |\n");
+        for signature in &new_failure_signatures {
+            if let Some(cluster) = failure_clusters.get(signature) {
+                let representative = match cluster.representative_ms {
+                    Some(ms) => format!("`{}` ({ms:.1} ms)", cluster.representative),
+                    None => format!("`{}`", cluster.representative),
+                };
+                output.push_str(&format!(
+                    "| `NEW_SIGNATURE` | `{}` | `{}` | `{}` | {} | {representative} |\n",
+                    signature.triage, signature.stage, signature.prefix, cluster.count
+                ));
+            }
+        }
+    }
+    output.push('\n');
     if regressed.is_empty() {
         output.push_str("_(none)_\n");
     } else {
@@ -535,6 +769,8 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
             output.push('\n');
         });
     }
+    output.push_str("\n## Failure Clusters\n\n");
+    output.push_str(&failure_clusters_markdown(&failure_clusters));
     output.push_str("\n## Bloat\n\n");
     if !base_has_bloat_fields {
         output.push_str("Bloat: N/A (baseline lacks bloat metric fields)\n");
@@ -612,6 +848,7 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
                 new_ms: case.new_ms,
             })
             .collect(),
+        new_failure_signatures: new_failure_signatures.len(),
     }
 }
 
@@ -982,5 +1219,87 @@ mod tests {
                 .markdown
                 .contains("## Severe Perf Regression (>2.5x and >25.0 ms)")
         );
+    }
+
+    #[test]
+    fn normalizes_error_prefixes_and_groups_failures_by_signature() {
+        let left = "brep410 l-block: STEP reload measurement audit failed at relative tolerance 1e-6 (volume=1448.000001, area=2970.0)";
+        let right = "brep410 l-block: STEP reload measurement audit failed at relative tolerance 1e-6 (volume=1450.123456, area=3000.0)";
+        let left_prefix = normalize_error_prefix(left);
+        let right_prefix = normalize_error_prefix(right);
+        assert_eq!(left_prefix, right_prefix);
+        assert_eq!(left_prefix, "measurement audit step reload failed");
+        let numeric_left =
+            normalize_error_prefix("mystery failure at vertex_0006 with 12.500 units");
+        let numeric_right =
+            normalize_error_prefix("mystery failure at vertex_0042 with 99.125 units");
+        assert_eq!(numeric_left, numeric_right);
+        assert!(numeric_left.contains("<n>"));
+        assert_eq!(failing_stage(left), "step-reload");
+        let base = json!({"cases": [], "oracles": [], "ssi_corpus": []});
+        let head = json!({
+            "cases": [
+                {"id": "h/one", "outcome": "fail", "detail": left, "duration": {"secs": 0, "nanos": 50_000_000}},
+                {"id": "h/two", "outcome": "fail", "detail": right, "duration": {"secs": 0, "nanos": 10_000_000}},
+                {"id": "h/three", "outcome": "fail", "detail": "invalid output shell for `and`: no boundary shells", "duration": {"secs": 0, "nanos": 5_000_000}}
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let report = build_diff_report(&base, &head);
+        assert_eq!(report.new_failure_signatures, 2);
+        assert!(report.markdown.contains("## Failure Clusters"));
+        assert!(report.markdown.contains("`h/two` (10.0 ms)"));
+        assert!(report.markdown.contains("`BOOLEAN_NO_BOUNDARY`"));
+        let clusters = collect_failure_clusters(&case_map(&head));
+        let step_cluster = clusters
+            .iter()
+            .find(|(signature, _)| signature.stage == "step-reload")
+            .expect("step-reload cluster");
+        assert_eq!(step_cluster.1.count, 2);
+        assert_eq!(step_cluster.1.representative, "h/two");
+    }
+
+    #[test]
+    fn flags_new_failure_signatures_absent_from_baseline() {
+        let base = json!({
+            "cases": [
+                {"id": "g/old", "outcome": "fail", "detail": "invalid output shell for `and`: no boundary shells", "duration": {"secs": 0, "nanos": 1_000_000}}
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let head = json!({
+            "cases": [
+                {"id": "g/old", "outcome": "fail", "detail": "invalid output shell for `and`: no boundary shells", "duration": {"secs": 0, "nanos": 1_000_000}},
+                {"id": "g/new", "outcome": "fail", "detail": "STEP reload measurement audit failed at relative tolerance 1e-6 (volume=12.3, area=45.6)", "duration": {"secs": 0, "nanos": 2_000_000}}
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let report = build_diff_report(&base, &head);
+        assert_eq!(report.new_failure_signatures, 1);
+        assert!(report.markdown.contains(
+            "**NEW_SIGNATURE: 1 new failure root-cause signature(s) absent from baseline.**"
+        ));
+        assert!(
+            report
+                .markdown
+                .contains("| `NEW_SIGNATURE` | `UNCLASSIFIED` | `step-reload` |")
+        );
+        let head_two = json!({
+            "cases": [head["cases"][0].clone()],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let no_new = build_diff_report(&base, &head_two);
+        assert_eq!(no_new.new_failure_signatures, 0);
+        assert!(no_new.markdown.contains("_NEW_SIGNATURE: (none)_"));
+    }
+
+    fn case_map(root: &Value) -> BTreeMap<String, CaseSnapshot> {
+        let mut map = BTreeMap::new();
+        collect_outcomes(root, &mut map, &mut BTreeMap::new(), &mut BTreeMap::new());
+        map
     }
 }

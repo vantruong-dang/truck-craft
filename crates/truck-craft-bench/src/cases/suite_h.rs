@@ -152,7 +152,7 @@ pub fn cases() -> Vec<BenchCase> {
     ]
 }
 
-fn planar_face_on_plane(
+pub(crate) fn planar_face_on_plane(
     solid: &Solid,
     label: &str,
     axis: usize,
@@ -231,7 +231,7 @@ fn shell_adjacent_and_opposite_open() -> Result<(), String> {
     )
 }
 
-fn open_cone_solid(radius: f64, height: f64, division: usize) -> Result<Solid, String> {
+pub(crate) fn open_cone_solid(radius: f64, height: f64, division: usize) -> Result<Solid, String> {
     let apex = builder::vertex(Point3::new(0.0, 0.0, height));
     let rim = builder::vertex(Point3::new(radius, 0.0, 0.0));
     let base_axis = builder::vertex(Point3::origin());
