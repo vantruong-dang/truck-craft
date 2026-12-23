@@ -8,6 +8,7 @@
 //! the whole sweep with the `SILENT_WRONG_BOUNDARY` triage label.
 
 use crate::FailureTriage;
+use std::fmt::Display;
 
 /// Measured snapshot returned by a sweep point that built a solid.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,11 +34,11 @@ impl BoundaryCandidate {
 
 /// Outcome for one boundary parameter point.
 #[derive(Clone, Debug, PartialEq)]
-pub enum BoundarySweepOutcome {
+pub enum BoundarySweepOutcome<P = f64> {
     /// The point built a solid that passed every invariant.
     Accepted {
         /// The boundary parameter value.
-        point: f64,
+        point: P,
         /// Signed candidate volume.
         volume: f64,
         /// Candidate surface area.
@@ -46,20 +47,20 @@ pub enum BoundarySweepOutcome {
     /// The point explicitly returned `Err`; this is an allowed fail-closed result.
     Refused {
         /// The boundary parameter value.
-        point: f64,
+        point: P,
         /// Why the builder refused the point.
         reason: String,
     },
     /// The point returned `Ok` but violated sign, measure or shell invariants.
     SilentWrong {
         /// The boundary parameter value.
-        point: f64,
+        point: P,
         /// Which invariant failed.
         reason: String,
     },
 }
 
-impl BoundarySweepOutcome {
+impl<P> BoundarySweepOutcome<P> {
     /// Stable triage tag for this outcome, or `None` when acceptable.
     pub const fn triage_tag(&self) -> Option<&'static str> {
         match self {
@@ -71,12 +72,12 @@ impl BoundarySweepOutcome {
 
 /// Result of auditing every boundary point in one sweep.
 #[derive(Clone, Debug, PartialEq)]
-pub struct BoundarySweepReport {
+pub struct BoundarySweepReport<P = f64> {
     /// Per-point outcomes in input order.
-    pub outcomes: Vec<BoundarySweepOutcome>,
+    pub outcomes: Vec<BoundarySweepOutcome<P>>,
 }
 
-impl BoundarySweepReport {
+impl<P: Display> BoundarySweepReport<P> {
     /// Number of `Ok` points that failed an invariant.
     pub fn silent_wrong(&self) -> usize {
         self.outcomes
@@ -103,10 +104,21 @@ impl BoundarySweepReport {
                     | BoundarySweepOutcome::Refused { .. } => None,
                 })
                 .collect();
+        let accepted = self
+            .outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, BoundarySweepOutcome::Accepted { .. }))
+            .count();
+        let refused = self
+            .outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, BoundarySweepOutcome::Refused { .. }))
+            .count();
         (!failures.is_empty()).then(|| {
             format!(
-                "[{}] {label}: {} boundary point(s) returned Ok but failed invariants: {}",
+                "[{}] {label}: accepted={accepted} refused={refused} silent_wrong={} ({} boundary point(s) returned Ok but failed invariants: {})",
                 FailureTriage::SilentWrongBoundary.code(),
+                failures.len(),
                 failures.len(),
                 failures.join("; ")
             )
@@ -129,11 +141,11 @@ impl BoundarySweepReport {
 /// `Ok` candidate is accepted only when its signed volume is positive, both
 /// relative errors stay at or below `relative_tolerance`, and `gwn_clean` is
 /// true.
-pub fn audit_fail_closed_sweep(
-    points: &[f64],
+pub fn audit_fail_closed_sweep<P: Copy + Display>(
+    points: &[P],
     relative_tolerance: f64,
-    mut build: impl FnMut(f64) -> Result<(BoundaryCandidate, (f64, f64)), String>,
-) -> Result<BoundarySweepReport, String> {
+    mut build: impl FnMut(P) -> Result<(BoundaryCandidate, (f64, f64)), String>,
+) -> Result<BoundarySweepReport<P>, String> {
     if points.is_empty() {
         return Err("boundary sweep needs at least one point".to_owned());
     }
@@ -157,13 +169,13 @@ pub fn audit_fail_closed_sweep(
     Ok(BoundarySweepReport { outcomes })
 }
 
-fn audit_candidate(
-    point: f64,
+fn audit_candidate<P: Display>(
+    point: P,
     candidate: BoundaryCandidate,
     expected_volume: f64,
     expected_area: f64,
     tolerance: f64,
-) -> BoundarySweepOutcome {
+) -> BoundarySweepOutcome<P> {
     let signed_ok = candidate.signed_volume.is_finite() && candidate.signed_volume > 0.0;
     if !signed_ok {
         return BoundarySweepOutcome::SilentWrong {
@@ -292,7 +304,7 @@ mod tests {
     #[test]
     fn rejects_invalid_sweep_arguments() {
         assert!(
-            audit_fail_closed_sweep(&[], 1.0e-6, |_| Ok((
+            audit_fail_closed_sweep(&[0.0_f64; 0], 1.0e-6, |_| Ok((
                 BoundaryCandidate::new(1.0, 1.0, true),
                 (1.0, 1.0)
             )))

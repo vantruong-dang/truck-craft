@@ -674,6 +674,30 @@ pub(crate) fn step_reload_boundary_candidate(
     Ok((candidate, expected))
 }
 
+/// Measures an in-memory solid as a fail-closed sweep candidate.
+pub(crate) fn solid_boundary_candidate(
+    solid: &Solid,
+    expected: (f64, f64),
+) -> (BoundaryCandidate, (f64, f64)) {
+    let reference = MeasurementReference {
+        volume: Some(expected.0),
+        surface_area: Some(expected.1),
+        centroid: None,
+    };
+    let audit = audit_solid_measurements(solid, &reference, STEP_MEASUREMENT_TOLERANCE);
+    let candidate = audit.measured.map_or_else(
+        || BoundaryCandidate::new(f64::NAN, f64::NAN, false),
+        |measured| {
+            BoundaryCandidate::new(
+                measured.volume,
+                measured.surface_area,
+                audit.zero_region_face_loops == 0 && antipodal_is_clean(solid),
+            )
+        },
+    );
+    (candidate, expected)
+}
+
 /// Returns a skip result with a stable reason.
 pub fn skip(reason: &str) -> Result<(), String> {
     Err(format!("SKIP: {reason}"))

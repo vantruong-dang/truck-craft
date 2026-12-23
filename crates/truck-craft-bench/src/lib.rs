@@ -72,6 +72,8 @@ pub enum Suite {
     M,
     /// Multi-stage acid tests over one body.
     K,
+    /// Parameterized public and holdout family matrix.
+    Matrix,
 }
 
 impl Suite {
@@ -89,6 +91,7 @@ impl Suite {
             Self::I => "I",
             Self::M => "M",
             Self::K => "K",
+            Self::Matrix => "matrix",
         }
     }
 
@@ -106,6 +109,7 @@ impl Suite {
             Self::I => "Research adversarial NURBS and curved Boolean probes",
             Self::M => "MassingCraft architectural massing",
             Self::K => "Multi-stage acid tests",
+            Self::Matrix => "Parameterized family matrix",
         }
     }
 
@@ -123,6 +127,7 @@ impl Suite {
             "I" => Some(Self::I),
             "M" => Some(Self::M),
             "K" => Some(Self::K),
+            "MATRIX" => Some(Self::Matrix),
             _ => None,
         }
     }
@@ -270,6 +275,7 @@ pub fn all_cases() -> Vec<BenchCase> {
     cases.extend(cases::suite_i::cases());
     cases.extend(cases::suite_m::cases());
     cases.extend(cases::suite_k::cases());
+    cases.extend(cases::suite_matrix::cases());
     cases
 }
 
@@ -611,6 +617,7 @@ pub fn run_all() -> Vec<CaseRecord> {
         Suite::I,
         Suite::M,
         Suite::K,
+        Suite::Matrix,
     ])
 }
 
@@ -708,6 +715,7 @@ pub fn summary_report(records: &[CaseRecord]) -> String {
         Suite::I,
         Suite::M,
         Suite::K,
+        Suite::Matrix,
     ] {
         if !records.iter().any(|record| record.suite == suite) {
             continue;

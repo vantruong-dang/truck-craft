@@ -1015,7 +1015,7 @@ fn box_pocket_rounded_then_cut() -> Result<(), String> {
     }
     Ok(())
 }
-fn v011_boolean_tolerance(a: &Solid, b: &Solid) -> f64 {
+pub(crate) fn v011_boolean_tolerance(a: &Solid, b: &Solid) -> f64 {
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
     for point in a
@@ -1035,7 +1035,7 @@ fn v011_boolean_tolerance(a: &Solid, b: &Solid) -> f64 {
     (1.0e-5 * diagonal).clamp(1.0e-6, 0.05)
 }
 
-fn v011_sphere(origin: [f64; 3], radius: f64) -> Result<Solid, String> {
+pub(crate) fn v011_sphere(origin: [f64; 3], radius: f64) -> Result<Solid, String> {
     let center = Point3::new(origin[0], origin[1], origin[2]);
     let vertex = builder::vertex(Point3::new(origin[0], origin[1] + radius, origin[2]));
     let wire: Wire = builder::revolve(
@@ -1075,7 +1075,7 @@ fn v011_torus(center: [f64; 3], major: f64, minor: f64) -> Result<Solid, String>
     Solid::try_new(vec![shell]).map_err(|error| format!("torus is invalid: {error:?}"))
 }
 
-fn v011_cylinder(
+pub(crate) fn v011_cylinder(
     origin: [f64; 3],
     axis: [f64; 3],
     radius: f64,
