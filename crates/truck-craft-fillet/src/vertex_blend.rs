@@ -1286,18 +1286,13 @@ impl JunctionGeometry {
                 let spoke_next = spokes[i].as_ref().ok_or_else(|| failed("spoke"))?;
                 let spoke_prev = spokes[prev].as_ref().ok_or_else(|| failed("spoke"))?;
                 let sphere_center = seed.arc_centers[0];
-                let spokes_ref = &spoke_curves;
-                let bottom = move |_: f64, point: Point3| point - sphere_center;
-                let right = move |t: f64, _: Point3| spokes_ref[i].normal_at(t);
-                let top = move |t: f64, _: Point3| spokes_ref[prev].normal_at(t);
-                let left = move |_: f64, point: Point3| point - sphere_center;
                 let loop_edges = vec![
                     half_first.clone(),
                     spoke_next.clone(),
                     spoke_prev.inverse(),
                     half_second.clone(),
                 ];
-                let surface = g1_patch(&loop_edges, [&bottom, &right, &top, &left], None)?;
+                let surface = spherical_patch(&loop_edges, sphere_center, seed.radii[0])?;
                 (loop_edges, surface)
             } else {
                 let arc = arc_edges[i].as_ref().ok_or_else(|| failed("corner arc"))?;
@@ -1790,6 +1785,242 @@ fn solve_tangent_controls(
 fn corner_close(a: Vector4, b: Vector4, scale: f64) -> bool {
     (dehomogenize(a) - dehomogenize(b)).magnitude() <= 1.0e-6 * scale.max(1.0)
         && (a.w - b.w).abs() <= 1.0e-6
+}
+
+/// Converts a homogeneous control point to coordinates relative to `center`.
+fn relative_homogeneous(point: Vector4, center: Point3) -> Vector4 {
+    Vector4::new(
+        point.x - center.x * point.w,
+        point.y - center.y * point.w,
+        point.z - center.z * point.w,
+        point.w,
+    )
+}
+
+/// Converts a relative homogeneous control point back to world coordinates.
+fn absolute_homogeneous(point: Vector4, center: Point3) -> Vector4 {
+    Vector4::new(
+        point.x + center.x * point.w,
+        point.y + center.y * point.w,
+        point.z + center.z * point.w,
+        point.w,
+    )
+}
+
+/// Solves a full-rank dense least-squares system with Householder QR.
+fn solve_dense_least_squares(mut columns: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Result<Vec<f64>> {
+    let variable_count = columns.len();
+    let row_count = rhs.len();
+    if variable_count == 0
+        || row_count < variable_count
+        || columns.iter().any(|column| column.len() != row_count)
+    {
+        return Err(failed("spherical patch least-squares shape"));
+    }
+    for step in 0..variable_count {
+        let norm_squared = columns[step][step..]
+            .iter()
+            .map(|value| value * value)
+            .sum::<f64>();
+        let norm = norm_squared.sqrt();
+        if !(norm.is_finite() && norm > f64::MIN_POSITIVE) {
+            return Err(failed("spherical patch least-squares rank"));
+        }
+        let first = columns[step][step];
+        let alpha = if first >= 0.0 { -norm } else { norm };
+        let mut reflector = vec![0.0; row_count];
+        reflector[step] = first - alpha;
+        reflector[(step + 1)..].copy_from_slice(&columns[step][(step + 1)..]);
+        let reflector_squared = reflector.iter().map(|value| value * value).sum::<f64>();
+        if reflector_squared > 0.0 {
+            for column in columns.iter_mut().skip(step + 1) {
+                let dot = ((step)..row_count)
+                    .map(|row| reflector[row] * column[row])
+                    .sum::<f64>();
+                let factor = 2.0 * dot / reflector_squared;
+                for row in step..row_count {
+                    column[row] -= factor * reflector[row];
+                }
+            }
+            let dot = ((step)..row_count)
+                .map(|row| reflector[row] * rhs[row])
+                .sum::<f64>();
+            let factor = 2.0 * dot / reflector_squared;
+            for row in step..row_count {
+                rhs[row] -= factor * reflector[row];
+            }
+        }
+        columns[step][step] = alpha;
+        columns[step][(step + 1)..].fill(0.0);
+    }
+    let mut solution = vec![0.0; variable_count];
+    for row in (0..variable_count).rev() {
+        let mut value = rhs[row];
+        for column in (row + 1)..variable_count {
+            value -= columns[column][row] * solution[column];
+        }
+        let diagonal = columns[row][row];
+        if !(diagonal.is_finite() && diagonal.abs() > f64::MIN_POSITIVE) {
+            return Err(failed("spherical patch back substitution"));
+        }
+        solution[row] = value / diagonal;
+    }
+    Ok(solution)
+}
+
+/// Fits an exact-radius spherical corner patch for an equal-radius junction.
+///
+/// The four boundary curves are exact rational arcs on the rolling-ball
+/// sphere, elevated to the patch degree. Interior homogeneous control points
+/// are solved linearly so the rational Bezier surface stays on the sphere:
+/// `sum B_ij(u,v) (P_xyz - Q(u,v) P_w) = 0` at a deterministic interior
+/// sample grid, where `Q(u,v)` is the normalized spherical Coons blend of the
+/// boundary curves. This removes the previous `O(1e-2)` radial approximation
+/// error while keeping the three-patch topology and exact boundaries.
+fn spherical_patch(
+    loop_edges: &[Edge],
+    sphere_center: Point3,
+    radius: f64,
+) -> Result<NurbsSurface<Vector4>> {
+    if loop_edges.len() != 4 {
+        return Err(failed("spherical patch loop"));
+    }
+    let degree = PATCH_DEGREE;
+    let bottom = edge_bezier_cps(&loop_edges[0], degree)?
+        .into_iter()
+        .map(|point| relative_homogeneous(point, sphere_center))
+        .collect::<Vec<_>>();
+    let right = edge_bezier_cps(&loop_edges[1], degree)?
+        .into_iter()
+        .map(|point| relative_homogeneous(point, sphere_center))
+        .collect::<Vec<_>>();
+    let mut top = edge_bezier_cps(&loop_edges[2], degree)?
+        .into_iter()
+        .map(|point| relative_homogeneous(point, sphere_center))
+        .collect::<Vec<_>>();
+    top.reverse();
+    let mut left = edge_bezier_cps(&loop_edges[3], degree)?
+        .into_iter()
+        .map(|point| relative_homogeneous(point, sphere_center))
+        .collect::<Vec<_>>();
+    left.reverse();
+    let boundary_point = |curves: &[Vector4], t: f64| -> Result<Point3> {
+        let basis = bernstein_basis(degree, t);
+        let value = evaluate_homogeneous(curves, &basis);
+        if !(value.w.is_finite() && value.w > TOLERANCE) {
+            return Err(failed("spherical patch boundary weight"));
+        }
+        Ok(dehomogenize(value))
+    };
+    let corner00 = dehomogenize(bottom[0]);
+    let corner10 = dehomogenize(bottom[degree]);
+    let corner01 = dehomogenize(top[0]);
+    let corner11 = dehomogenize(top[degree]);
+    for (boundary_corner, reference) in [
+        (corner00, dehomogenize(left[0])),
+        (corner10, dehomogenize(right[0])),
+        (corner01, dehomogenize(left[degree])),
+        (corner11, dehomogenize(right[degree])),
+    ] {
+        if (boundary_corner - reference).magnitude() > 1.0e-6 * radius.max(1.0) {
+            return Err(failed("spherical patch boundary corners"));
+        }
+    }
+    let interior_indices: Vec<(usize, usize)> = (1..degree)
+        .flat_map(|i| (1..degree).map(move |j| (i, j)))
+        .collect();
+    let variable_count = interior_indices.len() * 4;
+    const SAMPLE_COUNT: usize = 12;
+    let row_count = SAMPLE_COUNT * SAMPLE_COUNT * 3;
+    let mut columns = vec![vec![0.0; row_count]; variable_count];
+    let mut rhs = vec![0.0; row_count];
+    let mut row = 0usize;
+    for sample_u in 1..=SAMPLE_COUNT {
+        let u = sample_u as f64 / (SAMPLE_COUNT + 1) as f64;
+        let basis_u = bernstein_basis(degree, u);
+        let bottom_u = boundary_point(&bottom, u)?;
+        let top_u = boundary_point(&top, u)?;
+        for sample_v in 1..=SAMPLE_COUNT {
+            let v = sample_v as f64 / (SAMPLE_COUNT + 1) as f64;
+            let basis_v = bernstein_basis(degree, v);
+            let left_v = boundary_point(&left, v)?;
+            let right_v = boundary_point(&right, v)?;
+            let coons = bottom_u.to_vec() * (1.0 - v)
+                + top_u.to_vec() * v
+                + left_v.to_vec() * (1.0 - u)
+                + right_v.to_vec() * u
+                - (corner00.to_vec() * ((1.0 - u) * (1.0 - v))
+                    + corner10.to_vec() * (u * (1.0 - v))
+                    + corner01.to_vec() * ((1.0 - u) * v)
+                    + corner11.to_vec() * (u * v));
+            let magnitude = coons.magnitude();
+            if !(magnitude.is_finite() && magnitude > TOLERANCE) {
+                return Err(failed("spherical patch target direction"));
+            }
+            let target = coons * (radius / magnitude);
+            let mut fixed = Vector4::new(0.0, 0.0, 0.0, 0.0);
+            for (i, basis_i) in basis_u.iter().copied().enumerate() {
+                for (j, basis_j) in basis_v.iter().copied().enumerate() {
+                    let boundary = if i == 0 {
+                        Some(left[j])
+                    } else if i == degree {
+                        Some(right[j])
+                    } else if j == 0 {
+                        Some(bottom[i])
+                    } else if j == degree {
+                        Some(top[i])
+                    } else {
+                        None
+                    };
+                    if let Some(point) = boundary {
+                        fixed += point * (basis_i * basis_j);
+                    }
+                }
+            }
+            rhs[row] = -(fixed.x - target.x * fixed.w);
+            rhs[row + 1] = -(fixed.y - target.y * fixed.w);
+            rhs[row + 2] = -(fixed.z - target.z * fixed.w);
+            for (slot, &(i, j)) in interior_indices.iter().enumerate() {
+                let coefficient = basis_u[i] * basis_v[j];
+                columns[slot * 4][row] = coefficient;
+                columns[slot * 4 + 1][row + 1] = coefficient;
+                columns[slot * 4 + 2][row + 2] = coefficient;
+                columns[slot * 4 + 3][row] = -target.x * coefficient;
+                columns[slot * 4 + 3][row + 1] = -target.y * coefficient;
+                columns[slot * 4 + 3][row + 2] = -target.z * coefficient;
+            }
+            row += 3;
+        }
+    }
+    let solution = solve_dense_least_squares(columns, rhs)?;
+    let mut net = vec![vec![Vector4::new(0.0, 0.0, 0.0, 1.0); degree + 1]; degree + 1];
+    for (i, row) in net.iter_mut().enumerate() {
+        row[0] = bottom[i];
+        row[degree] = top[i];
+    }
+    net[0].copy_from_slice(&left);
+    net[degree].copy_from_slice(&right);
+    for (slot, &(i, j)) in interior_indices.iter().enumerate() {
+        let solution = &solution[slot * 4..slot * 4 + 4];
+        net[i][j] = Vector4::new(solution[0], solution[1], solution[2], solution[3]);
+    }
+    if net
+        .iter()
+        .flatten()
+        .any(|point| !(point.w.is_finite() && point.w > TOLERANCE))
+    {
+        return Err(failed("non-positive spherical patch weight"));
+    }
+    let control_points: Vec<Vec<Vector4>> = (0..=degree)
+        .map(|i| {
+            (0..=degree)
+                .map(|j| absolute_homogeneous(net[i][j], sphere_center))
+                .collect()
+        })
+        .collect();
+    let knot_vector = KnotVector::bezier_knot(degree);
+    let surface = BsplineSurface::new((knot_vector.clone(), knot_vector), control_points);
+    Ok(NurbsSurface::new(surface))
 }
 
 /// Builds a rational Bezier patch from a four-edge loop `Q0->Q1->Q2->Q3->Q0`
