@@ -47,4 +47,5 @@ pub use transversal::{
     difference, difference_normalized, or, or_normalized, plane_cut, symmetric_difference,
 };
 mod shelling;
+mod shelling_rim;
 pub use shelling::{ShellError, shell_solid};

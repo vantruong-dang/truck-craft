@@ -48,6 +48,10 @@ use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
 use truck_craft_topology::{shell::ShellCondition, *};
 
+use crate::shelling_rim::{
+    SplitMap, build_planar_rim_faces, build_split_chains, detect_rim_crossing, expand_wire,
+    rebuild_face,
+};
 use crate::{ShapeOpsCurve, ShapeOpsSurface};
 
 type ShellResult<T> = std::result::Result<T, ShellError>;
@@ -372,13 +376,47 @@ where
         inner_edges.push((canonical_orientation, inner_edge));
     }
 
+    let mut rim_splits: SplitMap<C> = Vec::new();
+    let mut rim_specs: Vec<RimWireSpec<C>> = Vec::new();
+    for (face_idx, face) in faces.iter().enumerate() {
+        let info = face_infos
+            .get(face_idx)
+            .ok_or(ShellError::InvalidOutput("face info missing"))?;
+        if !info.is_open {
+            continue;
+        }
+        let plane_normal = match info.original_surface.try_into_analytic_surface_kind() {
+            Some(AnalyticSurfaceKind::Plane(plane)) => Some(plane.normal()),
+            _ => None,
+        };
+        for wire in face.boundaries() {
+            let mapped_wire = map_wire(&wire, &edge_records, &inner_edges)?;
+            let special = plane_normal.is_some_and(|normal| {
+                detect_rim_crossing(&wire, &mapped_wire, normal, scale, &mut rim_splits)
+                    == Some(true)
+            });
+            rim_specs.push(RimWireSpec {
+                face_idx,
+                wire,
+                mapped_wire,
+                special,
+                plane_normal,
+            });
+        }
+    }
+    let split_chains = build_split_chains(rim_splits, scale).map_err(ShellError::InvalidOutput)?;
     let mut new_faces: Vec<Face<Point3, C, S>> = Vec::new();
     // Outer kept faces preserve their original geometry and ids.
     for (face_idx, face) in faces.iter().enumerate() {
         if !face_infos.get(face_idx).is_some_and(|info| !info.is_open) {
             continue;
         }
-        new_faces.push(face.clone());
+        let rebuilt = if split_chains.is_empty() {
+            face.clone()
+        } else {
+            rebuild_face(face, &split_chains).map_err(ShellError::InvalidOutput)?
+        };
+        new_faces.push(rebuilt);
     }
     // Inner kept faces, reversed onto their offset carriers.
     for (face_idx, face) in faces.iter().enumerate() {
@@ -393,6 +431,14 @@ where
             .clone()
             .ok_or(ShellError::InvalidOutput("offset surface missing"))?;
         let mapped_wires = map_boundaries(face.absolute_boundaries(), &edge_records, &inner_edges)?;
+        let mapped_wires: Vec<Wire<Point3, C>> = if split_chains.is_empty() {
+            mapped_wires
+        } else {
+            mapped_wires
+                .iter()
+                .map(|wire| expand_wire(wire, &split_chains).into())
+                .collect()
+        };
         let mut inner_face = Face::try_new(mapped_wires, surface)
             .map_err(|_| ShellError::InvalidOutput("invalid inner face"))?;
         if info.orientation {
@@ -400,35 +446,52 @@ where
         }
         new_faces.push(inner_face);
     }
-    // Rim faces: one per boundary wire of each open face.
-    for (face_idx, face) in faces.iter().enumerate() {
+    // Rim faces: one per boundary wire of each open face, or one per planar
+    // symmetric-difference cell when the inner wire crosses the outer wire.
+    for spec in &rim_specs {
+        let face_idx = spec.face_idx;
+        let face = faces
+            .get(face_idx)
+            .ok_or(ShellError::InvalidOutput("face missing"))?;
         let info = face_infos
             .get(face_idx)
             .ok_or(ShellError::InvalidOutput("face info missing"))?;
-        if !info.is_open {
+        if spec.special {
+            let normal = spec
+                .plane_normal
+                .ok_or(ShellError::InvalidOutput("non-planar rim crossing"))?;
+            let rim_faces = build_planar_rim_faces(
+                &spec.wire,
+                &spec.mapped_wire,
+                face.surface(),
+                normal,
+                info.orientation,
+                &split_chains,
+                scale,
+            )
+            .map_err(ShellError::InvalidOutput)?;
+            new_faces.extend(rim_faces);
             continue;
         }
         let outward_sign = if info.orientation { 1.0 } else { -1.0 };
-        for wire in face.boundaries() {
-            let mapped_wire = map_wire(&wire, &edge_records, &inner_edges)?;
-            let mapped_inverse = mapped_wire.inverse();
-            let orientation_sign =
-                wire_area_orientation(&wire, &info.original_surface, outward_sign)?;
-            let mut desired = if orientation_sign >= 0.0 {
-                vec![wire.clone(), mapped_inverse]
-            } else {
-                vec![mapped_inverse, wire.clone()]
-            };
-            if !info.orientation {
-                desired = desired.iter().map(|boundary| boundary.inverse()).collect();
-            }
-            let mut rim_face = Face::try_new(desired, info.original_surface.clone())
-                .map_err(|_| ShellError::InvalidOutput("invalid rim face"))?;
-            if !info.orientation {
-                rim_face.invert();
-            }
-            new_faces.push(rim_face);
+        let wire = &spec.wire;
+        let mapped_wire = &spec.mapped_wire;
+        let mapped_inverse = mapped_wire.inverse();
+        let orientation_sign = wire_area_orientation(wire, &info.original_surface, outward_sign)?;
+        let mut desired = if orientation_sign >= 0.0 {
+            vec![wire.clone(), mapped_inverse]
+        } else {
+            vec![mapped_inverse, wire.clone()]
+        };
+        if !info.orientation {
+            desired = desired.iter().map(|boundary| boundary.inverse()).collect();
         }
+        let mut rim_face = Face::try_new(desired, info.original_surface.clone())
+            .map_err(|_| ShellError::InvalidOutput("invalid rim face"))?;
+        if !info.orientation {
+            rim_face.invert();
+        }
+        new_faces.push(rim_face);
     }
     if new_faces.is_empty() {
         return Err(ShellError::InvalidOutput("no faces produced"));
@@ -469,6 +532,14 @@ struct FaceInfo<S> {
 struct EdgeRecord<C> {
     canonical: Edge<Point3, C>,
     faces: Vec<usize>,
+}
+
+struct RimWireSpec<C> {
+    face_idx: usize,
+    wire: Wire<Point3, C>,
+    mapped_wire: Wire<Point3, C>,
+    special: bool,
+    plane_normal: Option<Vector3>,
 }
 
 enum PreparedSurface {
