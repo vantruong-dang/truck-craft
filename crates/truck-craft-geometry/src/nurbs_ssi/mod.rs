@@ -702,7 +702,17 @@ pub fn intersect_surface_patches_with_budget(
                 .iter()
                 .map(|branch| polyline_distance(point.point, &branch.nodes))
                 .fold(f64::INFINITY, f64::min);
+            // A near-tangent point inside a small closed transverse loop is
+            // the loop center sampled within tolerance, not a genuine contact:
+            // the exact intersection is the surrounding circle. Drop it so a
+            // tiny circle stays a TransverseCurves loop with no fake singular
+            // node. Genuine isolated tangencies have no enclosing closed loop
+            // and are kept.
             nearest > point_tolerance
+                && !raw_branches.iter().any(|branch| {
+                    point_inside_closed_branch_uv(point.uv_a, branch)
+                        || point_inside_closed_branch_uv(point.uv_b, branch)
+                })
         })
         .collect();
     let branch_touch_tolerance = scene_scale * 1.0e-2;
@@ -1238,6 +1248,30 @@ fn point_segment_distance(point: Point3, start: Point3, end: Point3) -> f64 {
         0.0
     };
     (point - (start + direction * parameter)).magnitude()
+}
+
+/// Whether `point` lies strictly inside the closed parameter-space polygon of
+/// one traced branch, using that branch's first surface parameterization.
+fn point_inside_closed_branch_uv(point: Point2, branch: &RawBranch) -> bool {
+    if !branch.closed || branch.nodes.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut previous = branch.nodes.len() - 1;
+    for (index, node) in branch.nodes.iter().enumerate() {
+        let current = node.uv_a;
+        let last = branch.nodes[previous].uv_a;
+        let crosses = (current.y > point.y) != (last.y > point.y);
+        if crosses {
+            let crossing_x =
+                last.x + (point.y - last.y) * (current.x - last.x) / (current.y - last.y);
+            if point.x < crossing_x {
+                inside = !inside;
+            }
+        }
+        previous = index;
+    }
+    inside
 }
 
 fn polyline_distance(point: Point3, nodes: &[trace::TraceNode]) -> f64 {

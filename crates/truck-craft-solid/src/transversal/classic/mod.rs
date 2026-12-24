@@ -169,6 +169,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         geom_loops_store0: mut loops_store0,
         geom_loops_store1: loops_store1,
         has_singular,
+        needs_sew: loops_need_sew,
         ..
     } = loops_store::create_loops_stores(
         shell0,
@@ -396,8 +397,9 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         shell.append(&mut or0);
         shell
     };
-    match flat || has_curved_overlap || has_singular {
-        true => Some(coplanar::sew(&shell, layers.local_tol)?),
+    let needs_sew = flat || has_curved_overlap || has_singular || loops_need_sew;
+    match needs_sew {
+        true => coplanar::sew(&shell, layers.local_tol),
         false => Some(shell),
     }
 }

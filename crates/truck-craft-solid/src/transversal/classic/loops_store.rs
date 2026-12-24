@@ -7,6 +7,7 @@
 
 #![allow(clippy::many_single_char_names)]
 
+use super::analytic_curves::ClippedCurve;
 use super::intersection_curve;
 use rustc_hash::FxHashMap as HashMap;
 use truck_craft_core::cgmath64::*;
@@ -755,6 +756,84 @@ pub(super) struct LoopsStoreQuadruple<C> {
     pub(super) geom_loops_store1: LoopsStore<Point3, C>,
     pub(super) poly_loops_store1: LoopsStore<Point3, PolylineCurve>,
     pub(super) has_singular: bool,
+    /// A single-face boundary curve was kept to cut the other face, leaving
+    /// coincident vertices/edges that need the final sew pass.
+    pub(super) needs_sew: bool,
+}
+
+fn note_unique_curve(
+    seen: &mut HashMap<usize, Vec<PolylineCurve>>,
+    face_index: usize,
+    polyline: &PolylineCurve,
+    tolerance: f64,
+) -> bool {
+    let list = seen.entry(face_index).or_default();
+    if list
+        .iter()
+        .any(|known| same_polyline_geometry(known, polyline, tolerance))
+    {
+        false
+    } else {
+        list.push(polyline.clone());
+        true
+    }
+}
+
+fn point_polyline_distance(point: Point3, polyline: &PolylineCurve) -> f64 {
+    if polyline.len() < 2 {
+        return polyline
+            .first()
+            .map_or(f64::INFINITY, |first| first.distance(point));
+    }
+    polyline
+        .windows(2)
+        .map(|pair| {
+            let along = pair[1] - pair[0];
+            let t =
+                ((point - pair[0]).dot(along) / along.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
+            (pair[0] + along * t).distance(point)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn same_polyline_geometry(left: &PolylineCurve, right: &PolylineCurve, tolerance: f64) -> bool {
+    if left.len() < 2 || right.len() < 2 {
+        return false;
+    }
+    let (left_front, left_back, right_front, right_back) = (
+        left.first().copied(),
+        left.last().copied(),
+        right.first().copied(),
+        right.last().copied(),
+    );
+    let (Some(left_front), Some(left_back), Some(right_front), Some(right_back)) =
+        (left_front, left_back, right_front, right_back)
+    else {
+        return false;
+    };
+    let ends_match = (left_front.distance(right_front) <= tolerance
+        && left_back.distance(right_back) <= tolerance)
+        || (left_front.distance(right_back) <= tolerance
+            && left_back.distance(right_front) <= tolerance);
+    if !ends_match {
+        return false;
+    }
+    let sampled = |polyline: &PolylineCurve| -> Vec<Point3> {
+        let n = polyline.len();
+        if n <= 16 {
+            polyline.iter().copied().collect()
+        } else {
+            (0..=16)
+                .map(|index| polyline[index * (n - 1) / 16])
+                .collect()
+        }
+    };
+    sampled(left)
+        .into_iter()
+        .all(|point| point_polyline_distance(point, right) <= tolerance)
+        && sampled(right)
+            .into_iter()
+            .all(|point| point_polyline_distance(point, left) <= tolerance)
 }
 
 fn apply_boundary_vertex<C: Clone>(
@@ -1207,13 +1286,18 @@ where
                     let poly1 = poly_shell1?;
                     let polygon0 = poly0[face_index0].surface()?;
                     let polygon1 = poly1[face_index1].surface()?;
-                    (
-                        false,
-                        intersection_curve::intersection_curves(
-                            surface0, &polygon0, surface1, &polygon1,
-                        )?,
-                        Vec::new(),
-                    )
+                    let marching = intersection_curve::intersection_curves(
+                        surface0, &polygon0, surface1, &polygon1,
+                    )?
+                    .into_iter()
+                    .map(|(polyline, curve)| ClippedCurve {
+                        polyline,
+                        curve,
+                        on_face0_boundary: false,
+                        on_face1_boundary: false,
+                    })
+                    .collect::<Vec<_>>();
+                    (false, marching, Vec::new())
                 }
             }
         };
@@ -1261,7 +1345,9 @@ where
                 let probe_order: [usize; 9] = [4, 0, 8, 2, 6, 1, 3, 5, 7];
                 curves
                     .into_iter()
-                    .filter(|(polyline, icurve)| {
+                    .filter(|clipped| {
+                        let polyline = &clipped.polyline;
+                        let icurve = &clipped.curve;
                         let poly_on_boundary = polyline.windows(2).all(|pair| {
                             (0..=4).all(|k| {
                                 let p = pair[0] + (pair[1] - pair[0]) * (k as f64 / 4.0);
@@ -1278,6 +1364,29 @@ where
                             on_geom_boundary(&eb0, p) && on_geom_boundary(&eb1, p)
                         });
                         !exact_on_boundary
+                    })
+                    .collect()
+            }
+            None if !is_analytic => {
+                // Marching polygon-polygon intersection can report a segment
+                // that runs exactly along an edge shared by both faces (for
+                // example two cubes touching along one edge). That is not a
+                // cutting intersection inside either face; keeping it splits
+                // both faces along their boundary and opens the output shell.
+                let poly0 = poly_shell0?;
+                let poly1 = poly_shell1?;
+                let tol = (boundary_tol * 1.0e-2).max(TOLERANCE * 10.0);
+                curves
+                    .into_iter()
+                    .filter(|clipped| {
+                        let polyline = &clipped.polyline;
+                        !polyline.windows(2).all(|pair| {
+                            (0..=4).all(|k| {
+                                let p = pair[0] + (pair[1] - pair[0]) * (k as f64 / 4.0);
+                                along_boundary(&poly0[face_index0], p, tol)
+                                    && along_boundary(&poly1[face_index1], p, tol)
+                            })
+                        })
                     })
                     .collect()
             }
@@ -1310,6 +1419,10 @@ where
     };
     let mut dirty0 = false;
     let mut dirty1 = false;
+    let mut needs_sew = false;
+    let mut seen_curves0: HashMap<usize, Vec<PolylineCurve>> = HashMap::default();
+    let mut seen_curves1: HashMap<usize, Vec<PolylineCurve>> = HashMap::default();
+    let dedup_tolerance = TOLERANCE * 10.0;
     let mut all_singular: Vec<Point3> = Vec::new();
     for (_, _, sp_list) in &found {
         all_singular.extend(sp_list.iter().copied());
@@ -1341,7 +1454,23 @@ where
         let ori1 = geom_shell1[face_index1].orientation();
         let surface0 = geom_shell0[face_index0].surface();
         let surface1 = geom_shell1[face_index1].surface();
-        for (polyline, mut intersection_curve) in curves {
+        for ClippedCurve {
+            polyline,
+            curve: mut intersection_curve,
+            on_face0_boundary,
+            on_face1_boundary,
+        } in curves
+        {
+            let add_to_face0 = !on_face0_boundary
+                && note_unique_curve(&mut seen_curves0, face_index0, &polyline, dedup_tolerance);
+            let add_to_face1 = !on_face1_boundary
+                && note_unique_curve(&mut seen_curves1, face_index1, &polyline, dedup_tolerance);
+            if !add_to_face0 && !add_to_face1 {
+                continue;
+            }
+            if on_face0_boundary || on_face1_boundary {
+                needs_sew = true;
+            }
             let status = if is_analytic {
                 let (t0, t1) = intersection_curve.range_tuple();
                 let t = (t0 + t1) * 0.5;
@@ -1371,17 +1500,25 @@ where
             };
             if polyline.front().near(&polyline.back()) {
                 let poly_wire = create_independent_loop(polyline)?;
-                poly_loops_store0[face_index0]
-                    .add_independent_loop(BoundaryWire::new(poly_wire.clone(), status0));
-                poly_loops_store1[face_index1]
-                    .add_independent_loop(BoundaryWire::new(poly_wire, status1));
+                if add_to_face0 {
+                    poly_loops_store0[face_index0]
+                        .add_independent_loop(BoundaryWire::new(poly_wire.clone(), status0));
+                }
+                if add_to_face1 {
+                    poly_loops_store1[face_index1]
+                        .add_independent_loop(BoundaryWire::new(poly_wire, status1));
+                }
                 let geom_curve =
                     super::analytic_curves::curve_from_intersection(intersection_curve)?;
                 let geom_wire = create_independent_loop(geom_curve)?;
-                geom_loops_store0[face_index0]
-                    .add_independent_loop(BoundaryWire::new(geom_wire.clone(), status0));
-                geom_loops_store1[face_index1]
-                    .add_independent_loop(BoundaryWire::new(geom_wire, status1));
+                if add_to_face0 {
+                    geom_loops_store0[face_index0]
+                        .add_independent_loop(BoundaryWire::new(geom_wire.clone(), status0));
+                }
+                if add_to_face1 {
+                    geom_loops_store1[face_index1]
+                        .add_independent_loop(BoundaryWire::new(geom_wire, status1));
+                }
                 continue;
             }
             let raw_front = polyline.front();
@@ -1584,22 +1721,33 @@ where
                     .iter()
                     .any(|v| v.point().distance(raw_back) <= singular_weld_tol);
                 let singular_front = front_singular && !back_singular;
-                let _ = geom_loops_store0[face_index0].add_edge_inner(
-                    gedge.clone(),
-                    status0,
-                    singular_front,
-                );
-                let _ =
-                    geom_loops_store1[face_index1].add_edge_inner(gedge, status1, singular_front);
+                if add_to_face0 {
+                    let _ = geom_loops_store0[face_index0].add_edge_inner(
+                        gedge.clone(),
+                        status0,
+                        singular_front,
+                    );
+                }
+                if add_to_face1 {
+                    let _ = geom_loops_store1[face_index1].add_edge_inner(
+                        gedge,
+                        status1,
+                        singular_front,
+                    );
+                }
             } else {
                 let (pv0, pv1) = pv.expect("marching curve stores polygon vertices");
                 let Ok(pedge) = Edge::try_new(&pv0, &pv1, polyline) else {
                     continue;
                 };
-                poly_loops_store0[face_index0].add_edge(pedge.clone(), status0);
-                geom_loops_store0[face_index0].add_edge(gedge.clone(), status0);
-                poly_loops_store1[face_index1].add_edge(pedge, status1);
-                geom_loops_store1[face_index1].add_edge(gedge, status1);
+                if add_to_face0 {
+                    poly_loops_store0[face_index0].add_edge(pedge.clone(), status0);
+                    geom_loops_store0[face_index0].add_edge(gedge.clone(), status0);
+                }
+                if add_to_face1 {
+                    poly_loops_store1[face_index1].add_edge(pedge, status1);
+                    geom_loops_store1[face_index1].add_edge(gedge, status1);
+                }
             }
         }
     }
@@ -1609,5 +1757,6 @@ where
         geom_loops_store1,
         poly_loops_store1,
         has_singular,
+        needs_sew,
     })
 }

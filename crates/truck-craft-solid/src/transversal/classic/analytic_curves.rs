@@ -16,7 +16,12 @@ use truck_craft_meshing::prelude::*;
 use truck_craft_topology::*;
 
 type Polyline = PolylineCurve<Point3>;
-type ClippedCurve<S> = (Polyline, IntersectionCurve<Polyline, S, S>);
+pub(super) struct ClippedCurve<S> {
+    pub(super) polyline: Polyline,
+    pub(super) curve: IntersectionCurve<Polyline, S, S>,
+    pub(super) on_face0_boundary: bool,
+    pub(super) on_face1_boundary: bool,
+}
 
 const BOUNDARY_CHORD_TOLERANCE: f64 = 2.0e-5;
 const OPEN_LINE_SAMPLES: usize = 256;
@@ -956,7 +961,10 @@ where
             let parameter2 = if let Some(map) = other_fast {
                 match fast_nearest_parameter(map, q, None) {
                     Some(parameter) => parameter,
-                    None => break,
+                    None => match other_surface.search_nearest_parameter(q, None, 100) {
+                        Some(parameter) => parameter.into(),
+                        None => break,
+                    },
                 }
             } else {
                 let Some(parameter) = other_surface.search_nearest_parameter(q, None, 100) else {
@@ -981,7 +989,11 @@ where
         }
         let q = curve.evaluate(t);
         let parameter = if let Some(map) = other_fast {
-            match fast_nearest_parameter(map, q, None) {
+            match fast_nearest_parameter(map, q, None).or_else(|| {
+                other_surface
+                    .search_nearest_parameter(q, None, 100)
+                    .map(Into::into)
+            }) {
                 Some(parameter) => parameter,
                 None => continue,
             }
@@ -1002,6 +1014,93 @@ where
     best.and_then(|(distance, q)| (distance <= gate_tolerance).then_some(q))
 }
 
+fn snap_endpoint_to_trim_boundary<S>(point: Point3, surface: &S, trim: &FaceTrim) -> Option<Point3>
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let parameter =
+        point_parameter_fast(surface, trim.fast.as_ref(), point, None, TOLERANCE * 100.0)?;
+    let mut best: Option<(f64, Point2)> = None;
+    for polygon in &trim.loops {
+        let n = polygon.len();
+        for index in 0..n {
+            let a = polygon[index];
+            let b = polygon[(index + 1) % n];
+            let along = b - a;
+            let t = ((parameter - a).dot(along) / along.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
+            let candidate = a + along * t;
+            let distance = parameter.distance(candidate);
+            if best.is_none_or(|(known, _)| distance < known) {
+                best = Some((distance, candidate));
+            }
+        }
+    }
+    let (distance, snapped) = best?;
+    let tolerance = trim.param_tol.x.max(trim.param_tol.y) * 32.0;
+    (distance <= tolerance).then(|| surface.evaluate(snapped.x, snapped.y))
+}
+
+fn point_on_surface<S>(surface: &S, trim: &FaceTrim, point: Point3) -> bool
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let tolerance = TOLERANCE * 100.0;
+    let fast_ok = point_parameter_fast(surface, trim.fast.as_ref(), point, None, tolerance)
+        .is_some_and(|parameter| {
+            surface.evaluate(parameter.x, parameter.y).distance(point) <= tolerance
+        });
+    if fast_ok {
+        return true;
+    }
+    surface
+        .search_nearest_parameter(point, None, 100)
+        .is_some_and(|(u, v)| surface.evaluate(u, v).distance(point) <= tolerance)
+}
+
+fn trim_violation<S>(surface: &S, trim: &FaceTrim, point: Point3) -> f64
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let Some(parameter) =
+        point_parameter_fast(surface, trim.fast.as_ref(), point, None, TOLERANCE * 1000.0)
+    else {
+        return f64::INFINITY;
+    };
+    let tight = Point2::new(1.0e-9, 1.0e-9);
+    if point_in_polygon(
+        &trim.loops,
+        &trim.loop_bounds,
+        parameter,
+        tight,
+        trim.period_u,
+        trim.period_v,
+    ) {
+        return 0.0;
+    }
+    trim.loops
+        .iter()
+        .flat_map(|polygon| {
+            let n = polygon.len();
+            (0..n).map(move |index| {
+                let a = polygon[index];
+                let b = polygon[(index + 1) % n];
+                let along = b - a;
+                let t =
+                    ((parameter - a).dot(along) / along.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
+                let delta = parameter - (a + along * t);
+                (delta.x / trim.param_tol.x.max(1.0e-12))
+                    .hypot(delta.y / trim.param_tol.y.max(1.0e-12))
+            })
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 fn refine_endpoint<C, S>(
     point: Point3,
     face0: &Face<Point3, C, S>,
@@ -1020,20 +1119,85 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
-    let a = refine_on_face_boundary(point, face0, trim0, surface1, trim1.fast.as_ref());
-    let b = refine_on_face_boundary(point, face1, trim1, surface0, trim0.fast.as_ref());
-    match (a, b) {
-        (Some(a), Some(b)) => {
-            if a.distance(point) <= b.distance(point) {
-                a
-            } else {
-                b
-            }
+    let mut best: Option<((f64, f64), Point3)> = None;
+    let mut consider = |candidate: Point3| {
+        let violation0 = trim_violation(surface0, trim0, candidate);
+        let violation1 = trim_violation(surface1, trim1, candidate);
+        if !violation0.is_finite() || !violation1.is_finite() {
+            return;
         }
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => point,
+        let key = (violation0 + violation1, candidate.distance(point));
+        if best.is_none_or(|(known, _)| key.0 < known.0 || (key.0 == known.0 && key.1 < known.1)) {
+            best = Some((key, candidate));
+        }
+    };
+    let candidate0 = refine_on_face_boundary(point, face0, trim0, surface1, trim1.fast.as_ref());
+    let candidate1 = refine_on_face_boundary(point, face1, trim1, surface0, trim0.fast.as_ref());
+    if let Some(candidate) = candidate0
+        && point_on_surface(surface1, trim1, candidate)
+    {
+        consider(candidate);
     }
+    if let Some(candidate) = candidate1
+        && point_on_surface(surface0, trim0, candidate)
+    {
+        consider(candidate);
+    }
+    if best.is_none() {
+        // Preserve the legacy boundary refinement when neither candidate
+        // passes the strict other-surface check; coarse curved overlaps rely
+        // on the best boundary snap even when its residual is above the
+        // point-on-surface tolerance.
+        return match (candidate0, candidate1) {
+            (Some(a), Some(b)) => {
+                if a.distance(point) <= b.distance(point) {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(candidate), None) | (None, Some(candidate)) => candidate,
+            (None, None) => point,
+        };
+    }
+    if let Some(((violation, _), candidate)) = best
+        && violation > 1.0e-6
+    {
+        // Fallback for a boundary-touching curve clipped inside the tolerance
+        // band: snap in the carrier's own parameter space to the trim edge and
+        // keep the candidate only when it still lies on the other surface.
+        let mut best_snap: Option<((f64, f64), Point3)> = None;
+        let mut consider_snap = |candidate: Point3| {
+            let violation0 = trim_violation(surface0, trim0, candidate);
+            let violation1 = trim_violation(surface1, trim1, candidate);
+            if !violation0.is_finite() || !violation1.is_finite() {
+                return;
+            }
+            let key = (violation0 + violation1, candidate.distance(point));
+            if best_snap
+                .is_none_or(|(known, _)| key.0 < known.0 || (key.0 == known.0 && key.1 < known.1))
+            {
+                best_snap = Some((key, candidate));
+            }
+        };
+        if let Some(snapped) = snap_endpoint_to_trim_boundary(point, surface0, trim0)
+            && point_on_surface(surface1, trim1, snapped)
+        {
+            consider_snap(snapped);
+        }
+        if let Some(snapped) = snap_endpoint_to_trim_boundary(point, surface1, trim1)
+            && point_on_surface(surface0, trim0, snapped)
+        {
+            consider_snap(snapped);
+        }
+        if let Some(((snap_violation, _), snapped)) = best_snap
+            && snap_violation < violation
+        {
+            return snapped;
+        }
+        return candidate;
+    }
+    best.map_or(point, |(_, candidate)| candidate)
 }
 
 pub(super) fn on_trim_boundary<S>(trim: &FaceTrim, surface: &S, point: Point3) -> bool
@@ -1584,13 +1748,18 @@ where
                 };
                 let on_b0 = all_on_boundary(trim0, surface0);
                 let on_b1 = all_on_boundary(trim1, surface1);
-                if on_b0 || on_b1 {
+                if on_b0 && on_b1 {
                     continue;
                 }
                 let polyline = PolylineCurve(run);
                 let curve =
                     IntersectionCurve::new(surface0.clone(), surface1.clone(), polyline.clone());
-                curves.push((polyline, curve));
+                curves.push(ClippedCurve {
+                    polyline,
+                    curve,
+                    on_face0_boundary: on_b0,
+                    on_face1_boundary: on_b1,
+                });
             }
         }
     }
@@ -1805,7 +1974,12 @@ where
             .collect();
         let polyline = PolylineCurve(points);
         let curve = IntersectionCurve::new(surface0.clone(), surface1.clone(), polyline.clone());
-        curves.push((polyline, curve));
+        curves.push(ClippedCurve {
+            polyline,
+            curve,
+            on_face0_boundary: false,
+            on_face1_boundary: false,
+        });
     }
     Some(curves)
 }

@@ -180,6 +180,72 @@ fn analytic_viviani_and_cone_sphere_singular_topology() {
 }
 
 #[test]
+fn paraboloid_tiny_closed_loop_has_no_spurious_isolated_point() {
+    // Same construction as the paper-2 r=1e-6 small-loop probe: a NURBS
+    // paraboloid meeting a horizontal plane one radius 1e-6 above its minimum.
+    // The near-tangent center lies within acceptance tolerance and used to be
+    // reported as an extra isolated point, turning the valid closed loop into a
+    // fake SingularGraph once isolated points map into SsiTopology.
+    let half_width = 0.03_f64;
+    let linear = [-half_width, -half_width / 3.0, half_width / 3.0, half_width];
+    let square = {
+        let s = half_width * half_width;
+        [s, -s / 3.0, -s / 3.0, s]
+    };
+    let rows = (0..4)
+        .map(|row| {
+            (0..4)
+                .map(|column| {
+                    Vector4::new(
+                        linear[row],
+                        linear[column],
+                        0.5 * (square[row] + square[column]),
+                        1.0,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let paraboloid_surface = BsplineSurface::try_new(
+        (KnotVector::bezier_knot(3), KnotVector::bezier_knot(3)),
+        rows,
+    )
+    .expect("valid paraboloid patch");
+    let domain = SurfaceDomain::new(0.0, 1.0, 0.0, 1.0).expect("domain");
+    let paraboloid = GeneralSurfacePatch::new(paraboloid_surface, domain).expect("general patch");
+    let radius = 1.0e-6_f64;
+    let height = 0.5 * radius * radius;
+    let plane_rows = (0..4)
+        .map(|row| {
+            (0..4)
+                .map(|column| Vector4::new(linear[row], linear[column], height, 1.0))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let plane_surface = BsplineSurface::try_new(
+        (KnotVector::bezier_knot(3), KnotVector::bezier_knot(3)),
+        plane_rows,
+    )
+    .expect("valid plane patch");
+    let plane = GeneralSurfacePatch::new(plane_surface, domain).expect("plane patch");
+    let result =
+        intersect_surface_patches_with_scratch(&paraboloid, &plane, 1.0e-7, &mut SsiScratch::new())
+            .expect("tiny closed loop intersects");
+    assert_eq!(result.branches.len(), 1, "one closed circle branch");
+    assert!(result.branches[0].closed);
+    assert!(
+        result.isolated_points.is_empty(),
+        "near-tangent loop center must not be reported as an isolated contact: {:?}",
+        result.isolated_points
+    );
+    let topology = SsiTopology::from_nurbs_intersection(result);
+    assert!(
+        matches!(topology, SsiTopology::TransverseCurves(ref branches) if branches.len() == 1),
+        "tiny closed loop must stay TransverseCurves, got {topology:?}"
+    );
+}
+
+#[test]
 fn small_closed_loop_detection_on_elliptic_extremum() {
     let plane = Plane::new(
         Point3::origin(),

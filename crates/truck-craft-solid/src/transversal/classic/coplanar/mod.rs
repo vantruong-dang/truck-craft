@@ -41,12 +41,28 @@ impl PlaneOf {
     }
 
     fn max_distance_to(self, plane: PlaneOf) -> f64 {
-        // Include the plane origin as well as every corner of the face extent.
-        self.corners()
+        // Every point of this face lies on `self`'s supporting plane, so its
+        // distance to `plane` is the origin offset plus the off-plane
+        // component inside the face extent. Bound that component by the face
+        // extent times the sine of the angle between the plane normals instead
+        // of sampling raw bounding-box corners that are not on a rotated face.
+        let extent = self
+            .corners()
             .into_iter()
             .chain([self.origin])
-            .map(|point| (point - plane.origin).dot(plane.normal).abs())
-            .fold(0.0, f64::max)
+            .map(|corner| corner.distance(self.origin))
+            .fold(0.0, f64::max);
+        let origin_distance = (self.origin - plane.origin).dot(plane.normal).abs();
+        let raw_sin_angle = self.normal.cross(plane.normal).magnitude().min(1.0);
+        // Treat round-off-level normal noise as exactly parallel; otherwise
+        // the extent term inflates coincident opposite-facing faces above the
+        // strict coplanarity layer.
+        let sin_angle = if raw_sin_angle <= 8.0 * f64::EPSILON {
+            0.0
+        } else {
+            raw_sin_angle
+        };
+        origin_distance + extent * sin_angle
     }
 }
 

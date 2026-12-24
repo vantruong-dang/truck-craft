@@ -303,10 +303,16 @@ where
             Some(vec![(face.clone(), ShapesOpStatus::Unknown)])
         } else {
             match divide_one_face(face, loops, tol) {
-                Some(divided) => Some(divided),
-                // A face that cannot be split keeps its whole boundary and is
-                // classified by winding number instead of aborting the pair.
-                None if force_division => Some(vec![(face.clone(), ShapesOpStatus::Unknown)]),
+                Some(divided) if !divided.is_empty() => Some(divided),
+                // A force-division retry is a geometric classification pass:
+                // dropping a whole face because its parameter-domain split
+                // produced no positive loop (for example a revolved sphere
+                // face bordering a degenerate pole) would silently open the
+                // output shell. Keep such a face whole for the winding vote.
+                Some(_) | None if force_division => {
+                    Some(vec![(face.clone(), ShapesOpStatus::Unknown)])
+                }
+                Some(_) => None,
                 None => None,
             }
         }
