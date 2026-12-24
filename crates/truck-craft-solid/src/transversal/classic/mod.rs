@@ -21,6 +21,7 @@
 mod analytic_curves;
 mod audit;
 mod coplanar;
+mod curved_overlap;
 mod divide_face;
 mod faces_classification;
 mod intersection_curve;
@@ -242,7 +243,10 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         None => (shell0, shell1),
     };
     let flat = imprinted.is_some();
-    let skip_polygon_shells = !flat && loops_store::can_skip_polygon_shells(shell0, shell1, tol);
+    let curved = curved_overlap::detect(shell0, shell1, layers.coplanar_eps, tol)?;
+    let has_curved_overlap = !curved.skip_pairs.is_empty();
+    let skip_polygon_shells =
+        !flat && !has_curved_overlap && loops_store::can_skip_polygon_shells(shell0, shell1, tol);
     let mut poly_shell0 = (!skip_polygon_shells).then(|| shell0.triangulation(tol));
     let mut poly_shell1 = (!skip_polygon_shells).then(|| shell1.triangulation(tol));
     let loops_store::LoopsStoreQuadruple {
@@ -256,6 +260,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         poly_shell1.as_ref(),
         flat.then_some(layers.coplanar_eps),
         tol,
+        &curved.skip_pairs,
     )?;
     if geometric_only {
         loops_store0.clear_status();
@@ -264,10 +269,14 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     let mut cls0 = cls0?;
     let cls1 = divide_face::divide_faces(shell1, &loops_store1, tol, false);
     let mut cls1 = cls1?;
-    let (taken0, taken1) = match &imprinted {
+    let (mut taken0, mut taken1) = match &imprinted {
         Some(found) => (cls0.take(&found.overlap0), cls1.take(&found.overlap1)),
         None => (Vec::new(), Vec::new()),
     };
+    if has_curved_overlap {
+        taken0.extend(cls0.take(&curved.overlap0));
+        taken1.extend(cls1.take(&curved.overlap1));
+    }
     if !geometric_only {
         cls0.integrate_by_component();
     }
@@ -460,7 +469,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         shell.append(&mut or0);
         shell
     };
-    match flat {
+    match flat || has_curved_overlap {
         true => Some(coplanar::sew(&shell, layers.local_tol)?),
         false => Some(shell),
     }

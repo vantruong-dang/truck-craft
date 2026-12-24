@@ -958,6 +958,7 @@ pub(super) fn create_loops_stores<C, S>(
     poly_shell1: Option<&Shell<Point3, PolylineCurve, Option<PolygonMesh>>>,
     flat: Option<f64>,
     boundary_tol: f64,
+    skip_pairs: &rustc_hash::FxHashSet<(FaceId<S>, FaceId<S>)>,
 ) -> Option<LoopsStoreQuadruple<C>>
 where
     C: SearchNearestParameter<CurveParameter, Point = Point3>
@@ -1072,6 +1073,7 @@ where
             (Some(tol), Some(a), Some(b)) => !super::coplanar::coplanar(a, b, tol),
             _ => true,
         })
+        .filter(|&(i, j)| !skip_pairs.contains(&(geom_shell0[i].id(), geom_shell1[j].id())))
         .collect();
     // Deterministic pair order is the input contract for the ordered parallel
     // collect and the bit-exact cross-thread audit.
