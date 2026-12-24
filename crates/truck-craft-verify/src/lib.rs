@@ -21,7 +21,8 @@ mod triage;
 pub use triage::FailureTriage;
 mod sweep;
 pub use sweep::{
-    BoundaryCandidate, BoundarySweepOutcome, BoundarySweepReport, audit_fail_closed_sweep,
+    BoundaryCandidate, BoundarySweepOutcome, BoundarySweepReport, MinimizedRepro,
+    audit_fail_closed_sweep, minimize_silent_wrong,
 };
 mod metamorphic;
 pub use metamorphic::{
@@ -32,8 +33,8 @@ mod thickness;
 pub use thickness::{WallThicknessReport, audit_wall_thickness};
 mod winding;
 pub use winding::{
-    AntipodalWindingReport, antipodal_winding_report, generalized_winding_number,
-    scale_relative_tolerance,
+    AntipodalWindingReport, WindingPurityReport, antipodal_winding_report, audit_winding_purity,
+    generalized_winding_number, scale_relative_tolerance,
 };
 
 /// One measured verification check.

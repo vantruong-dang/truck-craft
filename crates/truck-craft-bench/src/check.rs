@@ -9,10 +9,10 @@ use truck_craft_modeling::*;
 use truck_craft_solid::ShapeOpsError;
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_verify::{
-    AntipodalWindingReport, BoundaryCandidate, MeasurementReference, STEP_MEASUREMENT_TOLERANCE,
-    TriangleMesh, WatertightnessReport, antipodal_winding_report, scale_relative_tolerance,
-    self_intersection_count, shared_edge_watertightness, verify_shells_with_geometry,
-    weld_triangle_mesh,
+    AntipodalWindingReport, BoundaryCandidate, FailureTriage, MeasurementReference,
+    STEP_MEASUREMENT_TOLERANCE, TriangleMesh, WatertightnessReport, antipodal_winding_report,
+    audit_winding_purity, scale_relative_tolerance, self_intersection_count,
+    shared_edge_watertightness, verify_shells_with_geometry, weld_triangle_mesh,
 };
 
 use crate::PhaseTimings;
@@ -85,6 +85,8 @@ impl PhaseAccumulator {
 
 thread_local! {
     static CASE_METRICS: RefCell<Option<CaseMetrics>> = const { RefCell::new(None) };
+    static MINIMIZED_REPRO: RefCell<Option<truck_craft_verify::MinimizedRepro>> =
+        const { RefCell::new(None) };
     static CASE_PHASES: RefCell<PhaseAccumulator> =
         const { RefCell::new(PhaseAccumulator {
             build_ms: None,
@@ -99,6 +101,17 @@ thread_local! {
 pub fn reset_case_metrics() {
     CASE_METRICS.with(|slot| *slot.borrow_mut() = None);
     CASE_PHASES.with(|slot| *slot.borrow_mut() = PhaseAccumulator::default());
+    MINIMIZED_REPRO.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// Stores the bounded auto-minimized reproducer produced by a matrix case.
+pub(crate) fn record_minimized_repro(repro: truck_craft_verify::MinimizedRepro) {
+    MINIMIZED_REPRO.with(|slot| *slot.borrow_mut() = Some(repro));
+}
+
+/// Takes the minimized reproducer collected by the case that just ran.
+pub(crate) fn take_minimized_repro() -> Option<truck_craft_verify::MinimizedRepro> {
+    MINIMIZED_REPRO.with(|slot| slot.borrow_mut().take())
 }
 
 /// Takes the optional phase breakdown collected by the case that just ran.
@@ -131,6 +144,24 @@ pub(crate) fn time_phase<T>(kind: PhaseKind, run: impl FnOnce() -> T) -> T {
 /// Takes the metrics collected by the case that just ran.
 pub fn take_case_metrics() -> Option<CaseMetrics> {
     CASE_METRICS.with(|slot| slot.borrow_mut().take())
+}
+
+/// Peeks at the most recent metrics without consuming them.
+pub(crate) fn current_case_metrics() -> Option<CaseMetrics> {
+    CASE_METRICS.with(|slot| *slot.borrow())
+}
+
+/// Checks an unexpected face/triangle explosion against analytic expectation.
+pub(crate) fn over_faceted_signature(
+    face_count: usize,
+    triangle_count: usize,
+    expected_faces: Option<usize>,
+) -> Option<&'static str> {
+    let ratio_blown = face_count > 0 && triangle_count > face_count.saturating_mul(4096);
+    let count_blown = expected_faces.is_some_and(|expected| {
+        expected > 0 && face_count > expected.saturating_mul(4).max(expected.saturating_add(16))
+    });
+    (ratio_blown || count_blown).then_some(FailureTriage::OverFaceted.code())
 }
 
 /// Records metrics from one audited solid, overwriting earlier snapshots.
@@ -415,13 +446,19 @@ pub fn audit_winding(
     let tolerance = tolerance.min(scale_relative_tolerance(solid_extent(solid)));
     let mesh = triangle_mesh(solid, tolerance);
     let report = time_phase(PhaseKind::Gwn, || antipodal_winding_report(&mesh, 0.0, 256));
-    if report.is_consistent(0.05) {
-        Ok(report)
-    } else {
-        Err(format!(
+    if !report.is_consistent(0.05) {
+        return Err(format!(
             "{label}: Antipodal GWN check failed at chord {tolerance:.3e}: {report:?}"
-        ))
+        ));
     }
+    let purity = audit_winding_purity(&mesh, 0x4757_4e50_5552_4954);
+    if let Some(signature) = purity.primary_signature() {
+        return Err(format!(
+            "[{}] {label}: winding purity audit failed: {purity:?}",
+            signature.code()
+        ));
+    }
+    Ok(report)
 }
 
 /// Bounding-box diagonal of a solid, from its boundary vertices.
@@ -575,11 +612,52 @@ pub(crate) fn step_roundtrip_clean(name: &str, solid: &Solid) -> Result<Solid, S
 }
 
 /// Checks that the scale-relative Antipodal winding probes are clean and non-negative.
-pub(crate) fn antipodal_is_clean(solid: &Solid) -> bool {
+pub(crate) fn winding_field_status(solid: &Solid) -> (bool, Option<&'static str>) {
     let tolerance = 0.01_f64.min(scale_relative_tolerance(solid_extent(solid)));
+    winding_field_status_with_tolerance(solid, tolerance)
+}
+
+/// Like [`winding_field_status`], with an explicit tessellation chord tolerance.
+pub(crate) fn winding_field_status_with_tolerance(
+    solid: &Solid,
+    tolerance: f64,
+) -> (bool, Option<&'static str>) {
     let mesh = triangle_mesh(solid, tolerance);
     let report = time_phase(PhaseKind::Gwn, || antipodal_winding_report(&mesh, 0.0, 256));
-    report.is_consistent(0.05) && report.min_winding >= -1.0e-6 && report.sampled_faces > 0
+    let base_clean =
+        report.is_consistent(0.05) && report.min_winding >= -1.0e-6 && report.sampled_faces > 0;
+    let purity = audit_winding_purity(&mesh, 0x4757_4e50_5552_4954);
+    if let Some(signature) = purity.primary_signature() {
+        return (false, Some(signature.code()));
+    }
+    if base_clean && purity.passed() {
+        (true, None)
+    } else {
+        (false, Some(FailureTriage::WindingJumpBroken.code()))
+    }
+}
+
+pub(crate) fn antipodal_is_clean(solid: &Solid) -> bool {
+    winding_field_status(solid).0
+}
+
+/// Requires shared-edge watertightness 0/0/0 and zero self-intersections.
+pub(crate) fn require_watertight_and_si(
+    label: &str,
+    solid: &Solid,
+    tolerance: f64,
+) -> Result<(), String> {
+    let mesh = triangle_mesh(solid, tolerance);
+    let welded = weld_triangle_mesh(&mesh, tolerance * 0.05);
+    let water = shared_edge_watertightness(&welded, tolerance);
+    if !water.is_watertight() {
+        return Err(format!("{label}: watertightness failed: {water:?}"));
+    }
+    let intersections = self_intersection_count(&welded, tolerance);
+    if intersections != 0 {
+        return Err(format!("{label}: self-intersection count {intersections}"));
+    }
+    Ok(())
 }
 
 fn format_measurement_failure(
@@ -661,14 +739,69 @@ pub(crate) fn step_reload_boundary_candidate(
         centroid: None,
     };
     let audit = audit_solid_measurements(&reloaded, &reference, STEP_MEASUREMENT_TOLERANCE);
+    let (gwn_clean, gwn_signature) = winding_field_status(&reloaded);
+    let over_faceted = current_case_metrics().and_then(|metrics| {
+        over_faceted_signature(
+            metrics.output_face_count,
+            metrics.output_triangle_count.unwrap_or(0),
+            None,
+        )
+    });
     let candidate = audit.measured.map_or_else(
         || BoundaryCandidate::new(f64::NAN, f64::NAN, false),
         |measured| {
+            let signature = over_faceted.or(gwn_signature);
             BoundaryCandidate::new(
                 measured.volume,
                 measured.surface_area,
-                audit.zero_region_face_loops == 0 && antipodal_is_clean(&reloaded),
+                audit.zero_region_face_loops == 0 && gwn_clean && signature.is_none(),
             )
+            .with_failure_signature(signature)
+        },
+    );
+    Ok((candidate, expected))
+}
+
+/// Like [`step_reload_boundary_candidate`], with an explicit mesh tolerance
+/// for the reloaded watertightness, self-intersection and winding-purity
+/// checks so thin-wall cases are audited at a chord compatible with the gap.
+pub(crate) fn step_reload_boundary_candidate_with_mesh_tolerance(
+    label: &str,
+    name: &str,
+    solid: &Solid,
+    expected: (f64, f64),
+    mesh_tolerance: f64,
+    expected_faces: Option<usize>,
+) -> Result<(BoundaryCandidate, (f64, f64)), String> {
+    let reloaded =
+        step_roundtrip_clean(name, solid).map_err(|error| format!("{label}: {error}"))?;
+    let reference = MeasurementReference {
+        volume: Some(expected.0),
+        surface_area: Some(expected.1),
+        centroid: None,
+    };
+    let audit = audit_solid_measurements(&reloaded, &reference, STEP_MEASUREMENT_TOLERANCE);
+    let (gwn_clean, gwn_signature) = winding_field_status_with_tolerance(&reloaded, mesh_tolerance);
+    let watertight_signature = require_watertight_and_si(label, &reloaded, mesh_tolerance)
+        .err()
+        .map(|_| FailureTriage::SilentWrongBoundary.code());
+    let over_faceted = current_case_metrics().and_then(|metrics| {
+        over_faceted_signature(
+            metrics.output_face_count,
+            metrics.output_triangle_count.unwrap_or(0),
+            expected_faces,
+        )
+    });
+    let candidate = audit.measured.map_or_else(
+        || BoundaryCandidate::new(f64::NAN, f64::NAN, false),
+        |measured| {
+            let signature = over_faceted.or(gwn_signature).or(watertight_signature);
+            BoundaryCandidate::new(
+                measured.volume,
+                measured.surface_area,
+                audit.zero_region_face_loops == 0 && gwn_clean && signature.is_none(),
+            )
+            .with_failure_signature(signature)
         },
     );
     Ok((candidate, expected))
@@ -679,20 +812,39 @@ pub(crate) fn solid_boundary_candidate(
     solid: &Solid,
     expected: (f64, f64),
 ) -> (BoundaryCandidate, (f64, f64)) {
+    solid_boundary_candidate_with_expectation(solid, expected, None)
+}
+
+/// Like [`solid_boundary_candidate`], with an optional analytic face budget.
+pub(crate) fn solid_boundary_candidate_with_expectation(
+    solid: &Solid,
+    expected: (f64, f64),
+    expected_faces: Option<usize>,
+) -> (BoundaryCandidate, (f64, f64)) {
     let reference = MeasurementReference {
         volume: Some(expected.0),
         surface_area: Some(expected.1),
         centroid: None,
     };
     let audit = audit_solid_measurements(solid, &reference, STEP_MEASUREMENT_TOLERANCE);
+    let (gwn_clean, gwn_signature) = winding_field_status(solid);
+    let over_faceted = current_case_metrics().and_then(|metrics| {
+        over_faceted_signature(
+            metrics.output_face_count,
+            metrics.output_triangle_count.unwrap_or(0),
+            expected_faces,
+        )
+    });
     let candidate = audit.measured.map_or_else(
         || BoundaryCandidate::new(f64::NAN, f64::NAN, false),
         |measured| {
+            let signature = over_faceted.or(gwn_signature);
             BoundaryCandidate::new(
                 measured.volume,
                 measured.surface_area,
-                audit.zero_region_face_loops == 0 && antipodal_is_clean(solid),
+                audit.zero_region_face_loops == 0 && gwn_clean && signature.is_none(),
             )
+            .with_failure_signature(signature)
         },
     );
     (candidate, expected)
