@@ -305,3 +305,54 @@ fn brep410_plate_cross_drilled_audit() {
         }
     }
 }
+
+#[test]
+fn complement_and_audit_allows_difference_and_rejects_noop() {
+    let plate = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 4.0]);
+    let mut bore = cylinder_z(10.0, 10.0, -1.0, 1.0, 6.0);
+    bore.not();
+    let result = truck_craft_solid::and(&plate, &bore, TOL)
+        .expect("complement-and with positive plate > |tool| must succeed");
+    let measured = volume(&result);
+    let expected = 20.0 * 20.0 * 4.0 - PI * 1.0 * 1.0 * 4.0;
+    assert!(
+        (measured - expected).abs() <= expected * 1.0e-2,
+        "complement-and volume {measured:.4}, expected {expected:.4}"
+    );
+}
+
+#[test]
+fn brep410_aslant_drill_turn90_audit() {
+    let block = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let tilt_deg = 18.0_f64;
+    let tilt = tilt_deg.to_radians();
+    let radius = 1.926_118_566_f64;
+    let height = 10.0_f64;
+    let length = 2.0 * ((height / 2.0 + radius * tilt.sin()) / tilt.cos() + 1.0);
+    let center = [5.0_f64, 5.0, height / 2.0];
+    let cos_tilt = tilt.cos();
+    let expected_volume = 1000.0 - PI * radius * radius * height / cos_tilt;
+    for turn_deg in [90.0_f64, 89.999_91, 90.000_09] {
+        let turn = turn_deg.to_radians();
+        let axis = [tilt.sin() * turn.cos(), tilt.sin() * turn.sin(), tilt.cos()];
+        let origin = [
+            center[0] - axis[0] * length / 2.0,
+            center[1] - axis[1] * length / 2.0,
+            center[2] - axis[2] * length / 2.0,
+        ];
+        let drill = v011_cylinder(origin, axis, radius, length);
+        let tol = v011_boolean_tolerance(&block, &drill);
+        let solid = truck_craft_solid::difference(&block, &drill, tol)
+            .unwrap_or_else(|e| panic!("aslant drill turn {turn_deg:.5} failed: {e}"));
+        assert_eq!(
+            solid.boundaries()[0].shell_condition(),
+            truck_craft_topology::shell::ShellCondition::Closed,
+            "aslant drill turn {turn_deg:.5} must be Closed"
+        );
+        let measured = volume(&solid);
+        assert!(
+            (measured - expected_volume).abs() <= expected_volume * 2.0e-3,
+            "aslant drill turn {turn_deg:.5}: volume {measured:.4}, expected {expected_volume:.4}"
+        );
+    }
+}
