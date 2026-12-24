@@ -591,6 +591,7 @@ pub struct WorkerCaseResult {
     pub minimized_repro: Option<MinimizedRepro>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRecord {
     let detail = triage_detail(Outcome::Fail, detail, None);
     CaseRecord {

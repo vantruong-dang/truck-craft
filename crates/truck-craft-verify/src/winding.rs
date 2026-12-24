@@ -34,7 +34,7 @@ const RAY_DIRECTIONS: [[f64; 3]; 4] = [
 ];
 
 /// Barycentric slack below which a ray hit is treated as ambiguous.
-const HIT_SLACK: f64 = 1.0e-9;
+const HIT_SLACK: f64 = 1.0e-12;
 
 /// Winding numbers within this distance of an integer are treated as exact.
 const INTEGER_TOLERANCE: f64 = 0.05;
@@ -209,16 +209,41 @@ pub fn antipodal_winding_report(
 /// One directed boundary edge with its net multiplicity.
 type BoundaryEdge = (usize, usize, i64);
 
+fn mesh_diagonal(mesh: &TriangleMesh) -> f64 {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for point in &mesh.vertices {
+        (0..3).for_each(|axis| {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        });
+    }
+    let diagonal = (0..3)
+        .map(|axis| (max[axis] - min[axis]).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if diagonal.is_finite() && diagonal > 0.0 {
+        diagonal
+    } else {
+        1.0
+    }
+}
+
 /// Signed intersection count plus the boundary line integral.
 fn winding_at(mesh: &TriangleMesh, boundary: &[BoundaryEdge], point: [f64; 3]) -> f64 {
     if mesh.triangles.is_empty() || !point.iter().all(|coordinate| coordinate.is_finite()) {
         return f64::NAN;
     }
+    // Ray-hit distances must be compared against a scale-relative origin
+    // tolerance: an absolute cutoff skips the exit/entry hit for points within
+    // 1e-9 of the surface and turns an inside point into winding 0 (or makes an
+    // outside point see only the far hit and read winding 1).
+    let origin_epsilon = mesh_diagonal(mesh) * f64::EPSILON * 256.0;
     RAY_DIRECTIONS
         .iter()
         .find_map(|raw| {
             let direction = normalize(*raw)?;
-            let intersections = signed_intersections(mesh, point, direction)?;
+            let intersections = signed_intersections(mesh, point, direction, origin_epsilon)?;
             let antipode = [-direction[0], -direction[1], -direction[2]];
             let area: f64 = boundary
                 .iter()
@@ -259,7 +284,12 @@ fn boundary_edges(mesh: &TriangleMesh) -> Vec<BoundaryEdge> {
 }
 
 /// Signed ray-mesh intersection count, or `None` when a hit is ambiguous.
-fn signed_intersections(mesh: &TriangleMesh, origin: [f64; 3], direction: [f64; 3]) -> Option<i64> {
+fn signed_intersections(
+    mesh: &TriangleMesh,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    origin_epsilon: f64,
+) -> Option<i64> {
     mesh.triangles
         .iter()
         .try_fold(0i64, |sum, triangle| {
@@ -275,7 +305,7 @@ fn signed_intersections(mesh: &TriangleMesh, origin: [f64; 3], direction: [f64; 
                 return Some(sum);
             }
             let distance = dot(normal, subtract(a, origin)) / denominator;
-            if !(distance.is_finite() && distance > 1.0e-9) {
+            if !distance.is_finite() || distance <= origin_epsilon {
                 return Some(sum);
             }
             let hit = [
