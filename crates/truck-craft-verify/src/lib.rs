@@ -29,6 +29,13 @@ pub use metamorphic::{
     METAMORPHIC_EULER_DEGREES, METAMORPHIC_QUATERNION, METAMORPHIC_SCALES, METAMORPHIC_TRANSLATION,
     MetamorphicTransform,
 };
+mod metrics;
+pub use metrics::{
+    MeshBRepFidelityReport, OverlapBoundaryReport, SsiSurfaceGapReport, WindingBoundaryProbeReport,
+    WindingInvarianceReport, WindingQuery, audit_winding_boundary_probes,
+    measure_mesh_brep_fidelity, measure_overlap_boundary_error, measure_ssi_surface_gap,
+    measure_winding_direction_invariance,
+};
 mod thickness;
 pub use thickness::{WallThicknessReport, audit_wall_thickness};
 mod winding;
