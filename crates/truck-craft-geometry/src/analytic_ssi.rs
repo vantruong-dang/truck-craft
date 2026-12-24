@@ -528,6 +528,35 @@ fn cylinder_cylinder(a: Cylinder, b: Cylinder) -> AnalyticIntersection {
     let quadratic_a = d_perp.magnitude2();
     let scale = a.radius() + b.radius() + q0.magnitude() + 1.0;
     let tolerance = FIT_TOLERANCE * scale;
+    let eval_angle = |angle: f64| -> Option<(Point3, Point3, f64)> {
+        let w = u * angle.cos() + v * angle.sin();
+        let c = q0 + w * a.radius();
+        let c_perp = c - b_axis * c.dot(b_axis);
+        let quadratic_b = 2.0 * c_perp.dot(d_perp);
+        let quadratic_c = c_perp.magnitude2() - b.radius() * b.radius();
+        let discriminant = quadratic_b * quadratic_b - 4.0 * quadratic_a * quadratic_c;
+        let disc_scale = quadratic_b.abs() + (4.0 * quadratic_a * quadratic_c).abs() + 1.0;
+        if discriminant < -tolerance * disc_scale {
+            return None;
+        }
+        let root = discriminant.max(0.0).sqrt();
+        let z_plus = (-quadratic_b + root) / (2.0 * quadratic_a);
+        let z_minus = (-quadratic_b - root) / (2.0 * quadratic_a);
+        let p_plus = a.origin() + a_axis * z_plus + w * a.radius();
+        let p_minus = a.origin() + a_axis * z_minus + w * a.radius();
+        Some((p_plus, p_minus, discriminant))
+    };
+    let bisect_turning_point = |mut invalid_angle: f64, mut valid_angle: f64| -> Option<Point3> {
+        for _ in 0..60 {
+            let mid = 0.5 * (invalid_angle + valid_angle);
+            if eval_angle(mid).is_some_and(|(_, _, disc)| disc >= 0.0) {
+                valid_angle = mid;
+            } else {
+                invalid_angle = mid;
+            }
+        }
+        eval_angle(valid_angle).map(|(p_plus, p_minus, _)| p_plus.midpoint(p_minus))
+    };
     let mut plus: Vec<Option<Point3>> = Vec::with_capacity(SAMPLE_COUNT);
     let mut minus: Vec<Option<Point3>> = Vec::with_capacity(SAMPLE_COUNT);
     let mut singular_candidates = Vec::new();
@@ -560,22 +589,59 @@ fn cylinder_cylinder(a: Cylinder, b: Cylinder) -> AnalyticIntersection {
         }
     }
     let mut branches = Vec::new();
-    for samples in [plus, minus] {
-        if samples.iter().all(Option::is_some) {
+    if plus.iter().all(Option::is_some) && minus.iter().all(Option::is_some) {
+        for samples in [plus, minus] {
             let points: Vec<Point3> = samples.into_iter().flatten().collect();
             branches.push(IntersectionBranch {
                 points,
                 closed: true,
             });
-        } else if samples.iter().any(Option::is_some) {
-            let points: Vec<Point3> = samples.into_iter().flatten().collect();
-            if points.len() >= 2 {
+        }
+    } else if let Some(gap) = plus.iter().position(Option::is_none) {
+        let step_angle = TAU / SAMPLE_COUNT as f64;
+        let mut run: Vec<usize> = Vec::new();
+        let flush_run = |run: &mut Vec<usize>, branches: &mut Vec<IntersectionBranch>| {
+            if run.is_empty() {
+                return;
+            }
+            let first = run[0];
+            let last = run[run.len() - 1];
+            let a_first = TAU * first as f64 / SAMPLE_COUNT as f64;
+            let a_last = TAU * last as f64 / SAMPLE_COUNT as f64;
+            let mut loop_points = Vec::with_capacity(run.len() * 2 + 2);
+            if let Some(tp_start) = bisect_turning_point(a_first - step_angle, a_first) {
+                loop_points.push(tp_start);
+            }
+            for &idx in run.iter() {
+                if let Some(p) = plus[idx] {
+                    loop_points.push(p);
+                }
+            }
+            if let Some(tp_end) = bisect_turning_point(a_last + step_angle, a_last) {
+                loop_points.push(tp_end);
+            }
+            for &idx in run.iter().rev() {
+                if let Some(p) = minus[idx] {
+                    loop_points.push(p);
+                }
+            }
+            if loop_points.len() >= 3 {
                 branches.push(IntersectionBranch {
-                    points,
-                    closed: false,
+                    points: loop_points,
+                    closed: true,
                 });
             }
+            run.clear();
+        };
+        for offset in 0..SAMPLE_COUNT {
+            let idx = (gap + 1 + offset) % SAMPLE_COUNT;
+            if plus[idx].is_some() && minus[idx].is_some() {
+                run.push(idx);
+            } else {
+                flush_run(&mut run, &mut branches);
+            }
         }
+        flush_run(&mut run, &mut branches);
     }
     AnalyticIntersection {
         branches,
