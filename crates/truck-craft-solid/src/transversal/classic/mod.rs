@@ -111,99 +111,6 @@ pub(super) fn solid_signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     )
 }
 
-/// Winding mesh of a whole solid, welding bit-identical vertices so shared
-/// edges cancel across faces.
-fn solid_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
-    solid: &Solid<Point3, C, S>,
-    tol: f64,
-) -> Option<WindingMesh> {
-    let triangulated = solid.triangulation(tol);
-    let mut vertices: Vec<Point3> = Vec::new();
-    let mut lookup = std::collections::BTreeMap::<[u64; 3], usize>::new();
-    let mut triangles: Vec<[usize; 3]> = Vec::new();
-    for shell in triangulated.boundaries() {
-        for face in shell.face_iter() {
-            let mesh = face.surface()?;
-            let local: Vec<usize> = mesh
-                .positions()
-                .iter()
-                .map(|point| {
-                    let key = [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()];
-                    *lookup.entry(key).or_insert_with(|| {
-                        vertices.push(*point);
-                        vertices.len() - 1
-                    })
-                })
-                .collect();
-            let flip = !face.orientation();
-            for triangle in mesh.faces().triangle_iter() {
-                let [a, b, c] = triangle.map(|vertex| local[vertex.pos]);
-                triangles.push(if flip { [a, c, b] } else { [a, b, c] });
-            }
-        }
-    }
-    Some(WindingMesh::new(&vertices, &triangles))
-}
-
-/// Whether a no-op difference really did miss material that the tool covers.
-///
-/// Only called when the result's volume is indistinguishable from the base
-/// solid's. It probes a point just inside each triangle of the tool: if one of
-/// those points also lies inside the base solid, the tool overlaps material
-/// and an unchanged result is a silent no-op, not a legitimate empty cut.
-fn difference_tool_overlaps_material<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
-    base: &Solid<Point3, C, S>,
-    tool: &Solid<Point3, C, S>,
-    tol: f64,
-) -> bool {
-    let (Some(base_mesh), Some(tool_mesh)) =
-        (solid_winding_mesh(base, tol), solid_winding_mesh(tool, tol))
-    else {
-        return false;
-    };
-    let triangulated = tool.triangulation(tol);
-    let mut vertices: Vec<Point3> = Vec::new();
-    for shell in triangulated.boundaries() {
-        for face in shell.face_iter() {
-            if let Some(mesh) = face.surface() {
-                vertices.extend_from_slice(mesh.positions());
-            }
-        }
-    }
-    let bounds: BoundingBox<Point3> = vertices.iter().copied().collect();
-    if bounds.is_empty() {
-        return false;
-    }
-    let delta = (bounds.diameter() * 1.0e-4).max(1.0e-9);
-    for shell in triangulated.boundaries() {
-        for face in shell.face_iter() {
-            let Some(mesh) = face.surface() else {
-                continue;
-            };
-            let flip = !face.orientation();
-            for triangle in mesh.faces().triangle_iter() {
-                let [a, b, c] = triangle.map(|vertex| mesh.positions()[vertex.pos]);
-                let normal = (b - a).cross(c - a) * if flip { -1.0 } else { 1.0 };
-                let length = normal.magnitude();
-                if length <= 0.0 {
-                    continue;
-                }
-                let normal = normal / length;
-                let centroid = Point3::from_vec((a.to_vec() + b.to_vec() + c.to_vec()) / 3.0);
-                for probe in [centroid - normal * delta, centroid + normal * delta] {
-                    if tool_mesh.winding_number(probe).abs() < 0.5 {
-                        continue;
-                    }
-                    if base_mesh.winding_number(probe).abs() >= 0.5 {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Split one pair of shells into `[and_shell, or_shell]` (0.3.2 verbatim): build
 /// intersection loops, divide faces, classify each divided face as `and`/`or`,
 /// then ray-cast the remaining `unknown` faces against the other shell.
@@ -513,7 +420,6 @@ fn process_one_pair_with_retry<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     operation: &'static str,
     shell: Shell<Point3, C, S>,
-    tol: f64,
 ) -> ClassicResult<Solid<Point3, C, S>> {
     // Fail closed: an empty face list, split result or component set returns
     // a typed error instead of an empty `Solid`.
@@ -524,35 +430,27 @@ fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     if shell.face_iter().next().is_none() {
         return Err(ShapeOpsError::EmptyOutputShell { operation });
     }
-    let solid = if shell.check_solid_boundary().is_ok() {
-        Solid::new_unchecked(vec![shell])
+    if shell.check_solid_boundary().is_ok() {
+        Ok(Solid::new_unchecked(vec![shell]))
     } else {
         let boundaries = shell.connected_components();
         if boundaries.is_empty() {
             return Err(ShapeOpsError::EmptyOutputShell { operation });
         }
         Solid::try_new(boundaries)
-            .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source })?
-    };
-    audit::audit_solid(operation, solid, tol)
+            .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source })
+    }
 }
 
-/// AND operation between two solids (classic backend).
-pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+fn and_inner<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
+    operation: &'static str,
 ) -> ClassicResult<Solid<Point3, C, S>> {
-    let operation = "and";
     let boundaries0 = solid0.boundaries();
     let boundaries1 = solid1.boundaries();
     if boundaries0.len() > 1 || boundaries1.len() > 1 {
-        // An inverted operand is the complement of its original solid, which
-        // is how `difference` drives `and` (`and(solid0, !solid1)`). A boundary
-        // component of `solid0` that does not touch the other operand therefore
-        // still bounds the result: it is the untouched material of an outer
-        // body, or an interior cavity the tool never reached. Dropping it
-        // silently loses that body or replaces one cavity with another.
         let operand1_is_complement = solid1
             .boundaries()
             .iter()
@@ -576,7 +474,7 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 if part.face_iter().next().is_none() {
                     continue;
                 }
-                let solid = finalize(operation, part, tol)?;
+                let solid = finalize(operation, part)?;
                 combined.extend(solid.into_boundaries());
             }
             if !touched && operand1_is_complement {
@@ -586,9 +484,8 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         if combined.is_empty() {
             return Err(ShapeOpsError::EmptyOutputShell { operation });
         }
-        let solid = Solid::try_new(combined)
-            .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source })?;
-        return audit::audit_solid(operation, solid, tol);
+        return Solid::try_new(combined)
+            .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source });
     }
     let pair = |a: &Shell<Point3, C, S>, b: &Shell<Point3, C, S>| {
         process_one_pair_with_retry(a, b, tol, true, operation)
@@ -606,7 +503,17 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     for shell in iter1 {
         and_shell = pair(&and_shell, shell)?;
     }
-    finalize(operation, and_shell, tol)
+    finalize(operation, and_shell)
+}
+
+/// AND operation between two solids (classic backend).
+pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    solid0: &Solid<Point3, C, S>,
+    solid1: &Solid<Point3, C, S>,
+    tol: f64,
+) -> ClassicResult<Solid<Point3, C, S>> {
+    let result = and_inner(solid0, solid1, tol, "and")?;
+    audit::audit_boolean_output(audit::BooleanOp::And, solid0, solid1, result, tol)
 }
 
 /// OR operation between two solids (classic backend).
@@ -633,7 +540,8 @@ pub(crate) fn or<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     for shell in iter1 {
         or_shell = pair(&or_shell, shell)?;
     }
-    finalize(operation, or_shell, tol)
+    let result = finalize(operation, or_shell)?;
+    audit::audit_boolean_output(audit::BooleanOp::Or, solid0, solid1, result, tol)
 }
 
 /// Difference: the region inside `solid0` but outside `solid1` (classic backend).
@@ -644,21 +552,8 @@ pub(crate) fn difference<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 ) -> ClassicResult<Solid<Point3, C, S>> {
     let mut neg = solid1.clone();
     neg.not();
-    let result = and(solid0, &neg, tol)?;
-    let base_volume = solid_signed_volume(solid0, tol);
-    let tool_volume = solid_signed_volume(solid1, tol);
-    let result_volume = solid_signed_volume(&result, tol);
-    let unchanged = (result_volume - base_volume).abs()
-        <= 1.0e-7 * base_volume.abs().max(tool_volume.abs()).max(1.0e-12);
-    if unchanged
-        && tool_volume.abs() > 1.0e-12
-        && difference_tool_overlaps_material(solid0, solid1, tol)
-    {
-        return Err(ShapeOpsError::NoEffectiveIntersection {
-            operation: "difference",
-        });
-    }
-    Ok(result)
+    let result = and_inner(solid0, &neg, tol, "difference")?;
+    audit::audit_boolean_output(audit::BooleanOp::Difference, solid0, solid1, result, tol)
 }
 
 /// Symmetric difference (XOR): the region inside exactly one solid (classic backend).
