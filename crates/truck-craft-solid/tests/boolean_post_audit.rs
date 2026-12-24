@@ -182,3 +182,126 @@ fn boolean_parallel_bit_exact() {
         "16-hole plate volume {volume:.6} against expected {expected:.6}"
     );
 }
+
+fn v011_boolean_tolerance(a: &Solid, b: &Solid) -> f64 {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for point in a
+        .vertex_iter()
+        .chain(b.vertex_iter())
+        .map(|vertex| vertex.point())
+    {
+        min[0] = min[0].min(point.x);
+        min[1] = min[1].min(point.y);
+        min[2] = min[2].min(point.z);
+        max[0] = max[0].max(point.x);
+        max[1] = max[1].max(point.y);
+        max[2] = max[2].max(point.z);
+    }
+    let diagonal =
+        ((max[0] - min[0]).powi(2) + (max[1] - min[1]).powi(2) + (max[2] - min[2]).powi(2)).sqrt();
+    (1.0e-5 * diagonal).clamp(1.0e-6, 0.05)
+}
+
+fn v011_cylinder(origin: [f64; 3], axis: [f64; 3], radius: f64, height: f64) -> Solid {
+    let axis = Vector3::new(axis[0], axis[1], axis[2]).normalize();
+    let candidate = if axis.z.abs() < 0.9 {
+        Vector3::unit_z()
+    } else {
+        Vector3::unit_x()
+    };
+    let radial = axis.cross(candidate).normalize();
+    let origin = Point3::new(origin[0], origin[1], origin[2]);
+    let start = origin + radial * radius;
+    let wire: Wire = primitive::circle(start, origin, axis, 2);
+    let face = builder::try_attach_plane(&[wire]).expect("v011 cylinder base");
+    builder::extrude(&face, axis * height)
+}
+
+fn v011_sphere(center: [f64; 3], radius: f64) -> Solid {
+    let c = Point3::new(center[0], center[1], center[2]);
+    let vertex = builder::vertex(Point3::new(center[0], center[1] + radius, center[2]));
+    let wire: Wire = builder::revolve(
+        &vertex,
+        c,
+        Vector3::unit_x(),
+        builder::SweepAngle::Partial(Rad(PI)),
+        3,
+    );
+    let shell: Shell =
+        builder::revolve_wire(&wire, c, Vector3::unit_y(), builder::SweepAngle::Closed, 4);
+    Solid::try_new(vec![shell]).expect("v011 sphere")
+}
+
+#[test]
+fn brep410_two_balls_common_tiny_probe_orientation() {
+    let outer = v011_sphere([0.0, 0.0, 0.0], 5.511);
+    let inner = v011_sphere([-8.810_344, 0.249_710_436_1, 0.191_082_142_2], 3.317);
+    let tol = v011_boolean_tolerance(&outer, &inner);
+    match truck_craft_solid::and(&outer, &inner, tol) {
+        Ok(solid) => {
+            let measured = solid.triangulation(0.001).to_polygon().volume();
+            assert!(
+                measured.is_finite() && measured > 0.0,
+                "two_balls_probe_0 must have positive signed volume, got {measured}"
+            );
+            assert!(
+                (measured - 0.000_943_549).abs() < 2.0e-4,
+                "two_balls_probe_0 volume {measured:.9} deviates from ~0.000943549"
+            );
+        }
+        Err(_) => {
+            // Fail-closed refusal is allowed.
+        }
+    }
+}
+
+#[test]
+fn brep410_steinmetz_union_never_returns_sum_of_volumes() {
+    let along_x = v011_cylinder([-15.0, 0.0, 0.0], [1.0, 0.0, 0.0], 5.0, 30.0);
+    let along_y = v011_cylinder([0.0, -15.0, 0.0], [0.0, 1.0, 0.0], 5.0, 30.0);
+    let tol = v011_boolean_tolerance(&along_x, &along_y);
+    let v_sum = 2.0 * PI * 25.0 * 30.0;
+    let v_expected = v_sum - 16.0 * 125.0 / 3.0;
+    match truck_craft_solid::or(&along_x, &along_y, tol) {
+        Ok(union) => {
+            let measured = volume(&union);
+            assert!(
+                (measured - v_sum).abs() > 200.0,
+                "brep410_steinmetz_union MUST NOT return V1 + V2 ({measured:.3} vs {v_sum:.3})"
+            );
+            assert!(
+                (measured - v_expected).abs() <= v_expected * 5.0e-3,
+                "brep410_steinmetz_union volume {measured:.3}, expected {v_expected:.3}"
+            );
+        }
+        Err(_) => {
+            // Fail-closed refusal is the required safe outcome until 1A.3.
+        }
+    }
+}
+
+#[test]
+fn brep410_plate_cross_drilled_audit() {
+    let mut plate = cuboid([0.0, 0.0, 0.0], [14.0, 8.0, 4.0]);
+    let h1 = v011_cylinder([3.5, 4.0, -1.0], [0.0, 0.0, 1.0], 1.25, 6.0);
+    plate = truck_craft_solid::difference(&plate, &h1, v011_boolean_tolerance(&plate, &h1))
+        .expect("first z-hole");
+    let h2 = v011_cylinder([10.5, 4.0, -1.0], [0.0, 0.0, 1.0], 1.25, 6.0);
+    plate = truck_craft_solid::difference(&plate, &h2, v011_boolean_tolerance(&plate, &h2))
+        .expect("second z-hole");
+    let bore = v011_cylinder([-1.0, 4.5, 2.0], [1.0, 0.0, 0.0], 1.4, 16.0);
+    match truck_craft_solid::difference(&plate, &bore, v011_boolean_tolerance(&plate, &bore)) {
+        Ok(solid) => {
+            let measured = volume(&solid);
+            let expected = 343.842_328_308_811_2;
+            assert!(
+                (measured - expected).abs() <= expected * 2.0e-2,
+                "plate_cross_drilled returned wrong volume {measured:.6} (expected {expected:.6})"
+            );
+        }
+        Err(_) => {
+            // Fail-closed refusal is permitted instead of wrong volume 322.525.
+        }
+    }
+}
