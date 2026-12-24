@@ -150,7 +150,11 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         None => (shell0, shell1),
     };
     let flat = imprinted.is_some();
-    let curved = curved_overlap::detect(shell0, shell1, layers.coplanar_eps, tol)?;
+    let curved = curved_overlap::imprint(shell0, shell1, layers.coplanar_eps, tol)?;
+    let (shell0, shell1) = match curved.changed {
+        true => (&curved.shell0, &curved.shell1),
+        false => (shell0, shell1),
+    };
     let has_curved_overlap = !curved.skip_pairs.is_empty();
     let skip_polygon_shells =
         !flat && !has_curved_overlap && loops_store::can_skip_polygon_shells(shell0, shell1, tol);

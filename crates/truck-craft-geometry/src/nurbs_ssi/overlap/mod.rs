@@ -247,13 +247,12 @@ impl NormalCone {
             return true;
         }
         let cross_sin = self.axis.cross(other.axis).magnitude();
-        let dot_cos = self.axis.dot(other.axis).abs().min(1.0);
+        let _dot_cos = self.axis.dot(other.axis).abs().min(1.0);
         let sin_a = self.sin_half_angle.clamp(0.0, 1.0);
         let sin_b = other.sin_half_angle.clamp(0.0, 1.0);
         let cos_a = (1.0 - sin_a * sin_a).max(0.0).sqrt();
         let cos_b = (1.0 - sin_b * sin_b).max(0.0).sqrt();
         let sin_sum = sin_a * cos_b + cos_a * sin_b;
-        let max_angle_margin = if dot_cos < 1.0 { sin_sum } else { sin_sum };
-        cross_sin <= max_angle_margin + eps_tan
+        cross_sin <= sin_sum + eps_tan
     }
 }

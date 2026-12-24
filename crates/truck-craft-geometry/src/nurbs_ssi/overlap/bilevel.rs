@@ -274,15 +274,19 @@ fn grid_uv(index: u32, n: u32, (lo, hi): (f64, f64)) -> f64 {
     }
 }
 
+struct BoundaryParams {
+    level: u8,
+    eps_d: f64,
+    budget: SsiBudget,
+}
+
 fn extract_boundary_loops<S1, S2>(
     s1: &S1,
     domain_a: SurfaceDomain,
     s2: &S2,
     domain_b: SurfaceDomain,
     overlap_grid: &BTreeMap<(u32, u32), OverlapCellInfo>,
-    level: u8,
-    eps_d: f64,
-    budget: SsiBudget,
+    params: BoundaryParams,
     boundary_scratch: &mut Vec<[f64; 4]>,
 ) -> SsiResult<Vec<OverlapLoop>>
 where
@@ -291,6 +295,11 @@ where
     S1::Error: IntoSsiError,
     S2::Error: IntoSsiError,
 {
+    let BoundaryParams {
+        level,
+        eps_d,
+        budget,
+    } = params;
     let n = 1_u32 << level;
     let mut visited: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut loops = Vec::new();
@@ -432,7 +441,7 @@ fn find_neighbor_hint(
         (gu > 0 && gv > 0).then(|| (gu - 1, gv - 1)),
         (gu < n && gv > 0).then(|| (gu, gv - 1)),
         (gu > 0 && gv < n).then(|| (gu - 1, gv)),
-        (gu < n && gv < n).then(|| (gu, gv)),
+        (gu < n && gv < n).then_some((gu, gv)),
     ];
     candidates.into_iter().flatten().find_map(|key| {
         grid.get(&key)
@@ -624,9 +633,11 @@ where
         s2,
         domain_b,
         &overlap_grid,
-        target_level,
-        eps_d,
-        budget,
+        BoundaryParams {
+            level: target_level,
+            eps_d,
+            budget,
+        },
         &mut scratch.boundary_scratch,
     )?;
     if boundary_loops.is_empty() {
