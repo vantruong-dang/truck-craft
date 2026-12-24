@@ -351,7 +351,7 @@ impl Default for SsiBudget {
     fn default() -> Self {
         Self {
             max_subdivision_cells: 65_536,
-            max_depth: 20,
+            max_depth: 30,
             max_overlap_cells: 16_384,
             max_boundary_steps: 4_096,
         }
