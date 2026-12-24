@@ -42,6 +42,29 @@ impl Jet2 {
     }
 }
 
+/// Converts a surface jet evaluation error into [`SsiError`].
+///
+/// For analytic carriers whose error type is `!`, this conversion is
+/// unreachable and compiles away completely.
+pub trait IntoSsiError {
+    /// Converts `self` into an [`SsiError`].
+    fn into_ssi_error(self) -> SsiError;
+}
+
+impl IntoSsiError for ! {
+    #[inline(always)]
+    fn into_ssi_error(self) -> SsiError {
+        self
+    }
+}
+
+impl IntoSsiError for SsiError {
+    #[inline(always)]
+    fn into_ssi_error(self) -> SsiError {
+        self
+    }
+}
+
 /// Evaluates a surface with derivatives through second order.
 ///
 /// Analytic carriers use the never type as their error, so the compiler removes
@@ -52,6 +75,15 @@ pub trait SurfaceJet2 {
     type Error;
     /// Evaluates the surface jet at `(u, v)`.
     fn eval_jet2(&self, u: f64, v: f64) -> std::result::Result<Jet2, Self::Error>;
+}
+
+impl<S: SurfaceJet2 + ?Sized> SurfaceJet2 for &S {
+    type Error = S::Error;
+
+    #[inline]
+    fn eval_jet2(&self, u: f64, v: f64) -> std::result::Result<Jet2, Self::Error> {
+        (**self).eval_jet2(u, v)
+    }
 }
 
 fn jet_from_surface<S>(surface: &S, u: f64, v: f64) -> Jet2
@@ -118,6 +150,23 @@ impl SurfaceJet2 for NurbsSurface<Vector4> {
 
     fn eval_jet2(&self, u: f64, v: f64) -> std::result::Result<Jet2, SsiError> {
         checked_jet(self, u, v)
+    }
+}
+
+impl SurfaceJet2 for BsplineSurface<Vector4> {
+    type Error = SsiError;
+
+    fn eval_jet2(&self, u: f64, v: f64) -> std::result::Result<Jet2, SsiError> {
+        let nurbs = NurbsSurface::new(self.clone());
+        checked_jet(&nurbs, u, v)
+    }
+}
+
+impl SurfaceJet2 for GeneralSurfacePatch {
+    type Error = SsiError;
+
+    fn eval_jet2(&self, u: f64, v: f64) -> std::result::Result<Jet2, SsiError> {
+        self.surface().eval_jet2(u, v)
     }
 }
 
@@ -241,9 +290,6 @@ impl From<NurbsIntersectionPoint> for SingularPoint {
 }
 
 /// Boundary loop of a two-dimensional overlap region.
-///
-/// The bilevel 4D overlap extractor populates these loops; until then the
-/// carrier only records the region slot and the empty loop list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverlapLoop {
     /// Ordered model-space boundary samples.
@@ -252,6 +298,17 @@ pub struct OverlapLoop {
     pub uv_a: Vec<Point2>,
     /// Boundary parameters on the second surface.
     pub uv_b: Vec<Point2>,
+}
+
+impl OverlapLoop {
+    /// Whether the loop has at least three segments and closes onto its start point.
+    pub fn is_closed(&self) -> bool {
+        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else {
+            return false;
+        };
+        let scale = 1.0 + first.to_vec().magnitude().max(last.to_vec().magnitude());
+        self.points.len() >= 4 && first.distance(*last) <= 1.0e-6 * scale
+    }
 }
 
 /// Unified surface/surface intersection topology.

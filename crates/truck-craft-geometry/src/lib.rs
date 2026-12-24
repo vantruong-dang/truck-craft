@@ -98,15 +98,18 @@ pub mod prelude {
     pub use errors::*;
     pub use nurbs::*;
     pub use nurbs_ssi::{
-        GeneralSurfacePatch, IntersectionBranchKind, NurbsIntersection, NurbsIntersectionBranch,
-        NurbsIntersectionPoint, SsiError, SsiScratch, SsiSurfaceSource, SurfaceDomain,
-        intersect_bspline_surfaces, intersect_general_surfaces, intersect_nurbs_surfaces,
-        intersect_surface_patches, intersect_surface_patches_with_scratch,
+        CellKey, GeneralSurfacePatch, IntersectionBranchKind, NormalCone, NurbsIntersection,
+        NurbsIntersectionBranch, NurbsIntersectionPoint, OverlapCellInfo, OverlapCellState,
+        SsiBudget, SsiError, SsiScratch, SsiSurfaceSource, SurfaceDomain, are_coincident_canonical,
+        extract_bilevel_overlap, intersect_bspline_surfaces, intersect_general_surfaces,
+        intersect_nurbs_surfaces, intersect_surface_patches, intersect_surface_patches_topology,
+        intersect_surface_patches_topology_with_budget, intersect_surface_patches_with_budget,
+        intersect_surface_patches_with_scratch, try_analytic_overlap,
     };
     pub use parameter_boundary::BoundaryCurve2D;
     pub use specifieds::*;
     pub use ssi_topology::{
-        Jet2, OverlapLoop, SingularPoint, SsiTopology, SurfaceJet2, TrimmedSsiCurve,
+        IntoSsiError, Jet2, OverlapLoop, SingularPoint, SsiTopology, SurfaceJet2, TrimmedSsiCurve,
     };
     pub use t_spline::*;
     pub use winding::{WindingMesh, generalized_winding_number};

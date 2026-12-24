@@ -15,6 +15,7 @@
 
 mod bezier;
 mod eval;
+mod overlap;
 mod root;
 mod search;
 mod trace;
@@ -22,9 +23,15 @@ mod trace;
 use crate::prelude::*;
 use bezier::extract_bezier_patches;
 use eval::PreparedSurface;
+use rustc_hash::FxHashMap;
 use search::SearchOptions;
 use std::fmt;
 use trace::{RawBranch, SeedOutcome, StopKind, TangentKind, Tracer};
+
+pub use overlap::{
+    CellKey, MAX_CELL_LEVEL, NormalCone, OverlapCellInfo, OverlapCellState,
+    are_coincident_canonical, extract_bilevel_overlap, try_analytic_overlap,
+};
 
 /// Error returned by the general NURBS intersection entry points.
 #[derive(Clone, Debug, PartialEq)]
@@ -326,15 +333,45 @@ where
     intersect_surface_patches(&patch_a, &patch_b, tolerance)
 }
 
-/// Reusable per-worker scratch memory for subdivision and tracing.
+/// Hard resource budget guarding subdivision, overlap extraction, and
+/// boundary chaining against degenerate runaway allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SsiBudget {
+    /// Maximum number of 4D subdivision cells visited before failing closed.
+    pub max_subdivision_cells: usize,
+    /// Maximum subdivision depth.
+    pub max_depth: u8,
+    /// Maximum number of confirmed 2D overlap cells retained.
+    pub max_overlap_cells: usize,
+    /// Maximum number of boundary half-edge chaining steps.
+    pub max_boundary_steps: usize,
+}
+
+impl Default for SsiBudget {
+    fn default() -> Self {
+        Self {
+            max_subdivision_cells: 65_536,
+            max_depth: 20,
+            max_overlap_cells: 16_384,
+            max_boundary_steps: 4_096,
+        }
+    }
+}
+
+/// Reusable per-worker scratch memory for subdivision, overlap extraction, and
+/// tracing.
 ///
-/// The search stack is cleared, never reallocated, between surface pairs.
-/// Callers keep one `SsiScratch` per worker thread and wrap it in a
-/// `std::mem::DropGuard` so early error returns release the logical contents
-/// while retaining the allocation for the next pair.
+/// The search stack and overlap buffers are cleared, never reallocated, between
+/// surface pairs. Callers keep one `SsiScratch` per worker thread and wrap it
+/// in a `std::mem::DropGuard` so early error returns release the logical
+/// contents while retaining the allocation for the next pair.
 #[derive(Clone, Debug, Default)]
 pub struct SsiScratch {
     pub(crate) search_cells: Vec<search::SearchCell>,
+    pub(crate) coarse_queue: Vec<CellKey>,
+    pub(crate) degenerate_cells: Vec<CellKey>,
+    pub(crate) overlap_cells: FxHashMap<CellKey, OverlapCellInfo>,
+    pub(crate) boundary_scratch: Vec<[f64; 4]>,
 }
 
 impl SsiScratch {
@@ -346,11 +383,28 @@ impl SsiScratch {
     /// Clears every logical buffer while retaining its allocation.
     pub fn clear(&mut self) {
         self.search_cells.clear();
+        self.coarse_queue.clear();
+        self.degenerate_cells.clear();
+        self.overlap_cells.clear();
+        self.boundary_scratch.clear();
     }
 
-    /// Number of retained subdivision cells (capacity of the reusable stack).
+    /// Whether every logical buffer in this scratch workspace is empty.
+    pub fn is_empty(&self) -> bool {
+        self.search_cells.is_empty()
+            && self.coarse_queue.is_empty()
+            && self.degenerate_cells.is_empty()
+            && self.overlap_cells.is_empty()
+            && self.boundary_scratch.is_empty()
+    }
+
+    /// Total retained capacity across reusable buffers.
     pub fn retained_capacity(&self) -> usize {
         self.search_cells.capacity()
+            + self.coarse_queue.capacity()
+            + self.degenerate_cells.capacity()
+            + self.overlap_cells.capacity()
+            + self.boundary_scratch.capacity()
     }
 }
 
@@ -372,6 +426,24 @@ pub fn intersect_surface_patches_with_scratch(
     patch_a: &GeneralSurfacePatch,
     patch_b: &GeneralSurfacePatch,
     tolerance: f64,
+    scratch: &mut SsiScratch,
+) -> SsiResult<NurbsIntersection> {
+    intersect_surface_patches_with_budget(
+        patch_a,
+        patch_b,
+        tolerance,
+        SsiBudget::default(),
+        scratch,
+    )
+}
+
+/// Core intersection routine with an explicit [`SsiBudget`] and reusable
+/// [`SsiScratch`].
+pub fn intersect_surface_patches_with_budget(
+    patch_a: &GeneralSurfacePatch,
+    patch_b: &GeneralSurfacePatch,
+    tolerance: f64,
+    budget: SsiBudget,
     scratch: &mut SsiScratch,
 ) -> SsiResult<NurbsIntersection> {
     let mut scratch = std::mem::DropGuard::new(scratch, |workspace| workspace.clear());
@@ -402,9 +474,10 @@ pub fn intersect_surface_patches_with_scratch(
             bbox_tolerance,
             stop_diagonal,
             coincident_tolerance,
+            budget,
         },
         &mut scratch,
-    );
+    )?;
     let tracer = Tracer::new(&prepared_a, &prepared_b, accept_tolerance, scene_scale);
     let mut seeds = search.seeds;
     seeds.sort_by(|left, right| {
@@ -662,6 +735,51 @@ pub fn intersect_surface_patches_with_scratch(
         singular_points,
         has_coincident_region,
     })
+}
+
+/// Intersects two homogeneous surface patches and returns the unified
+/// [`SsiTopology`], populating [`SsiTopology::OverlapRegions`] boundary loops
+/// via bilevel 4D extraction when a coincident region is found.
+pub fn intersect_surface_patches_topology(
+    patch_a: &GeneralSurfacePatch,
+    patch_b: &GeneralSurfacePatch,
+    tolerance: f64,
+) -> SsiResult<SsiTopology> {
+    let mut scratch = SsiScratch::new();
+    intersect_surface_patches_topology_with_budget(
+        patch_a,
+        patch_b,
+        tolerance,
+        SsiBudget::default(),
+        &mut scratch,
+    )
+}
+
+/// Intersects two homogeneous surface patches with explicit [`SsiBudget`] and
+/// reusable [`SsiScratch`], returning the unified [`SsiTopology`].
+pub fn intersect_surface_patches_topology_with_budget(
+    patch_a: &GeneralSurfacePatch,
+    patch_b: &GeneralSurfacePatch,
+    tolerance: f64,
+    budget: SsiBudget,
+    scratch: &mut SsiScratch,
+) -> SsiResult<SsiTopology> {
+    let result =
+        intersect_surface_patches_with_budget(patch_a, patch_b, tolerance, budget, scratch)?;
+    if result.has_coincident_region
+        && let Some(topology) = extract_bilevel_overlap(
+            patch_a,
+            patch_a.domain(),
+            patch_b,
+            patch_b.domain(),
+            tolerance,
+            budget,
+            scratch,
+        )?
+    {
+        return Ok(topology);
+    }
+    Ok(SsiTopology::from_nurbs_intersection(result))
 }
 
 trait PointExt {

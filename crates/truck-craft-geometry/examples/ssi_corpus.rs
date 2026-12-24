@@ -216,8 +216,13 @@ fn segment_distance(point: Point3, a: Point3, b: Point3) -> f64 {
 }
 
 fn main() {
-    let root =
-        PathBuf::from("E:/DEV/truck-craft-redteam/truck-craft-bench/corpus/ssi-corpus/cases/data");
+    let root = std::env::var_os("SSI_CORPUS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(
+                "E:/DEV/truck-craft-redteam/crates/truck-craft-bench/corpus/ssi-corpus/cases/data",
+            )
+        });
     let filter = std::env::args().nth(1);
     let mut files: Vec<_> = fs::read_dir(&root)
         .unwrap()

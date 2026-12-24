@@ -1,8 +1,8 @@
 //! Adaptive subdivision search for intersection seeds and isolated contacts.
 
-use super::SsiScratch;
 use super::bezier::BezierPatch;
 use super::root::locate_local_root;
+use super::{SsiBudget, SsiError, SsiResult, SsiScratch};
 use crate::prelude::*;
 
 const MAX_DEPTH: usize = 30;
@@ -30,6 +30,7 @@ pub(crate) struct SearchOptions {
     pub(crate) bbox_tolerance: f64,
     pub(crate) stop_diagonal: f64,
     pub(crate) coincident_tolerance: f64,
+    pub(crate) budget: SsiBudget,
 }
 
 /// One adaptive subdivision cell kept alive across calls by [`SsiScratch`].
@@ -46,8 +47,9 @@ pub(crate) fn search_intersections(
     patches_b: &[BezierPatch],
     options: &SearchOptions,
     scratch: &mut SsiScratch,
-) -> SearchResult {
+) -> SsiResult<SearchResult> {
     let mut result = SearchResult::default();
+    let max_depth = usize::from(options.budget.max_depth).min(MAX_DEPTH);
     scratch.search_cells.clear();
     for patch_a in patches_a {
         for patch_b in patches_b {
@@ -65,11 +67,14 @@ pub(crate) fn search_intersections(
             });
             while let Some(SearchCell { a, b, depth }) = scratch.search_cells.pop() {
                 result.visited += 1;
+                if result.visited > options.budget.max_subdivision_cells {
+                    return Err(SsiError::BudgetExceeded);
+                }
                 if !a.bbox.intersects(&b.bbox, options.bbox_tolerance) {
                     continue;
                 }
                 let diagonal = a.bbox.diagonal().max(b.bbox.diagonal());
-                let probe = diagonal <= options.stop_diagonal || depth >= MAX_DEPTH;
+                let probe = diagonal <= options.stop_diagonal || depth >= max_depth;
                 if probe {
                     result.root_attempts += 1;
                     let (root_opt, best_residual) = locate_pair_root(&a, &b, options.tolerance);
@@ -89,11 +94,11 @@ pub(crate) fn search_intersections(
                         });
                         continue;
                     }
-                    if best_residual > options.tolerance * 10.0 || depth >= MAX_DEPTH {
+                    if best_residual > options.tolerance * 10.0 || depth >= max_depth {
                         continue;
                     }
                 }
-                if depth >= MAX_DEPTH {
+                if depth >= max_depth {
                     continue;
                 }
                 let (children_a, children_b) = a.split_larger(&b);
@@ -110,7 +115,7 @@ pub(crate) fn search_intersections(
             }
         }
     }
-    result
+    Ok(result)
 }
 
 fn locate_pair_root(
