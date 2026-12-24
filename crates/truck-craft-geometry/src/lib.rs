@@ -68,6 +68,8 @@ mod analytic_surface;
 mod content_hash_impls;
 /// Subdivision-based topology-guaranteed NURBS surface/surface intersection.
 pub mod nurbs_ssi;
+/// Unified intersection topology and second-order surface jet evaluation.
+pub mod ssi_topology;
 /// Generalized winding numbers with the Antipodal method.
 pub mod winding;
 
@@ -97,12 +99,15 @@ pub mod prelude {
     pub use nurbs::*;
     pub use nurbs_ssi::{
         GeneralSurfacePatch, IntersectionBranchKind, NurbsIntersection, NurbsIntersectionBranch,
-        NurbsIntersectionPoint, SsiError, SsiSurfaceSource, SurfaceDomain,
+        NurbsIntersectionPoint, SsiError, SsiScratch, SsiSurfaceSource, SurfaceDomain,
         intersect_bspline_surfaces, intersect_general_surfaces, intersect_nurbs_surfaces,
-        intersect_surface_patches,
+        intersect_surface_patches, intersect_surface_patches_with_scratch,
     };
     pub use parameter_boundary::BoundaryCurve2D;
     pub use specifieds::*;
+    pub use ssi_topology::{
+        Jet2, OverlapLoop, SingularPoint, SsiTopology, SurfaceJet2, TrimmedSsiCurve,
+    };
     pub use t_spline::*;
     pub use winding::{WindingMesh, generalized_winding_number};
 }

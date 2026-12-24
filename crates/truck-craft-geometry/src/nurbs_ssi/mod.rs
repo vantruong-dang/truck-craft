@@ -326,12 +326,55 @@ where
     intersect_surface_patches(&patch_a, &patch_b, tolerance)
 }
 
+/// Reusable per-worker scratch memory for subdivision and tracing.
+///
+/// The search stack is cleared, never reallocated, between surface pairs.
+/// Callers keep one `SsiScratch` per worker thread and wrap it in a
+/// `std::mem::DropGuard` so early error returns release the logical contents
+/// while retaining the allocation for the next pair.
+#[derive(Clone, Debug, Default)]
+pub struct SsiScratch {
+    pub(crate) search_cells: Vec<search::SearchCell>,
+}
+
+impl SsiScratch {
+    /// Creates an empty scratch workspace.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears every logical buffer while retaining its allocation.
+    pub fn clear(&mut self) {
+        self.search_cells.clear();
+    }
+
+    /// Number of retained subdivision cells (capacity of the reusable stack).
+    pub fn retained_capacity(&self) -> usize {
+        self.search_cells.capacity()
+    }
+}
+
 /// Core intersection routine operating on validated homogeneous patches.
 pub fn intersect_surface_patches(
     patch_a: &GeneralSurfacePatch,
     patch_b: &GeneralSurfacePatch,
     tolerance: f64,
 ) -> SsiResult<NurbsIntersection> {
+    let mut scratch = SsiScratch::new();
+    intersect_surface_patches_with_scratch(patch_a, patch_b, tolerance, &mut scratch)
+}
+
+/// Core intersection routine reusing the supplied worker-local [`SsiScratch`].
+///
+/// A `DropGuard` clears the scratch on every exit path, including `?` errors,
+/// so the next pair starts from a clean workspace with retained capacity.
+pub fn intersect_surface_patches_with_scratch(
+    patch_a: &GeneralSurfacePatch,
+    patch_b: &GeneralSurfacePatch,
+    tolerance: f64,
+    scratch: &mut SsiScratch,
+) -> SsiResult<NurbsIntersection> {
+    let mut scratch = std::mem::DropGuard::new(scratch, |workspace| workspace.clear());
     if !tolerance.is_finite() || tolerance <= 0.0 {
         return Err(SsiError::InvalidTolerance);
     }
@@ -360,6 +403,7 @@ pub fn intersect_surface_patches(
             stop_diagonal,
             coincident_tolerance,
         },
+        &mut scratch,
     );
     let tracer = Tracer::new(&prepared_a, &prepared_b, accept_tolerance, scene_scale);
     let mut seeds = search.seeds;

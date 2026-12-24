@@ -1,5 +1,6 @@
 //! Adaptive subdivision search for intersection seeds and isolated contacts.
 
+use super::SsiScratch;
 use super::bezier::BezierPatch;
 use super::root::locate_local_root;
 use crate::prelude::*;
@@ -31,13 +32,23 @@ pub(crate) struct SearchOptions {
     pub(crate) coincident_tolerance: f64,
 }
 
+/// One adaptive subdivision cell kept alive across calls by [`SsiScratch`].
+#[derive(Clone, Debug)]
+pub(crate) struct SearchCell {
+    a: BezierPatch,
+    b: BezierPatch,
+    depth: usize,
+}
+
 /// Searches all initial patch pairs for roots by adaptive bounding-box subdivision.
 pub(crate) fn search_intersections(
     patches_a: &[BezierPatch],
     patches_b: &[BezierPatch],
     options: &SearchOptions,
+    scratch: &mut SsiScratch,
 ) -> SearchResult {
     let mut result = SearchResult::default();
+    scratch.search_cells.clear();
     for patch_a in patches_a {
         for patch_b in patches_b {
             if !patch_a
@@ -46,8 +57,13 @@ pub(crate) fn search_intersections(
             {
                 continue;
             }
-            let mut stack = vec![(patch_a.clone(), patch_b.clone(), 0_usize)];
-            while let Some((a, b, depth)) = stack.pop() {
+            scratch.search_cells.clear();
+            scratch.search_cells.push(SearchCell {
+                a: patch_a.clone(),
+                b: patch_b.clone(),
+                depth: 0,
+            });
+            while let Some(SearchCell { a, b, depth }) = scratch.search_cells.pop() {
                 result.visited += 1;
                 if !a.bbox.intersects(&b.bbox, options.bbox_tolerance) {
                     continue;
@@ -81,8 +97,16 @@ pub(crate) fn search_intersections(
                     continue;
                 }
                 let (children_a, children_b) = a.split_larger(&b);
-                stack.push((children_a[1].clone(), children_b[1].clone(), depth + 1));
-                stack.push((children_a[0].clone(), children_b[0].clone(), depth + 1));
+                scratch.search_cells.push(SearchCell {
+                    a: children_a[1].clone(),
+                    b: children_b[1].clone(),
+                    depth: depth + 1,
+                });
+                scratch.search_cells.push(SearchCell {
+                    a: children_a[0].clone(),
+                    b: children_b[0].clone(),
+                    depth: depth + 1,
+                });
             }
         }
     }
