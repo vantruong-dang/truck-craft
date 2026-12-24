@@ -151,9 +151,13 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     };
     let curved =
         curved_overlap::imprint(shell0, shell1, layers.coplanar_eps, layers.local_tol, tol)?;
-    let (shell0, shell1) = match curved.changed {
-        true => (&curved.shell0, &curved.shell1),
-        false => (shell0, shell1),
+    let (shell0, shell1) = match (
+        curved.changed,
+        curved.shell0.as_ref(),
+        curved.shell1.as_ref(),
+    ) {
+        (true, Some(s0), Some(s1)) => (s0, s1),
+        _ => (shell0, shell1),
     };
     let has_curved_overlap = !curved.skip_pairs.is_empty();
     let flat = imprinted.is_some() || has_curved_overlap;
@@ -250,13 +254,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
             // on the shared surface where ray/winding classification is
             // ambiguous and can put two faces of one closed component on
             // opposite sides of the other solid.
-            let interior = if flat || geometric_only {
-                coplanar::inner_point(face, tol)
-            } else {
-                None
-            };
-            interior
-                .or_else(|| coplanar::inner_point(face, tol))
+            coplanar::inner_point(face, tol)
                 .or_else(|| divide_face::face_interior_point(face, tol))
                 .or_else(from_mesh)
                 .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())

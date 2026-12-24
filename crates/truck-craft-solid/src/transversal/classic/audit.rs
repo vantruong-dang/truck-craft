@@ -51,9 +51,22 @@ fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     weld_tol: f64,
 ) -> (Vec<Point3>, Vec<[usize; 3]>, WindingMesh) {
     let triangulated = solid.triangulation(tol);
+    let (vertices, triangles, winding, _) =
+        build_winding_mesh_from_triangulated(&triangulated, false, weld_tol, 0.0, 0.0);
+    (vertices, triangles, winding)
+}
+
+fn build_winding_mesh_from_triangulated(
+    triangulated: &Solid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+    flipped: bool,
+    weld_tol: f64,
+    min_area: f64,
+    min_edge_limit: f64,
+) -> (Vec<Point3>, Vec<[usize; 3]>, WindingMesh, Vec<usize>) {
     let mut vertices: Vec<Point3> = Vec::new();
     let mut lookup = BTreeMap::<[i64; 3], usize>::new();
     let mut triangles: Vec<[usize; 3]> = Vec::new();
+    let mut face_best_tri: Vec<usize> = Vec::new();
     let inv_weld = 1.0 / weld_tol.max(1.0e-12);
     for shell in triangulated.boundaries() {
         for face in shell.face_iter() {
@@ -75,44 +88,88 @@ fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                     })
                 })
                 .collect();
-            let flip = !face.orientation();
+            let flip_tri = !face.orientation() ^ flipped;
+            let mut best: Option<(usize, f64)> = None;
             for triangle in mesh.faces().triangle_iter() {
                 let [a, b, c] = triangle.map(|vertex| local[vertex.pos]);
                 if a == b || b == c || c == a {
                     continue;
                 }
-                triangles.push(if flip { [a, c, b] } else { [a, b, c] });
+                let tri = if flip_tri { [a, c, b] } else { [a, b, c] };
+                let idx = triangles.len();
+                triangles.push(tri);
+                if min_edge_limit > 0.0 || min_area > 0.0 {
+                    let pa = vertices[tri[0]];
+                    let pb = vertices[tri[1]];
+                    let pc = vertices[tri[2]];
+                    let len = (pb - pa).cross(pc - pa).magnitude();
+                    if len.is_finite() && len > min_area {
+                        let min_edge = pa.distance(pb).min(pb.distance(pc)).min(pc.distance(pa));
+                        if min_edge >= min_edge_limit
+                            && best.is_none_or(|(_, best_len)| len > best_len)
+                        {
+                            best = Some((idx, len));
+                        }
+                    }
+                }
+            }
+            if let Some((idx, _)) = best {
+                face_best_tri.push(idx);
             }
         }
     }
     let winding = WindingMesh::new(&vertices, &triangles);
-    (vertices, triangles, winding)
+    (vertices, triangles, winding, face_best_tri)
 }
 
 /// Checks whether the winding field of `solid` is clean (no nested shells
 /// with `|w| > 1.5`, no inverted cavities with `w < -0.5`, and globally
 /// outward-pointing orientation).
-fn has_invalid_winding_field<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
-    solid: &Solid<Point3, C, S>,
-    audit_tol: f64,
+fn has_invalid_winding_field_from_triangulated(
+    triangulated: &Solid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+    flipped: bool,
     out_extent: f64,
 ) -> bool {
     let weld_tol = (out_extent * 1.0e-8).max(1.0e-12);
-    let (vertices, triangles, winding) = build_winding_mesh(solid, audit_tol, weld_tol);
+    let min_area = 1.0e-8 * out_extent * out_extent;
+    let min_edge_limit = out_extent * 1.0e-4;
+    let (vertices, triangles, winding, face_best_tri) = build_winding_mesh_from_triangulated(
+        triangulated,
+        flipped,
+        weld_tol,
+        min_area,
+        min_edge_limit,
+    );
     if vertices.is_empty() || triangles.is_empty() {
         return false;
     }
-    let stride = triangles.len().div_ceil(256).max(1);
+    const MAX_PROBES: usize = 64;
+    let mut probe_indices: Vec<usize> = if face_best_tri.len() > MAX_PROBES {
+        let stride = face_best_tri.len().div_ceil(MAX_PROBES).max(1);
+        face_best_tri.into_iter().step_by(stride).collect()
+    } else {
+        face_best_tri
+    };
+    if probe_indices.len() < MAX_PROBES {
+        let remaining = MAX_PROBES - probe_indices.len();
+        let stride = triangles.len().div_ceil(remaining).max(1);
+        for idx in (0..triangles.len()).step_by(stride) {
+            if !probe_indices.contains(&idx) {
+                probe_indices.push(idx);
+                if probe_indices.len() >= MAX_PROBES {
+                    break;
+                }
+            }
+        }
+    }
     let mut outward_ok = 0_usize;
     let mut inward_bad = 0_usize;
     let mut nested_hits = 0_usize;
     let mut flipped_hits = 0_usize;
     let mut nan_hits = 0_usize;
     let mut total_probed = 0_usize;
-    let min_area = 1.0e-8 * out_extent * out_extent;
-    let min_edge_limit = out_extent * 1.0e-4;
-    for triangle in triangles.iter().step_by(stride) {
-        let [a, b, c] = triangle.map(|index| vertices[index]);
+    for idx in probe_indices {
+        let [a, b, c] = triangles[idx].map(|index| vertices[index]);
         let normal = (b - a).cross(c - a);
         let length = normal.magnitude();
         if !length.is_finite() || length <= min_area {
@@ -140,6 +197,9 @@ fn has_invalid_winding_field<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         // Flipped interior cavity or locally inverted face (e.g. plate cross bore).
         if (w_in < -0.5 || w_out < -0.5) && jump > 0.5 {
             flipped_hits += 1;
+        }
+        if nested_hits >= 2 || flipped_hits >= 2 {
+            return true;
         }
         if w_in > 0.5 && w_out < 0.5 {
             outward_ok += 1;
@@ -234,34 +294,46 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     } else {
         out_bounds.diameter().max(1.0e-9)
     };
-    let audit_tol = (out_extent * 1.0e-3)
-        .min(tol)
-        .max(out_extent * 1.0e-5)
-        .max(1.0e-7);
-    let mut v_out = solid_signed_volume(&out, audit_tol);
+    let min_dim = if out_bounds.is_empty() {
+        0.0
+    } else {
+        (out_bounds.max().x - out_bounds.min().x)
+            .min(out_bounds.max().y - out_bounds.min().y)
+            .min(out_bounds.max().z - out_bounds.min().z)
+    };
+    let feature_tol = if min_dim > 0.0 && min_dim < out_extent * 0.05 {
+        (min_dim * 0.1).max(1.0e-6)
+    } else {
+        f64::INFINITY
+    };
+    let audit_tol = (out_extent * 1.0e-3).min(feature_tol).max(1.0e-6);
+    let triangulated = out.triangulation(audit_tol);
+    let mut v_out = super::super::deterministic::deterministic_sum(
+        triangulated
+            .boundaries()
+            .iter()
+            .map(|shell| shell.to_polygon().volume()),
+    );
     if !v_out.is_finite() {
         return Err(ShapeOpsError::InvalidOutputGeometry {
             operation,
             reason: "non-finite signed volume",
         });
     }
-    if v_out < 0.0 {
+    let flipped = if v_out < 0.0 {
         out.not();
-        v_out = solid_signed_volume(&out, audit_tol);
-        if !v_out.is_finite() || v_out <= 0.0 {
-            return Err(ShapeOpsError::InvalidOutputGeometry {
-                operation,
-                reason: "output volume remains non-positive after orientation repair",
-            });
-        }
-    }
+        v_out = -v_out;
+        true
+    } else {
+        false
+    };
     if v_out <= 0.0 {
         return Err(ShapeOpsError::InvalidOutputGeometry {
             operation,
             reason: "non-positive signed volume",
         });
     }
-    if has_invalid_winding_field(&out, audit_tol, out_extent) {
+    if has_invalid_winding_field_from_triangulated(&triangulated, flipped, out_extent) {
         return Err(ShapeOpsError::InvalidOutputGeometry {
             operation,
             reason: "output shell has overlapping or inverted winding field",
@@ -271,9 +343,12 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let bounds0 = solid_vertex_bounds(solid0);
     let bounds1 = solid_vertex_bounds(solid1);
     let combined_extent = bounds0.diameter().max(bounds1.diameter()).max(out_extent);
-    let op_tol = (combined_extent * 2.0e-3).clamp(1.0e-5, tol.max(5.0e-3));
-    let va = solid_signed_volume(solid0, op_tol).abs();
-    let vb = solid_signed_volume(solid1, op_tol).abs();
+    let op_tol = (combined_extent * 2.0e-3).max(1.0e-6);
+    let _ = tol;
+    let va_signed = solid_signed_volume(solid0, op_tol);
+    let vb_signed = solid_signed_volume(solid1, op_tol);
+    let va = va_signed.abs();
+    let vb = vb_signed.abs();
     let slack = 2.0e-2 * va.max(vb).max(1.0e-12);
     let overlap_eps = 1.0e-3 * va.min(vb).max(1.0e-12);
 
@@ -293,11 +368,27 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             }
         }
         BooleanOp::And => {
-            if v_out > va.min(vb) + slack {
-                return Err(ShapeOpsError::InvalidOutputGeometry {
-                    operation,
-                    reason: "intersection volume exceeds operand bounds",
-                });
+            if va_signed > 0.0 && vb_signed > 0.0 {
+                if v_out > va.min(vb) + slack {
+                    return Err(ShapeOpsError::InvalidOutputGeometry {
+                        operation,
+                        reason: "intersection volume exceeds operand bounds",
+                    });
+                }
+            } else if (va_signed > 0.0) != (vb_signed > 0.0) {
+                let (v_pos, v_neg) = if va_signed > 0.0 { (va, vb) } else { (vb, va) };
+                if v_out > v_pos + slack {
+                    return Err(ShapeOpsError::InvalidOutputGeometry {
+                        operation,
+                        reason: "intersection volume exceeds positive operand bound",
+                    });
+                }
+                if (v_out - v_pos).abs() <= overlap_eps
+                    && v_neg > 1.0e-12
+                    && operands_share_interior(solid0, solid1, op_tol)
+                {
+                    return Err(ShapeOpsError::NoEffectiveIntersection { operation });
+                }
             }
         }
         BooleanOp::Difference => {

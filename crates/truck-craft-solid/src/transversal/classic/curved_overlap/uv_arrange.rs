@@ -345,6 +345,30 @@ fn inside_periodic(outline: &[Vec<Point2>], chart: &UvChart, p: Point2, uv_tol: 
     })
 }
 
+/// Precomputed UV chart, outline, and 2D bounding box for a curved face.
+pub(super) struct FaceUvData {
+    pub(super) chart: UvChart,
+    pub(super) outline: Vec<Vec<Point2>>,
+    pub(super) bbox: (Point2, Point2),
+}
+
+impl FaceUvData {
+    pub(super) fn build<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+        face: &Face<Point3, C, S>,
+        uv_tol: f64,
+        surface_tol: f64,
+    ) -> Option<Self> {
+        let chart = UvChart::for_face(face)?;
+        let outline = face_uv_outline(face, &chart, uv_tol, surface_tol)?;
+        let bbox = uv_bbox(&outline)?;
+        Some(Self {
+            chart,
+            outline,
+            bbox,
+        })
+    }
+}
+
 /// Checks whether two coincident curved faces have a genuine 2D interior overlap.
 ///
 /// Rejects adjacent arc faces that only share a boundary seam. Returns a
@@ -359,20 +383,38 @@ where
     C: ShapeOpsCurve<S>,
     S: ShapeOpsSurface,
 {
+    let d0 = FaceUvData::build(f0, uv_tol, surface_tol)?;
+    let d1 = FaceUvData::build(f1, uv_tol, surface_tol)?;
+    uv_faces_overlap_cached(f0, &d0, f1, &d1, surface_tol, uv_tol)
+}
+
+/// Cached variant of [`uv_faces_overlap`] reusing precomputed [`FaceUvData`].
+pub(super) fn uv_faces_overlap_cached<C, S>(
+    f0: &Face<Point3, C, S>,
+    d0: &FaceUvData,
+    f1: &Face<Point3, C, S>,
+    d1: &FaceUvData,
+    surface_tol: f64,
+    uv_tol: f64,
+) -> Option<(Point3, bool)>
+where
+    C: ShapeOpsCurve<S>,
+    S: ShapeOpsSurface,
+{
     let s0 = f0.surface();
     let s1 = f1.surface();
-    let chart0 = UvChart::for_face(f0)?;
-    let chart1 = UvChart::for_face(f1)?;
-    let out0 = face_uv_outline(f0, &chart0, uv_tol, surface_tol)?;
-    let out1 = face_uv_outline(f1, &chart1, uv_tol, surface_tol)?;
+    let chart0 = &d0.chart;
+    let chart1 = &d1.chart;
+    let out0 = &d0.outline;
+    let out1 = &d1.outline;
 
     let check_point = |p3: Point3| -> Option<(Point3, bool)> {
         let (u0, v0) = chart0.project_point(&s0, p3, None, surface_tol)?;
         let (u1, v1) = chart1.project_point(&s1, p3, None, surface_tol)?;
-        if !inside_periodic(&out0, &chart0, chart0.to_chart(u0, v0), uv_tol) {
+        if !inside_periodic(out0, chart0, chart0.to_chart(u0, v0), uv_tol) {
             return None;
         }
-        if !inside_periodic(&out1, &chart1, chart1.to_chart(u1, v1), uv_tol) {
+        if !inside_periodic(out1, chart1, chart1.to_chart(u1, v1), uv_tol) {
             return None;
         }
         let mut n0 = s0.normal(u0, v0);
@@ -391,25 +433,26 @@ where
         Some((p3, (n0 / l0).dot(n1 / l1) > 0.0))
     };
 
-    if let Some(p2) = interior_point(&out0, uv_tol)
+    if let Some(p2) = interior_point(out0, uv_tol)
         && let Some(hit) = check_point(chart0.lift(&s0, p2))
     {
         return Some(hit);
     }
-    if let Some(p2) = interior_point(&out1, uv_tol)
+    if let Some(p2) = interior_point(out1, uv_tol)
         && let Some(hit) = check_point(chart1.lift(&s1, p2))
     {
         return Some(hit);
     }
-    if let Some((lo, hi)) = uv_bbox(&out0) {
-        for i in 1..6 {
-            for j in 1..6 {
+    let (lo, hi) = d0.bbox;
+    for grid in [4usize, 6usize] {
+        for i in 1..grid {
+            for j in 1..grid {
                 let pt = Point2::new(
-                    lo.x + (hi.x - lo.x) * (i as f64 / 6.0),
-                    lo.y + (hi.y - lo.y) * (j as f64 / 6.0),
+                    lo.x + (hi.x - lo.x) * (i as f64 / grid as f64),
+                    lo.y + (hi.y - lo.y) * (j as f64 / grid as f64),
                 );
-                if inside(&out0, pt)
-                    && !on_outline(&out0, pt, uv_tol)
+                if inside(out0, pt)
+                    && !on_outline(out0, pt, uv_tol)
                     && let Some(hit) = check_point(chart0.lift(&s0, pt))
                 {
                     return Some(hit);
@@ -497,9 +540,16 @@ pub(super) fn split_curved_edges<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     surface_tol: f64,
     split_tol: f64,
 ) -> (CurvedSplits, CurvedSplits) {
-    let index_of = |edges: &[Edge<Point3, C>], edge: &Edge<Point3, C>| {
-        edges.iter().position(|e| e.id() == edge.id())
-    };
+    let edge_map0: HashMap<EdgeId<C>, usize> = edges0
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (e.id(), idx))
+        .collect();
+    let edge_map1: HashMap<EdgeId<C>, usize> = edges1
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (e.id(), idx))
+        .collect();
     let mut splits0 = CurvedSplits::default();
     let mut splits1 = CurvedSplits::default();
     for &(i, j) in pairs {
@@ -523,7 +573,7 @@ pub(super) fn split_curved_edges<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         let a0: Vec<(usize, Vec<Point2>)> = f0
             .edge_iter()
             .filter_map(|edge| {
-                let idx = index_of(edges0, &edge)?;
+                let idx = *edge_map0.get(&edge.id())?;
                 let (uv, _, _) =
                     edge_uv_polyline(&edges0[idx], &s0, &chart0, split_tol, surface_tol, None)?;
                 Some((idx, uv))
@@ -532,7 +582,7 @@ pub(super) fn split_curved_edges<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         let b0: Vec<(usize, Vec<Vec<Point2>>)> = f1
             .edge_iter()
             .filter_map(|edge| {
-                let idx = index_of(edges1, &edge)?;
+                let idx = *edge_map1.get(&edge.id())?;
                 let runs = edge_uv_runs(&edges1[idx], &s0, &chart0, split_tol, surface_tol);
                 let mut copies = Vec::new();
                 for run in runs {
@@ -544,15 +594,25 @@ pub(super) fn split_curved_edges<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         let b1: Vec<(usize, Vec<Point2>)> = f1
             .edge_iter()
             .filter_map(|edge| {
-                let idx = index_of(edges1, &edge)?;
+                let idx = *edge_map1.get(&edge.id())?;
                 let (uv, _, _) =
                     edge_uv_polyline(&edges1[idx], &s1, &chart1, split_tol, surface_tol, None)?;
                 Some((idx, uv))
             })
             .collect();
+        let margin = split_tol * 4.0;
         for (ia, fa) in &a0 {
+            let Some(ba) = poly_bbox(fa) else {
+                continue;
+            };
             for (ib, fb_copies) in &b0 {
                 for fb in fb_copies {
+                    let Some(bb) = poly_bbox(fb) else {
+                        continue;
+                    };
+                    if !bbox_overlaps(ba, bb, margin) {
+                        continue;
+                    }
                     for sa in fa.windows(2) {
                         for sb in fb.windows(2) {
                             if let Some((s, _)) = crossing(sa[0], sa[1], sb[0], sb[1]) {

@@ -25,8 +25,8 @@ use uv_arrange::{
 
 /// Result of curved overlap detection and partial-overlap splitting between two shells.
 pub(super) struct CurvedImprinted<C, S> {
-    pub(super) shell0: Shell<Point3, C, S>,
-    pub(super) shell1: Shell<Point3, C, S>,
+    pub(super) shell0: Option<Shell<Point3, C, S>>,
+    pub(super) shell1: Option<Shell<Point3, C, S>>,
     pub(super) overlap0: HashMap<FaceId<S>, Overlap>,
     pub(super) overlap1: HashMap<FaceId<S>, Overlap>,
     pub(super) skip_pairs: HashSet<(FaceId<S>, FaceId<S>)>,
@@ -124,8 +124,8 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }
     if pairs.is_empty() {
         return Some(CurvedImprinted {
-            shell0: shell0.clone(),
-            shell1: shell1.clone(),
+            shell0: None,
+            shell1: None,
             overlap0: HashMap::default(),
             overlap1: HashMap::default(),
             skip_pairs: HashSet::default(),
@@ -220,8 +220,8 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }
     if active_pairs.is_empty() {
         return Some(CurvedImprinted {
-            shell0: shell0.clone(),
-            shell1: shell1.clone(),
+            shell0: None,
+            shell1: None,
             overlap0: HashMap::default(),
             overlap1: HashMap::default(),
             skip_pairs: HashSet::default(),
@@ -354,8 +354,8 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let _ = (ov_ids0, ov_ids1);
 
     Some(CurvedImprinted {
-        shell0: Shell::from(out0),
-        shell1: Shell::from(out1),
+        shell0: changed.then(|| Shell::from(out0)),
+        shell1: changed.then(|| Shell::from(out1)),
         overlap0,
         overlap1,
         skip_pairs,
