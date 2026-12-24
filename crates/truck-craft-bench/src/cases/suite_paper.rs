@@ -12,7 +12,7 @@ use super::super::check::{
 };
 use super::suite_i::{v011_boolean_tolerance, v011_cylinder, v011_sphere, v011_torus, wavy_block};
 use super::suite_matrix::{
-    HOLDOUT_SEED, SplitMix64, ssi_bilinear_patch, ssi_domain, ssi_plane_patch,
+    HOLDOUT_SEED, SplitMix64, ssi_bilinear_patch, ssi_domain, ssi_eval_patch, ssi_plane_patch,
 };
 use crate::check::{boolean_and as and, boolean_difference as difference, boolean_or as or};
 use crate::{BenchCase, Suite};
@@ -20,8 +20,9 @@ use std::f64::consts::{PI, TAU};
 use std::result::Result;
 use truck_craft_geometry::prelude::{
     BsplineSurface, GeneralSurfacePatch, IntersectionBranchKind, KnotVector, NurbsIntersection,
-    Point3, SsiScratch, SsiTopology, SurfaceDomain, Vector3, Vector4,
-    intersect_surface_patches_topology, intersect_surface_patches_with_scratch,
+    ParametricSurface, Point2, Point3, SsiBudget, SsiScratch, SsiTopology, SurfaceDomain, Vector3,
+    Vector4, extract_bilevel_overlap, intersect_surface_patches_topology,
+    intersect_surface_patches_with_scratch,
 };
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
@@ -67,6 +68,16 @@ pub fn cases() -> Vec<BenchCase> {
             paper1_brep_fidelity_guard
         ),
         case!(
+            "paper1_near_miss_vs_micro_penetration",
+            "Paper 1: conservative near-miss (+delta) vs micro-penetration (-delta) guard on wavy NURBS sheets",
+            paper1_near_miss_vs_micro_penetration
+        ),
+        case!(
+            "paper2_tolerance_band_multi_island_overlap",
+            "Paper 2a: tolerance-band wavy NURBS surfaces with two overlap islands and a 4-epsilon saddle",
+            paper2_tolerance_band_multi_island_overlap
+        ),
+        case!(
             "paper2_reparameterized_partial_overlap",
             "Paper 2a: partial NURBS overlap after degree elevation, knot insertion, UV reparameterization and scale",
             paper2_reparameterized_partial_overlap
@@ -107,6 +118,11 @@ pub fn cases() -> Vec<BenchCase> {
             paper3_rotational_invariance
         ),
         case!(
+            "paper3_near_surface_jump_sensitivity",
+            "Paper 3: near-surface, seam and edge/vertex +/-1e-6..1e-10 GWN jump sensitivity across 12 SplitMix64 rotations",
+            paper3_near_surface_jump_sensitivity
+        ),
+        case!(
             "paper3_micro_gap_and_purity",
             "Paper 3: slit micro-gap 1e-4..1e-2 continuity and DOUBLE_COVER_OVERLAP/INVERTED_SHELL sensitivity",
             paper3_micro_gap_and_purity
@@ -135,6 +151,11 @@ pub fn cases() -> Vec<BenchCase> {
             "paper4_near_touching_grooves",
             "Paper 4: near-touching curved grooves with 1e-3 and 1e-4 wall gaps",
             paper4_near_touching_grooves
+        ),
+        case!(
+            "paper4_pinched_grazing_nurbs_sheets",
+            "Paper 4: pinched/grazing NURBS sheets 1e-3 and 1e-4 apart in 3D with far UV parameters",
+            paper4_pinched_grazing_nurbs_sheets
         ),
     ]
 }
@@ -458,6 +479,67 @@ fn paper1_brep_fidelity_guard() -> Result<(), String> {
     collect_errors(errors)
 }
 
+fn paper1_near_miss_vs_micro_penetration() -> Result<(), String> {
+    let size = 1.0_f64;
+    let amplitude = 0.05_f64;
+    let height = 0.4_f64;
+    let mut errors = Vec::new();
+    for delta in [5.0e-4_f64, 1.0e-4, 1.0e-5] {
+        let lower = wavy_block([0.0, 0.0, -height], size, amplitude, height)?;
+        let upper_base = wavy_block([0.0, 0.0, 0.0], size, amplitude, height)?;
+        let mesh_tolerance = (delta * 0.25).clamp(1.0e-7, 1.0e-2);
+        let gap_label = format!("paper1 near-miss +{delta:.0e}");
+        let upper_gap = builder::translated(&upper_base, Vector3::unit_z() * delta);
+        let tolerance = v011_boolean_tolerance(&lower, &upper_gap);
+        if let Ok(solid) = and(&lower, &upper_gap, tolerance) {
+            match audit_solid(&gap_label, &solid, mesh_tolerance) {
+                Ok(audit) => {
+                    if !audit.volume.is_finite() || audit.volume.abs() > 1.0e-8 {
+                        errors.push(format!(
+                            "[SILENT_WRONG_BOUNDARY] {gap_label}: disjoint curved pair produced phantom intersection volume {:.3e}",
+                            audit.volume
+                        ));
+                    }
+                }
+                Err(error) => errors.push(format!(
+                    "{gap_label}: Boolean accepted an unauditable output: {error}"
+                )),
+            }
+        }
+        let penetration_label = format!("paper1 micro-penetration -{delta:.0e}");
+        let upper_penetration = builder::translated(&upper_base, Vector3::unit_z() * (-delta));
+        let tolerance = v011_boolean_tolerance(&lower, &upper_penetration);
+        match and(&lower, &upper_penetration, tolerance) {
+            Ok(solid) => match audit_solid(&penetration_label, &solid, mesh_tolerance) {
+                Ok(audit) => {
+                    let expected = delta * size * size;
+                    let residual = relative_residual(audit.volume, expected);
+                    if !audit.volume.is_finite() || audit.volume <= 0.0 || residual > 0.1 {
+                        errors.push(format!(
+                            "[SILENT_WRONG_BOUNDARY] {penetration_label}: expected slab volume {expected:.3e}, got {:.3e} (relative {residual:.3e})",
+                            audit.volume
+                        ));
+                    }
+                }
+                Err(error) => errors.push(format!(
+                    "[SILENT_WRONG_BOUNDARY] {penetration_label}: Boolean returned unauditable intersection: {error}"
+                )),
+            },
+            Err(error) => {
+                let detail = describe_error(&error);
+                if detail.contains("no boundary") || detail.contains("empty") {
+                    errors.push(format!(
+                        "[SILENT_WRONG_BOUNDARY] {penetration_label}: false Disjoint or empty intersection: {detail}"
+                    ));
+                } else {
+                    errors.push(format!("{penetration_label}: Boolean refused: {detail}"));
+                }
+            }
+        }
+    }
+    collect_errors(errors)
+}
+
 fn bicubic_homogeneous_patch(
     rows: Vec<Vec<Vector4>>,
     knots_u: KnotVector,
@@ -549,6 +631,287 @@ fn paper2_reparameterized_partial_overlap() -> Result<(), String> {
     if !report.passed(1.0e-4) {
         return Err(silent_error(format!(
             "[SILENT_WRONG_BOUNDARY] paper2 partial overlap: boundary error report failed: {report:?}"
+        )));
+    }
+    Ok(())
+}
+
+const PAPER2_BAND_EPS: f64 = 1.0e-5;
+const PAPER2_BAND_CONTROLS: usize = 17;
+
+fn paper2_band_surface(offset_islands: bool) -> Result<GeneralSurfacePatch, String> {
+    let degree = 3usize;
+    let count = PAPER2_BAND_CONTROLS;
+    let spans = count - degree;
+    let mut knots = vec![0.0_f64; degree + 1];
+    (1..spans).for_each(|index| knots.push(index as f64 / spans as f64));
+    knots.extend(std::iter::repeat_n(1.0_f64, degree + 1));
+    let knots = KnotVector::from(knots);
+    let rows = (0..count)
+        .map(|row| {
+            (0..count)
+                .map(|column| {
+                    let x = row as f64 / (count - 1) as f64;
+                    let y = column as f64 / (count - 1) as f64;
+                    let wave = 0.02 * (TAU * x).sin() * (TAU * y).sin();
+                    let gap = if offset_islands {
+                        let r1 = ((x - 0.25).powi(2) + (y - 0.25).powi(2)).sqrt();
+                        let r2 = ((x - 0.75).powi(2) + (y - 0.75).powi(2)).sqrt();
+                        let well = (-(r1 / 0.24).powi(4))
+                            .exp()
+                            .max((-(r2 / 0.24).powi(4)).exp());
+                        PAPER2_BAND_EPS * (0.25 + 8.0 * (1.0 - well))
+                    } else {
+                        0.0
+                    };
+                    Vector4::new(x, y, wave + gap, 1.0)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    bicubic_homogeneous_patch(rows, knots.clone(), knots, ssi_domain(0.0, 1.0, 0.0, 1.0)?)
+}
+
+fn paper2_patch_derivative(
+    patch: &GeneralSurfacePatch,
+    uv: Point2,
+    along_u: bool,
+) -> Option<Vector3> {
+    let surface = patch.surface();
+    let value = if along_u {
+        surface.derivative_mn(1, 0, uv.x, uv.y)
+    } else {
+        surface.derivative_mn(0, 1, uv.x, uv.y)
+    };
+    let base = surface.subs(uv.x, uv.y);
+    if !base.w.is_finite()
+        || base.w.abs() <= 1.0e-15
+        || !value.x.is_finite()
+        || !value.y.is_finite()
+        || !value.z.is_finite()
+        || !value.w.is_finite()
+    {
+        return None;
+    }
+    let point = Vector3::new(base.x / base.w, base.y / base.w, base.z / base.w);
+    let derivative = Vector3::new(
+        (value.x - point.x * value.w) / base.w,
+        (value.y - point.y * value.w) / base.w,
+        (value.z - point.z * value.w) / base.w,
+    );
+    (derivative.x.is_finite() && derivative.y.is_finite() && derivative.z.is_finite())
+        .then_some(derivative)
+}
+
+fn paper2_nearest_patch_distance(patch: &GeneralSurfacePatch, point: Point3, hint: Point2) -> f64 {
+    let domain = patch.domain();
+    let mut u = hint.x.clamp(domain.u.0, domain.u.1);
+    let mut v = hint.y.clamp(domain.v.0, domain.v.1);
+    let mut best = f64::INFINITY;
+    for _ in 0..32 {
+        let uv = Point2::new(u, v);
+        let Some(on_surface) = ssi_eval_patch(patch, uv) else {
+            break;
+        };
+        let distance = point.distance(on_surface);
+        best = best.min(distance);
+        let (Some(du), Some(dv)) = (
+            paper2_patch_derivative(patch, uv, true),
+            paper2_patch_derivative(patch, uv, false),
+        ) else {
+            break;
+        };
+        let residual = on_surface - point;
+        let a = du.dot(du);
+        let b = du.dot(dv);
+        let c = dv.dot(dv);
+        let g0 = du.dot(residual);
+        let g1 = dv.dot(residual);
+        let det = a * c - b * b;
+        if !det.is_finite() || det <= 1.0e-30 {
+            break;
+        }
+        let step_u = (-c * g0 + b * g1) / det;
+        let step_v = (b * g0 - a * g1) / det;
+        if !step_u.is_finite() || !step_v.is_finite() {
+            break;
+        }
+        let next_u = (u + step_u).clamp(domain.u.0, domain.u.1);
+        let next_v = (v + step_v).clamp(domain.v.0, domain.v.1);
+        let Some(next_point) = ssi_eval_patch(patch, Point2::new(next_u, next_v)) else {
+            break;
+        };
+        let next_distance = point.distance(next_point);
+        let moved = (next_u - u).abs() + (next_v - v).abs();
+        if next_distance <= distance {
+            u = next_u;
+            v = next_v;
+            best = best.min(next_distance);
+        } else {
+            break;
+        }
+        if moved <= 1.0e-14 {
+            break;
+        }
+    }
+    best
+}
+
+fn paper2_uv_in_loop(loop_uv: &[Point2], point: Point2) -> bool {
+    if loop_uv.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for index in 0..loop_uv.len() {
+        let start = loop_uv[index];
+        let end = loop_uv[(index + 1) % loop_uv.len()];
+        if (start.y > point.y) != (end.y > point.y) {
+            let crossing = start.x + (point.y - start.y) * (end.x - start.x) / (end.y - start.y);
+            if point.x < crossing {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn paper2_band_distance(
+    patch_a: &GeneralSurfacePatch,
+    patch_b: &GeneralSurfacePatch,
+    uv: Point2,
+) -> Option<f64> {
+    let point = ssi_eval_patch(patch_a, uv)?;
+    let distance = paper2_nearest_patch_distance(patch_b, point, uv);
+    distance.is_finite().then_some(distance)
+}
+
+fn paper2_tolerance_band_multi_island_overlap() -> Result<(), String> {
+    let patch_a = paper2_band_surface(false)?;
+    let patch_b = paper2_band_surface(true)?;
+    let domain = patch_a.domain();
+    let pick_island = |left: bool| -> Result<(Point2, f64), String> {
+        let mut best: Option<(Point2, f64)> = None;
+        for i in 0..=32 {
+            for j in 0..=32 {
+                let u = i as f64 / 32.0;
+                let v = j as f64 / 32.0;
+                let in_quadrant = if left {
+                    u < 0.5 && v < 0.5
+                } else {
+                    u > 0.5 && v > 0.5
+                };
+                if !in_quadrant {
+                    continue;
+                }
+                let uv = Point2::new(u, v);
+                let (Some(a), Some(b)) =
+                    (ssi_eval_patch(&patch_a, uv), ssi_eval_patch(&patch_b, uv))
+                else {
+                    continue;
+                };
+                let vertical_gap = (b.z - a.z).abs();
+                if best.is_none_or(|(_, gap)| vertical_gap < gap) {
+                    best = Some((uv, vertical_gap));
+                }
+            }
+        }
+        let (uv, _) = best
+            .ok_or_else(|| "paper2 tolerance band: could not locate island samples".to_owned())?;
+        let distance = paper2_band_distance(&patch_a, &patch_b, uv)
+            .ok_or_else(|| "paper2 tolerance band: island distance evaluation failed".to_owned())?;
+        Ok((uv, distance))
+    };
+    let (island_a, island_a_distance) = pick_island(true)?;
+    let (island_b, island_b_distance) = pick_island(false)?;
+    let saddle = Point2::new(0.5, 0.5);
+    let saddle_distance = paper2_band_distance(&patch_a, &patch_b, saddle)
+        .ok_or_else(|| "paper2 tolerance band: saddle evaluation failed".to_owned())?;
+    if island_a_distance >= PAPER2_BAND_EPS || island_b_distance >= PAPER2_BAND_EPS {
+        return Err(format!(
+            "paper2 tolerance band construction missed the islands: island_a={island_a_distance:.3e}, island_b={island_b_distance:.3e}, eps={PAPER2_BAND_EPS:.3e}"
+        ));
+    }
+    if saddle_distance <= 4.0 * PAPER2_BAND_EPS {
+        return Err(format!(
+            "paper2 tolerance band construction missed the saddle separation: d={saddle_distance:.3e} <= 4*eps"
+        ));
+    }
+    let Some(topology) = extract_bilevel_overlap(
+        &patch_a,
+        domain,
+        &patch_b,
+        domain,
+        PAPER2_BAND_EPS,
+        SsiBudget::default(),
+        &mut SsiScratch::new(),
+    )
+    .map_err(|error| format!("paper2 tolerance band overlap extraction failed: {error:?}"))?
+    else {
+        return Err(silent_error(
+            "[SILENT_WRONG_BOUNDARY] paper2 tolerance band: two valid islands returned no overlap region"
+                .to_owned(),
+        ));
+    };
+    let SsiTopology::OverlapRegions {
+        boundary_loops,
+        same_sense,
+    } = &topology
+    else {
+        return Err(silent_error(format!(
+            "[SILENT_WRONG_BOUNDARY] paper2 tolerance band: expected OverlapRegions, got {topology:?}"
+        )));
+    };
+    if !*same_sense {
+        return Err(silent_error(
+            "[SILENT_WRONG_BOUNDARY] paper2 tolerance band: same_sense=false for parallel sheets"
+                .to_owned(),
+        ));
+    }
+    if boundary_loops.len() < 2 {
+        return Err(silent_error(format!(
+            "[SILENT_WRONG_BOUNDARY] paper2 tolerance band: merged the two islands into {} overlap loop(s)",
+            boundary_loops.len()
+        )));
+    }
+    let island_a_loops: Vec<usize> = boundary_loops
+        .iter()
+        .enumerate()
+        .filter(|(_, boundary)| paper2_uv_in_loop(&boundary.uv_a, island_a))
+        .map(|(index, _)| index)
+        .collect();
+    let island_b_loops: Vec<usize> = boundary_loops
+        .iter()
+        .enumerate()
+        .filter(|(_, boundary)| paper2_uv_in_loop(&boundary.uv_a, island_b))
+        .map(|(index, _)| index)
+        .collect();
+    if island_a_loops.is_empty() || island_b_loops.is_empty() {
+        return Err(silent_error(format!(
+            "[SILENT_WRONG_BOUNDARY] paper2 tolerance band: island coverage missing (A={island_a_loops:?}, B={island_b_loops:?}, loops={})",
+            boundary_loops.len()
+        )));
+    }
+    if island_a_loops
+        .iter()
+        .all(|index| island_b_loops.contains(index))
+    {
+        return Err(silent_error(format!(
+            "[SILENT_WRONG_BOUNDARY] paper2 tolerance band: both islands fell inside the same overlap loop ({island_a_loops:?})"
+        )));
+    }
+    if boundary_loops
+        .iter()
+        .any(|boundary| paper2_uv_in_loop(&boundary.uv_a, saddle))
+    {
+        return Err(silent_error(
+            "[SILENT_WRONG_BOUNDARY] paper2 tolerance band: >4*eps saddle lies inside an overlap loop"
+                .to_owned(),
+        ));
+    }
+    let report = measure_overlap_boundary_error(&patch_a, &patch_b, &topology, 1.0e-4);
+    if !report.passed(1.0e-4) {
+        return Err(silent_error(format!(
+            "[SILENT_WRONG_BOUNDARY] paper2 tolerance band: boundary loops failed carrier check: {report:?}"
         )));
     }
     Ok(())
@@ -1119,6 +1482,144 @@ fn paper3_rotational_invariance() -> Result<(), String> {
     collect_errors(errors)
 }
 
+fn paper3_rotate_point(rotation: &[[f64; 3]; 3], point: [f64; 3]) -> [f64; 3] {
+    [
+        rotation[0][0] * point[0] + rotation[0][1] * point[1] + rotation[0][2] * point[2],
+        rotation[1][0] * point[0] + rotation[1][1] * point[1] + rotation[1][2] * point[2],
+        rotation[2][0] * point[0] + rotation[2][1] * point[1] + rotation[2][2] * point[2],
+    ]
+}
+
+fn paper3_rotate_mesh(mesh: &TriangleMesh, rotation: &[[f64; 3]; 3]) -> TriangleMesh {
+    TriangleMesh {
+        vertices: mesh
+            .vertices
+            .iter()
+            .map(|point| paper3_rotate_point(rotation, *point))
+            .collect(),
+        triangles: mesh.triangles.clone(),
+    }
+}
+
+fn paper3_cube_mesh() -> TriangleMesh {
+    orient_mesh_outward(TriangleMesh {
+        vertices: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ],
+        triangles: vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ],
+    })
+}
+
+fn paper3_near_surface_jump_sensitivity() -> Result<(), String> {
+    let meshes = [
+        uv_sphere_mesh(5.0, 24, 48),
+        cylinder_mesh(2.0, 4.0, 64),
+        paper3_cube_mesh(),
+    ];
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let corner = 1.0_f64 / 3.0_f64.sqrt();
+    let features: [(&str, usize, [f64; 3], [f64; 3]); 5] = [
+        ("sphere surface", 0, [5.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ("sphere pole seam", 0, [0.0, 0.0, 5.0], [0.0, 0.0, 1.0]),
+        ("cylinder seam", 1, [2.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ("cube edge", 2, [1.0, 0.0, 0.5], [diagonal, -diagonal, 0.0]),
+        (
+            "cube vertex",
+            2,
+            [0.0, 0.0, 0.0],
+            [-corner, -corner, -corner],
+        ),
+    ];
+    let mut rng = SplitMix64::new(PAPER3_SEED ^ 0x4e45_4152_0000_0001);
+    let rotations: Vec<[[f64; 3]; 3]> = (0..12).map(|_| paper3_random_rotation(&mut rng)).collect();
+    let rotated: Vec<Vec<TriangleMesh>> = rotations
+        .iter()
+        .map(|rotation| {
+            meshes
+                .iter()
+                .map(|mesh| paper3_rotate_mesh(mesh, rotation))
+                .collect()
+        })
+        .collect();
+    let tolerance = 1.0e-6_f64;
+    let mut errors = Vec::new();
+    for &(label, mesh_index, boundary, outward) in &features {
+        for distance in [1.0e-6_f64, 1.0e-8, 1.0e-10] {
+            let mut failed_rotations = 0usize;
+            let mut non_finite = 0usize;
+            let mut worst_jump = 0.0_f64;
+            let mut worst_inside = 0.0_f64;
+            let mut worst_outside = 0.0_f64;
+            let mut worst_detail = String::new();
+            for (rotation_index, rotation) in rotations.iter().enumerate() {
+                let rotated_boundary = paper3_rotate_point(rotation, boundary);
+                let rotated_outward = paper3_rotate_point(rotation, outward);
+                let inside = [
+                    rotated_boundary[0] - rotated_outward[0] * distance,
+                    rotated_boundary[1] - rotated_outward[1] * distance,
+                    rotated_boundary[2] - rotated_outward[2] * distance,
+                ];
+                let outside = [
+                    rotated_boundary[0] + rotated_outward[0] * distance,
+                    rotated_boundary[1] + rotated_outward[1] * distance,
+                    rotated_boundary[2] + rotated_outward[2] * distance,
+                ];
+                let mesh = &rotated[rotation_index][mesh_index];
+                let winding_in = generalized_winding_number(mesh, inside);
+                let winding_out = generalized_winding_number(mesh, outside);
+                if !winding_in.is_finite() || !winding_out.is_finite() {
+                    non_finite += 1;
+                    failed_rotations += 1;
+                    continue;
+                }
+                let inside_error = (winding_in - 1.0).abs();
+                let outside_error = winding_out.abs();
+                let jump_error = (winding_in - winding_out - 1.0).abs();
+                if inside_error > worst_inside
+                    || outside_error > worst_outside
+                    || jump_error > worst_jump
+                {
+                    worst_inside = worst_inside.max(inside_error);
+                    worst_outside = worst_outside.max(outside_error);
+                    worst_jump = worst_jump.max(jump_error);
+                    worst_detail = format!(
+                        "rotation={rotation_index}, w_in={winding_in:.12}, w_out={winding_out:.12}, inside_err={inside_error:.3e}, outside_err={outside_error:.3e}, jump_err={jump_error:.3e}"
+                    );
+                }
+                if inside_error > tolerance || outside_error > tolerance || jump_error > tolerance {
+                    failed_rotations += 1;
+                }
+            }
+            if failed_rotations > 0 {
+                errors.push(format!(
+                    "[SILENT_WRONG_BOUNDARY] paper3 {label} d=+/-{distance:.0e}: {failed_rotations}/12 rotations violated tol {tolerance:.0e}: {worst_detail} (non_finite={non_finite}, max inside_err={worst_inside:.3e}, outside_err={worst_outside:.3e}, jump_err={worst_jump:.3e})"
+                ));
+            }
+        }
+    }
+    collect_errors(errors)
+}
+
 fn slit_sphere_mesh(radius: f64, gap: f64, rings: usize, segments: usize) -> TriangleMesh {
     let delta = (gap / radius).clamp(1.0e-9, 0.5 * PI);
     let phi_start = 0.5 * delta;
@@ -1486,6 +1987,149 @@ fn paper4_near_touching_grooves() -> Result<(), String> {
         "curved grooves",
         paper4_grooves_solid,
     )
+}
+
+const PAPER4_PINCH_SIZE: f64 = 0.4;
+const PAPER4_PINCH_HEIGHT: f64 = 0.2;
+const PAPER4_PINCH_WAVE: f64 = 0.02;
+const PAPER4_PINCH_UV_SCALE: f64 = 7.0;
+
+fn paper4_pinch_surface(clearance: f64, top: bool) -> Result<BsplineSurface<Point3>, String> {
+    let degree = 3usize;
+    let count = 9usize;
+    let spans = count - degree;
+    let mut knots = vec![0.0_f64; degree + 1];
+    (1..spans).for_each(|index| knots.push(index as f64 / spans as f64));
+    knots.extend(std::iter::repeat_n(1.0_f64, degree + 1));
+    let knot_scale = if top { PAPER4_PINCH_UV_SCALE } else { 1.0 };
+    let scaled_knots = KnotVector::from(
+        knots
+            .iter()
+            .map(|knot| knot * knot_scale)
+            .collect::<Vec<_>>(),
+    );
+    let bump_profile = [0.0, 0.0, 0.15, 1.0, 1.0, 1.0, 0.15, 0.0, 0.0];
+    let rows = (0..count)
+        .map(|row| {
+            (0..count)
+                .map(|column| {
+                    let x = row as f64 / (count - 1) as f64;
+                    let y = column as f64 / (count - 1) as f64;
+                    let wave = PAPER4_PINCH_WAVE * (TAU * x).sin() * (TAU * y).sin();
+                    let z = if top {
+                        let bump = bump_profile[row] * bump_profile[column];
+                        wave + PAPER4_PINCH_HEIGHT - (PAPER4_PINCH_HEIGHT - clearance) * bump
+                    } else {
+                        wave
+                    };
+                    Point3::new(PAPER4_PINCH_SIZE * x, PAPER4_PINCH_SIZE * y, z)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    BsplineSurface::try_new((scaled_knots.clone(), scaled_knots), rows)
+        .map_err(|error| format!("paper4 pinched NURBS surface is invalid: {error}"))
+}
+
+fn paper4_pinched_solid(clearance: f64) -> Result<Solid, String> {
+    let bottom = paper4_pinch_surface(clearance, false)?;
+    let top = paper4_pinch_surface(clearance, true)?;
+    let corners = builder::vertices([
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(PAPER4_PINCH_SIZE, 0.0, 0.0),
+        Point3::new(PAPER4_PINCH_SIZE, PAPER4_PINCH_SIZE, 0.0),
+        Point3::new(0.0, PAPER4_PINCH_SIZE, 0.0),
+    ]);
+    let wire = wire![
+        builder::line(&corners[0], &corners[1]),
+        builder::line(&corners[1], &corners[2]),
+        builder::line(&corners[2], &corners[3]),
+        builder::line(&corners[3], &corners[0]),
+    ];
+    let face = Face::new(vec![wire], bottom.into());
+    let block: Solid = builder::extrude(&face, Vector3::unit_z() * PAPER4_PINCH_HEIGHT);
+    let shell = block
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| "paper4 pinched block has no boundary shell".to_owned())?;
+    let top_face = shell
+        .face_iter()
+        .find(|face| {
+            face.vertex_iter()
+                .all(|vertex| (vertex.point().z - PAPER4_PINCH_HEIGHT).abs() <= 1.0e-9)
+        })
+        .ok_or_else(|| "paper4 pinched block has no top cap".to_owned())?;
+    top_face.set_surface(Surface::BsplineSurface(top));
+    Solid::try_new(vec![shell])
+        .map_err(|error| format!("paper4 pinched solid is invalid: {error:?}"))
+}
+
+fn paper4_pinched_grazing_nurbs_sheets() -> Result<(), String> {
+    let mut errors = Vec::new();
+    for clearance in [1.0e-3_f64, 1.0e-4] {
+        let label = format!("paper4 pinched NURBS clearance={clearance:.0e}");
+        let solid = match paper4_pinched_solid(clearance) {
+            Ok(solid) => solid,
+            Err(error) => {
+                errors.push(format!("{label}: {error}"));
+                continue;
+            }
+        };
+        let mut bottom_surface = None;
+        let mut top_surface = None;
+        for face in solid.face_iter() {
+            if let Surface::BsplineSurface(surface) = face.surface() {
+                let zs: Vec<f64> = face.vertex_iter().map(|vertex| vertex.point().z).collect();
+                if zs.iter().all(|z| z.abs() <= 1.0e-9) {
+                    bottom_surface = Some(surface);
+                } else if zs.iter().all(|z| (z - PAPER4_PINCH_HEIGHT).abs() <= 1.0e-9) {
+                    top_surface = Some(surface);
+                }
+            }
+        }
+        let has_bottom = bottom_surface.is_some();
+        let has_top = top_surface.is_some();
+        let (Some(bottom), Some(top)) = (bottom_surface, top_surface) else {
+            errors.push(format!(
+                "{label}: expected two NURBS sheets, found bottom={has_bottom}, top={has_top}"
+            ));
+            continue;
+        };
+        let center = |surface: &BsplineSurface<Point3>| -> (f64, f64) {
+            let knots_u = surface.knot_vector_u();
+            let knots_v = surface.knot_vector_v();
+            (
+                0.5 * (knots_u[0] + knots_u[knots_u.len() - 1]),
+                0.5 * (knots_v[0] + knots_v[knots_v.len() - 1]),
+            )
+        };
+        let bottom_uv = center(&bottom);
+        let top_uv = center(&top);
+        let bottom_point = bottom.subs(bottom_uv.0, bottom_uv.1);
+        let top_point = top.subs(top_uv.0, top_uv.1);
+        let measured_clearance = bottom_point.distance(top_point);
+        if !measured_clearance.is_finite()
+            || (measured_clearance - clearance).abs() > clearance * 0.05 + 1.0e-9
+        {
+            errors.push(format!(
+                "{label}: measured waist clearance {measured_clearance:.3e} differs from requested {clearance:.3e}"
+            ));
+        }
+        let uv_separation =
+            ((top_uv.0 - bottom_uv.0).powi(2) + (top_uv.1 - bottom_uv.1).powi(2)).sqrt();
+        if !uv_separation.is_finite() || uv_separation <= 1.0 {
+            errors.push(format!(
+                "{label}: NURBS sheets are not far apart in UV (separation {uv_separation:.3e})"
+            ));
+        }
+        let mesh_tolerance = (clearance * 0.25).clamp(1.0e-6, 1.0e-2);
+        let deviation_tolerance = (mesh_tolerance * 4.0).max(1.0e-6);
+        if let Err(error) = paper4_audit_mesh(&label, &solid, mesh_tolerance, deviation_tolerance) {
+            errors.push(error);
+        }
+    }
+    collect_errors(errors)
 }
 
 fn scale_mesh_vertex(mesh: &TriangleMesh, vertex: usize, factor: f64) -> TriangleMesh {
