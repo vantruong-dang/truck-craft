@@ -1207,16 +1207,35 @@ where
             Some(tol) => {
                 let poly0 = poly_shell0?;
                 let poly1 = poly_shell1?;
+                let geom_tol = (tol * 1.0e5).min(boundary_tol * 1.0e-3).max(tol * 10.0);
+                let on_geom_boundary = |face: &Face<Point3, C, S>, p: Point3| {
+                    face.edge_iter().any(|edge| {
+                        edge.with_curve(|curve| {
+                            curve
+                                .search_nearest_parameter(p, None, 32)
+                                .is_some_and(|t| curve.evaluate(t).distance(p) <= geom_tol)
+                        })
+                    })
+                };
                 curves
                     .into_iter()
-                    .filter(|(polyline, _)| {
-                        !polyline.windows(2).all(|pair| {
+                    .filter(|(polyline, icurve)| {
+                        let poly_on_boundary = polyline.windows(2).all(|pair| {
                             (0..=4).all(|k| {
                                 let p = pair[0] + (pair[1] - pair[0]) * (k as f64 / 4.0);
-                                along_boundary(&poly0[face_index0], p, tol * 10.0)
-                                    && along_boundary(&poly1[face_index1], p, tol * 10.0)
+                                (along_boundary(&poly0[face_index0], p, tol * 10.0)
+                                    || on_geom_boundary(&geom_shell0[face_index0], p))
+                                    && (along_boundary(&poly1[face_index1], p, tol * 10.0)
+                                        || on_geom_boundary(&geom_shell1[face_index1], p))
                             })
-                        })
+                        });
+                        let (t0, t1) = icurve.range_tuple();
+                        let exact_on_boundary = (0..=8).all(|k| {
+                            let p = icurve.evaluate(t0 + (t1 - t0) * (k as f64 / 8.0));
+                            on_geom_boundary(&geom_shell0[face_index0], p)
+                                && on_geom_boundary(&geom_shell1[face_index1], p)
+                        });
+                        !(poly_on_boundary || exact_on_boundary)
                     })
                     .collect()
             }

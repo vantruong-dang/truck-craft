@@ -11,7 +11,7 @@ use truck_craft_geometry::prelude::*;
 use truck_craft_topology::*;
 
 mod arrangement;
-mod plane2d;
+pub(super) mod plane2d;
 mod sew;
 mod split;
 

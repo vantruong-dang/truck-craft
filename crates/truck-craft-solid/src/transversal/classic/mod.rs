@@ -149,13 +149,14 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         Some(found) => (&found.shell0, &found.shell1),
         None => (shell0, shell1),
     };
-    let flat = imprinted.is_some();
-    let curved = curved_overlap::imprint(shell0, shell1, layers.coplanar_eps, tol)?;
+    let curved =
+        curved_overlap::imprint(shell0, shell1, layers.coplanar_eps, layers.local_tol, tol)?;
     let (shell0, shell1) = match curved.changed {
         true => (&curved.shell0, &curved.shell1),
         false => (shell0, shell1),
     };
     let has_curved_overlap = !curved.skip_pairs.is_empty();
+    let flat = imprinted.is_some() || has_curved_overlap;
     let skip_polygon_shells =
         !flat && !has_curved_overlap && loops_store::can_skip_polygon_shells(shell0, shell1, tol);
     let mut poly_shell0 = (!skip_polygon_shells).then(|| shell0.triangulation(tol));
@@ -181,7 +182,23 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     let cls1 = divide_face::divide_faces(shell1, &loops_store1, tol, false);
     let mut cls1 = cls1?;
     let (mut taken0, mut taken1) = match &imprinted {
-        Some(found) => (cls0.take(&found.overlap0), cls1.take(&found.overlap1)),
+        Some(found) => {
+            if curved.changed {
+                let r0: HashMap<FaceId<S>, _> = found
+                    .overlap0
+                    .iter()
+                    .map(|(&id, &m)| (*curved.remap0.get(&id).unwrap_or(&id), m))
+                    .collect();
+                let r1: HashMap<FaceId<S>, _> = found
+                    .overlap1
+                    .iter()
+                    .map(|(&id, &m)| (*curved.remap1.get(&id).unwrap_or(&id), m))
+                    .collect();
+                (cls0.take(&r0), cls1.take(&r1))
+            } else {
+                (cls0.take(&found.overlap0), cls1.take(&found.overlap1))
+            }
+        }
         None => (Vec::new(), Vec::new()),
     };
     if has_curved_overlap {
@@ -234,13 +251,13 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
             // ambiguous and can put two faces of one closed component on
             // opposite sides of the other solid.
             let interior = if flat || geometric_only {
-                coplanar::inner_point(face, tol).or_else(from_mesh)
+                coplanar::inner_point(face, tol)
             } else {
                 None
             };
             interior
-                .or_else(|| divide_face::face_interior_point(face, tol))
                 .or_else(|| coplanar::inner_point(face, tol))
+                .or_else(|| divide_face::face_interior_point(face, tol))
                 .or_else(from_mesh)
                 .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
         };

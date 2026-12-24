@@ -57,13 +57,18 @@ pub(super) fn cross2(a: Vector2, b: Vector2) -> f64 {
     a.x * b.y - a.y * b.x
 }
 
-pub(super) fn segment_distance(p: Point2, a: Point2, b: Point2) -> f64 {
+pub(in super::super) fn segment_distance(p: Point2, a: Point2, b: Point2) -> f64 {
     let ab = b - a;
     let t = ((p - a).dot(ab) / ab.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
     (a + ab * t).distance(p)
 }
 
-pub(super) fn crossing(a0: Point2, a1: Point2, b0: Point2, b1: Point2) -> Option<(f64, f64)> {
+pub(in super::super) fn crossing(
+    a0: Point2,
+    a1: Point2,
+    b0: Point2,
+    b1: Point2,
+) -> Option<(f64, f64)> {
     let (da, db) = (a1 - a0, b1 - b0);
     let denom = cross2(da, db);
     if denom.abs() < 1.0e-14 * da.magnitude() * db.magnitude() {
@@ -75,7 +80,7 @@ pub(super) fn crossing(a0: Point2, a1: Point2, b0: Point2, b1: Point2) -> Option
     ((0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t)).then_some((s, t))
 }
 
-pub(super) fn polygon_area(points: &[Point2]) -> f64 {
+pub(in super::super) fn polygon_area(points: &[Point2]) -> f64 {
     let n = points.len();
     (0..n)
         .map(|i| cross2(points[i].to_vec(), points[(i + 1) % n].to_vec()))
@@ -83,7 +88,7 @@ pub(super) fn polygon_area(points: &[Point2]) -> f64 {
         / 2.0
 }
 
-pub(super) fn inside(polygons: &[Vec<Point2>], p: Point2) -> bool {
+pub(in super::super) fn inside(polygons: &[Vec<Point2>], p: Point2) -> bool {
     let mut odd = false;
     for polygon in polygons {
         let n = polygon.len();
@@ -100,7 +105,7 @@ pub(super) fn inside(polygons: &[Vec<Point2>], p: Point2) -> bool {
     odd
 }
 
-pub(super) fn on_outline(polygons: &[Vec<Point2>], p: Point2, tol: f64) -> bool {
+pub(in super::super) fn on_outline(polygons: &[Vec<Point2>], p: Point2, tol: f64) -> bool {
     polygons.iter().any(|polygon| {
         let n = polygon.len();
         (0..n).any(|i| segment_distance(p, polygon[i], polygon[(i + 1) % n]) < tol)
@@ -146,7 +151,7 @@ where
         .collect()
 }
 
-pub(super) fn interior_point(polygons: &[Vec<Point2>], tol: f64) -> Option<Point2> {
+pub(in super::super) fn interior_point(polygons: &[Vec<Point2>], tol: f64) -> Option<Point2> {
     let mut candidates: Vec<(f64, Point2, Vector2)> = polygons
         .iter()
         .flat_map(|polygon| {
