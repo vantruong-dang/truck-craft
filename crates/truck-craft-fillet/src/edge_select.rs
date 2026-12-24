@@ -230,7 +230,7 @@ fn group_edges_into_chains(
             .then(candidate_runs[a].0.cmp(&candidate_runs[b].0))
     });
 
-    let mut globally_claimed: HashSet<EdgeId> = HashSet::new();
+    let mut globally_claimed: HashSet<EdgeId> = HashSet::default();
     let mut chains: Vec<Chain> = Vec::new();
 
     for run_idx in run_order {
@@ -483,7 +483,7 @@ pub fn fillet_edges(
 
     {
         let selected: HashSet<EdgeId> = edge_ids.iter().copied().collect();
-        let mut visited = HashSet::<EdgeId>::new();
+        let mut visited = HashSet::<EdgeId>::default();
         let mut selected_per_vertex: HashMap<VertexId, usize> = HashMap::new();
         shell
             .edge_iter()
@@ -568,7 +568,7 @@ pub fn fillet_edges(
     for chain in &chains {
         let shell_checkpoint = shell.clone();
         let edge_face_map = build_edge_face_map(shell);
-        let mut used_ids = HashSet::<EdgeId>::new();
+        let mut used_ids = HashSet::<EdgeId>::default();
         let mut resolved_pairs: Vec<(EdgeId, EdgeId)> = Vec::new();
         for original_eid in chain.edge_ids.iter().copied() {
             let resolved_eid = if is_manifold_edge(&edge_face_map, original_eid)
@@ -744,7 +744,7 @@ pub fn fillet_edges(
             if wire_fillet_failed {
                 let original_to_resolved: HashMap<EdgeId, EdgeId> =
                     resolved_pairs.iter().copied().collect();
-                let mut fallback_used_ids = HashSet::<EdgeId>::new();
+                let mut fallback_used_ids = HashSet::<EdgeId>::default();
                 let mut chain_failed = false;
                 for original_eid in chain.edge_ids.iter().copied() {
                     let edge_face_map = build_edge_face_map(shell);

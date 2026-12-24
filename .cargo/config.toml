@@ -6,3 +6,6 @@ RUST_MIN_STACK = "8388608"
 
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "link-arg=-zstack-size=8388608"]
+
+[registry]
+global-min-publish-age = "7 days"

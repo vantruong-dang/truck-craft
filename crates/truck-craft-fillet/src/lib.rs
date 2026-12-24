@@ -22,7 +22,7 @@
     unused_qualifications
 )]
 
-pub(crate) use ahash::AHashSet as HashSet;
+pub(crate) use rustc_hash::FxHashSet as HashSet;
 
 #[allow(private_interfaces)]
 mod edge_select;

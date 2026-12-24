@@ -61,6 +61,11 @@ todo = "deny"
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
 
+# Surface unused manifest dependencies on the same `--all-targets` gate as
+# clippy so the 18-crate workspace stays lean.
+[workspace.lints.cargo]
+unused_dependencies = "warn"
+
 [workspace.dependencies]
 
 # External dependencies
