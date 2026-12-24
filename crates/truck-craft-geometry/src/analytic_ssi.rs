@@ -206,6 +206,10 @@ impl CanonicalSurface {
             AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => {
                 cylinder_from_extrusion(&extrusion).map(Self::Cylinder)
             }
+            AnalyticSurfaceKind::ConicalRevolution(cone) => {
+                Cone::new(cone.apex, cone.axis, cone.half_angle)
+                    .map(|c| Self::Cone(c.with_height_range(cone.height_range)))
+            }
         }
     }
 }
@@ -522,12 +526,54 @@ fn cylinder_cylinder(a: Cylinder, b: Cylinder) -> AnalyticIntersection {
     if a_axis.cross(b_axis).magnitude() <= 1.0e-10 {
         return parallel_cylinders(a, b);
     }
+    // Exact closed-form fast-path for equal-radius cylinders with intersecting
+    // axes at ANY angle theta in (0, pi) and ANY 3D orientation (Steinmetz &
+    // oblique crossed cylinders).
+    let w0 = a.origin() - b.origin();
+    let dot_ab = a_axis.dot(b_axis);
+    let denom = 1.0 - dot_ab * dot_ab;
+    let scale = a.radius() + b.radius() + w0.magnitude() + 1.0;
+    let tolerance = FIT_TOLERANCE * scale;
+    if denom > 1.0e-12 && (a.radius() - b.radius()).abs() <= tolerance {
+        let d_a = a_axis.dot(w0);
+        let d_b = b_axis.dot(w0);
+        let s = (dot_ab * d_b - d_a) / denom;
+        let t = (d_b - dot_ab * d_a) / denom;
+        let p_a = a.origin() + a_axis * s;
+        let p_b = b.origin() + b_axis * t;
+        if p_a.distance(p_b) <= tolerance {
+            let center = p_a.midpoint(p_b);
+            let r = 0.5 * (a.radius() + b.radius());
+            let b_aligned = if dot_ab >= 0.0 { b_axis } else { -b_axis };
+            let e3 = a_axis.cross(b_aligned).normalize();
+            let u_plus = (a_axis + b_aligned).normalize();
+            let u_minus = (a_axis - b_aligned).normalize();
+            let sin_half = a_axis.dot(u_minus).abs();
+            let cos_half = a_axis.dot(u_plus).abs();
+            if sin_half > 1.0e-8 && cos_half > 1.0e-8 {
+                let make_ellipse = |u_dir: Vector3, semi: f64| IntersectionBranch {
+                    points: (0..SAMPLE_COUNT)
+                        .map(|index| {
+                            let phi = TAU * index as f64 / SAMPLE_COUNT as f64;
+                            center + e3 * (r * phi.cos()) + u_dir * (semi * phi.sin())
+                        })
+                        .collect(),
+                    closed: true,
+                };
+                return AnalyticIntersection {
+                    branches: vec![
+                        make_ellipse(u_plus, r / sin_half),
+                        make_ellipse(u_minus, r / cos_half),
+                    ],
+                    singular_points: vec![center + e3 * r, center - e3 * r],
+                };
+            }
+        }
+    }
     let (u, v) = orthonormal_basis(a_axis);
     let q0 = a.origin() - b.origin();
     let d_perp = a_axis - b_axis * a_axis.dot(b_axis);
     let quadratic_a = d_perp.magnitude2();
-    let scale = a.radius() + b.radius() + q0.magnitude() + 1.0;
-    let tolerance = FIT_TOLERANCE * scale;
     let eval_angle = |angle: f64| -> Option<(Point3, Point3, f64)> {
         let w = u * angle.cos() + v * angle.sin();
         let c = q0 + w * a.radius();
@@ -687,9 +733,50 @@ fn cylinder_sphere(cylinder: Cylinder, sphere: Sphere) -> AnalyticIntersection {
     let (u, v) = orthonormal_basis(axis);
     let origin = cylinder.origin();
     let center = sphere.center();
-    let scale = cylinder.radius() + sphere.radius() + (origin - center).magnitude() + 1.0;
+    let r_cyl = cylinder.radius();
+    let r_sph = sphere.radius();
+    let scale = r_cyl + r_sph + (origin - center).magnitude() + 1.0;
     let tolerance = FIT_TOLERANCE * scale;
     let offset = origin - center;
+    let axial = offset.dot(axis);
+    let d_perp = offset - axis * axial;
+    let d = d_perp.magnitude();
+    // Exact Viviani figure-8 fast-path for internal tangency at ANY 3D orientation.
+    if d > tolerance && ((d + r_cyl) - r_sph).abs() <= tolerance && r_cyl < r_sph - tolerance {
+        let e1 = d_perp / d;
+        let e2 = axis.cross(e1);
+        // Closest point on the cylinder axis to the sphere center. The axis
+        // origin may be axially offset from the sphere center.
+        let cyl_center = center + e1 * d;
+        let s_pt = center + e1 * r_sph;
+        let z_amp = 2.0 * (r_cyl * (r_sph - r_cyl)).max(0.0).sqrt();
+        let mut points = Vec::with_capacity(2 * SAMPLE_COUNT);
+        for index in 0..SAMPLE_COUNT {
+            let psi = TAU * index as f64 / SAMPLE_COUNT as f64;
+            let base = cyl_center + e1 * (r_cyl * psi.cos()) + e2 * (r_cyl * psi.sin());
+            points.push(base + axis * (z_amp * (0.5 * psi).sin()));
+        }
+        for index in 0..SAMPLE_COUNT {
+            let psi = TAU * index as f64 / SAMPLE_COUNT as f64;
+            let base = cyl_center + e1 * (r_cyl * psi.cos()) + e2 * (r_cyl * psi.sin());
+            points.push(base - axis * (z_amp * (0.5 * psi).sin()));
+        }
+        return AnalyticIntersection {
+            branches: vec![IntersectionBranch {
+                points,
+                closed: true,
+            }],
+            singular_points: vec![s_pt],
+        };
+    }
+    // External point tangency between cylinder and sphere.
+    if d > tolerance && ((d - r_cyl) - r_sph).abs() <= tolerance {
+        let e1 = d_perp / d;
+        return AnalyticIntersection {
+            branches: Vec::new(),
+            singular_points: vec![center + e1 * r_sph],
+        };
+    }
     let mut plus = Vec::with_capacity(SAMPLE_COUNT);
     let mut minus = Vec::with_capacity(SAMPLE_COUNT);
     let mut tangent_indices = Vec::new();
@@ -1225,6 +1312,59 @@ fn sphere_torus(sphere: Sphere, torus: Torus) -> AnalyticIntersection {
     AnalyticIntersection::default()
 }
 
+fn cone_sphere(cone: Cone, sphere: Sphere) -> AnalyticIntersection {
+    let apex = cone.apex();
+    let axis = cone.axis();
+    let alpha = cone.half_angle();
+    let tan_a = alpha.tan();
+    let cos_a = alpha.cos();
+    let sin_a = alpha.sin();
+    let delta = sphere.center() - apex;
+    let axial = delta.dot(axis);
+    let radial_vec = delta - axis * axial;
+    let radial_offset = radial_vec.magnitude();
+    let r_sph = sphere.radius();
+    let scale = r_sph + delta.magnitude() + 1.0;
+    let tolerance = FIT_TOLERANCE * scale;
+    let (h_lo, h_hi) = cone.height_range().unwrap_or((0.0, f64::INFINITY));
+    let (u, v) = orthonormal_basis(axis);
+    if radial_offset <= tolerance {
+        // Coaxial cone-sphere: h^2 - 2 d cos^2(a) h + (d^2 - R^2) cos^2(a) = 0.
+        let disc = r_sph * r_sph - axial * axial * sin_a * sin_a;
+        let disc_tol = tolerance * (r_sph + axial.abs() + 1.0);
+        if disc < -disc_tol {
+            return AnalyticIntersection::default();
+        }
+        let h_mid = axial * cos_a * cos_a;
+        let mut heights = Vec::new();
+        if disc.abs() <= disc_tol {
+            heights.push(h_mid);
+        } else {
+            let root = cos_a * disc.max(0.0).sqrt();
+            heights.push(h_mid + root);
+            heights.push(h_mid - root);
+        }
+        let mut branches = Vec::new();
+        let mut singular_points = Vec::new();
+        for h in heights {
+            if h < -tolerance || h < h_lo - tolerance || h > h_hi + tolerance {
+                continue;
+            }
+            if h.abs() <= tolerance {
+                singular_points.push(apex);
+            } else {
+                let c = apex + axis * h;
+                branches.push(circle_points(c, u, v, h * tan_a));
+            }
+        }
+        return AnalyticIntersection {
+            branches,
+            singular_points,
+        };
+    }
+    AnalyticIntersection::default()
+}
+
 /// Intersects two canonical surfaces by closed-form algebra.
 ///
 /// Returns `Some` for every supported canonical pair, including an empty result
@@ -1254,6 +1394,10 @@ pub fn intersect_canonical(
         (CanonicalSurface::Sphere(a), CanonicalSurface::Sphere(b)) => sphere_sphere(a, b),
         (CanonicalSurface::Plane(plane), CanonicalSurface::Cone(cone))
         | (CanonicalSurface::Cone(cone), CanonicalSurface::Plane(plane)) => plane_cone(plane, cone),
+        (CanonicalSurface::Cone(cone), CanonicalSurface::Sphere(sphere))
+        | (CanonicalSurface::Sphere(sphere), CanonicalSurface::Cone(cone)) => {
+            cone_sphere(cone, sphere)
+        }
         (CanonicalSurface::Plane(plane), CanonicalSurface::Torus(torus))
         | (CanonicalSurface::Torus(torus), CanonicalSurface::Plane(plane)) => {
             plane_torus(plane, torus)
@@ -1266,6 +1410,63 @@ pub fn intersect_canonical(
         _ => return None,
     };
     Some(result)
+}
+
+/// Intersects two canonical surfaces and returns the unified [`SsiTopology`],
+/// populating `OverlapRegions` for coincident pairs and `SingularGraph` when
+/// singular points are present.
+pub fn intersect_canonical_topology(
+    a: CanonicalSurface,
+    b: CanonicalSurface,
+) -> Option<SsiTopology> {
+    if are_coincident_canonical(a, b, 1.0e-10) {
+        return Some(SsiTopology::OverlapRegions {
+            boundary_loops: Vec::new(),
+            same_sense: true,
+        });
+    }
+    let result = intersect_canonical(a, b)?;
+    if !result.singular_points.is_empty() {
+        let singular_nodes = result
+            .singular_points
+            .into_iter()
+            .map(|point| SingularPoint {
+                point,
+                uv_a: Point2::new(0.0, 0.0),
+                uv_b: Point2::new(0.0, 0.0),
+            })
+            .collect();
+        let branches = result
+            .branches
+            .into_iter()
+            .map(|branch| TrimmedSsiCurve {
+                uv_a: Vec::new(),
+                uv_b: Vec::new(),
+                closed: branch.closed,
+                kind: IntersectionBranchKind::Transverse,
+                points: branch.points,
+            })
+            .collect();
+        return Some(SsiTopology::SingularGraph {
+            singular_nodes,
+            branches,
+        });
+    }
+    if result.branches.is_empty() {
+        return Some(SsiTopology::Disjoint);
+    }
+    let branches = result
+        .branches
+        .into_iter()
+        .map(|branch| TrimmedSsiCurve {
+            uv_a: Vec::new(),
+            uv_b: Vec::new(),
+            closed: branch.closed,
+            kind: IntersectionBranchKind::Transverse,
+            points: branch.points,
+        })
+        .collect();
+    Some(SsiTopology::TransverseCurves(branches))
 }
 
 /// Recognizes two carriers and intersects them analytically when both are in

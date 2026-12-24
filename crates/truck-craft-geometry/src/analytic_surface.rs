@@ -49,6 +49,23 @@ pub struct SphericalRevolutionSurface {
     pub revolution_range: (f64, f64),
 }
 
+/// Conical patch represented as a surface of revolution.
+#[derive(Clone, Debug)]
+pub struct ConicalRevolutionSurface {
+    /// Apex of the cone.
+    pub apex: Point3,
+    /// Unit revolution axis directed from the apex into the positive nappe.
+    pub axis: Vector3,
+    /// Half-angle in radians in `(0, pi/2)`.
+    pub half_angle: f64,
+    /// Axial height interval measured from the apex along `axis`.
+    pub height_range: (f64, f64),
+    /// Profile parameter range.
+    pub profile_range: (f64, f64),
+    /// Revolution parameter range.
+    pub revolution_range: (f64, f64),
+}
+
 /// Analytic surface kind recognized from a generic surface value.
 #[derive(Clone, Debug)]
 pub enum AnalyticSurfaceKind {
@@ -58,6 +75,8 @@ pub enum AnalyticSurfaceKind {
     HomogeneousExtrusion(HomogeneousExtrusionSurface),
     /// Spherical patch represented by a surface of revolution.
     SphericalRevolution(SphericalRevolutionSurface),
+    /// Conical patch represented by a surface of revolution.
+    ConicalRevolution(ConicalRevolutionSurface),
 }
 
 /// Extracts an analytic surface identity when it is still available.
@@ -311,6 +330,105 @@ impl TryIntoAnalyticSurfaceKind for Torus {
     }
 }
 
+fn conical_revolution_from_profile(
+    profile: &BsplineCurve<Vector4>,
+    origin: Point3,
+    axis: Vector3,
+    revolution_range: (f64, f64),
+) -> Option<ConicalRevolutionSurface> {
+    let axis_len = axis.magnitude();
+    if !(axis_len.is_finite() && axis_len > 1.0e-15) {
+        return None;
+    }
+    let axis = axis / axis_len;
+    let profile_range = profile.range_tuple();
+    let samples = [0.0, 0.25, 0.5, 0.75, 1.0]
+        .map(|parameter| {
+            homogeneous_point(
+                profile.subs(profile_range.0 + (profile_range.1 - profile_range.0) * parameter),
+            )
+        })
+        .into_iter()
+        .collect::<Option<Vec<_>>>()?;
+    let p0 = samples[0];
+    let p1 = samples[4];
+    let dir = p1 - p0;
+    let dir_len = dir.magnitude();
+    if !(dir_len.is_finite() && dir_len > SPHERICAL_REVOLUTION_TOLERANCE) {
+        return None;
+    }
+    let unit_dir = dir / dir_len;
+    let tol = SPHERICAL_REVOLUTION_TOLERANCE * dir_len.max(1.0);
+    // All samples must be collinear with the generator line.
+    if !samples
+        .iter()
+        .all(|p| (*p - p0).cross(unit_dir).magnitude() <= tol)
+    {
+        return None;
+    }
+    // Reject lines parallel (cylinder) or perpendicular (plane disk) to axis.
+    let dot_da = unit_dir.dot(axis).clamp(-1.0, 1.0);
+    let sin_alpha = unit_dir.cross(axis).magnitude();
+    if sin_alpha <= 1.0e-6 || dot_da.abs() <= 1.0e-6 {
+        return None;
+    }
+    // Orient generator away from the axis so it points into the positive nappe.
+    let r0 = (p0 - origin) - axis * (p0 - origin).dot(axis);
+    let r1 = (p1 - origin) - axis * (p1 - origin).dot(axis);
+    let (h_axis, radial_step) = if r1.magnitude() >= r0.magnitude() {
+        (dot_da, (r1 - r0).dot(r1.normalize()))
+    } else {
+        (-dot_da, (r0 - r1).dot(r0.normalize()))
+    };
+    let cone_axis = if h_axis >= 0.0 { axis } else { -axis };
+    // Solve closest point on axis to line p0 + t * unit_dir for the apex.
+    let w0 = p0 - origin;
+    let b = cone_axis.dot(unit_dir);
+    let d = cone_axis.dot(w0);
+    let e = unit_dir.dot(w0);
+    let denom = 1.0 - b * b;
+    if denom.abs() <= 1.0e-12 || radial_step <= 0.0 {
+        return None;
+    }
+    let t_axis = (d - b * e) / denom;
+    let t_line = (b * d - e) / denom;
+    let apex_on_axis = origin + cone_axis * t_axis;
+    let apex_on_line = p0 + unit_dir * t_line;
+    if apex_on_axis.distance(apex_on_line) > tol * 10.0 {
+        return None;
+    }
+    let half_angle = sin_alpha.atan2(b.abs());
+    if !half_angle.is_finite()
+        || half_angle <= 1.0e-6
+        || half_angle >= std::f64::consts::FRAC_PI_2 - 1.0e-6
+    {
+        return None;
+    }
+    let mut h_min = f64::INFINITY;
+    let mut h_max = f64::NEG_INFINITY;
+    for &p in &samples {
+        let off = p - apex_on_axis;
+        let h = off.dot(cone_axis);
+        if h < -tol {
+            return None;
+        }
+        let rad = (off - cone_axis * h).magnitude();
+        if (rad - h.max(0.0) * half_angle.tan()).abs() > tol * 10.0 {
+            return None;
+        }
+        h_min = h_min.min(h.max(0.0));
+        h_max = h_max.max(h.max(0.0));
+    }
+    (h_max > h_min + tol).then_some(ConicalRevolutionSurface {
+        apex: apex_on_axis,
+        axis: cone_axis,
+        half_angle,
+        height_range: (h_min, h_max),
+        profile_range,
+        revolution_range,
+    })
+}
+
 impl<C> TryIntoAnalyticSurfaceKind for RevolutionSurface<C>
 where
     C: ParametricCurve3D + TryIntoHomogeneousBsplineCurve,
@@ -325,6 +443,11 @@ where
             revolution_range,
         ) {
             return Some(AnalyticSurfaceKind::SphericalRevolution(sphere));
+        }
+        if let Some(cone) =
+            conical_revolution_from_profile(&profile, self.origin(), self.axis(), revolution_range)
+        {
+            return Some(AnalyticSurfaceKind::ConicalRevolution(cone));
         }
         // A profile line parallel to the axis revolves into a right circular
         // cylinder; its homogeneous net is an extrusion of the orbit circle.
@@ -408,5 +531,22 @@ fn transform_analytic_surface_kind(
             .then(|| transform_spherical_revolution(sphere, transform))
             .flatten()
             .map(AnalyticSurfaceKind::SphericalRevolution),
+        AnalyticSurfaceKind::ConicalRevolution(cone) => {
+            let axis = transform.transform_vector(cone.axis);
+            let axis_scale = axis.magnitude();
+            (axis_scale.is_finite() && axis_scale > SPHERICAL_REVOLUTION_TOLERANCE).then(|| {
+                AnalyticSurfaceKind::ConicalRevolution(ConicalRevolutionSurface {
+                    apex: transform.transform_point(cone.apex),
+                    axis: axis / axis_scale,
+                    half_angle: cone.half_angle,
+                    height_range: (
+                        cone.height_range.0 * axis_scale,
+                        cone.height_range.1 * axis_scale,
+                    ),
+                    profile_range: cone.profile_range,
+                    revolution_range: cone.revolution_range,
+                })
+            })
+        }
     }
 }

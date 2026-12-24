@@ -356,13 +356,18 @@ impl SsiTopology {
             .into_iter()
             .map(TrimmedSsiCurve::from)
             .collect();
-        if !result.singular_points.is_empty() {
+        // Isolated tangential contacts (for example a paraboloid touching a
+        // plane at one point) have no 1D branch and no crossing branch, but
+        // are still genuine non-disjoint singular nodes.
+        let mut singular_nodes: Vec<SingularPoint> = result
+            .singular_points
+            .into_iter()
+            .map(SingularPoint::from)
+            .collect();
+        singular_nodes.extend(result.isolated_points.into_iter().map(SingularPoint::from));
+        if !singular_nodes.is_empty() {
             return Self::SingularGraph {
-                singular_nodes: result
-                    .singular_points
-                    .into_iter()
-                    .map(SingularPoint::from)
-                    .collect(),
+                singular_nodes,
                 branches,
             };
         }

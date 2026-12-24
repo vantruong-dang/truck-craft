@@ -18,6 +18,7 @@ mod eval;
 mod overlap;
 mod root;
 mod search;
+mod singular;
 mod trace;
 
 use crate::prelude::*;
@@ -31,6 +32,11 @@ use trace::{RawBranch, SeedOutcome, StopKind, TangentKind, Tracer};
 pub use overlap::{
     CellKey, MAX_CELL_LEVEL, NormalCone, OverlapCellInfo, OverlapCellState,
     are_coincident_canonical, extract_bilevel_overlap, try_analytic_overlap,
+};
+pub use singular::{
+    CellSingularOutcome, HessianAnalysis, HessianKind, analyze_hessian, converge_singular_point,
+    det2x2_exact, detect_small_closed_loop, extract_singular_graph, solve_saddle_directions,
+    split_f64, two_prod, two_sum,
 };
 
 /// Error returned by the general NURBS intersection entry points.
@@ -507,6 +513,14 @@ pub fn intersect_surface_patches_with_budget(
         let outcome = tracer.trace_seed(seed.state, seed.cell_size);
         match outcome {
             SeedOutcome::Branch(branch) => raw_branches.push(branch),
+            SeedOutcome::SingularBranches(point, state, branches) => {
+                singular.push(NurbsIntersectionPoint {
+                    point,
+                    uv_a: Point2::new(state[0], state[1]),
+                    uv_b: Point2::new(state[2], state[3]),
+                });
+                raw_branches.extend(branches);
+            }
             SeedOutcome::Isolated(point, state) => {
                 isolated.push(NurbsIntersectionPoint {
                     point,
@@ -562,7 +576,8 @@ pub fn intersect_surface_patches_with_budget(
             continue;
         }
         let length = branch_length(&branch);
-        let valid_tiny_loop = branch.closed && branch.nodes.len() >= 64;
+        let valid_tiny_loop =
+            branch.closed && branch.nodes.len() >= 8 && length > accept_tolerance * 10.0;
         if length < micro_limit && !valid_tiny_loop {
             for node in &branch.nodes {
                 micro_isolated.push(NurbsIntersectionPoint {
@@ -1062,20 +1077,22 @@ fn stitch_branches(
             }
             visited[previous_branch] = true;
             let entered_at_end = previous_endpoint % 2 == 1;
+            // Prepend the previous branch so that its paired endpoint joins
+            // the current first node, then continue from the branch's far end.
             let oriented: Vec<_> = if entered_at_end {
+                branches[previous_branch].nodes.clone()
+            } else {
                 branches[previous_branch]
                     .nodes
                     .iter()
                     .rev()
                     .copied()
                     .collect()
-            } else {
-                branches[previous_branch].nodes.clone()
             };
             left = if entered_at_end {
-                previous_branch * 2 + 1
-            } else {
                 previous_branch * 2
+            } else {
+                previous_branch * 2 + 1
             };
             let mut prefix = oriented;
             prefix.pop();
@@ -1092,7 +1109,48 @@ fn stitch_branches(
             singular_nodes: Vec::new(),
         });
     }
-    result
+    let mut merged: Vec<RawBranch> = Vec::with_capacity(result.len());
+    let mut consumed = vec![false; result.len()];
+    for index in 0..result.len() {
+        if consumed[index] {
+            continue;
+        }
+        consumed[index] = true;
+        let mut branch = result[index].clone();
+        if branch.closed && branch.nodes.len() >= 2 {
+            let start = branch.nodes[0].point;
+            let first_step = branch.nodes[1].point - start;
+            if first_step.magnitude() > 1.0e-14 {
+                let direction = first_step.normalize();
+                for other_index in (index + 1)..result.len() {
+                    if consumed[other_index] {
+                        continue;
+                    }
+                    let other = &result[other_index];
+                    if !other.closed || other.nodes.len() < 2 {
+                        continue;
+                    }
+                    let other_start = other.nodes[0].point;
+                    if other_start.distance(start) > tolerance {
+                        continue;
+                    }
+                    let other_step = other.nodes[1].point - other_start;
+                    if other_step.magnitude() <= 1.0e-14
+                        || direction.dot(other_step.normalize()) > -0.9
+                    {
+                        continue;
+                    }
+                    consumed[other_index] = true;
+                    branch.nodes.extend(other.nodes.iter().copied());
+                    branch
+                        .singular_nodes
+                        .extend(other.singular_nodes.iter().copied());
+                }
+            }
+        }
+        merged.push(branch);
+    }
+    merged
 }
 
 fn remove_redundant_branches(branches: Vec<RawBranch>, scene_scale: f64) -> Vec<RawBranch> {

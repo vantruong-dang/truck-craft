@@ -56,6 +56,7 @@ pub(crate) struct RawBranch {
 #[derive(Clone, Debug)]
 pub(crate) enum SeedOutcome {
     Branch(RawBranch),
+    SingularBranches(Point3, [f64; 4], Vec<RawBranch>),
     Isolated(Point3, [f64; 4]),
     Singular(Point3, [f64; 4]),
     Failed,
@@ -277,6 +278,35 @@ impl<'a> Tracer<'a> {
         };
         if first_direction.is_none() {
             let a = self.node(current_state);
+            if head.directions.len() == 2 {
+                let hmax = self.scale / 120.0;
+                let min_h = (self.scale * 1.0e-10)
+                    .max(self.tolerance * 0.05)
+                    .max(1.0e-15);
+                let h0 = (cell_size * 0.25).clamp(min_h * 4.0, hmax);
+                let mut traced = Vec::with_capacity(4);
+                for &(dir, sp) in &head.directions {
+                    for sign in [1.0_f64, -1.0_f64] {
+                        let d = dir.map(|v| v * sign);
+                        let s = sp * sign;
+                        if let Some(run) =
+                            self.trace_direction(current_state, d, s, h0, min_h, hmax)
+                            && run.nodes.len() >= 2
+                        {
+                            traced.push(RawBranch {
+                                nodes: run.nodes,
+                                closed: run.closed,
+                                start_stop: StopKind::Singular(a.point),
+                                end_stop: run.stop,
+                                singular_nodes: run.singular_nodes,
+                            });
+                        }
+                    }
+                }
+                if !traced.is_empty() {
+                    return SeedOutcome::SingularBranches(a.point, current_state, traced);
+                }
+            }
             if head.kind == TangentKind::Definite {
                 return SeedOutcome::Isolated(a.point, current_state);
             }
@@ -876,6 +906,26 @@ impl<'a> Tracer<'a> {
                 kind: TangentKind::Degenerate,
                 directions: Vec::new(),
             };
+        }
+        let det_q = super::singular::det2x2_exact(aa, bb, bb, cc);
+        let q_scale = aa.abs() + bb.abs() + cc.abs();
+        let eps_det = 1.0e-9 * q_scale * q_scale + 1.0e-24 / (self.scale * self.scale);
+        if det_q < -eps_det
+            && let Some(dirs_2d) = super::singular::solve_saddle_directions(aa, bb, cc)
+        {
+            let mut directions = Vec::with_capacity(2);
+            for d in dirs_2d {
+                let w = e1 * d[0] + e2 * d[1];
+                if let Some(parsed) = self.direction_from_spatial(w, &a, &b, &normal, &normal) {
+                    directions.push(parsed);
+                }
+            }
+            if !directions.is_empty() {
+                return TangentSet {
+                    kind: TangentKind::Tangential,
+                    directions,
+                };
+            }
         }
         let theta = 0.5 * (2.0 * bb).atan2(aa - cc);
         let (sin, cos) = theta.sin_cos();

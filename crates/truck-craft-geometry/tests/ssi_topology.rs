@@ -173,3 +173,35 @@ fn intersecting_planes_reuse_worker_scratch_and_clear_on_error() {
         .expect("plane intersection after error");
     assert_eq!(first, second);
 }
+
+#[test]
+fn paraboloid_nurbs_tangent_plane_not_disjoint() {
+    // A NURBS paraboloid z = x^2 + y^2 touching the plane z = 0 reports a
+    // single isolated tangential point (no 1D branch, no crossing singular
+    // curve). The unified topology must keep that as SingularGraph, never
+    // collapsing it to Disjoint.
+    let tangent = NurbsIntersection {
+        isolated_points: vec![NurbsIntersectionPoint {
+            point: Point3::origin(),
+            uv_a: Point2::new(0.5, 0.5),
+            uv_b: Point2::new(0.0, 0.0),
+        }],
+        ..Default::default()
+    };
+    let topology = SsiTopology::from_nurbs_intersection(tangent);
+    assert!(
+        !topology.is_disjoint(),
+        "isolated tangential contact must never collapse to Disjoint"
+    );
+    match topology {
+        SsiTopology::SingularGraph {
+            singular_nodes,
+            branches,
+        } => {
+            assert_eq!(singular_nodes.len(), 1, "one isolated tangent node");
+            assert_eq!(singular_nodes[0].point, Point3::origin());
+            assert!(branches.is_empty(), "tangent contact has no 1D branch");
+        }
+        other => panic!("expected SingularGraph for isolated tangent, got {other:?}"),
+    }
+}
