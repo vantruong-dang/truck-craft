@@ -76,6 +76,19 @@ fn ray_direction(index: usize) -> Option<[f64; 3]> {
     normalize([radial * theta.cos(), radial * theta.sin(), z])
 }
 
+/// Precomputed geometric data for fast ray-triangle intersection tests.
+#[derive(Clone, Copy, Debug)]
+struct PreparedTriangle {
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+    normal: [f64; 3],
+    normal_length: f64,
+    edge_scale: f64,
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
 /// A triangle 2-chain prepared for winding-number queries.
 ///
 /// Construction extracts the net directed boundary once (`O(triangles)` with
@@ -85,6 +98,8 @@ fn ray_direction(index: usize) -> Option<[f64; 3]> {
 pub struct WindingMesh {
     vertices: Vec<Point3>,
     triangles: Vec<[usize; 3]>,
+    prepared: Vec<PreparedTriangle>,
+    has_invalid_index: bool,
     /// Net directed boundary edges with their multiplicity, sorted.
     boundary: Vec<(usize, usize, i64)>,
 }
@@ -96,12 +111,56 @@ impl WindingMesh {
     /// rather than silently skipping the triangle.
     pub fn new(vertices: &[Point3], triangles: &[[usize; 3]]) -> Self {
         let mut directed = BTreeMap::<(usize, usize), i64>::new();
+        let mut prepared = Vec::with_capacity(triangles.len());
+        let mut has_invalid_index = false;
         triangles.iter().for_each(|triangle| {
             (0..3).for_each(|index| {
                 *directed
                     .entry((triangle[index], triangle[(index + 1) % 3]))
                     .or_default() += 1;
             });
+            if let (Some(&pa), Some(&pb), Some(&pc)) = (
+                vertices.get(triangle[0]),
+                vertices.get(triangle[1]),
+                vertices.get(triangle[2]),
+            ) {
+                let a = point_array(pa);
+                let b = point_array(pb);
+                let c = point_array(pc);
+                let ab = subtract(b, a);
+                let ac = subtract(c, a);
+                let bc = subtract(c, b);
+                let normal = cross(ab, ac);
+                let normal_length = dot(normal, normal).sqrt();
+                if normal_length.is_finite() && normal_length > 0.0 {
+                    let edge_scale = dot(ab, ab)
+                        .sqrt()
+                        .max(dot(ac, ac).sqrt())
+                        .max(dot(bc, bc).sqrt());
+                    let min = [
+                        a[0].min(b[0]).min(c[0]),
+                        a[1].min(b[1]).min(c[1]),
+                        a[2].min(b[2]).min(c[2]),
+                    ];
+                    let max = [
+                        a[0].max(b[0]).max(c[0]),
+                        a[1].max(b[1]).max(c[1]),
+                        a[2].max(b[2]).max(c[2]),
+                    ];
+                    prepared.push(PreparedTriangle {
+                        a,
+                        b,
+                        c,
+                        normal,
+                        normal_length,
+                        edge_scale,
+                        min,
+                        max,
+                    });
+                }
+            } else {
+                has_invalid_index = true;
+            }
         });
         let boundary = directed
             .iter()
@@ -113,6 +172,8 @@ impl WindingMesh {
         Self {
             vertices: vertices.to_vec(),
             triangles: triangles.to_vec(),
+            prepared,
+            has_invalid_index,
             boundary,
         }
     }
@@ -141,6 +202,7 @@ impl WindingMesh {
     /// face).
     pub fn winding_number(&self, point: Point3) -> f64 {
         if self.triangles.is_empty()
+            || self.has_invalid_index
             || !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite())
         {
             return f64::NAN;
@@ -201,31 +263,20 @@ impl WindingMesh {
     /// is ambiguous: a hit near a triangle edge or vertex, or a tangent ray
     /// running in a triangle's plane.
     fn signed_intersections(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<i64> {
-        self.triangles.iter().try_fold(0i64, |sum, triangle| {
-            let a = point_array(*self.vertices.get(triangle[0])?);
-            let b = point_array(*self.vertices.get(triangle[1])?);
-            let c = point_array(*self.vertices.get(triangle[2])?);
-            let normal = cross(subtract(b, a), subtract(c, a));
-            let normal_length = dot(normal, normal).sqrt();
-            if !(normal_length.is_finite() && normal_length > 0.0) {
-                return Some(sum);
-            }
-            let edge_scale = dot(subtract(b, a), subtract(b, a))
-                .sqrt()
-                .max(dot(subtract(c, a), subtract(c, a)).sqrt())
-                .max(dot(subtract(c, b), subtract(c, b)).sqrt());
-            let denominator = dot(normal, direction);
-            if denominator.abs() <= TANGENT_SLACK * normal_length {
+        self.prepared.iter().try_fold(0i64, |sum, tri| {
+            let denominator = dot(tri.normal, direction);
+            if denominator.abs() <= TANGENT_SLACK * tri.normal_length {
                 // Parallel to the triangle plane: skip a clear miss, but
                 // reject the direction when the ray starts close enough
                 // to the plane that it may run tangent across the face.
-                let plane_distance = dot(normal, subtract(a, origin)).abs() / normal_length;
-                if plane_distance <= TANGENT_SLACK * edge_scale.max(1.0) {
+                let plane_distance =
+                    dot(tri.normal, subtract(tri.a, origin)).abs() / tri.normal_length;
+                if plane_distance <= TANGENT_SLACK * tri.edge_scale.max(1.0) {
                     return None;
                 }
                 return Some(sum);
             }
-            let distance = dot(normal, subtract(a, origin)) / denominator;
+            let distance = dot(tri.normal, subtract(tri.a, origin)) / denominator;
             if !(distance.is_finite() && distance > 1.0e-9) {
                 return Some(sum);
             }
@@ -234,7 +285,17 @@ impl WindingMesh {
                 origin[1] + direction[1] * distance,
                 origin[2] + direction[2] * distance,
             ];
-            let Some(barycentric) = barycentric_coordinates(hit, a, b, c) else {
+            let margin = tri.edge_scale * 1.0e-3 + 1.0e-9;
+            if hit[0] < tri.min[0] - margin
+                || hit[0] > tri.max[0] + margin
+                || hit[1] < tri.min[1] - margin
+                || hit[1] > tri.max[1] + margin
+                || hit[2] < tri.min[2] - margin
+                || hit[2] > tri.max[2] + margin
+            {
+                return Some(sum);
+            }
+            let Some(barycentric) = barycentric_coordinates(hit, tri.a, tri.b, tri.c) else {
                 return Some(sum);
             };
             let inside = barycentric.iter().all(|weight| *weight > HIT_SLACK);

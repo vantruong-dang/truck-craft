@@ -88,7 +88,17 @@ where
     // has jumped onto another branch of the untrimmed surface intersection.
     // Bounded NURBS extrapolation can even amplify such a jump; keep the
     // projection local so callers fall back to the leader instead.
-    let allowed_jump = 64.0 * initial_error.max(TOLERANCE);
+    let allowed_jump = {
+        let n0 = surface0.normal(x, y);
+        let n1 = surface1.normal(z, w);
+        let denom = n0.magnitude() * n1.magnitude();
+        let initial_sin_angle = if denom.is_finite() && denom > 1.0e-30 {
+            (n0.cross(n1).magnitude() / denom).clamp(1.0e-6, 1.0)
+        } else {
+            1.0
+        };
+        64.0 * initial_error.max(TOLERANCE) / initial_sin_angle
+    };
     if point.distance(plane_point) > allowed_jump {
         return None;
     }
@@ -324,7 +334,17 @@ where
         let Vector4 { x, y, z, w } =
             newton::solve(function, Vector4 { x, y, z, w }, trials).ok()?;
         let candidate = surface0.evaluate(x, y).midpoint(surface1.evaluate(z, w));
-        let allowed_jump = 64.0 * initial_error.max(TOLERANCE);
+        let allowed_jump = {
+            let n0 = surface0.normal(x, y);
+            let n1 = surface1.normal(z, w);
+            let denom = n0.magnitude() * n1.magnitude();
+            let initial_sin_angle = if denom.is_finite() && denom > 1.0e-30 {
+                (n0.cross(n1).magnitude() / denom).clamp(1.0e-6, 1.0)
+            } else {
+                1.0
+            };
+            64.0 * initial_error.max(TOLERANCE) / initial_sin_angle
+        };
         if candidate.distance(point) > allowed_jump {
             return None;
         }
