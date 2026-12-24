@@ -19,6 +19,8 @@ pub struct BoundaryCandidate {
     pub surface_area: f64,
     /// Whether the candidate passed the antipodal generalized-winding audit.
     pub gwn_clean: bool,
+    /// Optional structural signature such as `DOUBLE_COVER_OVERLAP` or `OVER_FACETED`.
+    pub failure_signature: Option<&'static str>,
 }
 
 impl BoundaryCandidate {
@@ -28,7 +30,14 @@ impl BoundaryCandidate {
             signed_volume,
             surface_area,
             gwn_clean,
+            failure_signature: None,
         }
+    }
+
+    /// Attaches a structural failure signature to this candidate.
+    pub const fn with_failure_signature(mut self, signature: Option<&'static str>) -> Self {
+        self.failure_signature = signature;
+        self
     }
 }
 
@@ -114,13 +123,20 @@ impl<P: Display> BoundarySweepReport<P> {
             .iter()
             .filter(|outcome| matches!(outcome, BoundarySweepOutcome::Refused { .. }))
             .count();
+        let joined = failures.join("; ");
+        let classified = FailureTriage::classify(&joined, None);
+        let triage = if classified == FailureTriage::Unclassified {
+            FailureTriage::SilentWrongBoundary
+        } else {
+            classified
+        };
         (!failures.is_empty()).then(|| {
             format!(
                 "[{}] {label}: accepted={accepted} refused={refused} silent_wrong={} ({} boundary point(s) returned Ok but failed invariants: {})",
-                FailureTriage::SilentWrongBoundary.code(),
+                triage.code(),
                 failures.len(),
                 failures.len(),
-                failures.join("; ")
+                joined
             )
         })
     }
@@ -132,6 +148,114 @@ impl<P: Display> BoundarySweepReport<P> {
             None => Ok(()),
         }
     }
+}
+
+/// Parameter, seed and signature of one bounded auto-minimized failing probe.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MinimizedRepro {
+    /// Display form of the minimized probe parameters.
+    pub parameter: String,
+    /// Fixed seed of the probe family or probe stream.
+    pub seed: u64,
+    /// Triage signature reproduced by the minimized probe.
+    pub signature: String,
+    /// Number of candidate probe rebuild/evaluations spent minimizing.
+    pub steps: usize,
+}
+
+/// Bounded binary-search/delta minimizer for a failing probe.
+///
+/// `coordinates` holds each numeric probe coordinate paired with whether it
+/// may be moved toward zero. For each shrinkable coordinate the minimizer
+/// first tries zero, then runs at most four binary-search steps between zero
+/// and the current value while requiring the same failure signature. The total
+/// number of probe evaluations never exceeds `max_steps`.
+pub fn minimize_silent_wrong<P: Copy>(
+    initial: P,
+    seed: u64,
+    max_steps: usize,
+    coordinates: Vec<(f64, bool)>,
+    mut rebuild: impl FnMut(&[f64]) -> Option<P>,
+    mut failure_signature: impl FnMut(P) -> Option<String>,
+    mut display: impl FnMut(P) -> String,
+) -> Option<MinimizedRepro> {
+    let signature = failure_signature(initial)?;
+    let mut current = initial;
+    let shrinkable: Vec<bool> = coordinates
+        .iter()
+        .map(|(_, shrinkable)| *shrinkable)
+        .collect();
+    let mut fields: Vec<f64> = coordinates.into_iter().map(|(value, _)| value).collect();
+    let mut steps = 0usize;
+    if max_steps > 0 && !fields.is_empty() {
+        let active: Vec<usize> = (0..fields.len())
+            .filter(|&index| {
+                shrinkable.get(index).copied().unwrap_or(false)
+                    && fields[index].is_finite()
+                    && fields[index] != 0.0
+            })
+            .collect();
+        for index in active {
+            if steps >= max_steps {
+                break;
+            }
+            let original = fields[index];
+            let mut working = fields.clone();
+            let mut evaluate =
+                |value: f64, working: &mut Vec<f64>, steps: &mut usize| -> Option<P> {
+                    if *steps >= max_steps {
+                        return None;
+                    }
+                    let previous = working[index];
+                    working[index] = value;
+                    let candidate = match rebuild(working) {
+                        Some(candidate) => candidate,
+                        None => {
+                            working[index] = previous;
+                            return None;
+                        }
+                    };
+                    *steps += 1;
+                    if failure_signature(candidate).as_deref() == Some(signature.as_str()) {
+                        Some(candidate)
+                    } else {
+                        working[index] = previous;
+                        None
+                    }
+                };
+            if let Some(candidate) = evaluate(0.0, &mut working, &mut steps) {
+                current = candidate;
+                fields = working;
+                continue;
+            }
+            let mut low = 0.0_f64;
+            let mut high = 1.0_f64;
+            let mut best: Option<(P, Vec<f64>)> = None;
+            for _ in 0..4 {
+                if steps >= max_steps {
+                    break;
+                }
+                let mid = (low + high) * 0.5;
+                let mut working = fields.clone();
+                if let Some(candidate) = evaluate(original * mid, &mut working, &mut steps) {
+                    high = mid;
+                    best = Some((candidate, working));
+                } else {
+                    low = mid;
+                }
+            }
+            if let Some((candidate, new_fields)) = best {
+                current = candidate;
+                fields = new_fields;
+            }
+        }
+    }
+    Some(MinimizedRepro {
+        parameter: display(current),
+        seed,
+        signature,
+        steps,
+    })
 }
 
 /// Audits a sweep of boundary parameters against fail-closed invariants.
@@ -176,6 +300,15 @@ fn audit_candidate<P: Display>(
     expected_area: f64,
     tolerance: f64,
 ) -> BoundarySweepOutcome<P> {
+    if let Some(signature) = candidate.failure_signature {
+        return BoundarySweepOutcome::SilentWrong {
+            point,
+            reason: format!(
+                "{signature}: structural audit failed (signed_volume={}, surface_area={}, gwn_clean={})",
+                candidate.signed_volume, candidate.surface_area, candidate.gwn_clean
+            ),
+        };
+    }
     let signed_ok = candidate.signed_volume.is_finite() && candidate.signed_volume > 0.0;
     if !signed_ok {
         return BoundarySweepOutcome::SilentWrong {
@@ -317,5 +450,62 @@ mod tests {
             )))
             .is_err()
         );
+    }
+
+    #[test]
+    fn structural_signatures_are_triaged_ahead_of_generic_silent_wrong() {
+        let double_cover = audit_fail_closed_sweep(&[0.5], 1.0e-6, |_| {
+            Ok((
+                BoundaryCandidate::new(100.0, 120.0, true)
+                    .with_failure_signature(Some(FailureTriage::DoubleCoverOverlap.code())),
+                (100.0, 120.0),
+            ))
+        })
+        .expect("sweep");
+        let message = double_cover.failure_message("purity").expect("message");
+        assert!(message.starts_with("[DOUBLE_COVER_OVERLAP] "), "{message}");
+        assert_eq!(
+            FailureTriage::classify(&message, None),
+            FailureTriage::DoubleCoverOverlap
+        );
+
+        let over_faceted = audit_fail_closed_sweep(&[0.5], 1.0e-6, |_| {
+            Ok((
+                BoundaryCandidate::new(100.0, 120.0, true)
+                    .with_failure_signature(Some(FailureTriage::OverFaceted.code())),
+                (100.0, 120.0),
+            ))
+        })
+        .expect("sweep");
+        let message = over_faceted.failure_message("purity").expect("message");
+        assert!(message.starts_with("[OVER_FACETED] "), "{message}");
+        assert_eq!(
+            FailureTriage::classify(&message, None),
+            FailureTriage::OverFaceted
+        );
+    }
+
+    #[test]
+    fn minimizer_shrinks_a_failing_probe_with_bounded_steps() {
+        let repro = minimize_silent_wrong(
+            1.0_f64,
+            0x1234,
+            8,
+            vec![(1.0, true), (0.5, false)],
+            |fields| Some(fields[0]),
+            |value| (value > 0.3).then(|| FailureTriage::SilentWrongBoundary.code().to_owned()),
+            |value| format!("value={value:.6}"),
+        )
+        .expect("reproduced failure");
+        assert_eq!(repro.seed, 0x1234);
+        assert_eq!(repro.signature, "SILENT_WRONG_BOUNDARY");
+        assert!(repro.steps <= 5, "steps={}", repro.steps);
+        assert!(repro.parameter.starts_with("value="));
+        let value: f64 = repro
+            .parameter
+            .trim_start_matches("value=")
+            .parse()
+            .expect("value");
+        assert!((0.3..0.45).contains(&value), "minimized value {value}");
     }
 }

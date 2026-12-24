@@ -32,6 +32,8 @@ fn main() -> std::process::ExitCode {
             output_triangle_count: record.output_triangle_count,
             zero_area_face_count: record.zero_area_face_count,
             phase_ms: record.phase_ms,
+            peak_rss_mb: record.peak_rss_mb,
+            minimized_repro: record.minimized_repro,
         };
         return match serde_json::to_string(&response) {
             Ok(json) => {
@@ -276,6 +278,14 @@ fn main() -> std::process::ExitCode {
     println!("{}", summary_report(&records));
     println!();
     println!("{}", markdown_report(&records));
+    for record in &records {
+        if let Some(repro) = &record.minimized_repro {
+            println!(
+                "- minimized_repro {}: parameter={} seed={:#x} signature={} steps={}",
+                record.id, repro.parameter, repro.seed, repro.signature, repro.steps
+            );
+        }
+    }
     if !oracles.is_empty() {
         println!("\nExternal oracles:");
         oracles.iter().for_each(|record| {

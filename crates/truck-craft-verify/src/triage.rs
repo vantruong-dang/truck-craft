@@ -23,6 +23,14 @@ pub enum FailureTriage {
     InMemTrimCrack,
     /// A boundary sweep point returned Ok but failed sign, measure or shell checks.
     SilentWrongBoundary,
+    /// Winding field shows a region covered twice (w approximately 2).
+    DoubleCoverOverlap,
+    /// Winding field or signed volume shows an inverted shell (w approximately -1).
+    InvertedShell,
+    /// The across-face winding jump differs from one beyond tolerance.
+    WindingJumpBroken,
+    /// A tessellation exploded in face or triangle count versus expectation.
+    OverFaceted,
     /// The case failed because of a budget timeout or excessive bloat.
     PerfBloat,
     /// A Boolean result had no boundary shells at all.
@@ -44,6 +52,10 @@ impl FailureTriage {
             Self::DegenerateAxisFace => "DEGENERATE_AXIS_FACE",
             Self::InMemTrimCrack => "IN_MEM_TRIM_CRACK",
             Self::SilentWrongBoundary => "SILENT_WRONG_BOUNDARY",
+            Self::DoubleCoverOverlap => "DOUBLE_COVER_OVERLAP",
+            Self::InvertedShell => "INVERTED_SHELL",
+            Self::WindingJumpBroken => "WINDING_JUMP_BROKEN",
+            Self::OverFaceted => "OVER_FACETED",
             Self::PerfBloat => "PERF_BLOAT",
             Self::BooleanNoBoundary => "BOOLEAN_NO_BOUNDARY",
             Self::BooleanOpenShell => "BOOLEAN_OPEN_SHELL",
@@ -61,6 +73,14 @@ impl FailureTriage {
             Self::StepRtDrift
         } else if lower.contains("step_rt_orientation") {
             Self::StepRtOrientation
+        } else if lower.contains("double_cover_overlap") {
+            Self::DoubleCoverOverlap
+        } else if lower.contains("inverted_shell") {
+            Self::InvertedShell
+        } else if lower.contains("winding_jump_broken") {
+            Self::WindingJumpBroken
+        } else if lower.contains("over_faceted") {
+            Self::OverFaceted
         } else if lower.contains("silent_wrong_boundary") {
             Self::SilentWrongBoundary
         } else if lower.contains("inside out")
@@ -166,6 +186,22 @@ mod tests {
         assert_eq!(
             FailureTriage::classify("[SILENT_WRONG_BOUNDARY] point returned Ok", None),
             FailureTriage::SilentWrongBoundary
+        );
+        assert_eq!(
+            FailureTriage::classify("[DOUBLE_COVER_OVERLAP] w=2", None),
+            FailureTriage::DoubleCoverOverlap
+        );
+        assert_eq!(
+            FailureTriage::classify("[INVERTED_SHELL] w=-1", None),
+            FailureTriage::InvertedShell
+        );
+        assert_eq!(
+            FailureTriage::classify("[WINDING_JUMP_BROKEN] jump", None),
+            FailureTriage::WindingJumpBroken
+        );
+        assert_eq!(
+            FailureTriage::classify("[OVER_FACETED] triangles", None),
+            FailureTriage::OverFaceted
         );
         assert_eq!(
             FailureTriage::classify("something unexpected", None),

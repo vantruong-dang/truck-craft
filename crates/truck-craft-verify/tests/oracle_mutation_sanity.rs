@@ -5,7 +5,8 @@ use truck_craft_topology::{Edge, Face, Vertex, wire};
 use truck_craft_verify::{
     BoundaryCandidate, FailureTriage, METAMORPHIC_EULER_DEGREES, MeasurementReference,
     MetamorphicTransform, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, antipodal_winding_report,
-    audit_fail_closed_sweep, audit_measurements, measure_triangle_mesh, zero_area_face_count,
+    audit_fail_closed_sweep, audit_measurements, audit_winding_purity, measure_triangle_mesh,
+    zero_area_face_count,
 };
 
 fn cube_mesh() -> TriangleMesh {
@@ -168,5 +169,48 @@ fn mutation_06_scale_rigid_violation_is_caught_by_metamorphic_helper() {
     assert!(
         mutant_error > 1.0e-4,
         "metamorphic helper failed to reject mutant: {mutant_error}"
+    );
+}
+
+#[test]
+fn mutation_07_doubled_shell_is_caught_as_double_cover_overlap() {
+    let base = cube_mesh();
+    let valid = audit_winding_purity(&base, 0x4d55_5441_4e54_3037);
+    assert!(valid.passed(), "clean cube purity must pass: {valid:?}");
+    let mut mutant = base.clone();
+    let duplicated = mutant.triangles.clone();
+    mutant.triangles.extend(duplicated);
+    let report = audit_winding_purity(&mutant, 0x4d55_5441_4e54_3037);
+    assert!(!report.passed(), "doubled shell was not caught: {report:?}");
+    assert!(
+        report.double_cover_samples > 0,
+        "doubled shell must report DOUBLE_COVER_OVERLAP: {report:?}"
+    );
+    assert_eq!(
+        report.primary_signature(),
+        Some(FailureTriage::DoubleCoverOverlap)
+    );
+}
+
+#[test]
+fn mutation_08_all_faces_flipped_is_caught_as_inverted_shell() {
+    let base = cube_mesh();
+    let mut mutant = base.clone();
+    mutant
+        .triangles
+        .iter_mut()
+        .for_each(|triangle| triangle.swap(1, 2));
+    let report = audit_winding_purity(&mutant, 0x4d55_5441_4e54_3038);
+    assert!(
+        !report.passed(),
+        "inverted shell was not caught: {report:?}"
+    );
+    assert!(
+        report.inverted_samples > 0,
+        "inverted shell must report INVERTED_SHELL: {report:?}"
+    );
+    assert_eq!(
+        report.primary_signature(),
+        Some(FailureTriage::InvertedShell)
     );
 }

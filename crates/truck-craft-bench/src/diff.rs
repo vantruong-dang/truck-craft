@@ -19,6 +19,12 @@ const BLOAT_RATIO: f64 = 2.0;
 const BLOAT_MIN_TRIANGLE_GROWTH: u64 = 100;
 /// Minimum face growth before Bloat Guard flags it.
 const BLOAT_MIN_FACE_GROWTH: u64 = 10;
+/// Absolute peak-RSS growth that enters the diff summary on its own.
+const RSS_GATE_MB: f64 = 32.0;
+/// Relative peak-RSS growth that enters the summary when paired with a delta.
+const RSS_GATE_RATIO: f64 = 1.25;
+/// Minimum peak-RSS growth for the relative ratio gate.
+const RSS_GATE_MIN_DELTA_MB: f64 = 16.0;
 
 /// One case that crossed the severe perf gate in a report diff.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +99,7 @@ struct CaseSnapshot {
     output_triangle_count: Option<u64>,
     zero_area_face_count: Option<u64>,
     phase_ms: Option<PhaseTimings>,
+    peak_rss_mb: Option<f64>,
 }
 
 impl CaseSnapshot {
@@ -117,6 +124,7 @@ impl CaseSnapshot {
                 .get("phase_ms")
                 .cloned()
                 .and_then(|value| serde_json::from_value::<PhaseTimings>(value).ok()),
+            peak_rss_mb: case.get("peak_rss_mb").and_then(Value::as_f64),
         })
     }
 }
@@ -589,6 +597,67 @@ fn failure_clusters_markdown(clusters: &BTreeMap<FailureSignature, FailureCluste
     output
 }
 
+fn render_rss_summary(
+    base_cases: &BTreeMap<String, CaseSnapshot>,
+    head_cases: &BTreeMap<String, CaseSnapshot>,
+) -> String {
+    let base_has_rss = base_cases
+        .values()
+        .any(|snapshot| snapshot.peak_rss_mb.is_some());
+    if !base_has_rss {
+        return "Peak RSS: N/A (baseline lacks peak_rss_mb)\n".to_owned();
+    }
+    let mut compared = 0usize;
+    let mut total_delta = 0.0_f64;
+    let mut max_head = f64::NEG_INFINITY;
+    let mut rows: Vec<(String, f64, f64, f64)> = Vec::new();
+    for (id, head) in head_cases {
+        let Some(base) = base_cases.get(id) else {
+            continue;
+        };
+        let (Some(base_rss), Some(head_rss)) = (base.peak_rss_mb, head.peak_rss_mb) else {
+            continue;
+        };
+        if !(base_rss.is_finite() && head_rss.is_finite() && base_rss > 0.0 && head_rss > 0.0) {
+            continue;
+        }
+        compared += 1;
+        let delta = head_rss - base_rss;
+        total_delta += delta;
+        max_head = max_head.max(head_rss);
+        let ratio = head_rss / base_rss;
+        if delta >= RSS_GATE_MB || (ratio >= RSS_GATE_RATIO && delta >= RSS_GATE_MIN_DELTA_MB) {
+            rows.push((id.clone(), base_rss, head_rss, ratio));
+        }
+    }
+    if compared == 0 {
+        return "Peak RSS: N/A (no shared peak_rss_mb cases)\n".to_owned();
+    }
+    rows.sort_by(|left, right| {
+        (right.2 - right.1)
+            .total_cmp(&(left.2 - left.1))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    let mut output = format!(
+        "Peak RSS: {compared} case(s) compared, max head {max_head:.1} MiB, total delta {total_delta:+.1} MiB, {} over gate (>={RSS_GATE_MB:.1} MiB or >={RSS_GATE_RATIO:.2}x with +{RSS_GATE_MIN_DELTA_MB:.1} MiB).\n",
+        rows.len()
+    );
+    if rows.is_empty() {
+        output.push_str("_(none)_\n");
+    } else {
+        output.push_str(
+            "| Case | Base MiB | Head MiB | Delta MiB | Ratio |\n| --- | ---: | ---: | ---: | ---: |\n",
+        );
+        for (id, base_rss, head_rss, ratio) in rows {
+            output.push_str(&format!(
+                "| `{id}` | {base_rss:.1} | {head_rss:.1} | {:+.1} | {ratio:.2}x |\n",
+                head_rss - base_rss
+            ));
+        }
+    }
+    output
+}
+
 fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
     let mut fixed: Vec<String> = Vec::new();
     let mut regressed: Vec<String> = Vec::new();
@@ -599,6 +668,7 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
     let mut failure_clusters: BTreeMap<FailureSignature, FailureCluster> = BTreeMap::new();
     let mut new_failure_signatures: Vec<FailureSignature> = Vec::new();
     let mut base_has_bloat_fields = false;
+    let mut rss_markdown: Option<String> = None;
     let mut filtered_perf = 0usize;
 
     if base.is_array() && head.is_array() {
@@ -654,6 +724,7 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
             &mut regressed,
         );
         bloat = bloat_rows(&base_cases, &head_cases);
+        rss_markdown = Some(render_rss_summary(&base_cases, &head_cases));
         for (id, head_case) in &head_cases {
             if head_case.outcome == "fail" {
                 let label = FailureTriage::classify(
@@ -785,6 +856,12 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
             output.push('\n');
         });
     }
+    output.push_str("\n## Peak RSS\n\n");
+    output.push_str(
+        rss_markdown
+            .as_deref()
+            .unwrap_or("Peak RSS: N/A (array report)\n"),
+    );
     output.push_str(&format!(
         "\n## Perf Delta (>= {PERF_MIN_ABSOLUTE_MS:.1} ms and >= {PERF_MIN_PERCENT:.1}%)\n\n"
     ));
@@ -1301,5 +1378,52 @@ mod tests {
         let mut map = BTreeMap::new();
         collect_outcomes(root, &mut map, &mut BTreeMap::new(), &mut BTreeMap::new());
         map
+    }
+    #[test]
+    fn diff_report_summarizes_peak_rss() {
+        let base = json!({
+            "cases": [{
+                "id": "a/rss",
+                "outcome": "pass",
+                "duration": {"secs": 1, "nanos": 0},
+                "peak_rss_mb": 100.0
+            }],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let head = json!({
+            "cases": [{
+                "id": "a/rss",
+                "outcome": "pass",
+                "duration": {"secs": 1, "nanos": 0},
+                "peak_rss_mb": 180.0
+            }],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let report = build_diff_report(&base, &head);
+        assert!(report.markdown.contains("## Peak RSS"));
+        assert!(report.markdown.contains("Peak RSS: 1 case(s) compared"));
+        assert!(
+            report
+                .markdown
+                .contains("| `a/rss` | 100.0 | 180.0 | +80.0 | 1.80x |")
+        );
+
+        let legacy = json!({
+            "cases": [{
+                "id": "a/rss",
+                "outcome": "pass",
+                "duration": {"secs": 1, "nanos": 0}
+            }],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let legacy_report = build_diff_report(&legacy, &head);
+        assert!(
+            legacy_report
+                .markdown
+                .contains("baseline lacks peak_rss_mb")
+        );
     }
 }

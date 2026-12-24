@@ -42,6 +42,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use truck_craft_verify::MinimizedRepro;
 
 #[cfg(all(feature = "external-oracles", not(target_arch = "wasm32")))]
 mod oracle;
@@ -208,6 +209,38 @@ pub struct CaseRecord {
     /// Optional per-phase timing breakdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_ms: Option<PhaseTimings>,
+    /// Peak resident set size of the case worker in MiB, when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_mb: Option<f64>,
+    /// Bounded auto-minimized reproducer for a failing matrix probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimized_repro: Option<MinimizedRepro>,
+}
+
+/// Peak resident set size of the current process in MiB when the platform
+/// exposes it (`/proc/self/status` `VmHWM` on Linux, otherwise `None`).
+pub fn peak_rss_mb() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let mut parts = rest.split_whitespace();
+                let value = parts.next()?.parse::<f64>().ok()?;
+                let scale = match parts.next().unwrap_or("kB") {
+                    "MB" | "mB" => 1.0,
+                    _ => 1.0 / 1024.0,
+                };
+                let megabytes = value * scale;
+                return (megabytes.is_finite() && megabytes > 0.0).then_some(megabytes);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Result of one optional external oracle invocation.
@@ -413,6 +446,8 @@ fn run_case(case: &BenchCase) -> CaseRecord {
         .unwrap_or_else(|payload| Err(format!("case panicked: {}", panic_detail(payload))));
     let metrics = check::take_case_metrics();
     let phases = check::take_case_phases();
+    let minimized_repro = check::take_minimized_repro();
+    let peak_rss_mb = peak_rss_mb();
     let duration = started.elapsed();
     let (outcome, detail) = classify(result);
     let detail = triage_detail(
@@ -431,6 +466,8 @@ fn run_case(case: &BenchCase) -> CaseRecord {
         output_triangle_count: metrics.and_then(|metrics| metrics.output_triangle_count),
         zero_area_face_count: metrics.map(|metrics| metrics.zero_area_face_count),
         phase_ms: phases,
+        peak_rss_mb,
+        minimized_repro,
     }
 }
 
@@ -488,6 +525,8 @@ fn run_case_isolated_with_timeout(case: &BenchCase, timeout: Duration) -> CaseRe
                                 output_triangle_count: result.output_triangle_count,
                                 zero_area_face_count: result.zero_area_face_count,
                                 phase_ms: result.phase_ms,
+                                peak_rss_mb: result.peak_rss_mb,
+                                minimized_repro: result.minimized_repro,
                             },
                             Err(error) => failed_record(
                                 case,
@@ -532,6 +571,12 @@ pub struct WorkerCaseResult {
     /// Optional phase breakdown.
     #[serde(default)]
     pub phase_ms: Option<PhaseTimings>,
+    /// Optional peak resident set size in MiB.
+    #[serde(default)]
+    pub peak_rss_mb: Option<f64>,
+    /// Optional auto-minimized failing matrix probe.
+    #[serde(default)]
+    pub minimized_repro: Option<MinimizedRepro>,
 }
 
 fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRecord {
@@ -547,6 +592,8 @@ fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRe
         output_triangle_count: None,
         zero_area_face_count: None,
         phase_ms: None,
+        peak_rss_mb: peak_rss_mb(),
+        minimized_repro: None,
     }
 }
 
@@ -841,10 +888,14 @@ mod tests {
             output_triangle_count: None,
             zero_area_face_count: None,
             phase_ms: None,
+            peak_rss_mb: None,
+            minimized_repro: None,
         };
         let value = serde_json::to_value(&record).expect("serialize");
         assert!(value.get("output_face_count").is_none());
         assert!(value.get("phase_ms").is_none());
+        assert!(value.get("peak_rss_mb").is_none());
+        assert!(value.get("minimized_repro").is_none());
         let record = CaseRecord {
             output_face_count: Some(12),
             output_triangle_count: Some(250),
@@ -862,6 +913,25 @@ mod tests {
         assert_eq!(value["zero_area_face_count"], 1);
         assert_eq!(value["phase_ms"]["build_ms"], 1.5);
         assert!(value["phase_ms"].get("tess_ms").is_none());
+        let record = CaseRecord {
+            peak_rss_mb: Some(123.5),
+            minimized_repro: Some(MinimizedRepro {
+                parameter: "probe(scale=1e-3)".to_owned(),
+                seed: 0x1234,
+                signature: "SILENT_WRONG_BOUNDARY".to_owned(),
+                steps: 3,
+            }),
+            ..record
+        };
+        let value = serde_json::to_value(&record).expect("serialize");
+        assert_eq!(value["peak_rss_mb"], 123.5);
+        assert_eq!(value["minimized_repro"]["parameter"], "probe(scale=1e-3)");
+        assert_eq!(value["minimized_repro"]["seed"], 0x1234);
+        assert_eq!(
+            value["minimized_repro"]["signature"],
+            "SILENT_WRONG_BOUNDARY"
+        );
+        assert_eq!(value["minimized_repro"]["steps"], 3);
     }
 
     #[test]
@@ -875,6 +945,8 @@ mod tests {
         assert!(legacy.output_triangle_count.is_none());
         assert!(legacy.zero_area_face_count.is_none());
         assert!(legacy.phase_ms.is_none());
+        assert!(legacy.peak_rss_mb.is_none());
+        assert!(legacy.minimized_repro.is_none());
         let partial: PhaseTimings =
             serde_json::from_str(r#"{"build_ms":2.5}"#).expect("partial phase JSON");
         assert_eq!(partial.build_ms, Some(2.5));

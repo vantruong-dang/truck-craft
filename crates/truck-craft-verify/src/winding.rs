@@ -563,3 +563,227 @@ mod tests {
         assert!(!report.is_consistent(0.05));
     }
 }
+
+/// Deterministic winding-field purity report for one closed mesh.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct WindingPurityReport {
+    /// Face-normal back/front probe pairs evaluated.
+    pub face_samples: usize,
+    /// Fixed-seed interior/exterior grid probes evaluated.
+    pub grid_samples: usize,
+    /// Probes whose winding magnitude exceeds 1.5 (double-covered region).
+    pub double_cover_samples: usize,
+    /// Negative winding or non-positive signed volume samples.
+    pub inverted_samples: usize,
+    /// Faces whose across-face jump departs from one beyond tolerance.
+    pub jump_broken_samples: usize,
+    /// Largest across-face jump defect observed.
+    pub max_jump_defect: f64,
+}
+
+impl WindingPurityReport {
+    /// Whether no double cover, inversion or broken jump was observed.
+    pub fn passed(&self) -> bool {
+        self.double_cover_samples == 0
+            && self.inverted_samples == 0
+            && self.jump_broken_samples == 0
+    }
+
+    /// Stable triage signature at the highest priority, when failing.
+    pub fn primary_signature(&self) -> Option<crate::FailureTriage> {
+        if self.double_cover_samples > 0 {
+            Some(crate::FailureTriage::DoubleCoverOverlap)
+        } else if self.inverted_samples > 0 {
+            Some(crate::FailureTriage::InvertedShell)
+        } else if self.jump_broken_samples > 0 {
+            Some(crate::FailureTriage::WindingJumpBroken)
+        } else {
+            None
+        }
+    }
+
+    /// All failing signatures in stable priority order.
+    pub fn signatures(&self) -> Vec<crate::FailureTriage> {
+        let mut signatures = Vec::new();
+        if self.double_cover_samples > 0 {
+            signatures.push(crate::FailureTriage::DoubleCoverOverlap);
+        }
+        if self.inverted_samples > 0 {
+            signatures.push(crate::FailureTriage::InvertedShell);
+        }
+        if self.jump_broken_samples > 0 {
+            signatures.push(crate::FailureTriage::WindingJumpBroken);
+        }
+        signatures
+    }
+}
+
+struct PurityRng {
+    state: u64,
+}
+
+impl PurityRng {
+    const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1_u64 << 53) as f64
+    }
+}
+
+/// Audits the generalized winding field of a closed mesh.
+///
+/// Face probes use `centroid +/- epsilon * normal` with epsilon scaled to the
+/// face size; fixed-seed SplitMix64 grid points sample interior and exterior
+/// of the padded bounding box. Valid probes read winding 0 outside, 1 inside,
+/// and a +1 across-face jump. `DOUBLE_COVER_OVERLAP`, `INVERTED_SHELL` and
+/// `WINDING_JUMP_BROKEN` are reported separately.
+pub fn audit_winding_purity(mesh: &TriangleMesh, seed: u64) -> WindingPurityReport {
+    let mut report = WindingPurityReport {
+        face_samples: 0,
+        grid_samples: 0,
+        double_cover_samples: 0,
+        inverted_samples: 0,
+        jump_broken_samples: 0,
+        max_jump_defect: 0.0,
+    };
+    if mesh.triangles.is_empty() || mesh.vertices.is_empty() {
+        return report;
+    }
+    let signed_volume = crate::measure_triangle_mesh(mesh).map_or(0.0, |m| m.volume);
+    if !(signed_volume.is_finite() && signed_volume > 0.0) {
+        report.inverted_samples += 1;
+    }
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for point in &mesh.vertices {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    let diagonal =
+        ((max[0] - min[0]).powi(2) + (max[1] - min[1]).powi(2) + (max[2] - min[2]).powi(2)).sqrt();
+    let boundary = boundary_edges(mesh);
+    let face_count = mesh.triangles.len();
+    let stride = face_count.div_ceil(256).max(1);
+    (0..face_count).step_by(stride).for_each(|index| {
+        let Some((centroid, normal)) = face_frame(mesh, index) else {
+            return;
+        };
+        let triangle = mesh.triangles[index];
+        let [a, b, c] = triangle.map(|vertex| mesh.vertices[vertex]);
+        let ab = subtract(b, a);
+        let ac = subtract(c, a);
+        let bc = subtract(c, b);
+        let perimeter = dot(ab, ab).sqrt() + dot(bc, bc).sqrt() + dot(ac, ac).sqrt();
+        let area2 = {
+            let normal = cross(ab, ac);
+            dot(normal, normal).sqrt()
+        };
+        // Use the triangle inradius so a thin face probes a thin neighbourhood
+        // instead of sending both probes through the opposite wall.
+        let inradius = if perimeter.is_finite() && perimeter > 0.0 && area2.is_finite() {
+            area2 / perimeter
+        } else {
+            0.0
+        };
+        let epsilon = (inradius * 1.0e-5).max(diagonal * 1.0e-8).max(1.0e-10);
+        let inside = winding_at(
+            mesh,
+            &boundary,
+            [
+                centroid[0] - normal[0] * epsilon,
+                centroid[1] - normal[1] * epsilon,
+                centroid[2] - normal[2] * epsilon,
+            ],
+        );
+        let outside = winding_at(
+            mesh,
+            &boundary,
+            [
+                centroid[0] + normal[0] * epsilon,
+                centroid[1] + normal[1] * epsilon,
+                centroid[2] + normal[2] * epsilon,
+            ],
+        );
+        report.face_samples += 1;
+        if !inside.is_finite() || !outside.is_finite() {
+            report.jump_broken_samples += 1;
+            report.max_jump_defect = f64::INFINITY;
+            return;
+        }
+        let double_cover = inside.abs() > 1.5 || outside.abs() > 1.5;
+        let inverted = inside < -0.5 || outside < -0.5;
+        if double_cover {
+            report.double_cover_samples += 1;
+        } else if inverted {
+            report.inverted_samples += 1;
+        }
+        let defect = (inside - outside - 1.0).abs();
+        report.max_jump_defect = report.max_jump_defect.max(defect);
+        if !double_cover && !inverted && defect > 0.05 {
+            report.jump_broken_samples += 1;
+        }
+    });
+    let center = [
+        (min[0] + max[0]) * 0.5,
+        (min[1] + max[1]) * 0.5,
+        (min[2] + max[2]) * 0.5,
+    ];
+    let half = [
+        (max[0] - min[0]) * 0.5,
+        (max[1] - min[1]) * 0.5,
+        (max[2] - min[2]) * 0.5,
+    ];
+    let padding = diagonal.max(1.0) * 0.25;
+    let mut rng = PurityRng::new(seed);
+    for sample in 0..16 {
+        let point = if sample % 2 == 0 {
+            [
+                center[0] + (2.0 * rng.unit() - 1.0) * half[0] * 0.6,
+                center[1] + (2.0 * rng.unit() - 1.0) * half[1] * 0.6,
+                center[2] + (2.0 * rng.unit() - 1.0) * half[2] * 0.6,
+            ]
+        } else {
+            let mut point = [
+                min[0] + rng.unit() * (max[0] - min[0]),
+                min[1] + rng.unit() * (max[1] - min[1]),
+                min[2] + rng.unit() * (max[2] - min[2]),
+            ];
+            let axis = (rng.next_u64() % 3) as usize;
+            let offset = padding * (0.25 + 0.75 * rng.unit());
+            point[axis] = if rng.next_u64() & 1 == 0 {
+                max[axis] + offset
+            } else {
+                min[axis] - offset
+            };
+            point
+        };
+        let winding = winding_at(mesh, &boundary, point);
+        report.grid_samples += 1;
+        if !winding.is_finite() {
+            report.jump_broken_samples += 1;
+            continue;
+        }
+        let double_cover = winding.abs() > 1.5;
+        let inverted = winding < -0.5;
+        if double_cover {
+            report.double_cover_samples += 1;
+        } else if inverted {
+            report.inverted_samples += 1;
+        } else if (winding - winding.round()).abs() > 0.05 {
+            report.jump_broken_samples += 1;
+        }
+    }
+    report
+}
