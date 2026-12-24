@@ -168,6 +168,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     let loops_store::LoopsStoreQuadruple {
         geom_loops_store0: mut loops_store0,
         geom_loops_store1: loops_store1,
+        has_singular,
         ..
     } = loops_store::create_loops_stores(
         shell0,
@@ -395,7 +396,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         shell.append(&mut or0);
         shell
     };
-    match flat || has_curved_overlap {
+    match flat || has_curved_overlap || has_singular {
         true => Some(coplanar::sew(&shell, layers.local_tol)?),
         false => Some(shell),
     }
@@ -543,8 +544,7 @@ pub(crate) fn or<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 ) -> ClassicResult<Solid<Point3, C, S>> {
     let operation = "or";
     let pair = |a: &Shell<Point3, C, S>, b: &Shell<Point3, C, S>| {
-        process_one_pair_of_shells(a, b, tol, false)
-            .ok_or(ShapeOpsError::EmptyOutputShell { operation })
+        process_one_pair_with_retry(a, b, tol, false, operation)
     };
     let mut iter0 = solid0.boundaries().iter();
     let mut iter1 = solid1.boundaries().iter();

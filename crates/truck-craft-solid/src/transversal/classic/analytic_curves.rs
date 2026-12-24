@@ -295,7 +295,9 @@ where
     let map = match kind {
         AnalyticSurfaceKind::Plane(plane) => FastMap::Plane(plane),
         AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => FastMap::Extrusion(extrusion),
-        AnalyticSurfaceKind::SphericalRevolution(_) => return None,
+        AnalyticSurfaceKind::SphericalRevolution(_) | AnalyticSurfaceKind::ConicalRevolution(_) => {
+            return None;
+        }
     };
     for (u, v) in [
         (0.37, 0.61),
@@ -708,6 +710,7 @@ fn clip_branch<S>(
     trim1: &FaceTrim,
     surface0: &S,
     surface1: &S,
+    open_surface_tol: f64,
 ) -> Vec<Vec<Point3>>
 where
     S: ParametricSurface3D<Point = Point3>
@@ -724,7 +727,7 @@ where
     let surface_tol = if closed {
         TOLERANCE * 10.0 + 3.0e-4 * sample_bounds.diameter().max(1.0e-3)
     } else {
-        TOLERANCE * 10.0
+        open_surface_tol
     };
     let mut hint00 = None;
     let mut hint01 = None;
@@ -1349,6 +1352,145 @@ where
     Some(SurfaceCurve::with_boundaries(surface0, surface1, bspline, boundary0, boundary1).into())
 }
 
+/// Result of clipping an analytic or NURBS intersection against two faces.
+pub(super) struct ClippedSsiResult<S> {
+    pub(super) curves: Vec<ClippedCurve<S>>,
+    pub(super) singular_points: Vec<Point3>,
+}
+
+fn split_branch_at_singular_points(
+    branch: IntersectionBranch,
+    singular_points: &[Point3],
+    tol: f64,
+) -> Vec<IntersectionBranch> {
+    if singular_points.is_empty() || branch.points.len() < 3 {
+        return vec![branch];
+    }
+    let pts = &branch.points;
+    let n = pts.len();
+    let mut hits: Vec<(usize, Point3)> = Vec::new();
+    for (i, &p) in pts.iter().enumerate() {
+        let mut best: Option<(f64, Point3)> = None;
+        for &sp in singular_points {
+            let d = p.distance(sp);
+            if d <= tol && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, sp));
+            }
+        }
+        let Some((d, sp)) = best else {
+            continue;
+        };
+        let prev_d = if i > 0 {
+            pts[i - 1].distance(sp)
+        } else if branch.closed {
+            pts[n - 1].distance(sp)
+        } else {
+            f64::INFINITY
+        };
+        let next_d = if i + 1 < n {
+            pts[i + 1].distance(sp)
+        } else if branch.closed {
+            pts[0].distance(sp)
+        } else {
+            f64::INFINITY
+        };
+        if d <= prev_d
+            && d <= next_d
+            && hits
+                .last()
+                .is_none_or(|&(li, lsp)| lsp.distance(sp) > tol || i.saturating_sub(li) > 4)
+        {
+            hits.push((i, sp));
+        }
+    }
+    if hits.is_empty() {
+        return vec![branch];
+    }
+    if branch.closed {
+        if hits.len() == 1 {
+            let (idx, sp) = hits[0];
+            let mut ring = Vec::with_capacity(n + 1);
+            ring.push(sp);
+            for step in 1..n {
+                ring.push(pts[(idx + step) % n]);
+            }
+            ring.push(sp);
+            // Split single-node loop at midpoint so Edge endpoints are distinct.
+            let mid = ring.len() / 2;
+            return vec![
+                IntersectionBranch {
+                    points: ring[..=mid].to_vec(),
+                    closed: false,
+                },
+                IntersectionBranch {
+                    points: ring[mid..].to_vec(),
+                    closed: false,
+                },
+            ];
+        }
+        let mut out = Vec::with_capacity(hits.len());
+        for w in 0..hits.len() {
+            let (i0, sp0) = hits[w];
+            let (i1, sp1) = hits[(w + 1) % hits.len()];
+            let mut seg = Vec::new();
+            seg.push(sp0);
+            let mut k = (i0 + 1) % n;
+            while k != i1 {
+                seg.push(pts[k]);
+                k = (k + 1) % n;
+            }
+            seg.push(sp1);
+            if seg.len() >= 2 {
+                out.push(IntersectionBranch {
+                    points: seg,
+                    closed: false,
+                });
+            }
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    let mut start = 0_usize;
+    let mut start_sp: Option<Point3> = None;
+    for (idx, sp) in hits {
+        if idx > start {
+            let mut seg = Vec::new();
+            if let Some(s) = start_sp {
+                seg.push(s);
+                seg.extend_from_slice(&pts[start + 1..idx]);
+            } else {
+                seg.extend_from_slice(&pts[start..idx]);
+            }
+            seg.push(sp);
+            if seg.len() >= 2 {
+                out.push(IntersectionBranch {
+                    points: seg,
+                    closed: false,
+                });
+            }
+        }
+        start = idx;
+        start_sp = Some(sp);
+    }
+    if start + 1 < n {
+        let mut seg = Vec::new();
+        if let Some(s) = start_sp {
+            seg.push(s);
+            seg.extend_from_slice(&pts[start + 1..]);
+        } else {
+            seg.extend_from_slice(&pts[start..]);
+        }
+        if seg.len() >= 2 {
+            out.push(IntersectionBranch {
+                points: seg,
+                closed: false,
+            });
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn clipped_branches_to_curves<C, S>(
     face0: &Face<Point3, C, S>,
     face1: &Face<Point3, C, S>,
@@ -1357,6 +1499,8 @@ fn clipped_branches_to_curves<C, S>(
     surface0: &S,
     surface1: &S,
     branches: Vec<IntersectionBranch>,
+    singular_points: &[Point3],
+    open_surface_tol: f64,
 ) -> Option<Vec<ClippedCurve<S>>>
 where
     C: Clone
@@ -1368,59 +1512,86 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
+    let scale = trim0
+        .bounds
+        .diameter()
+        .max(trim1.bounds.diameter())
+        .max(1.0);
+    let sp_tol = 1.0e-3 * scale;
+    let sp_exact_tol = 1.0e-5 * scale;
+    let near_singular = |p: Point3| {
+        singular_points
+            .iter()
+            .copied()
+            .find(|&sp| sp.distance(p) <= sp_exact_tol)
+    };
     let mut curves = Vec::new();
-    for branch in branches {
-        for mut run in clip_branch(&branch, trim0, trim1, surface0, surface1) {
-            if run.len() < 2 {
-                continue;
-            }
-            // Closed runs stay closed by snapping the last point onto the
-            // first; open runs are trimmed to the face boundaries below.
-            let closed_run = run.len() > 2 && run[0].distance(*run.last().unwrap()) <= 1.0e-9;
-            if closed_run {
-                if run[0].distance(*run.last().unwrap()) > 0.0 {
-                    let first = run[0];
+    for raw_branch in branches {
+        for branch in split_branch_at_singular_points(raw_branch, singular_points, sp_tol) {
+            for mut run in clip_branch(&branch, trim0, trim1, surface0, surface1, open_surface_tol)
+            {
+                if run.len() < 2 {
+                    continue;
+                }
+                let run_length: f64 = run.windows(2).map(|pair| pair[0].distance(pair[1])).sum();
+                if run_length <= TOLERANCE * 100.0 {
+                    continue;
+                }
+                let closed_run = run.len() > 2 && run[0].distance(*run.last().unwrap()) <= 1.0e-9;
+                if closed_run {
+                    if run[0].distance(*run.last().unwrap()) > 0.0 {
+                        let first = run[0];
+                        let last = run.len() - 1;
+                        run[last] = first;
+                    }
+                } else {
+                    if run[0].distance(*run.last().unwrap()) <= TOLERANCE {
+                        continue;
+                    }
+                    let front = near_singular(run[0]).unwrap_or_else(|| {
+                        refine_endpoint(run[0], face0, surface0, trim0, face1, surface1, trim1)
+                    });
+                    let back = near_singular(*run.last().unwrap()).unwrap_or_else(|| {
+                        refine_endpoint(
+                            *run.last().unwrap(),
+                            face0,
+                            surface0,
+                            trim0,
+                            face1,
+                            surface1,
+                            trim1,
+                        )
+                    });
+                    if front.distance(back) <= TOLERANCE {
+                        continue;
+                    }
+                    run[0] = front;
                     let last = run.len() - 1;
-                    run[last] = first;
+                    run[last] = back;
                 }
-            } else {
-                if run[0].distance(*run.last().unwrap()) <= TOLERANCE {
+                let all_on_boundary = |trim: &FaceTrim, surface: &S| {
+                    let mut hint = None;
+                    run.iter()
+                        .all(|&point| on_trim_boundary_hinted(trim, surface, point, &mut hint))
+                        && run.windows(2).all(|pair| {
+                            on_trim_boundary_hinted(
+                                trim,
+                                surface,
+                                pair[0].midpoint(pair[1]),
+                                &mut hint,
+                            )
+                        })
+                };
+                let on_b0 = all_on_boundary(trim0, surface0);
+                let on_b1 = all_on_boundary(trim1, surface1);
+                if on_b0 || on_b1 {
                     continue;
                 }
-                let front = refine_endpoint(run[0], face0, surface0, trim0, face1, surface1, trim1);
-                let back = refine_endpoint(
-                    *run.last().unwrap(),
-                    face0,
-                    surface0,
-                    trim0,
-                    face1,
-                    surface1,
-                    trim1,
-                );
-                if front.distance(back) <= TOLERANCE {
-                    continue;
-                }
-                run[0] = front;
-                let last = run.len() - 1;
-                run[last] = back;
+                let polyline = PolylineCurve(run);
+                let curve =
+                    IntersectionCurve::new(surface0.clone(), surface1.clone(), polyline.clone());
+                curves.push((polyline, curve));
             }
-            let all_on_boundary = |trim: &FaceTrim, surface: &S| {
-                let mut hint = None;
-                run.iter()
-                    .all(|&point| on_trim_boundary_hinted(trim, surface, point, &mut hint))
-                    && run.windows(2).all(|pair| {
-                        on_trim_boundary_hinted(trim, surface, pair[0].midpoint(pair[1]), &mut hint)
-                    })
-            };
-            let along_boundary =
-                all_on_boundary(trim0, surface0) || all_on_boundary(trim1, surface1);
-            if along_boundary {
-                continue;
-            }
-            let polyline = PolylineCurve(run);
-            let curve =
-                IntersectionCurve::new(surface0.clone(), surface1.clone(), polyline.clone());
-            curves.push((polyline, curve));
         }
     }
     Some(curves)
@@ -1651,7 +1822,7 @@ pub(super) fn clipped_analytic_curves<C, S>(
     surface1: &S,
     canonical0: CanonicalSurface,
     canonical1: CanonicalSurface,
-) -> Option<Vec<ClippedCurve<S>>>
+) -> Option<ClippedSsiResult<S>>
 where
     C: Clone
         + BoundedCurve<Point = Point3>
@@ -1665,14 +1836,39 @@ where
     if let (CanonicalSurface::Plane(first), CanonicalSurface::Plane(second)) =
         (canonical0, canonical1)
     {
-        return clipped_plane_plane_curves(first, second, trim0, trim1, surface0, surface1);
+        return clipped_plane_plane_curves(first, second, trim0, trim1, surface0, surface1).map(
+            |curves| ClippedSsiResult {
+                curves,
+                singular_points: Vec::new(),
+            },
+        );
     }
     let result = intersect_canonical(canonical0, canonical1)?;
     if result.branches.is_empty() && result.singular_points.is_empty() {
-        return Some(Vec::new());
+        return Some(ClippedSsiResult {
+            curves: Vec::new(),
+            singular_points: Vec::new(),
+        });
     }
-    let AnalyticIntersection { branches, .. } = result;
-    clipped_branches_to_curves(face0, face1, trim0, trim1, surface0, surface1, branches)
+    let AnalyticIntersection {
+        branches,
+        singular_points,
+    } = result;
+    let curves = clipped_branches_to_curves(
+        face0,
+        face1,
+        trim0,
+        trim1,
+        surface0,
+        surface1,
+        branches,
+        &singular_points,
+        TOLERANCE * 0.1,
+    )?;
+    Some(ClippedSsiResult {
+        curves,
+        singular_points,
+    })
 }
 
 // WHAT: Clip a patch to the face trim's UV bounds when narrower than the knot domain.
@@ -1760,7 +1956,7 @@ pub(super) fn clipped_nurbs_curves<C, S>(
     surface1: &S,
     tolerance: f64,
     scratch: &mut SsiScratch,
-) -> Option<Vec<ClippedCurve<S>>>
+) -> Option<ClippedSsiResult<S>>
 where
     C: Clone
         + BoundedCurve<Point = Point3>
@@ -1781,6 +1977,7 @@ where
     if result.has_coincident_region && result.branches.is_empty() {
         return None;
     }
+    let singular_points: Vec<Point3> = result.singular_points.iter().map(|p| p.point).collect();
     let branches = result
         .branches
         .into_iter()
@@ -1789,7 +1986,21 @@ where
             closed: branch.closed,
         })
         .collect();
-    clipped_branches_to_curves(face0, face1, trim0, trim1, surface0, surface1, branches)
+    let curves = clipped_branches_to_curves(
+        face0,
+        face1,
+        trim0,
+        trim1,
+        surface0,
+        surface1,
+        branches,
+        &singular_points,
+        TOLERANCE * 10.0,
+    )?;
+    Some(ClippedSsiResult {
+        curves,
+        singular_points,
+    })
 }
 
 /// Projects a polyline of surface points back to the carrier's own parameter
@@ -1802,7 +2013,9 @@ where
     match surface.try_into_analytic_surface_kind()? {
         AnalyticSurfaceKind::Plane(plane) => Some(FastMap::Plane(plane)),
         AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => Some(FastMap::Extrusion(extrusion)),
-        AnalyticSurfaceKind::SphericalRevolution(_) => None,
+        AnalyticSurfaceKind::SphericalRevolution(_) | AnalyticSurfaceKind::ConicalRevolution(_) => {
+            None
+        }
     }
 }
 

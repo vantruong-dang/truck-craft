@@ -301,12 +301,17 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .min(out_bounds.max().y - out_bounds.min().y)
             .min(out_bounds.max().z - out_bounds.min().z)
     };
-    let feature_tol = if min_dim > 0.0 && min_dim < out_extent * 0.05 {
-        (min_dim * 0.1).max(1.0e-6)
+    // Ignore floating-point coordinate noise on flat vertex layouts: a
+    // near-zero z spread on a planar cap must not collapse the audit
+    // tessellation tolerance to the 1e-6 floor.
+    let feature_tol = if min_dim > out_extent * 1.0e-7 && min_dim < out_extent * 0.05 {
+        (min_dim * 0.1).max(out_extent * 1.0e-6)
     } else {
         f64::INFINITY
     };
-    let audit_tol = (out_extent * 1.0e-3).min(feature_tol).max(1.0e-6);
+    let audit_tol = (out_extent * 1.0e-3)
+        .min(feature_tol)
+        .max(out_extent * 1.0e-6);
     let triangulated = out.triangulation(audit_tol);
     let mut v_out = super::super::deterministic::deterministic_sum(
         triangulated

@@ -351,6 +351,15 @@ impl<P: Copy, C: Clone> Loops<P, C> {
         edge0: Edge<P, C>,
         status: ShapesOpStatus,
     ) -> [Option<(usize, usize)>; 2] {
+        self.add_edge_inner(edge0, status, false)
+    }
+
+    fn add_edge_inner(
+        &mut self,
+        edge0: Edge<P, C>,
+        status: ShapesOpStatus,
+        allow_free_back: bool,
+    ) -> [Option<(usize, usize)>; 2] {
         let find = |target: &Vertex<P>| {
             self.iter().enumerate().find_map(|(i, wire)| {
                 wire.iter().enumerate().find_map(|(j, edge)| {
@@ -413,7 +422,10 @@ impl<P: Copy, C: Clone> Loops<P, C> {
                 vec![edge0.inverse(), edge0].into(),
                 ShapesOpStatus::Unknown,
             )),
-            _ => {}
+            (Some(_), None) if allow_free_back => {
+                let _ = self.add_edge_inner(edge0.inverse(), status, false);
+            }
+            (Some(_), None) => {}
         }
         [a, b]
     }
@@ -742,6 +754,7 @@ pub(super) struct LoopsStoreQuadruple<C> {
     pub(super) poly_loops_store0: LoopsStore<Point3, PolylineCurve>,
     pub(super) geom_loops_store1: LoopsStore<Point3, C>,
     pub(super) poly_loops_store1: LoopsStore<Point3, PolylineCurve>,
+    pub(super) has_singular: bool,
 }
 
 fn apply_boundary_vertex<C: Clone>(
@@ -1163,8 +1176,8 @@ where
                 _ => None,
             }
         };
-        let (is_analytic, curves) = if let Some(curves) = analytic {
-            (true, curves)
+        let (is_analytic, curves, singular_points) = if let Some(ssi) = analytic {
+            (true, ssi.curves, ssi.singular_points)
         } else {
             let nurbs = if analytic_disabled {
                 None
@@ -1188,7 +1201,7 @@ where
                 }
             };
             match nurbs {
-                Some(curves) => (true, curves),
+                Some(ssi) => (true, ssi.curves, ssi.singular_points),
                 None => {
                     let poly0 = poly_shell0?;
                     let poly1 = poly_shell1?;
@@ -1199,6 +1212,7 @@ where
                         intersection_curve::intersection_curves(
                             surface0, &polygon0, surface1, &polygon1,
                         )?,
+                        Vec::new(),
                     )
                 }
             }
@@ -1269,7 +1283,7 @@ where
             }
             None => curves,
         };
-        Some((is_analytic, curves))
+        Some((is_analytic, curves, singular_points))
     };
     #[cfg(not(target_arch = "wasm32"))]
     let found: Vec<_> = {
@@ -1296,7 +1310,33 @@ where
     };
     let mut dirty0 = false;
     let mut dirty1 = false;
-    for ((face_index0, face_index1), (is_analytic, curves)) in pairs.into_iter().zip(found) {
+    let mut all_singular: Vec<Point3> = Vec::new();
+    for (_, _, sp_list) in &found {
+        all_singular.extend(sp_list.iter().copied());
+    }
+    let has_singular = !all_singular.is_empty();
+    all_singular.sort_by(|a, b| {
+        a.x.total_cmp(&b.x)
+            .then_with(|| a.y.total_cmp(&b.y))
+            .then_with(|| a.z.total_cmp(&b.z))
+    });
+    let singular_weld_tol = (boundary_tol * 1.0e-2).max(TOLERANCE * 10.0);
+    let mut singular_vertices: Vec<Vertex<Point3>> = Vec::new();
+    for pt in all_singular {
+        if !singular_vertices
+            .iter()
+            .any(|v| v.point().distance(pt) <= singular_weld_tol)
+        {
+            singular_vertices.push(Vertex::new(pt));
+        }
+    }
+    let match_singular = |p: Point3| -> Option<Vertex<Point3>> {
+        singular_vertices
+            .iter()
+            .find(|v| v.point().distance(p) <= singular_weld_tol)
+            .cloned()
+    };
+    for ((face_index0, face_index1), (is_analytic, curves, _)) in pairs.into_iter().zip(found) {
         let ori0 = geom_shell0[face_index0].orientation();
         let ori1 = geom_shell1[face_index1].orientation();
         let surface0 = geom_shell0[face_index0].surface();
@@ -1346,8 +1386,8 @@ where
             }
             let raw_front = polyline.front();
             let raw_back = polyline.back();
-            let mut gv0 = Vertex::new(raw_front);
-            let mut gv1 = Vertex::new(raw_back);
+            let mut gv0 = match_singular(raw_front).unwrap_or_else(|| Vertex::new(raw_front));
+            let mut gv1 = match_singular(raw_back).unwrap_or_else(|| Vertex::new(raw_back));
             let mut attached0 = false;
             let mut attached1 = false;
             let pv = if is_analytic {
@@ -1537,8 +1577,20 @@ where
                 continue;
             };
             if is_analytic {
-                geom_loops_store0[face_index0].add_edge(gedge.clone(), status0);
-                geom_loops_store1[face_index1].add_edge(gedge, status1);
+                let front_singular = singular_vertices
+                    .iter()
+                    .any(|v| v.point().distance(raw_front) <= singular_weld_tol);
+                let back_singular = singular_vertices
+                    .iter()
+                    .any(|v| v.point().distance(raw_back) <= singular_weld_tol);
+                let singular_front = front_singular && !back_singular;
+                let _ = geom_loops_store0[face_index0].add_edge_inner(
+                    gedge.clone(),
+                    status0,
+                    singular_front,
+                );
+                let _ =
+                    geom_loops_store1[face_index1].add_edge_inner(gedge, status1, singular_front);
             } else {
                 let (pv0, pv1) = pv.expect("marching curve stores polygon vertices");
                 let Ok(pedge) = Edge::try_new(&pv0, &pv1, polyline) else {
@@ -1556,5 +1608,6 @@ where
         poly_loops_store0,
         geom_loops_store1,
         poly_loops_store1,
+        has_singular,
     })
 }
