@@ -196,6 +196,15 @@ pub enum ShapeOpsError {
         /// Boolean operation name.
         operation: &'static str,
     },
+    /// The generated shell passed topology checks but failed the geometric
+    /// fail-closed audit (non-positive signed volume or overlapping shells).
+    #[error("invalid output geometry for `{operation}`: {reason}.")]
+    InvalidOutputGeometry {
+        /// Boolean operation name.
+        operation: &'static str,
+        /// Audit failure reason.
+        reason: &'static str,
+    },
     /// The generated shell is topologically invalid.
     #[error("invalid output shell for `{operation}`: {source}.")]
     InvalidOutputShell {
@@ -735,11 +744,12 @@ fn signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     tol: f64,
 ) -> f64 {
     use truck_craft_meshing::prelude::*;
-    solid
-        .boundaries()
-        .iter()
-        .map(|shell| shell.triangulation(tol).to_polygon().volume())
-        .sum()
+    super::deterministic::deterministic_sum(
+        solid
+            .boundaries()
+            .iter()
+            .map(|shell| shell.triangulation(tol).to_polygon().volume()),
+    )
 }
 
 fn plausible_volume(kind: BooleanKind, a: f64, b: f64, result: f64) -> bool {

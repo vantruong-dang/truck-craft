@@ -1056,7 +1056,7 @@ where
             canonical.is_some() || face.with_surface(super::analytic_curves::has_nurbs_patch)
         })
         .collect();
-    let pairs: Vec<(usize, usize)> = (0..store0_len)
+    let mut pairs: Vec<(usize, usize)> = (0..store0_len)
         .flat_map(|i| (0..store1_len).map(move |j| (i, j)))
         .filter(|&(i, j)| match (&bounds0[i], &bounds1[j]) {
             (Some(a), Some(b)) => {
@@ -1073,6 +1073,9 @@ where
             _ => true,
         })
         .collect();
+    // Deterministic pair order is the input contract for the ordered parallel
+    // collect and the bit-exact cross-thread audit.
+    pairs.sort_unstable_by_key(|&(i, j)| (i, j));
     // Analytic trimming applies when both carriers are canonical. Plane-plane
     // pairs that are coplanar were already filtered above; non-coplanar
     // plane-plane pairs are clipped from the exact line of intersection once
@@ -1130,7 +1133,7 @@ where
                 })
             })
         };
-    let curves_of = |&(face_index0, face_index1): &(usize, usize)| {
+    let curves_of = |scratch: &mut SsiScratch, &(face_index0, face_index1): &(usize, usize)| {
         let surface0 = geom_shell0[face_index0].surface();
         let surface1 = geom_shell1[face_index1].surface();
         let analytic_disabled = !flat_imprint && plane_plane_pair(&(face_index0, face_index1));
@@ -1176,6 +1179,7 @@ where
                             &surface0,
                             &surface1,
                             boundary_tol,
+                            scratch,
                         )
                     }
                     _ => None,
@@ -1223,11 +1227,24 @@ where
         use rayon::prelude::*;
         pairs
             .par_iter()
-            .map(curves_of)
+            .map_init(SsiScratch::new, |scratch, pair| {
+                let mut guard = std::mem::DropGuard::new(scratch, |workspace| workspace.clear());
+                curves_of(&mut guard, pair)
+            })
             .collect::<Option<Vec<_>>>()?
     };
     #[cfg(target_arch = "wasm32")]
-    let found: Vec<_> = pairs.iter().map(curves_of).collect::<Option<Vec<_>>>()?;
+    let found: Vec<_> = {
+        let mut scratch = SsiScratch::new();
+        pairs
+            .iter()
+            .map(|pair| {
+                let mut guard =
+                    std::mem::DropGuard::new(&mut scratch, |workspace| workspace.clear());
+                curves_of(&mut guard, pair)
+            })
+            .collect::<Option<Vec<_>>>()?
+    };
     let mut dirty0 = false;
     let mut dirty1 = false;
     for ((face_index0, face_index1), (is_analytic, curves)) in pairs.into_iter().zip(found) {

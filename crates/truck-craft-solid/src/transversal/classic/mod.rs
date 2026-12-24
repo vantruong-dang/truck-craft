@@ -19,6 +19,7 @@
 //!   the current error enum has no single `Internal` variant.
 
 mod analytic_curves;
+mod audit;
 mod coplanar;
 mod divide_face;
 mod faces_classification;
@@ -97,15 +98,16 @@ fn winding_mesh_of(
 }
 
 /// Signed volume of a solid measured from its own tessellation.
-fn solid_signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+pub(super) fn solid_signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
     tol: f64,
 ) -> f64 {
-    solid
-        .boundaries()
-        .iter()
-        .map(|shell| shell.triangulation(tol).to_polygon().volume())
-        .sum()
+    super::deterministic::deterministic_sum(
+        solid
+            .boundaries()
+            .iter()
+            .map(|shell| shell.triangulation(tol).to_polygon().volume()),
+    )
 }
 
 /// Winding mesh of a whole solid, welding bit-identical vertices so shared
@@ -502,6 +504,7 @@ fn process_one_pair_with_retry<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     operation: &'static str,
     shell: Shell<Point3, C, S>,
+    tol: f64,
 ) -> ClassicResult<Solid<Point3, C, S>> {
     // Fail closed: an empty face list, split result or component set returns
     // a typed error instead of an empty `Solid`.
@@ -512,15 +515,17 @@ fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     if shell.face_iter().next().is_none() {
         return Err(ShapeOpsError::EmptyOutputShell { operation });
     }
-    if shell.check_solid_boundary().is_ok() {
-        return Ok(Solid::new_unchecked(vec![shell]));
-    }
-    let boundaries = shell.connected_components();
-    if boundaries.is_empty() {
-        return Err(ShapeOpsError::EmptyOutputShell { operation });
-    }
-    Solid::try_new(boundaries)
-        .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source })
+    let solid = if shell.check_solid_boundary().is_ok() {
+        Solid::new_unchecked(vec![shell])
+    } else {
+        let boundaries = shell.connected_components();
+        if boundaries.is_empty() {
+            return Err(ShapeOpsError::EmptyOutputShell { operation });
+        }
+        Solid::try_new(boundaries)
+            .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source })?
+    };
+    audit::audit_solid(operation, solid, tol)
 }
 
 /// AND operation between two solids (classic backend).
@@ -562,7 +567,7 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 if part.face_iter().next().is_none() {
                     continue;
                 }
-                let solid = finalize(operation, part)?;
+                let solid = finalize(operation, part, tol)?;
                 combined.extend(solid.into_boundaries());
             }
             if !touched && operand1_is_complement {
@@ -572,8 +577,9 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         if combined.is_empty() {
             return Err(ShapeOpsError::EmptyOutputShell { operation });
         }
-        return Solid::try_new(combined)
-            .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source });
+        let solid = Solid::try_new(combined)
+            .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source })?;
+        return audit::audit_solid(operation, solid, tol);
     }
     let pair = |a: &Shell<Point3, C, S>, b: &Shell<Point3, C, S>| {
         process_one_pair_with_retry(a, b, tol, true, operation)
@@ -591,7 +597,7 @@ pub(crate) fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     for shell in iter1 {
         and_shell = pair(&and_shell, shell)?;
     }
-    finalize(operation, and_shell)
+    finalize(operation, and_shell, tol)
 }
 
 /// OR operation between two solids (classic backend).
@@ -618,7 +624,7 @@ pub(crate) fn or<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     for shell in iter1 {
         or_shell = pair(&or_shell, shell)?;
     }
-    finalize(operation, or_shell)
+    finalize(operation, or_shell, tol)
 }
 
 /// Difference: the region inside `solid0` but outside `solid1` (classic backend).

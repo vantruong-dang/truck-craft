@@ -22,7 +22,6 @@ marching-ssi = []
 step-test = []
 
 [dependencies]
-ahash = { workspace = true }
 derive_more = { workspace = true }
 itertools = { workspace = true }
 rustc-hash = { workspace = true }
@@ -35,17 +34,8 @@ truck-craft-traits = { workspace = true }
 truck-craft-meshing = { workspace = true }
 truck-craft-topology = { workspace = true }
 
-# `ahash` 0.8's default `runtime-rng` feature pulls `getrandom` 0.3, whose
-# `wasm_js` BACKEND (selected by the `getrandom_backend="wasm_js"` rustflag that
-# `just wasm-build` passes) refuses to compile unless `getrandom` 0.3 also has
-# its `wasm_js` FEATURE enabled. The workspace `getrandom` entry is 0.3's
-# successor 0.4, and enabling a feature there does not reach the 0.3 copy, so it
-# has to be named separately and renamed to avoid colliding with it.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = { workspace = true }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom_wasm_js = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }

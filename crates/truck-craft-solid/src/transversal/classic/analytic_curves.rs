@@ -1747,6 +1747,9 @@ where
 /// surface pairs, clipped through the same face-trim machinery as the analytic
 /// table. Returns `None` only when the carriers cannot be converted to
 /// homogeneous B-spline patches, so callers can keep the marching fallback.
+/// Exact NURBS/B-spline intersection curves clipped through the face-trim machinery.
+///
+/// Reuses the worker-local `SsiScratch` allocated by the caller's `map_init`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn clipped_nurbs_curves<C, S>(
     face0: &Face<Point3, C, S>,
@@ -1756,6 +1759,7 @@ pub(super) fn clipped_nurbs_curves<C, S>(
     surface0: &S,
     surface1: &S,
     tolerance: f64,
+    scratch: &mut SsiScratch,
 ) -> Option<Vec<ClippedCurve<S>>>
 where
     C: Clone
@@ -1772,7 +1776,8 @@ where
     let patch0 = ssi_patch(surface0, trim0)?;
     let patch1 = ssi_patch(surface1, trim1)?;
     let solver_tolerance = tolerance.clamp(1.0e-15, 1.0e-8);
-    let result = intersect_surface_patches(&patch0, &patch1, solver_tolerance).ok()?;
+    let result =
+        intersect_surface_patches_with_scratch(&patch0, &patch1, solver_tolerance, scratch).ok()?;
     if result.has_coincident_region && result.branches.is_empty() {
         return None;
     }
