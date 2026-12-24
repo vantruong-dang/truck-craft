@@ -6,8 +6,8 @@ use truck_craft_bench::run_canary_isolated;
 #[cfg(not(target_arch = "wasm32"))]
 use truck_craft_bench::run_suites_isolated;
 use truck_craft_bench::{
-    Outcome, SsiCaseRecord, Suite, WorkerCaseResult, json_report, markdown_report, run_case_by_id,
-    run_oracles, run_ssi_corpus, summary_report,
+    Outcome, SsiCaseRecord, Suite, WorkerCaseResult, json_report, markdown_report_with_ssi,
+    run_case_by_id, run_oracles, run_ssi_corpus, summary_report,
 };
 #[cfg(target_arch = "wasm32")]
 use truck_craft_bench::{run_all, run_suites};
@@ -222,6 +222,7 @@ fn main() -> std::process::ExitCode {
                 Suite::M,
                 Suite::K,
                 Suite::Matrix,
+                Suite::Paper,
             ]
         } else {
             &suites
@@ -277,7 +278,7 @@ fn main() -> std::process::ExitCode {
     };
     println!("{}", summary_report(&records));
     println!();
-    println!("{}", markdown_report(&records));
+    println!("{}", markdown_report_with_ssi(&records, &ssi_corpus));
     for record in &records {
         if let Some(repro) = &record.minimized_repro {
             println!(
@@ -446,7 +447,7 @@ fn discover_roundtrip_steps() -> Vec<String> {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K|matrix ...] [--strict] [--json PATH] [--canary] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW] [--confirm-suspect]\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K|matrix|paper ...] [--strict] [--json PATH] [--canary] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW] [--confirm-suspect]\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\

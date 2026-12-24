@@ -77,18 +77,18 @@ pub fn cases() -> Vec<BenchCase> {
     ]
 }
 
-const HOLDOUT_SEED: u64 = 0x4d41_5452_4958_3031;
+pub(crate) const HOLDOUT_SEED: u64 = 0x4d41_5452_4958_3031;
 
-struct SplitMix64 {
+pub(crate) struct SplitMix64 {
     state: u64,
 }
 
 impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut value = self.state;
         value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -96,7 +96,7 @@ impl SplitMix64 {
         value ^ (value >> 31)
     }
 
-    fn unit(&mut self) -> f64 {
+    pub(crate) fn unit(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1_u64 << 53) as f64
     }
 }
@@ -1019,12 +1019,12 @@ fn ssi_holdout_probes() -> Vec<SsiProbe> {
         .collect()
 }
 
-fn ssi_domain(u0: f64, u1: f64, v0: f64, v1: f64) -> Result<SurfaceDomain, String> {
+pub(crate) fn ssi_domain(u0: f64, u1: f64, v0: f64, v1: f64) -> Result<SurfaceDomain, String> {
     SurfaceDomain::new(u0, u1, v0, v1)
         .map_err(|error| format!("ssi surface domain is invalid: {error:?}"))
 }
 
-fn ssi_plane_patch(
+pub(crate) fn ssi_plane_patch(
     origin: [f64; 3],
     u: [f64; 3],
     v: [f64; 3],
@@ -1041,7 +1041,7 @@ fn ssi_plane_patch(
         .map_err(|error| format!("ssi plane patch rejected: {error:?}"))
 }
 
-fn ssi_bilinear_patch(rows: [[[f64; 3]; 2]; 2]) -> Result<GeneralSurfacePatch, String> {
+pub(crate) fn ssi_bilinear_patch(rows: [[[f64; 3]; 2]; 2]) -> Result<GeneralSurfacePatch, String> {
     let control_points = rows
         .into_iter()
         .map(|row| {
@@ -1171,7 +1171,7 @@ fn ssi_make_patches(probe: SsiProbe) -> Result<(GeneralSurfacePatch, GeneralSurf
     }
 }
 
-fn ssi_eval_patch(patch: &GeneralSurfacePatch, uv: Point2) -> Option<Point3> {
+pub(crate) fn ssi_eval_patch(patch: &GeneralSurfacePatch, uv: Point2) -> Option<Point3> {
     let surface = patch.surface();
     let knots_u = surface.knot_vector_u();
     let knots_v = surface.knot_vector_v();
