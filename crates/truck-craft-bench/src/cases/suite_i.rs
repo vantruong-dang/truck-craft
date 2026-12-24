@@ -1055,7 +1055,7 @@ pub(crate) fn v011_sphere(origin: [f64; 3], radius: f64) -> Result<Solid, String
     Solid::try_new(vec![shell]).map_err(|error| format!("sphere r={radius} is invalid: {error:?}"))
 }
 
-fn v011_torus(center: [f64; 3], major: f64, minor: f64) -> Result<Solid, String> {
+pub(crate) fn v011_torus(center: [f64; 3], major: f64, minor: f64) -> Result<Solid, String> {
     let origin = Point3::new(center[0], center[1], center[2]);
     let vertex = builder::vertex(Point3::new(center[0] + major, center[1], center[2] + minor));
     let wire: Wire = builder::revolve(

@@ -1,6 +1,7 @@
 //! Regression and performance diff between two benchmark JSON reports.
 
 use crate::PhaseTimings;
+use crate::scorecard::{ScorecardCase, render_scorecard, scorecard_rows};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use truck_craft_verify::FailureTriage;
@@ -658,6 +659,31 @@ fn render_rss_summary(
     output
 }
 
+fn scorecard_snapshot(
+    cases: &BTreeMap<String, CaseSnapshot>,
+    ssi: &BTreeMap<String, String>,
+) -> Vec<ScorecardCase> {
+    let cases = cases.iter().map(|(id, snapshot)| {
+        ScorecardCase::new(
+            id.clone(),
+            snapshot.outcome.clone(),
+            snapshot.detail.clone(),
+            snapshot.duration,
+            snapshot.peak_rss_mb,
+        )
+    });
+    let ssi = ssi.iter().map(|(id, outcome)| {
+        ScorecardCase::new(
+            format!("ssi/{id}"),
+            outcome.clone(),
+            String::new(),
+            None,
+            None,
+        )
+    });
+    cases.chain(ssi).collect()
+}
+
 fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
     let mut fixed: Vec<String> = Vec::new();
     let mut regressed: Vec<String> = Vec::new();
@@ -670,6 +696,8 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
     let mut base_has_bloat_fields = false;
     let mut rss_markdown: Option<String> = None;
     let mut filtered_perf = 0usize;
+    let mut scorecard_head: Vec<ScorecardCase> = Vec::new();
+    let mut scorecard_base: Vec<ScorecardCase> = Vec::new();
 
     if base.is_array() && head.is_array() {
         vertex_audit_table(
@@ -687,6 +715,8 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
         let mut head_oracles = BTreeMap::new();
         collect_outcomes(base, &mut base_cases, &mut base_ssi, &mut base_oracles);
         collect_outcomes(head, &mut head_cases, &mut head_ssi, &mut head_oracles);
+        scorecard_head = scorecard_snapshot(&head_cases, &head_ssi);
+        scorecard_base = scorecard_snapshot(&base_cases, &base_ssi);
         failure_clusters = collect_failure_clusters(&head_cases);
         let base_signatures: std::collections::BTreeSet<FailureSignature> =
             collect_failure_clusters(&base_cases).into_keys().collect();
@@ -786,7 +816,9 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
         }
     }
 
+    let scorecard = render_scorecard(&scorecard_rows(&scorecard_head, Some(&scorecard_base)));
     let mut output = String::new();
+    output.push_str(&scorecard);
     output.push_str("\n## Fixed\n\n");
     if fixed.is_empty() {
         output.push_str("_(none)_\n");
@@ -1424,6 +1456,67 @@ mod tests {
             legacy_report
                 .markdown
                 .contains("baseline lacks peak_rss_mb")
+        );
+    }
+
+    #[test]
+    fn diff_report_renders_paper_scorecard_with_legacy_baseline() {
+        let base = json!({
+            "cases": [{
+                "id": "i/brep410_steinmetz_union",
+                "outcome": "fail",
+                "detail": "invalid output shell",
+                "duration": {"secs": 0, "nanos": 10_000_000}
+            }],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let head = json!({
+            "cases": [
+                {
+                    "id": "i/brep410_steinmetz_union",
+                    "outcome": "pass",
+                    "detail": "",
+                    "duration": {"secs": 0, "nanos": 10_000_000}
+                },
+                {
+                    "id": "paper/paper1_inclusion_exclusion_curved",
+                    "outcome": "fail",
+                    "detail": "[SILENT_WRONG_BOUNDARY] bad boundary",
+                    "duration": {"secs": 0, "nanos": 20_000_000},
+                    "peak_rss_mb": 64.0
+                }
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let report = build_diff_report(&base, &head);
+        assert!(report.markdown.contains("## Paper Readiness Scorecard"));
+        assert!(report.markdown.contains(
+            "| Paper 1 (Hybrid Boolean) | 1/2 | 1 | 0 | 0 | 15.0 | 64.0 MiB | +1 (+1 new) |"
+        ));
+        let section = report
+            .markdown
+            .split("## Paper Readiness Scorecard")
+            .nth(1)
+            .unwrap_or("")
+            .split("## Fixed")
+            .next()
+            .unwrap_or("")
+            .lines()
+            .filter(|line| line.starts_with("| Paper ") && !line.starts_with("| Paper |"))
+            .count();
+        assert_eq!(section, 4);
+
+        let empty_base = json!({"cases": [], "oracles": [], "ssi_corpus": []});
+        let legacy_report = build_diff_report(&empty_base, &head);
+        assert!(legacy_report.markdown.contains(
+            "| Paper 1 (Hybrid Boolean) | 1/2 | 1 | 0 | 0 | 15.0 | 64.0 MiB | N/A (+2 new) |"
+        ));
+        assert!(
+            legacy_report
+                .markdown
+                .contains("| Paper 2 (NURBS SSI) | 0/0 | 0 | 0 | 0 | N/A | N/A | N/A |")
         );
     }
 }

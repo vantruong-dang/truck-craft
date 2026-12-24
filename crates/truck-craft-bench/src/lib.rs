@@ -13,6 +13,7 @@
 //! - `I` -- research-derived NURBS overlap and curved Boolean probes.
 //! - `M` -- MassingCraft architectural massing cases.
 //! - `K` -- multi-stage acid tests and tangent-contact probes across one body.
+//! - `paper` -- specification-driven Paper 1--4 red-team suites.
 //!
 //! Every case returns `Ok(())` only after the `Ok` result has passed the
 //! invariant checks in [`check::assert_valid_solid`] and the expected volume
@@ -26,6 +27,7 @@ mod diff;
 
 #[cfg(test)]
 mod metamorphic;
+pub mod scorecard;
 mod shelling_audit;
 mod ssi_corpus;
 mod ssi_nurbs;
@@ -36,6 +38,10 @@ pub use confirm::{
     CONFIRM_REPEATS, PerfConfirmation, confirm_report_suspects, confirmation_markdown,
 };
 pub use diff::{DiffReport, SeverePerfRegression, diff_files, diff_files_report};
+pub use scorecard::{
+    Paper, ScorecardCase, ScorecardRow, detail_si_positive, paper_tags, render_scorecard,
+    scorecard_cases, scorecard_rows,
+};
 
 use serde::Serialize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -75,6 +81,8 @@ pub enum Suite {
     K,
     /// Parameterized public and holdout family matrix.
     Matrix,
+    /// Specification-driven Paper 1--4 red-team suites.
+    Paper,
 }
 
 impl Suite {
@@ -93,6 +101,7 @@ impl Suite {
             Self::M => "M",
             Self::K => "K",
             Self::Matrix => "matrix",
+            Self::Paper => "paper",
         }
     }
 
@@ -111,6 +120,7 @@ impl Suite {
             Self::M => "MassingCraft architectural massing",
             Self::K => "Multi-stage acid tests",
             Self::Matrix => "Parameterized family matrix",
+            Self::Paper => "Specification-driven paper suites",
         }
     }
 
@@ -129,6 +139,7 @@ impl Suite {
             "M" => Some(Self::M),
             "K" => Some(Self::K),
             "MATRIX" => Some(Self::Matrix),
+            "PAPER" => Some(Self::Paper),
             _ => None,
         }
     }
@@ -309,6 +320,7 @@ pub fn all_cases() -> Vec<BenchCase> {
     cases.extend(cases::suite_m::cases());
     cases.extend(cases::suite_k::cases());
     cases.extend(cases::suite_matrix::cases());
+    cases.extend(cases::suite_paper::cases());
     cases
 }
 
@@ -665,6 +677,7 @@ pub fn run_all() -> Vec<CaseRecord> {
         Suite::M,
         Suite::K,
         Suite::Matrix,
+        Suite::Paper,
     ])
 }
 
@@ -722,6 +735,12 @@ pub fn tally(records: &[CaseRecord], suite: Suite) -> Tally {
 
 /// Formats records as a Markdown scoreboard.
 pub fn markdown_report(records: &[CaseRecord]) -> String {
+    markdown_report_with_ssi(records, &[])
+}
+
+/// Formats records and optional SSI corpus comparisons as a Markdown
+/// scoreboard with a trailing `## Paper Readiness Scorecard` table.
+pub fn markdown_report_with_ssi(records: &[CaseRecord], ssi_corpus: &[SsiCaseRecord]) -> String {
     let mut report = String::from(
         "| Case | Suite | Outcome | Time (ms) | Detail |\n| --- | --- | --- | ---: | --- |\n",
     );
@@ -741,6 +760,10 @@ pub fn markdown_report(records: &[CaseRecord]) -> String {
             detail
         ));
     }
+    let cases = scorecard_cases(records, ssi_corpus);
+    let rows = scorecard_rows(&cases, None);
+    report.push('\n');
+    report.push_str(&render_scorecard(&rows));
     report
 }
 
@@ -763,6 +786,7 @@ pub fn summary_report(records: &[CaseRecord]) -> String {
         Suite::M,
         Suite::K,
         Suite::Matrix,
+        Suite::Paper,
     ] {
         if !records.iter().any(|record| record.suite == suite) {
             continue;
@@ -965,5 +989,52 @@ mod tests {
             classify(Err("boom".to_owned())),
             (Outcome::Fail, "boom".to_owned())
         );
+    }
+
+    #[test]
+    fn parse_paper_suite_label_and_markdown_scorecard() {
+        assert_eq!(Suite::parse("paper"), Some(Suite::Paper));
+        assert_eq!(Suite::Paper.label(), "paper");
+        let records = vec![CaseRecord {
+            id: "paper/paper1_inclusion_exclusion_curved",
+            suite: Suite::Paper,
+            description: "paper",
+            outcome: Outcome::Pass,
+            detail: String::new(),
+            duration: Duration::from_millis(20),
+            output_face_count: None,
+            output_triangle_count: None,
+            zero_area_face_count: None,
+            phase_ms: None,
+            peak_rss_mb: Some(64.0),
+            minimized_repro: None,
+        }];
+        let markdown = markdown_report(&records);
+        assert!(markdown.contains("## Paper Readiness Scorecard"));
+        let section = markdown
+            .split("## Paper Readiness Scorecard")
+            .nth(1)
+            .unwrap_or("")
+            .lines()
+            .filter(|line| line.starts_with("| Paper ") && !line.starts_with("| Paper |"))
+            .count();
+        assert_eq!(section, 4);
+        assert!(
+            markdown
+                .contains("| Paper 1 (Hybrid Boolean) | 1/1 | 0 | 0 | 0 | 20.0 | 64.0 MiB | N/A |")
+        );
+        let ssi = vec![SsiCaseRecord {
+            id: "c1_cone_plane_ellipse".to_owned(),
+            family: "analytic".to_owned(),
+            outcome: "pass".to_owned(),
+            expected_branches: 1,
+            actual_branches: 1,
+            max_truth_deviation: None,
+            coverage_tolerance: None,
+            max_pcurve_gap: None,
+            detail: String::new(),
+        }];
+        let markdown = markdown_report_with_ssi(&records, &ssi);
+        assert!(markdown.contains("| Paper 2 (NURBS SSI) | 1/1 |"));
     }
 }
