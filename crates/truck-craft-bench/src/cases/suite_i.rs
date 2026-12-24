@@ -1505,6 +1505,10 @@ fn brep410_aslant_drill_turn90() -> Result<(), String> {
     let height = 10.0_f64;
     let length = 2.0 * ((height / 2.0 + radius * tilt.sin()) / tilt.cos() + 1.0);
     let center = [5.0_f64, 5.0, height / 2.0];
+    let cos_tilt = tilt.cos();
+    let expected_volume = 1000.0 - PI * radius * radius * height / cos_tilt;
+    let expected_area =
+        600.0 - 2.0 * PI * radius * radius / cos_tilt + 2.0 * PI * radius * height / cos_tilt;
     for (probe_index, turn_deg) in [90.0_f64, 89.999_91, 90.000_09].into_iter().enumerate() {
         let turn = turn_deg.to_radians();
         let axis = [tilt.sin() * turn.cos(), tilt.sin() * turn.sin(), tilt.cos()];
@@ -1527,8 +1531,8 @@ fn brep410_aslant_drill_turn90() -> Result<(), String> {
             &format!("brep410_aslant_drill_turn90_{probe_index}"),
             &solid,
             &MeasurementReference {
-                volume: Some(877.455_154_69),
-                surface_area: Some(702.742_310_765),
+                volume: Some(expected_volume),
+                surface_area: Some(expected_area),
                 centroid: None,
             },
             STEP_MEASUREMENT_TOLERANCE,
