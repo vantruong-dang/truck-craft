@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::*;
 use truck_craft_topology::{compress::*, *};
 
@@ -148,6 +150,101 @@ pub struct CompressedShellTessellation {
     pub shell: CompressedShell<Point3, PolylineCurve, Option<PolygonMesh>>,
     /// Isoparametric polylines grouped by face.
     pub face_isoparams: Vec<Vec<Vec<Point3>>>,
+}
+
+/// Triangle range owned by one B-Rep face in the merged tessellation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaceTriangleSpan<F> {
+    /// Source B-Rep face identifier.
+    pub face_id: F,
+    /// Triangle indices in the merged mesh.
+    pub tri_range: Range<usize>,
+}
+
+/// Polyline point range owned by one B-Rep edge in the edge tessellation table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgePolylineSpan<E> {
+    /// Source B-Rep edge identifier.
+    pub edge_id: E,
+    /// Point indices in the concatenated unique-edge polyline table.
+    pub point_range: Range<usize>,
+}
+
+/// Bijective face-to-triangle and edge-to-polyline spans for a meshed shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TessellationSpans<F, E> {
+    /// Face triangle spans in deterministic face order.
+    pub face_triangles: Vec<FaceTriangleSpan<F>>,
+    /// Edge polyline spans in deterministic first-seen edge order.
+    pub edge_polylines: Vec<EdgePolylineSpan<E>>,
+}
+
+/// Tessellated shell paired with its face and edge spans.
+#[derive(Clone, Debug)]
+pub struct TriangulationWithSpans<S> {
+    /// Tessellated shell geometry.
+    pub shell: Shell<Point3, PolylineCurve, Option<PolygonMesh>>,
+    /// Bijective face-triangle and edge-polyline spans.
+    pub spans: TessellationSpans<FaceId<S>, EdgeId<PolylineCurve>>,
+}
+
+/// Tessellates a shell and reports the bijective `FaceId ↔ TriangleRange`
+/// and `EdgeId ↔ PointRange` mapping in the merged output order.
+pub fn triangulate_with_spans<C, S>(
+    shell: &Shell<Point3, C, S>,
+    tolerance: f64,
+) -> TriangulationWithSpans<S>
+where
+    C: PolylineableCurve,
+    S: MeshableSurface,
+{
+    nonpositive_tolerance!(tolerance);
+    let face_ids: Vec<_> = shell.face_iter().map(|face| face.id()).collect();
+    let meshed = triangulation_with(
+        shell,
+        TessellationOptions {
+            tolerance,
+            ..Default::default()
+        },
+    );
+    let mut face_triangles = Vec::with_capacity(face_ids.len());
+    let mut triangle_cursor = 0usize;
+    for (face_id, face) in face_ids.into_iter().zip(meshed.face_iter()) {
+        let count = face
+            .surface()
+            .as_ref()
+            .map_or(0, |polygon| polygon.faces().triangle_iter().count());
+        let tri_range = triangle_cursor..triangle_cursor + count;
+        triangle_cursor += count;
+        face_triangles.push(FaceTriangleSpan { face_id, tri_range });
+    }
+    let mut edge_polylines = Vec::new();
+    let mut seen_edges = rustc_hash::FxHashSet::default();
+    let mut point_cursor = 0usize;
+    for face in meshed.face_iter() {
+        for wire in face.absolute_boundaries() {
+            for edge in wire.edge_iter() {
+                let edge_id = edge.id();
+                if !seen_edges.insert(edge_id) {
+                    continue;
+                }
+                let point_count = edge.curve().len();
+                let point_range = point_cursor..point_cursor + point_count;
+                point_cursor += point_count;
+                edge_polylines.push(EdgePolylineSpan {
+                    edge_id,
+                    point_range,
+                });
+            }
+        }
+    }
+    TriangulationWithSpans {
+        shell: meshed,
+        spans: TessellationSpans {
+            face_triangles,
+            edge_polylines,
+        },
+    }
 }
 
 /// Trait for converting tessellated shape into polygon.

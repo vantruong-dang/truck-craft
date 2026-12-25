@@ -6,7 +6,7 @@ use crate::filters::StructuringFilter;
 use array_macro::array;
 use handles::FixedVertexHandle;
 use itertools::{Either, Itertools};
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::{collections::hash_map::Entry, env, iter};
 use truck_craft_geometry::prelude::ParameterCurve;
 // `std::time::Instant::now()` panics on `wasm32-unknown-unknown`.
@@ -486,6 +486,49 @@ pub(super) fn by_search_parameter<S: MeshableSurface>(
     search_parameter_sp::<S>(100)(surface, point, hint)
 }
 
+fn uniform_edge_polyline<C: PolylineableCurve>(curve: &C, divisions: usize) -> PolylineCurve {
+    let (t0, t1) = curve.range_tuple();
+    let divisions = divisions.max(1);
+    PolylineCurve(
+        (0..=divisions)
+            .map(|index| curve.subs(t0 + (t1 - t0) * index as f64 / divisions as f64))
+            .collect(),
+    )
+}
+
+fn coarse_face_densification<C, S>(
+    shell: &Shell<Point3, C, S>,
+    tolerance: f64,
+) -> (HashSet<usize>, HashSet<EdgeId<C>>, usize)
+where
+    C: PolylineableCurve,
+    S: PreMeshableSurface,
+{
+    let mut candidate_faces = HashSet::default();
+    let mut marked_edges = HashSet::default();
+    let mut edge_divisions = 0usize;
+    for (face_idx, face) in shell.face_iter().enumerate() {
+        let edge_count = face
+            .absolute_boundaries()
+            .iter()
+            .map(|wire| wire.len())
+            .sum::<usize>();
+        let Some(divisions) =
+            mesh::adaptive::dense_grid_divisions(&face.surface(), edge_count, tolerance)
+        else {
+            continue;
+        };
+        candidate_faces.insert(face_idx);
+        edge_divisions = edge_divisions.max(divisions);
+        face.absolute_boundaries().iter().for_each(|wire| {
+            wire.edge_iter().for_each(|edge| {
+                marked_edges.insert(edge.id());
+            });
+        });
+    }
+    (candidate_faces, marked_edges, edge_divisions)
+}
+
 /// Tessellates faces.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn shell_tessellation<'a, C, S>(
@@ -498,11 +541,14 @@ where
     C: PolylineableCurve + 'a,
     S: PreMeshableSurface + 'a,
 {
+    let (candidate_faces, marked_edges, edge_divisions) =
+        coarse_face_densification(shell, tolerance);
     let vmap: HashMap<_, _> = shell
         .vertex_par_iter()
         .map(|v| (v.id(), v.mapped(Point3::clone)))
         .collect();
     let eset: HashMap<_, _> = shell.edge_par_iter().map(move |e| (e.id(), e)).collect();
+    let marked_edges_ref = &marked_edges;
     let edge_map: HashMap<_, _> = eset
         .into_par_iter()
         .map(move |(id, edge)| {
@@ -510,7 +556,11 @@ where
             let v0 = vmap.get(&edge.absolute_front().id()).unwrap();
             let v1 = vmap.get(&edge.absolute_back().id()).unwrap();
             let curve = edge.curve();
-            let poly = PolylineCurve::from_curve(&curve, curve.range_tuple(), tolerance);
+            let poly = if edge_divisions > 0 && marked_edges_ref.contains(&id) {
+                uniform_edge_polyline(&curve, edge_divisions)
+            } else {
+                PolylineCurve::from_curve(&curve, curve.range_tuple(), tolerance)
+            };
             // Spec 012 U4: `Edge::debug_new` is fallible now and this
             // `par_iter().map()` has no channel; `new_unchecked` is what the
             // release arm of `debug_new` already did.
@@ -540,7 +590,10 @@ where
             tolerance,
             &sp,
             primitive_config,
-            Some(face_idx),
+            FaceTessellationContext {
+                face_idx: Some(face_idx),
+                force_curvature: candidate_faces.contains(&face_idx),
+            },
         )
     };
     // Fan out by face only above a small threshold; tiny shells keep their
@@ -572,6 +625,8 @@ where
 {
     use truck_craft_core::entry_map::FxEntryMap as EntryMap;
     use truck_craft_topology::Vertex as TVertex;
+    let (candidate_faces, marked_edges, edge_divisions) =
+        coarse_face_densification(shell, tolerance);
     let mut vmap = EntryMap::new(
         move |v: &TVertex<Point3>| v.id(),
         move |v| v.mapped(Point3::clone),
@@ -584,7 +639,11 @@ where
             let vb = edge.absolute_back();
             let v1 = vmap.entry_or_insert(vb).clone();
             let curve = edge.curve();
-            let poly = PolylineCurve::from_curve(&curve, curve.range_tuple(), tolerance);
+            let poly = if edge_divisions > 0 && marked_edges.contains(&edge.id()) {
+                uniform_edge_polyline(&curve, edge_divisions)
+            } else {
+                PolylineCurve::from_curve(&curve, curve.range_tuple(), tolerance)
+            };
             // Spec 012 U4, as the parallel sibling above.
             Edge::new_unchecked(&v0, &v1, poly)
         },
@@ -612,7 +671,10 @@ where
             tolerance,
             &sp,
             primitive_config,
-            Some(face_idx),
+            FaceTessellationContext {
+                face_idx: Some(face_idx),
+                force_curvature: candidate_faces.contains(&face_idx),
+            },
         )
     };
     shell.face_iter().enumerate().map(create_face).collect()
@@ -1202,6 +1264,12 @@ where
     }
 }
 
+#[derive(Clone, Copy)]
+struct FaceTessellationContext {
+    face_idx: Option<usize>,
+    force_curvature: bool,
+}
+
 fn shell_create_polygon<S: PreMeshableSurface>(
     surface: &S,
     wires: Vec<Wire<Point3, PolylineCurve>>,
@@ -1209,8 +1277,12 @@ fn shell_create_polygon<S: PreMeshableSurface>(
     tolerance: f64,
     sp: impl SP<S>,
     primitive_config: TessellationPrimitiveOptions,
-    face_idx: Option<usize>,
+    context: FaceTessellationContext,
 ) -> Face<Point3, PolylineCurve, Option<PolygonMesh>> {
+    let FaceTessellationContext {
+        face_idx,
+        force_curvature,
+    } = context;
     // Fast path: untrimmed face with bounded surface domain.
     let is_untrimmed = wires.iter().all(|w| w.is_empty());
     let polygon = if is_untrimmed {
@@ -1235,12 +1307,13 @@ fn shell_create_polygon<S: PreMeshableSurface>(
             .collect::<Option<Vec<_>>>();
         preboundary.map(|preboundary| {
             let boundary = PolyBoundary::new(preboundary, &surface, tolerance);
-            trimming_tessellation(
+            mesh::trimming_tessellation_with_curvature(
                 surface,
                 &boundary,
                 tolerance,
                 primitive_config,
                 face_idx.unwrap_or(usize::MAX),
+                force_curvature,
             )
         })
     };

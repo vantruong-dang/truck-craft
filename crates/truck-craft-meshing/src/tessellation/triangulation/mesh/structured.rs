@@ -113,11 +113,12 @@ pub(super) fn try_structured_tessellation<S>(
     polyboundary: &PolyBoundary,
     tolerance: f64,
     face_idx: usize,
+    force_curvature: bool,
 ) -> Option<PolygonMesh>
 where
     S: PreMeshableSurface,
 {
-    if surface_is_nearly_planar(surface, polyboundary) {
+    if !force_curvature && surface_is_nearly_planar(surface, polyboundary) {
         return None;
     }
     let range = (
