@@ -1,12 +1,12 @@
 //! Mutation sanity checks proving the verification oracles reject broken outputs.
 
-use truck_craft_geometry::prelude::{Line, Point3};
-use truck_craft_topology::{Edge, Face, Vertex, wire};
+use truck_craft_geometry::prelude::{Line, Plane, Point3};
+use truck_craft_topology::{Edge, Face, Shell, Vertex, wire};
 use truck_craft_verify::{
     BoundaryCandidate, FailureTriage, METAMORPHIC_EULER_DEGREES, MeasurementReference,
     MetamorphicTransform, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, antipodal_winding_report,
-    audit_fail_closed_sweep, audit_measurements, audit_winding_purity, measure_triangle_mesh,
-    zero_area_face_count,
+    audit_fail_closed_sweep, audit_fillet_c1_tangency, audit_measurements, audit_winding_purity,
+    measure_triangle_mesh, zero_area_face_count,
 };
 
 fn cube_mesh() -> TriangleMesh {
@@ -213,4 +213,49 @@ fn mutation_08_all_faces_flipped_is_caught_as_inverted_shell() {
         report.primary_signature(),
         Some(FailureTriage::InvertedShell)
     );
+}
+
+#[test]
+fn mutation_09_broken_fillet_tangency_is_caught() {
+    fn strip_shell(tilt: f64) -> Shell<Point3, Line<Point3>, Plane> {
+        let points = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, tilt),
+            Point3::new(10.0, 0.0, tilt),
+        ];
+        let vertices = Vertex::from_points(points);
+        let shared = Edge::new(&vertices[0], &vertices[1], Line(points[0], points[1]));
+        let edge =
+            |a: usize, b: usize| Edge::new(&vertices[a], &vertices[b], Line(points[a], points[b]));
+        let face0 = Face::new(
+            vec![wire![&shared, &edge(1, 2), &edge(2, 3), &edge(3, 0),]],
+            Plane::new(points[0], points[1], points[2]),
+        );
+        let face1 = Face::new(
+            vec![wire![&shared, &edge(1, 4), &edge(4, 5), &edge(5, 0),]],
+            Plane::new(points[0], points[1], points[4]),
+        );
+        vec![face0, face1].into()
+    }
+
+    let clean = strip_shell(0.0);
+    let clean_report =
+        audit_fillet_c1_tangency(std::slice::from_ref(&clean), 8, 0.035, |_: &Plane| true);
+    assert!(
+        clean_report.passed(),
+        "tangent strip must pass C1 audit: {clean_report:?}"
+    );
+    let broken = strip_shell(4.0);
+    let report =
+        audit_fillet_c1_tangency(std::slice::from_ref(&broken), 8, 0.035, |_: &Plane| true);
+    assert!(
+        !report.passed(),
+        "broken-angle fillet face was not caught: {report:?}"
+    );
+    assert_eq!(report.edges, 1);
+    assert!(report.violating_edges > 0, "{report:?}");
+    assert!(report.max_angle_radians > 0.1, "{report:?}");
 }

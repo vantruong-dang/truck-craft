@@ -404,196 +404,6 @@ fn cross(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tetrahedron() -> TriangleMesh {
-        TriangleMesh {
-            vertices: vec![
-                [0.0, 0.0, 0.0],
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [0.0, 0.0, 1.0],
-            ],
-            triangles: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
-        }
-    }
-
-    fn reversed(mesh: &TriangleMesh) -> TriangleMesh {
-        TriangleMesh {
-            vertices: mesh.vertices.clone(),
-            triangles: mesh
-                .triangles
-                .iter()
-                .map(|triangle| [triangle[0], triangle[2], triangle[1]])
-                .collect(),
-        }
-    }
-
-    fn nested(inner_scale: f64) -> TriangleMesh {
-        let outer = tetrahedron();
-        let center = [0.25, 0.25, 0.25];
-        let offset = outer.vertices.len();
-        let mut mesh = outer.clone();
-        mesh.vertices.extend(outer.vertices.iter().map(|point| {
-            std::array::from_fn(|axis| center[axis] + inner_scale * (point[axis] - center[axis]))
-        }));
-        mesh.triangles.extend(
-            outer
-                .triangles
-                .iter()
-                .map(|[a, b, c]| [a + offset, b + offset, c + offset]),
-        );
-        mesh
-    }
-
-    fn assert_near(actual: f64, expected: f64, tolerance: f64) {
-        assert!(
-            (actual - expected).abs() <= tolerance,
-            "{actual} is not within {tolerance} of {expected}"
-        );
-    }
-
-    #[test]
-    fn scale_relative_tolerance_refines_small_parts_only() {
-        // A 0.113 mm detail: 1e-3 of its extent instead of a 12% absolute chord.
-        let small = scale_relative_tolerance(0.113);
-        assert!((small - 1.13e-4).abs() < 1.0e-7, "{small}");
-        // Large parts keep the old strict 0.01 mm cap.
-        assert_eq!(scale_relative_tolerance(100.0), 1.0e-2);
-        // Tiny or invalid extents fall back to the micrometre floor.
-        assert_eq!(scale_relative_tolerance(1.0e-9), 1.0e-6);
-        assert_eq!(scale_relative_tolerance(f64::NAN), 1.0e-2);
-    }
-
-    #[test]
-    fn winding_stays_integral_across_ten_orders_of_scale() {
-        let base = tetrahedron();
-        let mut scale = 1.0e-5;
-        while scale <= 1.0e5 {
-            let mesh = TriangleMesh {
-                vertices: base
-                    .vertices
-                    .iter()
-                    .map(|point| point.map(|coordinate| coordinate * scale))
-                    .collect(),
-                triangles: base.triangles.clone(),
-            };
-            let inside = [0.25 * scale, 0.25 * scale, 0.25 * scale];
-            let outside = [5.0 * scale, 5.0 * scale, 5.0 * scale];
-            let inside_winding = generalized_winding_number(&mesh, inside);
-            let outside_winding = generalized_winding_number(&mesh, outside);
-            assert!(
-                (inside_winding - 1.0).abs() < 0.05,
-                "scale {scale:e}: inside winding {inside_winding}"
-            );
-            assert!(
-                outside_winding.abs() < 0.05,
-                "scale {scale:e}: outside winding {outside_winding}"
-            );
-            // A point just off a face, an edge and a vertex, plus the
-            // antipode of the interior point: finite and never outside the
-            // [0, 1] range of one shell (an integer sign flip would show).
-            let face_probe = [scale / 3.0, scale / 3.0, scale / 3.0 + 1.0e-3 * scale];
-            let edge_probe = [0.5 * scale, 0.5 * scale, 1.0e-3 * scale];
-            let vertex_probe = [scale * 1.001, 1.0e-3 * scale, 1.0e-3 * scale];
-            let antipode = [-inside[0], -inside[1], -inside[2]];
-            for probe in [face_probe, edge_probe, vertex_probe, antipode] {
-                let winding = generalized_winding_number(&mesh, probe);
-                assert!(
-                    winding.is_finite(),
-                    "scale {scale:e}: probe {probe:?} is not finite"
-                );
-                assert!(
-                    (-0.05..=1.05).contains(&winding),
-                    "scale {scale:e}: probe {probe:?} flipped to {winding}"
-                );
-            }
-            // Crossing the face must not reverse the winding order.
-            let inward = generalized_winding_number(
-                &mesh,
-                [scale / 3.0, scale / 3.0, scale / 3.0 - 1.0e-3 * scale],
-            );
-            let outward = generalized_winding_number(&mesh, face_probe);
-            assert!(
-                inward + 0.05 >= outward,
-                "scale {scale:e}: winding reverses across a face ({inward} < {outward})"
-            );
-            scale *= 10.0;
-        }
-    }
-
-    #[test]
-    fn valid_tetrahedron_has_unit_winding_inside_and_zero_outside() {
-        let mesh = tetrahedron();
-        assert_near(
-            generalized_winding_number(&mesh, [0.25, 0.25, 0.25]),
-            1.0,
-            1.0e-12,
-        );
-        assert_near(
-            generalized_winding_number(&mesh, [5.0, 5.0, 5.0]),
-            0.0,
-            1.0e-12,
-        );
-        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
-        assert!(report.is_consistent(0.05), "{report:?}");
-        assert_eq!(report.flipped_samples, 0);
-        assert_eq!(report.open_samples, 0);
-        assert_eq!(report.nested_samples, 0);
-        assert_near(report.min_winding, 0.0, 1.0e-12);
-        assert_near(report.max_winding, 1.0, 1.0e-12);
-    }
-
-    #[test]
-    fn flipped_shell_reports_negative_winding() {
-        let mesh = reversed(&tetrahedron());
-        assert_near(
-            generalized_winding_number(&mesh, [0.25, 0.25, 0.25]),
-            -1.0,
-            1.0e-12,
-        );
-        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
-        assert!(report.flipped_samples > 0, "{report:?}");
-        assert!(report.min_winding < -0.5, "{report:?}");
-        assert!(!report.is_consistent(0.05));
-    }
-
-    #[test]
-    fn open_shell_is_flagged_by_non_integer_winding() {
-        let mut mesh = tetrahedron();
-        mesh.triangles.pop();
-        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
-        assert!(report.open_samples > 0, "{report:?}");
-        assert!(report.max_integer_defect > 0.05, "{report:?}");
-        assert!(!report.is_consistent(0.05));
-    }
-
-    #[test]
-    fn single_inverted_face_is_flagged() {
-        let mut mesh = tetrahedron();
-        mesh.triangles[3].swap(1, 2);
-        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
-        assert!(report.max_integer_defect > 0.05, "{report:?}");
-        assert!(!report.is_consistent(0.05));
-    }
-
-    #[test]
-    fn nested_shells_exceed_unit_winding() {
-        let mesh = nested(0.5);
-        assert_near(
-            generalized_winding_number(&mesh, [0.25, 0.25, 0.25]),
-            2.0,
-            1.0e-12,
-        );
-        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
-        assert!(report.nested_samples > 0, "{report:?}");
-        assert!(report.max_winding > 1.5, "{report:?}");
-        assert!(!report.is_consistent(0.05));
-    }
-}
-
 /// Deterministic winding-field purity report for one closed mesh.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct WindingPurityReport {
@@ -816,4 +626,194 @@ pub fn audit_winding_purity(mesh: &TriangleMesh, seed: u64) -> WindingPurityRepo
         }
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tetrahedron() -> TriangleMesh {
+        TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+        }
+    }
+
+    fn reversed(mesh: &TriangleMesh) -> TriangleMesh {
+        TriangleMesh {
+            vertices: mesh.vertices.clone(),
+            triangles: mesh
+                .triangles
+                .iter()
+                .map(|triangle| [triangle[0], triangle[2], triangle[1]])
+                .collect(),
+        }
+    }
+
+    fn nested(inner_scale: f64) -> TriangleMesh {
+        let outer = tetrahedron();
+        let center = [0.25, 0.25, 0.25];
+        let offset = outer.vertices.len();
+        let mut mesh = outer.clone();
+        mesh.vertices.extend(outer.vertices.iter().map(|point| {
+            std::array::from_fn(|axis| center[axis] + inner_scale * (point[axis] - center[axis]))
+        }));
+        mesh.triangles.extend(
+            outer
+                .triangles
+                .iter()
+                .map(|[a, b, c]| [a + offset, b + offset, c + offset]),
+        );
+        mesh
+    }
+
+    fn assert_near(actual: f64, expected: f64, tolerance: f64) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{actual} is not within {tolerance} of {expected}"
+        );
+    }
+
+    #[test]
+    fn scale_relative_tolerance_refines_small_parts_only() {
+        // A 0.113 mm detail: 1e-3 of its extent instead of a 12% absolute chord.
+        let small = scale_relative_tolerance(0.113);
+        assert!((small - 1.13e-4).abs() < 1.0e-7, "{small}");
+        // Large parts keep the old strict 0.01 mm cap.
+        assert_eq!(scale_relative_tolerance(100.0), 1.0e-2);
+        // Tiny or invalid extents fall back to the micrometre floor.
+        assert_eq!(scale_relative_tolerance(1.0e-9), 1.0e-6);
+        assert_eq!(scale_relative_tolerance(f64::NAN), 1.0e-2);
+    }
+
+    #[test]
+    fn winding_stays_integral_across_ten_orders_of_scale() {
+        let base = tetrahedron();
+        let mut scale = 1.0e-5;
+        while scale <= 1.0e5 {
+            let mesh = TriangleMesh {
+                vertices: base
+                    .vertices
+                    .iter()
+                    .map(|point| point.map(|coordinate| coordinate * scale))
+                    .collect(),
+                triangles: base.triangles.clone(),
+            };
+            let inside = [0.25 * scale, 0.25 * scale, 0.25 * scale];
+            let outside = [5.0 * scale, 5.0 * scale, 5.0 * scale];
+            let inside_winding = generalized_winding_number(&mesh, inside);
+            let outside_winding = generalized_winding_number(&mesh, outside);
+            assert!(
+                (inside_winding - 1.0).abs() < 0.05,
+                "scale {scale:e}: inside winding {inside_winding}"
+            );
+            assert!(
+                outside_winding.abs() < 0.05,
+                "scale {scale:e}: outside winding {outside_winding}"
+            );
+            // A point just off a face, an edge and a vertex, plus the
+            // antipode of the interior point: finite and never outside the
+            // [0, 1] range of one shell (an integer sign flip would show).
+            let face_probe = [scale / 3.0, scale / 3.0, scale / 3.0 + 1.0e-3 * scale];
+            let edge_probe = [0.5 * scale, 0.5 * scale, 1.0e-3 * scale];
+            let vertex_probe = [scale * 1.001, 1.0e-3 * scale, 1.0e-3 * scale];
+            let antipode = [-inside[0], -inside[1], -inside[2]];
+            for probe in [face_probe, edge_probe, vertex_probe, antipode] {
+                let winding = generalized_winding_number(&mesh, probe);
+                assert!(
+                    winding.is_finite(),
+                    "scale {scale:e}: probe {probe:?} is not finite"
+                );
+                assert!(
+                    (-0.05..=1.05).contains(&winding),
+                    "scale {scale:e}: probe {probe:?} flipped to {winding}"
+                );
+            }
+            // Crossing the face must not reverse the winding order.
+            let inward = generalized_winding_number(
+                &mesh,
+                [scale / 3.0, scale / 3.0, scale / 3.0 - 1.0e-3 * scale],
+            );
+            let outward = generalized_winding_number(&mesh, face_probe);
+            assert!(
+                inward + 0.05 >= outward,
+                "scale {scale:e}: winding reverses across a face ({inward} < {outward})"
+            );
+            scale *= 10.0;
+        }
+    }
+
+    #[test]
+    fn valid_tetrahedron_has_unit_winding_inside_and_zero_outside() {
+        let mesh = tetrahedron();
+        assert_near(
+            generalized_winding_number(&mesh, [0.25, 0.25, 0.25]),
+            1.0,
+            1.0e-12,
+        );
+        assert_near(
+            generalized_winding_number(&mesh, [5.0, 5.0, 5.0]),
+            0.0,
+            1.0e-12,
+        );
+        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
+        assert!(report.is_consistent(0.05), "{report:?}");
+        assert_eq!(report.flipped_samples, 0);
+        assert_eq!(report.open_samples, 0);
+        assert_eq!(report.nested_samples, 0);
+        assert_near(report.min_winding, 0.0, 1.0e-12);
+        assert_near(report.max_winding, 1.0, 1.0e-12);
+    }
+
+    #[test]
+    fn flipped_shell_reports_negative_winding() {
+        let mesh = reversed(&tetrahedron());
+        assert_near(
+            generalized_winding_number(&mesh, [0.25, 0.25, 0.25]),
+            -1.0,
+            1.0e-12,
+        );
+        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
+        assert!(report.flipped_samples > 0, "{report:?}");
+        assert!(report.min_winding < -0.5, "{report:?}");
+        assert!(!report.is_consistent(0.05));
+    }
+
+    #[test]
+    fn open_shell_is_flagged_by_non_integer_winding() {
+        let mut mesh = tetrahedron();
+        mesh.triangles.pop();
+        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
+        assert!(report.open_samples > 0, "{report:?}");
+        assert!(report.max_integer_defect > 0.05, "{report:?}");
+        assert!(!report.is_consistent(0.05));
+    }
+
+    #[test]
+    fn single_inverted_face_is_flagged() {
+        let mut mesh = tetrahedron();
+        mesh.triangles[3].swap(1, 2);
+        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
+        assert!(report.max_integer_defect > 0.05, "{report:?}");
+        assert!(!report.is_consistent(0.05));
+    }
+
+    #[test]
+    fn nested_shells_exceed_unit_winding() {
+        let mesh = nested(0.5);
+        assert_near(
+            generalized_winding_number(&mesh, [0.25, 0.25, 0.25]),
+            2.0,
+            1.0e-12,
+        );
+        let report = antipodal_winding_report(&mesh, 1.0e-4, 64);
+        assert!(report.nested_samples > 0, "{report:?}");
+        assert!(report.max_winding > 1.5, "{report:?}");
+        assert!(!report.is_consistent(0.05));
+    }
 }
