@@ -709,10 +709,9 @@ pub fn intersect_surface_patches_with_budget(
             // node. Genuine isolated tangencies have no enclosing closed loop
             // and are kept.
             nearest > point_tolerance
-                && !raw_branches.iter().any(|branch| {
-                    point_inside_closed_branch_uv(point.uv_a, branch)
-                        || point_inside_closed_branch_uv(point.uv_b, branch)
-                })
+                && !raw_branches
+                    .iter()
+                    .any(|branch| point_inside_closed_branch_uv(point.uv_a, point.uv_b, branch))
         })
         .collect();
     let branch_touch_tolerance = scene_scale * 1.0e-2;
@@ -1250,17 +1249,25 @@ fn point_segment_distance(point: Point3, start: Point3, end: Point3) -> f64 {
     (point - (start + direction * parameter)).magnitude()
 }
 
-/// Whether `point` lies strictly inside the closed parameter-space polygon of
-/// one traced branch, using that branch's first surface parameterization.
-fn point_inside_closed_branch_uv(point: Point2, branch: &RawBranch) -> bool {
-    if !branch.closed || branch.nodes.len() < 3 {
-        return false;
-    }
+/// Whether the point lies strictly inside the closed parameter-space polygon
+/// of one traced branch on both surfaces.
+fn point_inside_closed_branch_uv(point_a: Point2, point_b: Point2, branch: &RawBranch) -> bool {
+    branch.closed
+        && branch.nodes.len() >= 3
+        && point_inside_branch_uv(point_a, branch, false)
+        && point_inside_branch_uv(point_b, branch, true)
+}
+
+fn point_inside_branch_uv(point: Point2, branch: &RawBranch, second_surface: bool) -> bool {
     let mut inside = false;
     let mut previous = branch.nodes.len() - 1;
     for (index, node) in branch.nodes.iter().enumerate() {
-        let current = node.uv_a;
-        let last = branch.nodes[previous].uv_a;
+        let previous_node = &branch.nodes[previous];
+        let (current, last) = if second_surface {
+            (node.uv_b, previous_node.uv_b)
+        } else {
+            (node.uv_a, previous_node.uv_a)
+        };
         let crosses = (current.y > point.y) != (last.y > point.y);
         if crosses {
             let crossing_x =
