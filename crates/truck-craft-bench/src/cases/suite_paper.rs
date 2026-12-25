@@ -133,9 +133,19 @@ pub fn cases() -> Vec<BenchCase> {
             paper4_thin_walls_analytic
         ),
         case!(
-            "paper4_thin_walls_curved",
-            "Paper 4: concentric thin walls 1e-2, 1e-3 and 1e-4 on torus and NURBS",
-            paper4_thin_walls_curved
+            "paper4_thin_walls_torus",
+            "Paper 4: concentric thin walls 1e-2, 1e-3 and 1e-4 on torus",
+            paper4_thin_walls_torus
+        ),
+        case!(
+            "paper4_thin_walls_nurbs",
+            "Paper 4: concentric thin walls 1e-2, 1e-3 and 1e-4 on NURBS wavy block",
+            paper4_thin_walls_nurbs
+        ),
+        case!(
+            "paper4_tessellation_face_spans",
+            "Paper 4: adaptive tessellation FaceTriangleSpan coverage and 1-vs-4-thread bit-exactness",
+            paper4_tessellation_face_spans
         ),
         case!(
             "paper4_sliver_faces",
@@ -1874,8 +1884,164 @@ fn paper4_thin_walls_analytic() -> Result<(), String> {
     paper4_thin_walls(&[ThinWallShape::Sphere, ThinWallShape::Cylinder])
 }
 
-fn paper4_thin_walls_curved() -> Result<(), String> {
-    paper4_thin_walls(&[ThinWallShape::Torus, ThinWallShape::Nurbs])
+fn paper4_thin_walls_torus() -> Result<(), String> {
+    paper4_thin_walls(&[ThinWallShape::Torus])
+}
+
+fn paper4_thin_walls_nurbs() -> Result<(), String> {
+    paper4_thin_walls(&[ThinWallShape::Nurbs])
+}
+
+fn paper4_hash_u64(hash: &mut u64, value: u64) {
+    *hash ^= value;
+    *hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+}
+
+fn paper4_mesh_bit_hash(mesh: &PolygonMesh) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    for point in mesh.positions() {
+        for coordinate in [point.x, point.y, point.z] {
+            paper4_hash_u64(&mut hash, coordinate.to_bits());
+        }
+    }
+    for normal in mesh.normals() {
+        for coordinate in [normal.x, normal.y, normal.z] {
+            paper4_hash_u64(&mut hash, coordinate.to_bits());
+        }
+    }
+    for uv in mesh.uv_coords() {
+        for coordinate in [uv.x, uv.y] {
+            paper4_hash_u64(&mut hash, coordinate.to_bits());
+        }
+    }
+    for triangle in mesh.faces().triangle_iter() {
+        for vertex in triangle {
+            paper4_hash_u64(&mut hash, vertex.pos as u64);
+        }
+    }
+    hash
+}
+
+fn paper4_spans_bit_hash<F, E>(spans: &TessellationSpans<F, E>) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    for span in &spans.face_triangles {
+        paper4_hash_u64(&mut hash, span.tri_range.start as u64);
+        paper4_hash_u64(&mut hash, span.tri_range.end as u64);
+    }
+    for span in &spans.edge_polylines {
+        paper4_hash_u64(&mut hash, span.point_range.start as u64);
+        paper4_hash_u64(&mut hash, span.point_range.end as u64);
+    }
+    hash
+}
+
+fn paper4_validate_triangle_spans(
+    result: &TriangulationWithSpans<Surface>,
+    shell: &Shell,
+) -> Result<(), String> {
+    let polygon = result.shell.to_polygon();
+    let total_triangles = polygon.faces().triangle_iter().count();
+    let expected_ids: Vec<_> = shell.face_iter().map(|face| face.id()).collect();
+    if total_triangles == 0 {
+        return Err("paper4 face spans: tessellation produced no triangles".to_owned());
+    }
+    if result.spans.face_triangles.len() != expected_ids.len() {
+        return Err(format!(
+            "paper4 face spans: got {} spans for {} faces",
+            result.spans.face_triangles.len(),
+            expected_ids.len()
+        ));
+    }
+    let mut coverage = vec![0u8; total_triangles];
+    let mut cursor = 0usize;
+    for (index, span) in result.spans.face_triangles.iter().enumerate() {
+        if span.face_id != expected_ids[index] {
+            return Err(format!(
+                "paper4 face spans: span {index} carries the wrong face id"
+            ));
+        }
+        if span.tri_range.start != cursor {
+            return Err(format!(
+                "paper4 face spans: span {index} starts at {} after cursor {cursor} (gap or overlap)",
+                span.tri_range.start
+            ));
+        }
+        if span.tri_range.end < span.tri_range.start || span.tri_range.end > total_triangles {
+            return Err(format!(
+                "paper4 face spans: span {index} range {:?} exceeds total {total_triangles}",
+                span.tri_range
+            ));
+        }
+        for triangle in span.tri_range.clone() {
+            if coverage[triangle] != 0 {
+                return Err(format!(
+                    "paper4 face spans: triangle {triangle} is covered more than once"
+                ));
+            }
+            coverage[triangle] = 1;
+        }
+        cursor = span.tri_range.end;
+    }
+    if cursor != total_triangles {
+        return Err(format!(
+            "paper4 face spans: spans end at {cursor}, total triangles {total_triangles}"
+        ));
+    }
+    if let Some(missing) = coverage.iter().position(|covered| *covered != 1) {
+        return Err(format!(
+            "paper4 face spans: triangle {missing} is not covered by any face span"
+        ));
+    }
+    Ok(())
+}
+
+fn paper4_tessellation_face_spans() -> Result<(), String> {
+    let solid = wavy_block([0.0, 0.0, 0.0], 4.0, 0.05, 1.0)?;
+    let shell = solid
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| "paper4 face spans: wavy block has no boundary shell".to_owned())?;
+    let tolerance = 0.01_f64;
+    let single = triangulate_with_spans(&shell, tolerance);
+    paper4_validate_triangle_spans(&single, &shell)?;
+    let single_mesh = single.shell.to_polygon();
+    let single_mesh_hash = paper4_mesh_bit_hash(&single_mesh);
+    let single_spans_hash = paper4_spans_bit_hash(&single.spans);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .map_err(|error| {
+                format!("paper4 face spans: could not build 4-thread pool: {error}")
+            })?;
+        let multi = pool.install(|| triangulate_with_spans(&shell, tolerance));
+        paper4_validate_triangle_spans(&multi, &shell)?;
+        let multi_mesh = multi.shell.to_polygon();
+        if paper4_mesh_bit_hash(&multi_mesh) != single_mesh_hash
+            || paper4_spans_bit_hash(&multi.spans) != single_spans_hash
+        {
+            return Err(
+                "paper4 face spans: 1-thread and 4-thread tessellations are not bit-exact"
+                    .to_owned(),
+            );
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let repeat = triangulate_with_spans(&shell, tolerance);
+        paper4_validate_triangle_spans(&repeat, &shell)?;
+        let repeat_mesh = repeat.shell.to_polygon();
+        if paper4_mesh_bit_hash(&repeat_mesh) != single_mesh_hash
+            || paper4_spans_bit_hash(&repeat.spans) != single_spans_hash
+        {
+            return Err(
+                "paper4 face spans: repeated wasm tessellations are not bit-exact".to_owned(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn paper4_sliver_face_probe() -> Result<(), String> {
