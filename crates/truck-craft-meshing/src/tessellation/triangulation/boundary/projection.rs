@@ -143,6 +143,12 @@ fn orient_boundary_to_edge<C, S>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProjectionPolicy<'a> {
+    attempt: &'a str,
+    repair_collapsed_pole: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 pub(in crate::tessellation::triangulation) struct PolyBoundaryPiece(
     pub(in crate::tessellation::triangulation) Vec<SurfacePoint>,
@@ -571,8 +577,12 @@ impl PolyBoundaryPiece {
         start: usize,
         initial_uv: Option<(f64, f64)>,
         tolerance: f64,
-        attempt: &str,
+        policy: ProjectionPolicy<'_>,
     ) -> Option<Vec<SurfacePoint>> {
+        let ProjectionPolicy {
+            attempt,
+            repair_collapsed_pole,
+        } = policy;
         let mut initial_uv = initial_uv;
         let total = boundary.len();
         boundary
@@ -636,15 +646,35 @@ impl PolyBoundaryPiece {
                     .map(|(u, v)| {
                         let points = if let Some((u0, v0)) = *previous {
                             if !u0.near(&u) && surface.derivative_u(u0, v0).so_small() {
-                                vec![
-                                    SurfacePoint::from((Point2::new(u, v0), pt)),
-                                    SurfacePoint::from((Point2::new(u, v), pt)),
-                                ]
+                                if repair_collapsed_pole {
+                                    let collapsed_uv = Point2::new(u, v0);
+                                    let collapsed_point =
+                                        surface.evaluate(collapsed_uv.x, collapsed_uv.y);
+                                    vec![
+                                        SurfacePoint::from((collapsed_uv, collapsed_point)),
+                                        SurfacePoint::from((Point2::new(u, v), pt)),
+                                    ]
+                                } else {
+                                    vec![
+                                        SurfacePoint::from((Point2::new(u, v0), pt)),
+                                        SurfacePoint::from((Point2::new(u, v), pt)),
+                                    ]
+                                }
                             } else if !v0.near(&v) && surface.derivative_v(u0, v0).so_small() {
-                                vec![
-                                    SurfacePoint::from((Point2::new(u0, v), pt)),
-                                    SurfacePoint::from((Point2::new(u, v), pt)),
-                                ]
+                                if repair_collapsed_pole {
+                                    let collapsed_uv = Point2::new(u0, v);
+                                    let collapsed_point =
+                                        surface.evaluate(collapsed_uv.x, collapsed_uv.y);
+                                    vec![
+                                        SurfacePoint::from((collapsed_uv, collapsed_point)),
+                                        SurfacePoint::from((Point2::new(u, v), pt)),
+                                    ]
+                                } else {
+                                    vec![
+                                        SurfacePoint::from((Point2::new(u0, v), pt)),
+                                        SurfacePoint::from((Point2::new(u, v), pt)),
+                                    ]
+                                }
                             } else {
                                 vec![SurfacePoint::from((Point2::new(u, v), pt))]
                             }
@@ -677,6 +707,7 @@ impl PolyBoundaryPiece {
         wire: impl Iterator<Item = PolylineCurve>,
         sp: impl SP<S>,
         tolerance: f64,
+        repair_collapsed_poles: bool,
     ) -> Option<Self> {
         let (urange, vrange) = surface.try_range_tuple();
         let (bdry3d, candidate_starts) = wire.fold(
@@ -693,7 +724,19 @@ impl PolyBoundaryPiece {
         if bdry3d.is_empty() {
             return None;
         }
-        let projected = Self::project_loop(surface, &bdry3d, &sp, 0, None, tolerance, "head")
+        let head_policy = ProjectionPolicy {
+            attempt: "head",
+            repair_collapsed_pole: repair_collapsed_poles,
+        };
+        let edge_policy = ProjectionPolicy {
+            attempt: "edge-seed",
+            repair_collapsed_pole: repair_collapsed_poles,
+        };
+        let brute_policy = ProjectionPolicy {
+            attempt: "brute-seed",
+            repair_collapsed_pole: repair_collapsed_poles,
+        };
+        let projected = Self::project_loop(surface, &bdry3d, &sp, 0, None, tolerance, head_policy)
             .or_else(|| {
                 candidate_starts
                     .into_iter()
@@ -713,7 +756,7 @@ impl PolyBoundaryPiece {
                             start,
                             Some(uv),
                             tolerance,
-                            "edge-seed",
+                            edge_policy,
                         )
                     })
                     .or_else(|| {
@@ -736,7 +779,7 @@ impl PolyBoundaryPiece {
                                     start,
                                     Some(uv),
                                     tolerance,
-                                    "brute-seed",
+                                    brute_policy,
                                 )
                             })
                     })

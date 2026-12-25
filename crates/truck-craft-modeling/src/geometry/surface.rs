@@ -70,6 +70,15 @@ macro_rules! derive_surface_self_method {
 
 impl ParametricSurface3D for Surface {
     #[inline(always)]
+    fn needs_curvature_adaptive_refinement(&self) -> bool {
+        match self {
+            Self::BsplineSurface(surface) => surface.try_into_analytic_surface_kind().is_none(),
+            Self::NurbsSurface(surface) => surface.try_into_analytic_surface_kind().is_none(),
+            Self::TsplineSurface(_) => true,
+            _ => false,
+        }
+    }
+    #[inline(always)]
     fn normal(&self, u: f64, v: f64) -> Vector3 {
         derive_surface_method!(self, ParametricSurface3D::normal, u, v)
     }

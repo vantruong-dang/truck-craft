@@ -513,9 +513,52 @@ pub struct BudgetedDivision {
 /// `tol` must be more than `TOLERANCE`.
 pub fn parameter_division_with_budget<S>(
     surface: &S,
+    range: SurfaceParameterRange,
+    tol: f64,
+    cell_budget: u64,
+) -> BudgetedDivision
+where
+    S: ParametricSurface,
+    S::Point: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64> + HashGen<f64>,
+{
+    parameter_division_with_budget_mode(surface, range, tol, cell_budget, false)
+}
+
+/// [`parameter_division`] whose in-cell sampling jitter depends only on the
+/// parameter cell, not on the surface's absolute position.
+///
+/// Translating or rotating a surface leaves its division unchanged, so
+/// geometrically congruent faces of parallel bodies receive identical grids.
+///
+/// # Panics
+///
+/// `tol` must be more than `TOLERANCE`.
+#[inline(always)]
+pub fn parameter_division_rigid_invariant<S>(
+    surface: &S,
+    (urange, vrange): SurfaceParameterRange,
+    tol: f64,
+) -> (Vec<f64>, Vec<f64>)
+where
+    S: ParametricSurface,
+    S::Point: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64> + HashGen<f64>,
+{
+    parameter_division_with_budget_mode(
+        surface,
+        (urange, vrange),
+        tol,
+        MAX_PARAMETER_DIVISION_CELLS,
+        true,
+    )
+    .division
+}
+
+fn parameter_division_with_budget_mode<S>(
+    surface: &S,
     (urange, vrange): SurfaceParameterRange,
     tol: f64,
     cell_budget: u64,
+    rigid_invariant_jitter: bool,
 ) -> BudgetedDivision
 where
     S: ParametricSurface,
@@ -533,6 +576,7 @@ where
         tol,
         MAX_PARAMETER_DIVISION_RECURSION,
         &mut budget,
+        rigid_invariant_jitter,
     );
     let cells = cell_budget - budget.remaining;
     DIVISION_CELLS_MAX.fetch_max(cells, std::sync::atomic::Ordering::Relaxed);
@@ -583,12 +627,28 @@ where
     }
 }
 
+fn parameter_cell_jitter(u: f64, v: f64) -> [f64; 2] {
+    fn mix(mut value: u64) -> u64 {
+        value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = value;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    let base = mix(u.to_bits()) ^ mix(v.to_bits().rotate_left(32));
+    let first = mix(base);
+    let second = mix(base ^ 0xA076_1D64_78BD_642F);
+    let to_unit = |bits: u64| (bits >> 11) as f64 / (1_u64 << 53) as f64;
+    [to_unit(first), to_unit(second)]
+}
+
 fn sub_parameter_division<S>(
     surface: &S,
     (udiv, vdiv): (&mut Vec<f64>, &mut Vec<f64>),
     tol: f64,
     remaining_trials: usize,
     budget: &mut CellBudget,
+    rigid_invariant_jitter: bool,
 ) where
     S: ParametricSurface,
     S::Point: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64> + HashGen<f64>,
@@ -648,7 +708,11 @@ fn sub_parameter_division<S>(
             // Independent hash channels for `p` and `q`: `hash1` twice would
             // return the same value, biasing the in-cell sample along the
             // diagonal `p == q`.
-            let [p_jitter, q_jitter] = HashGen::hash2(surface.evaluate(u_gen, v_gen));
+            let [p_jitter, q_jitter] = if rigid_invariant_jitter {
+                parameter_cell_jitter(u_gen, v_gen)
+            } else {
+                HashGen::hash2(surface.evaluate(u_gen, v_gen))
+            };
             let p = 0.5 + (0.2 * p_jitter - 0.1);
             let q = 0.5 + (0.2 * q_jitter - 0.1);
             let u0 = u[0] * (1.0 - p) + u[1] * p;
@@ -697,7 +761,14 @@ fn sub_parameter_division<S>(
     if udiv.len() != new_udiv.len() || vdiv.len() != new_vdiv.len() {
         *udiv = new_udiv;
         *vdiv = new_vdiv;
-        sub_parameter_division(surface, (udiv, vdiv), tol, remaining_trials - 1, budget);
+        sub_parameter_division(
+            surface,
+            (udiv, vdiv),
+            tol,
+            remaining_trials - 1,
+            budget,
+            rigid_invariant_jitter,
+        );
     }
 }
 

@@ -344,6 +344,7 @@ where
         primitive_config,
         face_idx,
         false,
+        false,
     )
 }
 
@@ -358,6 +359,7 @@ fn tessellate_forced_curvature<S>(
     polyboundary: &PolyBoundary,
     tolerance: f64,
     face_idx: usize,
+    repair_collapsed_poles: bool,
 ) -> PolygonMesh
 where
     S: PreMeshableSurface,
@@ -368,6 +370,7 @@ where
         forced_tolerance(tolerance),
         face_idx,
         true,
+        repair_collapsed_poles,
     );
     ensure_winding_matches_normals(&mut mesh);
     adaptive::refine_face_for_fidelity(surface, &mut mesh, tolerance * 3.0, polyboundary);
@@ -381,6 +384,7 @@ pub(super) fn trimming_tessellation_with_curvature<S>(
     primitive_config: TessellationPrimitiveOptions,
     face_idx: usize,
     force_curvature: bool,
+    repair_collapsed_poles: bool,
 ) -> PolygonMesh
 where
     S: PreMeshableSurface,
@@ -391,14 +395,34 @@ where
         {
             ensure_winding_matches_normals(&mut mesh);
             if force_curvature {
-                retessellate_with_curvature(surface, polyboundary, tolerance, face_idx, &mut mesh);
+                retessellate_with_curvature(
+                    surface,
+                    polyboundary,
+                    tolerance,
+                    face_idx,
+                    &mut mesh,
+                    repair_collapsed_poles,
+                );
             } else {
-                force_curvature_if_coarse(surface, polyboundary, tolerance, face_idx, &mut mesh);
+                force_curvature_if_coarse(
+                    surface,
+                    polyboundary,
+                    tolerance,
+                    face_idx,
+                    &mut mesh,
+                    repair_collapsed_poles,
+                );
             }
             mesh
         } else {
             let mut mesh = if force_curvature {
-                tessellate_forced_curvature(surface, polyboundary, tolerance, face_idx)
+                tessellate_forced_curvature(
+                    surface,
+                    polyboundary,
+                    tolerance,
+                    face_idx,
+                    repair_collapsed_poles,
+                )
             } else {
                 cdt_trimming_tessellation_with_mode(
                     surface,
@@ -406,24 +430,52 @@ where
                     tolerance,
                     face_idx,
                     false,
+                    repair_collapsed_poles,
                 )
             };
             ensure_winding_matches_normals(&mut mesh);
             if !force_curvature {
-                force_curvature_if_coarse(surface, polyboundary, tolerance, face_idx, &mut mesh);
+                force_curvature_if_coarse(
+                    surface,
+                    polyboundary,
+                    tolerance,
+                    face_idx,
+                    &mut mesh,
+                    repair_collapsed_poles,
+                );
             }
             mesh
         }
     } else {
         let forced_first = force_curvature;
         let mut mesh = if forced_first {
-            tessellate_forced_curvature(surface, polyboundary, tolerance, face_idx)
+            tessellate_forced_curvature(
+                surface,
+                polyboundary,
+                tolerance,
+                face_idx,
+                repair_collapsed_poles,
+            )
         } else {
-            cdt_trimming_tessellation_with_mode(surface, polyboundary, tolerance, face_idx, false)
+            cdt_trimming_tessellation_with_mode(
+                surface,
+                polyboundary,
+                tolerance,
+                face_idx,
+                false,
+                repair_collapsed_poles,
+            )
         };
         ensure_winding_matches_normals(&mut mesh);
         if !forced_first && adaptive::coarse_face_needs_curvature(surface, &mesh, tolerance) {
-            retessellate_with_curvature(surface, polyboundary, tolerance, face_idx, &mut mesh);
+            retessellate_with_curvature(
+                surface,
+                polyboundary,
+                tolerance,
+                face_idx,
+                &mut mesh,
+                repair_collapsed_poles,
+            );
         }
         apply_primitive_mode(&mut mesh, primitive_config);
         mesh
@@ -436,10 +488,17 @@ fn retessellate_with_curvature<S>(
     tolerance: f64,
     face_idx: usize,
     mesh: &mut PolygonMesh,
+    repair_collapsed_poles: bool,
 ) where
     S: PreMeshableSurface,
 {
-    *mesh = tessellate_forced_curvature(surface, polyboundary, tolerance, face_idx);
+    *mesh = tessellate_forced_curvature(
+        surface,
+        polyboundary,
+        tolerance,
+        face_idx,
+        repair_collapsed_poles,
+    );
 }
 
 fn force_curvature_if_coarse<S>(
@@ -448,11 +507,19 @@ fn force_curvature_if_coarse<S>(
     tolerance: f64,
     face_idx: usize,
     mesh: &mut PolygonMesh,
+    repair_collapsed_poles: bool,
 ) where
     S: PreMeshableSurface,
 {
     if adaptive::coarse_face_needs_curvature(surface, mesh, tolerance) {
-        retessellate_with_curvature(surface, polyboundary, tolerance, face_idx, mesh);
+        retessellate_with_curvature(
+            surface,
+            polyboundary,
+            tolerance,
+            face_idx,
+            mesh,
+            repair_collapsed_poles,
+        );
     }
 }
 
@@ -465,7 +532,7 @@ fn cdt_trimming_tessellation<S>(
 where
     S: PreMeshableSurface,
 {
-    cdt_trimming_tessellation_with_mode(surface, polyboundary, tolerance, face_idx, false)
+    cdt_trimming_tessellation_with_mode(surface, polyboundary, tolerance, face_idx, false, false)
 }
 
 fn cdt_trimming_tessellation_with_mode<S>(
@@ -474,6 +541,7 @@ fn cdt_trimming_tessellation_with_mode<S>(
     tolerance: f64,
     face_idx: usize,
     force_curvature: bool,
+    repair_collapsed_poles: bool,
 ) -> PolygonMesh
 where
     S: PreMeshableSurface,
@@ -484,6 +552,7 @@ where
         tolerance,
         face_idx,
         force_curvature,
+        repair_collapsed_poles,
     )
     .unwrap_or_else(|| {
         cdt_trimming_tessellation_incremental(
@@ -1085,7 +1154,7 @@ fn division_axis_length<S: ParametricSurface3D>(
 fn desired_span_intervals(length: f64, tolerance: f64) -> usize {
     let max_segment_length = f64::max(tolerance * SURFACE_SPAN_TOLERANCE_FACTOR, TOLERANCE);
     if length.is_finite() && max_segment_length.is_finite() && max_segment_length > 0.0 {
-        f64::ceil(length / max_segment_length)
+        f64::ceil(length / max_segment_length - 1.0e-9)
             .max(1.0)
             .min(MAX_SURFACE_SPAN_INTERVALS as f64) as usize
     } else {
@@ -1163,12 +1232,12 @@ fn insert_surface(
         return;
     }
     let division_start = Instant::now();
-    let (udiv, vdiv) = densify_surface_divisions(
-        &surface,
-        range,
-        surface.parameter_division(range, tolerance),
-        tolerance,
-    );
+    let initial_divisions = if force_curvature {
+        algo::surface::parameter_division_rigid_invariant(&surface, range, tolerance)
+    } else {
+        surface.parameter_division(range, tolerance)
+    };
+    let (udiv, vdiv) = densify_surface_divisions(&surface, range, initial_divisions, tolerance);
     log_mesh_trace(
         face_idx,
         "parameter_division",
@@ -1335,4 +1404,45 @@ fn triangulation_into_polymesh<'a>(
         },
         Faces::from_tri_and_quad_faces(tri_faces, Vec::new()),
     )
+}
+
+/// Drops triangles whose 3D image collapses to zero area (collapsed carrier
+/// boundaries such as revolve poles) and restores winding of any child folded
+/// against the carrier normal.
+pub(super) fn sanitize_surface_triangles(
+    triangles: Vec<[StandardVertex; 3]>,
+    positions: &[Point3],
+    normals: &[Vector3],
+) -> Vec<[StandardVertex; 3]> {
+    triangles
+        .into_iter()
+        .filter_map(|mut triangle| {
+            let p0 = positions[triangle[0].pos];
+            let p1 = positions[triangle[1].pos];
+            let p2 = positions[triangle[2].pos];
+            let geometric = (p1 - p0).cross(p2 - p0);
+            let magnitude = geometric.magnitude();
+            let longest_edge2 = (p1 - p0)
+                .magnitude2()
+                .max((p2 - p1).magnitude2())
+                .max((p0 - p2).magnitude2());
+            if !magnitude.is_finite()
+                || !longest_edge2.is_finite()
+                || longest_edge2 <= 0.0
+                || magnitude <= 1.0e-24
+                || magnitude <= longest_edge2 * 1.0e-12
+            {
+                return None;
+            }
+            let normal_sum = [triangle[0].nor, triangle[1].nor, triangle[2].nor]
+                .into_iter()
+                .flatten()
+                .map(|index| normals[index])
+                .sum::<Vector3>();
+            if geometric.dot(normal_sum) < 0.0 {
+                triangle.swap(1, 2);
+            }
+            Some(triangle)
+        })
+        .collect()
 }

@@ -61,6 +61,11 @@ pub struct TessellationOptions {
     pub search_trials: usize,
     /// Primitive generation policy.
     pub primitive: TessellationPrimitiveOptions,
+    /// Whether collapsed pole boundaries may be repaired on fine meshes.
+    ///
+    /// Boolean classification calls disable this to keep their internal
+    /// operands on the legacy tessellation.
+    pub repair_collapsed_poles: bool,
 }
 
 impl Default for TessellationOptions {
@@ -69,9 +74,14 @@ impl Default for TessellationOptions {
             tolerance: 0.01,
             search_trials: 100,
             primitive: TessellationPrimitiveOptions::default(),
+            repair_collapsed_poles: true,
         }
     }
 }
+
+/// Coarse requests at or above this tolerance keep the legacy pole
+/// tessellation so the locked representative meshes stay bit-identical.
+const LEGACY_COARSE_TOLERANCE: f64 = 5.0e-3;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod parallelizable {
@@ -522,6 +532,10 @@ pub trait MeshableShape {
     /// assert_eq!(mesh.shell_condition(), ShellCondition::Closed);
     /// ```
     fn triangulation(&self, tolerance: f64) -> Self::MeshedShape;
+    /// Tessellates shapes with explicit options.
+    fn triangulation_with_options(&self, options: TessellationOptions) -> Self::MeshedShape {
+        self.triangulation(options.tolerance)
+    }
 }
 
 /// Trait for tessellating `Shell` and `Solid` in `truck-craft-modeling`.
@@ -617,14 +631,23 @@ pub fn triangulation_with<C: PolylineableCurve, S: MeshableSurface>(
 ) -> Shell<Point3, PolylineCurve, Option<PolygonMesh>> {
     nonpositive_tolerance!(options.tolerance);
     let sp = triangulation::search_parameter_sp::<S>(options.search_trials);
+    let repair_collapsed_poles =
+        options.repair_collapsed_poles && options.tolerance < LEGACY_COARSE_TOLERANCE;
     #[cfg(not(target_arch = "wasm32"))]
-    let res = triangulation::shell_tessellation(shell, options.tolerance, sp, options.primitive);
+    let res = triangulation::shell_tessellation(
+        shell,
+        options.tolerance,
+        sp,
+        options.primitive,
+        repair_collapsed_poles,
+    );
     #[cfg(target_arch = "wasm32")]
     let res = triangulation::shell_tessellation_single_thread(
         shell,
         options.tolerance,
         sp,
         options.primitive,
+        repair_collapsed_poles,
     );
     res
 }
@@ -636,14 +659,23 @@ pub fn robust_triangulation_with<C: PolylineableCurve, S: RobustMeshableSurface>
 ) -> Shell<Point3, PolylineCurve, Option<PolygonMesh>> {
     nonpositive_tolerance!(options.tolerance);
     let sp = triangulation::search_nearest_parameter_sp::<S>(options.search_trials);
+    let repair_collapsed_poles =
+        options.repair_collapsed_poles && options.tolerance < LEGACY_COARSE_TOLERANCE;
     #[cfg(not(target_arch = "wasm32"))]
-    let res = triangulation::shell_tessellation(shell, options.tolerance, sp, options.primitive);
+    let res = triangulation::shell_tessellation(
+        shell,
+        options.tolerance,
+        sp,
+        options.primitive,
+        repair_collapsed_poles,
+    );
     #[cfg(target_arch = "wasm32")]
     let res = triangulation::shell_tessellation_single_thread(
         shell,
         options.tolerance,
         sp,
         options.primitive,
+        repair_collapsed_poles,
     );
     res
 }
@@ -759,13 +791,13 @@ where
 impl<C: PolylineableCurve, S: MeshableSurface> MeshableShape for Shell<Point3, C, S> {
     type MeshedShape = Shell<Point3, PolylineCurve, Option<PolygonMesh>>;
     fn triangulation(&self, tolerance: f64) -> Self::MeshedShape {
-        triangulation_with(
-            self,
-            TessellationOptions {
-                tolerance,
-                ..Default::default()
-            },
-        )
+        self.triangulation_with_options(TessellationOptions {
+            tolerance,
+            ..Default::default()
+        })
+    }
+    fn triangulation_with_options(&self, options: TessellationOptions) -> Self::MeshedShape {
+        triangulation_with(self, options)
     }
 }
 
@@ -785,17 +817,23 @@ impl<C: PolylineableCurve, S: RobustMeshableSurface> RobustMeshableShape for She
 impl<C: PolylineableCurve, S: MeshableSurface> MeshableShape for Solid<Point3, C, S> {
     type MeshedShape = Solid<Point3, PolylineCurve, Option<PolygonMesh>>;
     fn triangulation(&self, tolerance: f64) -> Self::MeshedShape {
+        self.triangulation_with_options(TessellationOptions {
+            tolerance,
+            ..Default::default()
+        })
+    }
+    fn triangulation_with_options(&self, options: TessellationOptions) -> Self::MeshedShape {
         #[cfg(not(target_arch = "wasm32"))]
         let boundaries = self
             .boundaries()
             .par_iter()
-            .map(|shell| shell.triangulation(tolerance))
+            .map(|shell| shell.triangulation_with_options(options))
             .collect::<Vec<_>>();
         #[cfg(target_arch = "wasm32")]
         let boundaries = self
             .boundaries()
             .iter()
-            .map(|shell| shell.triangulation(tolerance))
+            .map(|shell| shell.triangulation_with_options(options))
             .collect::<Vec<_>>();
         Solid::new_unchecked(boundaries)
     }

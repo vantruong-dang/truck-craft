@@ -876,12 +876,16 @@ fn signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     tol: f64,
 ) -> f64 {
     use truck_craft_meshing::prelude::*;
-    super::deterministic::deterministic_sum(
-        solid
-            .boundaries()
-            .iter()
-            .map(|shell| shell.triangulation(tol).to_polygon().volume()),
-    )
+    super::deterministic::deterministic_sum(solid.boundaries().iter().map(|shell| {
+        shell
+            .triangulation_with_options(TessellationOptions {
+                tolerance: tol,
+                repair_collapsed_poles: false,
+                ..Default::default()
+            })
+            .to_polygon()
+            .volume()
+    }))
 }
 
 fn plausible_volume(kind: BooleanKind, a: f64, b: f64, result: f64) -> bool {

@@ -225,6 +225,15 @@ impl<S: ParametricSurface<Point = Point2, Vector = Vector2>> ParametricSurface2D
 
 /// 3D parametric surface
 pub trait ParametricSurface3D: ParametricSurface<Point = Point3, Vector = Vector3> {
+    /// Whether coarse-face curvature detection should refine this carrier.
+    ///
+    /// Freeform spline carriers use the curvature-adaptive fidelity pass.
+    /// Analytic and revolved carriers already obtain accurate chord divisions
+    /// from their closed-form [`ParameterDivision2D`] and skip it.
+    #[inline]
+    fn needs_curvature_adaptive_refinement(&self) -> bool {
+        true
+    }
     /// Returns the normal vector at `(u, v)`.
     #[inline(always)]
     fn normal(&self, u: f64, v: f64) -> Vector3 {
@@ -269,12 +278,20 @@ pub trait ParametricSurface3D: ParametricSurface<Point = Point3, Vector = Vector
 
 impl<S: ParametricSurface3D> ParametricSurface3D for &S {
     #[inline(always)]
+    fn needs_curvature_adaptive_refinement(&self) -> bool {
+        (*self).needs_curvature_adaptive_refinement()
+    }
+    #[inline(always)]
     fn normal(&self, u: f64, v: f64) -> Vector3 {
         (*self).normal(u, v)
     }
 }
 
 impl<S: ParametricSurface3D> ParametricSurface3D for Box<S> {
+    #[inline(always)]
+    fn needs_curvature_adaptive_refinement(&self) -> bool {
+        (**self).needs_curvature_adaptive_refinement()
+    }
     #[inline(always)]
     fn normal(&self, u: f64, v: f64) -> Vector3 {
         (**self).normal(u, v)

@@ -108,12 +108,52 @@ fn mark_segment_cells(
     }
 }
 
+fn endpoint_line_collapsed<S: PreMeshableSurface>(
+    surface: &S,
+    axis: usize,
+    endpoint: f64,
+    other_range: (f64, f64),
+) -> bool {
+    let at = |other: f64| {
+        if axis == 0 {
+            surface.evaluate(endpoint, other)
+        } else {
+            surface.evaluate(other, endpoint)
+        }
+    };
+    let start = at(other_range.0);
+    let middle = at((other_range.0 + other_range.1) * 0.5);
+    let end = at(other_range.1);
+    start.distance(middle) <= TOLERANCE && start.distance(end) <= TOLERANCE
+}
+
+fn trim_collapsed_endpoint_division<S: PreMeshableSurface>(
+    surface: &S,
+    divisions: &mut Vec<f64>,
+    axis: usize,
+    other_range: (f64, f64),
+) {
+    if divisions.len() <= 2 {
+        return;
+    }
+    let last = divisions.len() - 1;
+    let start_collapsed = endpoint_line_collapsed(surface, axis, divisions[0], other_range);
+    let end_collapsed = endpoint_line_collapsed(surface, axis, divisions[last], other_range);
+    if start_collapsed {
+        let _ = divisions.try_remove(1);
+    }
+    if end_collapsed && divisions.len() > 2 {
+        let _ = divisions.try_remove(divisions.len() - 2);
+    }
+}
+
 pub(super) fn try_structured_tessellation<S>(
     surface: &S,
     polyboundary: &PolyBoundary,
     tolerance: f64,
     face_idx: usize,
     force_curvature: bool,
+    repair_collapsed_poles: bool,
 ) -> Option<PolygonMesh>
 where
     S: PreMeshableSurface,
@@ -126,12 +166,40 @@ where
         (polyboundary.uv_min.y, polyboundary.uv_max.y),
     );
     let division_start = Instant::now();
-    let (udiv, vdiv) = densify_surface_divisions(
-        surface,
-        range,
-        surface.parameter_division(range, tolerance),
-        tolerance,
-    );
+    let initial_divisions = if force_curvature {
+        algo::surface::parameter_division_rigid_invariant(surface, range, tolerance)
+    } else {
+        surface.parameter_division(range, tolerance)
+    };
+    let (mut udiv, mut vdiv) =
+        densify_surface_divisions(surface, range, initial_divisions, tolerance);
+    let surface_extent = surface
+        .evaluate(range.0.0, range.1.0)
+        .distance(surface.evaluate(range.0.1, range.1.1))
+        .max(
+            surface
+                .evaluate(range.0.1, range.1.0)
+                .distance(surface.evaluate(range.0.0, range.1.1)),
+        );
+    let u_start_collapsed = endpoint_line_collapsed(surface, 0, udiv[0], range.1);
+    let u_end_collapsed = endpoint_line_collapsed(surface, 0, udiv[udiv.len() - 1], range.1);
+    let v_start_collapsed = endpoint_line_collapsed(surface, 1, vdiv[0], range.0);
+    let v_end_collapsed = endpoint_line_collapsed(surface, 1, vdiv[vdiv.len() - 1], range.0);
+    let full_meridian_collapse =
+        (u_start_collapsed && u_end_collapsed) || (v_start_collapsed && v_end_collapsed);
+    let repair_collapsed_pole = repair_collapsed_poles
+        && !full_meridian_collapse
+        && (u_start_collapsed || u_end_collapsed || v_start_collapsed || v_end_collapsed);
+    let dense_pole_band = repair_collapsed_pole
+        && udiv.len() >= 12
+        && vdiv.len() >= 12
+        && surface_extent.is_finite()
+        && surface_extent > 0.0
+        && tolerance <= surface_extent * 1.0e-3;
+    if dense_pole_band {
+        trim_collapsed_endpoint_division(surface, &mut udiv, 0, range.1);
+        trim_collapsed_endpoint_division(surface, &mut vdiv, 1, range.0);
+    }
     let (nu, nv) = (udiv.len(), vdiv.len());
     if nu < 2 || nv < 2 {
         return None;
@@ -280,6 +348,35 @@ where
         if grid_on_boundary[index] && inside[index] {
             inside[index] = false;
             grid_ids[index] = usize::MAX;
+        }
+    }
+    for i in 0..nu {
+        for j in 0..nv {
+            let index = grid_index(i, j);
+            if !inside[index] {
+                continue;
+            }
+            let near_collapsed_u = dense_pole_band
+                && ((u_start_collapsed && (1..=2).contains(&i))
+                    || (u_end_collapsed
+                        && (nu.saturating_sub(3)..nu.saturating_sub(1)).contains(&i)));
+            let near_collapsed_v = dense_pole_band
+                && ((v_start_collapsed && (1..=2).contains(&j))
+                    || (v_end_collapsed
+                        && (nv.saturating_sub(3)..nv.saturating_sub(1)).contains(&j)));
+            let skip = (near_collapsed_u && j % 3 != 0 && j + 1 < nv)
+                || (near_collapsed_v && i % 3 != 0 && i + 1 < nu);
+            if skip {
+                inside[index] = false;
+                grid_ids[index] = usize::MAX;
+                for ci in i.saturating_sub(1)..=i.min(nu - 2) {
+                    for cj in j.saturating_sub(1)..=j.min(nv - 2) {
+                        if ci < nu - 1 && cj < nv - 1 {
+                            boundary_cells[ci * (nv - 1) + cj] = true;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -557,6 +654,11 @@ where
             ]
         })
         .collect::<Vec<[StandardVertex; 3]>>();
+    let tri_faces = if repair_collapsed_pole {
+        sanitize_surface_triangles(tri_faces, &positions, &normals)
+    } else {
+        tri_faces
+    };
     let mesh = PolygonMesh::debug_new(
         StandardAttributes {
             positions,

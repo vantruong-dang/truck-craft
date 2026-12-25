@@ -1427,7 +1427,13 @@ where
         + Sync,
 {
     let tolerance = mesh_tolerance(scale);
-    let polygon = solid.triangulation(tolerance).to_polygon();
+    let polygon = solid
+        .triangulation_with_options(TessellationOptions {
+            tolerance,
+            repair_collapsed_poles: false,
+            ..Default::default()
+        })
+        .to_polygon();
     let volume = polygon.volume();
     if !volume.is_finite() {
         return Err(ShellError::InvalidOutput("non-finite tessellated volume"));
@@ -1449,7 +1455,11 @@ where
         + Sync,
 {
     let tolerance = mesh_tolerance(scale);
-    let triangulated = solid.triangulation(tolerance);
+    let triangulated = solid.triangulation_with_options(TessellationOptions {
+        tolerance,
+        repair_collapsed_poles: false,
+        ..Default::default()
+    });
     let weld_epsilon = scale.max(1.0) * 1.0e-8;
     let mut vertices: Vec<Point3> = Vec::new();
     let mut lookup: BTreeMap<[i64; 3], usize> = BTreeMap::new();

@@ -18,7 +18,9 @@
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use truck_craft_geometry::prelude::WindingMesh;
-use truck_craft_meshing::tessellation::{MeshableShape, MeshableSurface, PolylineableCurve};
+use truck_craft_meshing::tessellation::{
+    MeshableShape, MeshableSurface, PolylineableCurve, TessellationOptions,
+};
 
 /// Report from [`orient_shell_gwn`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -197,7 +199,11 @@ where
     if !tolerance.is_finite() || tolerance <= 0.0 || shell.faces.is_empty() {
         return unchanged();
     }
-    let meshed = shell.triangulation(tolerance);
+    let meshed = shell.triangulation_with_options(TessellationOptions {
+        tolerance,
+        repair_collapsed_poles: false,
+        ..Default::default()
+    });
     let mut vertices: Vec<Point3> = Vec::new();
     let mut triangles: Vec<[usize; 3]> = Vec::new();
     let mut frames: Vec<Option<(Point3, Vector3)>> = Vec::with_capacity(shell.faces.len());

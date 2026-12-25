@@ -148,7 +148,8 @@ pub(in crate::tessellation::triangulation) fn dense_grid_divisions<S: PreMeshabl
     boundary_edge_count: usize,
     tolerance: f64,
 ) -> Option<usize> {
-    if !tolerance.is_finite()
+    if !surface.needs_curvature_adaptive_refinement()
+        || !tolerance.is_finite()
         || tolerance <= 0.0
         || boundary_edge_count == 0
         || boundary_edge_count > MAX_COARSE_BOUNDARY_EDGES
@@ -166,7 +167,7 @@ pub(in crate::tessellation::triangulation) fn dense_grid_divisions<S: PreMeshabl
     let corners_and_center = [(u0, v0), (u1, v0), (u0, v1), (u1, v1), center];
     if !corners_and_center
         .into_iter()
-        .all(|(u, v)| normal.dot(surface.normal(u, v)) > 1.0 - 1.0e-6)
+        .all(|(u, v)| normal.dot(surface.normal(u, v)) > 1.0 - 1.0e-10)
     {
         return None;
     }
@@ -210,7 +211,8 @@ pub(super) fn coarse_face_needs_curvature<S: PreMeshableSurface>(
     mesh: &PolygonMesh,
     tolerance: f64,
 ) -> bool {
-    if !tolerance.is_finite()
+    if !surface.needs_curvature_adaptive_refinement()
+        || !tolerance.is_finite()
         || tolerance <= 0.0
         || !mesh.quad_faces().is_empty()
         || mesh.tri_faces().is_empty()
@@ -300,10 +302,51 @@ fn create_edge_midpoint<S: PreMeshableSurface>(
     })
 }
 
+fn triangle_is_valid_child<S: PreMeshableSurface>(
+    surface: &S,
+    triangle: &[StandardVertex; 3],
+    mesh: &PolygonMesh,
+) -> bool {
+    let p0 = mesh.positions()[triangle[0].pos];
+    let p1 = mesh.positions()[triangle[1].pos];
+    let p2 = mesh.positions()[triangle[2].pos];
+    let geometric = (p1 - p0).cross(p2 - p0);
+    let magnitude = geometric.magnitude();
+    let longest_edge2 = (p1 - p0)
+        .magnitude2()
+        .max((p2 - p1).magnitude2())
+        .max((p0 - p2).magnitude2());
+    if !magnitude.is_finite()
+        || !longest_edge2.is_finite()
+        || longest_edge2 <= 0.0
+        || magnitude <= longest_edge2 * 1.0e-12
+    {
+        return false;
+    }
+    let carrier = match (triangle[0].uv, triangle[1].uv, triangle[2].uv) {
+        (Some(u0), Some(u1), Some(u2)) => {
+            let uv0 = mesh.uv_coords()[u0];
+            let uv1 = mesh.uv_coords()[u1];
+            let uv2 = mesh.uv_coords()[u2];
+            surface.normal((uv0.x + uv1.x + uv2.x) / 3.0, (uv0.y + uv1.y + uv2.y) / 3.0)
+        }
+        _ => match (triangle[0].nor, triangle[1].nor, triangle[2].nor) {
+            (Some(n0), Some(n1), Some(n2)) => {
+                mesh.normals()[n0] + mesh.normals()[n1] + mesh.normals()[n2]
+            }
+            _ => Vector3::zero(),
+        },
+    };
+    let carrier_magnitude = carrier.magnitude();
+    carrier_magnitude.is_finite() && carrier_magnitude > TOLERANCE && geometric.dot(carrier) > 0.0
+}
+
 /// Conforming local edge-bisection refinement for fidelity on a sampled face.
 ///
 /// Only interior edges are split, so shared trim boundaries stay fixed and
 /// watertight. Red-green triangle splits keep adjacent triangles conforming.
+/// A round that would create a degenerate or folded child triangle is rolled
+/// back and rejected instead of corrupting the face mesh.
 #[optimize(speed)]
 pub(super) fn refine_face_for_fidelity<S: PreMeshableSurface>(
     surface: &S,
@@ -311,7 +354,8 @@ pub(super) fn refine_face_for_fidelity<S: PreMeshableSurface>(
     fidelity_tolerance: f64,
     polyboundary: &PolyBoundary,
 ) -> bool {
-    if !fidelity_tolerance.is_finite()
+    if !surface.needs_curvature_adaptive_refinement()
+        || !fidelity_tolerance.is_finite()
         || fidelity_tolerance <= 0.0
         || !mesh.quad_faces().is_empty()
         || mesh.tri_faces().is_empty()
@@ -361,6 +405,11 @@ pub(super) fn refine_face_for_fidelity<S: PreMeshableSurface>(
         }
         let mut sorted_keys: Vec<_> = marked_edges.keys().copied().collect();
         sorted_keys.sort_unstable();
+        let (positions_before, uv_before, normals_before) = (
+            mesh.positions().len(),
+            mesh.uv_coords().len(),
+            mesh.normals().len(),
+        );
         let mut midpoints = HashMap::<EdgeKey, StandardVertex>::default();
         for key in sorted_keys {
             let Some(&(first, second)) = marked_edges.get(&key) else {
@@ -433,7 +482,15 @@ pub(super) fn refine_face_for_fidelity<S: PreMeshableSurface>(
                 }
             }
         }
-        if next.len() > MAX_ADAPTIVE_TRIANGLES_PER_FACE {
+        let valid = next.len() <= MAX_ADAPTIVE_TRIANGLES_PER_FACE
+            && next
+                .iter()
+                .all(|triangle| triangle_is_valid_child(surface, triangle, mesh));
+        if !valid {
+            let editor = mesh.debug_editor();
+            editor.attributes.positions.truncate(positions_before);
+            editor.attributes.uv_coords.truncate(uv_before);
+            editor.attributes.normals.truncate(normals_before);
             break;
         }
         triangles = next;

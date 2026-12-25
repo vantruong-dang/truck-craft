@@ -536,6 +536,7 @@ pub(super) fn shell_tessellation<'a, C, S>(
     tolerance: f64,
     sp: impl SP<S>,
     primitive_config: TessellationPrimitiveOptions,
+    repair_collapsed_poles: bool,
 ) -> MeshedShell
 where
     C: PolylineableCurve + 'a,
@@ -593,6 +594,7 @@ where
             FaceTessellationContext {
                 face_idx: Some(face_idx),
                 force_curvature: candidate_faces.contains(&face_idx),
+                repair_collapsed_poles,
             },
         )
     };
@@ -618,6 +620,7 @@ pub(super) fn shell_tessellation_single_thread<'a, C, S>(
     tolerance: f64,
     sp: impl SP<S>,
     primitive_config: TessellationPrimitiveOptions,
+    repair_collapsed_poles: bool,
 ) -> MeshedShell
 where
     C: PolylineableCurve + 'a,
@@ -674,6 +677,7 @@ where
             FaceTessellationContext {
                 face_idx: Some(face_idx),
                 force_curvature: candidate_faces.contains(&face_idx),
+                repair_collapsed_poles,
             },
         )
     };
@@ -807,7 +811,7 @@ where
                 .or_else(|| {
                     let wire_iter =
                         oriented_edge_indices(wire, face_orientation).filter_map(create_edge);
-                    PolyBoundaryPiece::try_new(surface, wire_iter, &sp, tolerance)
+                    PolyBoundaryPiece::try_new(surface, wire_iter, &sp, tolerance, false)
                 })
         };
         let boundary_start = Instant::now();
@@ -1126,7 +1130,9 @@ where
                                             )
                                         })
                                     });
-                                PolyBoundaryPiece::try_new(surface, wire_iter, &sp, tolerance)
+                                PolyBoundaryPiece::try_new(
+                                    surface, wire_iter, &sp, tolerance, false,
+                                )
                             })
                         })
                 }
@@ -1268,6 +1274,7 @@ where
 struct FaceTessellationContext {
     face_idx: Option<usize>,
     force_curvature: bool,
+    repair_collapsed_poles: bool,
 }
 
 fn shell_create_polygon<S: PreMeshableSurface>(
@@ -1282,6 +1289,7 @@ fn shell_create_polygon<S: PreMeshableSurface>(
     let FaceTessellationContext {
         face_idx,
         force_curvature,
+        repair_collapsed_poles,
     } = context;
     // Fast path: untrimmed face with bounded surface domain.
     let is_untrimmed = wires.iter().all(|w| w.is_empty());
@@ -1302,7 +1310,13 @@ fn shell_create_polygon<S: PreMeshableSurface>(
             .iter()
             .map(|wire: &Wire<_, _>| {
                 let wire_iter = wire.iter().map(Edge::oriented_curve);
-                PolyBoundaryPiece::try_new(surface, wire_iter, &sp, tolerance)
+                PolyBoundaryPiece::try_new(
+                    surface,
+                    wire_iter,
+                    &sp,
+                    tolerance,
+                    repair_collapsed_poles,
+                )
             })
             .collect::<Option<Vec<_>>>();
         preboundary.map(|preboundary| {
@@ -1314,6 +1328,7 @@ fn shell_create_polygon<S: PreMeshableSurface>(
                 primitive_config,
                 face_idx.unwrap_or(usize::MAX),
                 force_curvature,
+                repair_collapsed_poles,
             )
         })
     };
@@ -1355,6 +1370,7 @@ fn par_bench() {
             0.01,
             by_search_parameter,
             TessellationPrimitiveOptions::default(),
+            false,
         );
     });
     println!("{}ms", instant.elapsed().as_millis());
@@ -1366,6 +1382,7 @@ fn par_bench() {
             0.01,
             by_search_parameter,
             TessellationPrimitiveOptions::default(),
+            false,
         );
     });
     println!("{}ms", instant.elapsed().as_millis());

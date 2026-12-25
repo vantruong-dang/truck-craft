@@ -50,7 +50,11 @@ fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     tol: f64,
     weld_tol: f64,
 ) -> (Vec<Point3>, Vec<[usize; 3]>, WindingMesh) {
-    let triangulated = solid.triangulation(tol);
+    let triangulated = solid.triangulation_with_options(TessellationOptions {
+        tolerance: tol,
+        repair_collapsed_poles: false,
+        ..Default::default()
+    });
     let (vertices, triangles, winding, _) =
         build_winding_mesh_from_triangulated(&triangulated, false, weld_tol, 0.0, 0.0);
     (vertices, triangles, winding)
@@ -312,7 +316,11 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let audit_tol = (out_extent * 1.0e-3)
         .min(feature_tol)
         .max(out_extent * 1.0e-6);
-    let triangulated = out.triangulation(audit_tol);
+    let triangulated = out.triangulation_with_options(TessellationOptions {
+        tolerance: audit_tol,
+        repair_collapsed_poles: false,
+        ..Default::default()
+    });
     let mut v_out = super::super::deterministic::deterministic_sum(
         triangulated
             .boundaries()

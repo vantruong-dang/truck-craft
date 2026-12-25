@@ -103,12 +103,16 @@ pub(super) fn solid_signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
     tol: f64,
 ) -> f64 {
-    super::deterministic::deterministic_sum(
-        solid
-            .boundaries()
-            .iter()
-            .map(|shell| shell.triangulation(tol).to_polygon().volume()),
-    )
+    super::deterministic::deterministic_sum(solid.boundaries().iter().map(|shell| {
+        shell
+            .triangulation_with_options(TessellationOptions {
+                tolerance: tol,
+                repair_collapsed_poles: false,
+                ..Default::default()
+            })
+            .to_polygon()
+            .volume()
+    }))
 }
 
 /// Split one pair of shells into `[and_shell, or_shell]` (0.3.2 verbatim): build
@@ -163,8 +167,20 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     let flat = imprinted.is_some() || has_curved_overlap;
     let skip_polygon_shells =
         !flat && !has_curved_overlap && loops_store::can_skip_polygon_shells(shell0, shell1, tol);
-    let mut poly_shell0 = (!skip_polygon_shells).then(|| shell0.triangulation(tol));
-    let mut poly_shell1 = (!skip_polygon_shells).then(|| shell1.triangulation(tol));
+    let mut poly_shell0 = (!skip_polygon_shells).then(|| {
+        shell0.triangulation_with_options(TessellationOptions {
+            tolerance: tol,
+            repair_collapsed_poles: false,
+            ..Default::default()
+        })
+    });
+    let mut poly_shell1 = (!skip_polygon_shells).then(|| {
+        shell1.triangulation_with_options(TessellationOptions {
+            tolerance: tol,
+            repair_collapsed_poles: false,
+            ..Default::default()
+        })
+    });
     let loops_store::LoopsStoreQuadruple {
         geom_loops_store0: mut loops_store0,
         geom_loops_store1: loops_store1,
@@ -219,8 +235,20 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     let [mut and1, mut or1, unknown1] = cls1.and_or_unknown();
     if !unknown0.is_empty() || !unknown1.is_empty() {
         if poly_shell0.is_none() || poly_shell1.is_none() {
-            poly_shell0.get_or_insert_with(|| shell0.triangulation(tol));
-            poly_shell1.get_or_insert_with(|| shell1.triangulation(tol));
+            poly_shell0.get_or_insert_with(|| {
+                shell0.triangulation_with_options(TessellationOptions {
+                    tolerance: tol,
+                    repair_collapsed_poles: false,
+                    ..Default::default()
+                })
+            });
+            poly_shell1.get_or_insert_with(|| {
+                shell1.triangulation_with_options(TessellationOptions {
+                    tolerance: tol,
+                    repair_collapsed_poles: false,
+                    ..Default::default()
+                })
+            });
         }
         // SAFETY: the block above fills both polygon shells when either is missing.
         let poly_shell0 = poly_shell0.as_ref().unwrap();
@@ -476,7 +504,16 @@ fn and_inner<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         let operand1_is_complement = solid1
             .boundaries()
             .iter()
-            .map(|shell| shell.triangulation(tol).to_polygon().volume())
+            .map(|shell| {
+                shell
+                    .triangulation_with_options(TessellationOptions {
+                        tolerance: tol,
+                        repair_collapsed_poles: false,
+                        ..Default::default()
+                    })
+                    .to_polygon()
+                    .volume()
+            })
             .sum::<f64>()
             < 0.0;
         let mut combined = Vec::new();
