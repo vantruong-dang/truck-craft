@@ -348,10 +348,30 @@ where
 }
 
 fn forced_tolerance(tolerance: f64) -> f64 {
-    // The fidelity contract of the adaptive path allows four times the
-    // tessellation tolerance; using that budget keeps the coarse-face rescue
-    // grid compact while still satisfying the mesh-to-B-Rep deviation bound.
-    tolerance * 4.0
+    // Start from a coarse structured grid and let local conforming edge
+    // bisection refine only the triangles that exceed the fidelity budget.
+    tolerance * 64.0
+}
+
+fn tessellate_forced_curvature<S>(
+    surface: &S,
+    polyboundary: &PolyBoundary,
+    tolerance: f64,
+    face_idx: usize,
+) -> PolygonMesh
+where
+    S: PreMeshableSurface,
+{
+    let mut mesh = cdt_trimming_tessellation_with_mode(
+        surface,
+        polyboundary,
+        forced_tolerance(tolerance),
+        face_idx,
+        true,
+    );
+    ensure_winding_matches_normals(&mut mesh);
+    adaptive::refine_face_for_fidelity(surface, &mut mesh, tolerance * 3.0, polyboundary);
+    mesh
 }
 
 pub(super) fn trimming_tessellation_with_curvature<S>(
@@ -378,13 +398,7 @@ where
             mesh
         } else {
             let mut mesh = if force_curvature {
-                cdt_trimming_tessellation_with_mode(
-                    surface,
-                    polyboundary,
-                    forced_tolerance(tolerance),
-                    face_idx,
-                    true,
-                )
+                tessellate_forced_curvature(surface, polyboundary, tolerance, face_idx)
             } else {
                 cdt_trimming_tessellation_with_mode(
                     surface,
@@ -403,13 +417,7 @@ where
     } else {
         let forced_first = force_curvature;
         let mut mesh = if forced_first {
-            cdt_trimming_tessellation_with_mode(
-                surface,
-                polyboundary,
-                forced_tolerance(tolerance),
-                face_idx,
-                true,
-            )
+            tessellate_forced_curvature(surface, polyboundary, tolerance, face_idx)
         } else {
             cdt_trimming_tessellation_with_mode(surface, polyboundary, tolerance, face_idx, false)
         };
@@ -431,15 +439,7 @@ fn retessellate_with_curvature<S>(
 ) where
     S: PreMeshableSurface,
 {
-    let mut forced = cdt_trimming_tessellation_with_mode(
-        surface,
-        polyboundary,
-        forced_tolerance(tolerance),
-        face_idx,
-        true,
-    );
-    ensure_winding_matches_normals(&mut forced);
-    *mesh = forced;
+    *mesh = tessellate_forced_curvature(surface, polyboundary, tolerance, face_idx);
 }
 
 fn force_curvature_if_coarse<S>(

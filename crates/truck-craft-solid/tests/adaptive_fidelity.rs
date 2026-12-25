@@ -238,7 +238,7 @@ fn assert_fidelity(label: &str, solid: &Solid, tolerance: f64, deviation_toleran
     assert!(total > 0, "{label}: tessellation produced no triangles");
     assert!(
         max_deviation <= deviation_tolerance,
-        "{label}: max centroid deviation {max_deviation:.3e} exceeds {deviation_tolerance:.3e}"
+        "{label}: max centroid deviation {max_deviation:.3e} exceeds {deviation_tolerance:.3e} (triangles={total})"
     );
     assert_eq!(inverted, 0, "{label}: inverted triangles remain");
 }
