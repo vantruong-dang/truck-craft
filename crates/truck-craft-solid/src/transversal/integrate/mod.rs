@@ -273,7 +273,29 @@ fn validate_tolerance(tol: f64) -> ShapeOpsResult<()> {
 }
 
 /// AND operation between two solids.
-pub fn and<C: CuttableTrimAwareShapeOpsCurve<S>, S: ShapeOpsSurface>(
+pub fn and<C, S>(
+    solid0: &Solid<Point3, C, S>,
+    solid1: &Solid<Point3, C, S>,
+    tol: f64,
+) -> ShapeOpsResult<Solid<Point3, C, S>>
+where
+    C: CuttableTrimAwareShapeOpsCurve<S> + Transformed<Matrix4>,
+    S: ShapeOpsSurface + Transformed<Matrix4>,
+    Plane: IncludeCurve<C> + ToSameGeometry<S>,
+    Line<Point3>: ToSameGeometry<C>,
+    <C as ExactParameterBoundary2D<S>>::BoundaryCurve: BoundedCurve
+        + BoundaryCurveFromSamples<S>
+        + Cut
+        + Clone
+        + Invertible
+        + ExactTrimBoundary2D
+        + Parallelizable,
+{
+    validate_tolerance(tol)?;
+    boolean_scale_invariant(BooleanKind::And, solid0, solid1, tol)
+}
+
+fn and_raw<C: CuttableTrimAwareShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
@@ -670,7 +692,29 @@ where
 }
 
 /// OR operation between two solids.
-pub fn or<C: CuttableTrimAwareShapeOpsCurve<S>, S: ShapeOpsSurface>(
+pub fn or<C, S>(
+    solid0: &Solid<Point3, C, S>,
+    solid1: &Solid<Point3, C, S>,
+    tol: f64,
+) -> ShapeOpsResult<Solid<Point3, C, S>>
+where
+    C: CuttableTrimAwareShapeOpsCurve<S> + Transformed<Matrix4>,
+    S: ShapeOpsSurface + Transformed<Matrix4>,
+    Plane: IncludeCurve<C> + ToSameGeometry<S>,
+    Line<Point3>: ToSameGeometry<C>,
+    <C as ExactParameterBoundary2D<S>>::BoundaryCurve: BoundedCurve
+        + BoundaryCurveFromSamples<S>
+        + Cut
+        + Clone
+        + Invertible
+        + ExactTrimBoundary2D
+        + Parallelizable,
+{
+    validate_tolerance(tol)?;
+    boolean_scale_invariant(BooleanKind::Or, solid0, solid1, tol)
+}
+
+fn or_raw<C: CuttableTrimAwareShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
@@ -699,7 +743,29 @@ where
 }
 
 /// Difference: the region inside `solid0` but outside `solid1`.
-pub fn difference<C: CuttableTrimAwareShapeOpsCurve<S>, S: ShapeOpsSurface>(
+pub fn difference<C, S>(
+    solid0: &Solid<Point3, C, S>,
+    solid1: &Solid<Point3, C, S>,
+    tol: f64,
+) -> ShapeOpsResult<Solid<Point3, C, S>>
+where
+    C: CuttableTrimAwareShapeOpsCurve<S> + Transformed<Matrix4>,
+    S: ShapeOpsSurface + Transformed<Matrix4>,
+    Plane: IncludeCurve<C> + ToSameGeometry<S>,
+    Line<Point3>: ToSameGeometry<C>,
+    <C as ExactParameterBoundary2D<S>>::BoundaryCurve: BoundedCurve
+        + BoundaryCurveFromSamples<S>
+        + Cut
+        + Clone
+        + Invertible
+        + ExactTrimBoundary2D
+        + Parallelizable,
+{
+    validate_tolerance(tol)?;
+    boolean_scale_invariant(BooleanKind::Difference, solid0, solid1, tol)
+}
+
+fn difference_raw<C: CuttableTrimAwareShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
@@ -737,6 +803,72 @@ enum BooleanKind {
     And,
     Or,
     Difference,
+}
+
+fn boolean_scale_invariant<C, S>(
+    kind: BooleanKind,
+    solid0: &Solid<Point3, C, S>,
+    solid1: &Solid<Point3, C, S>,
+    tol: f64,
+) -> ShapeOpsResult<Solid<Point3, C, S>>
+where
+    C: CuttableTrimAwareShapeOpsCurve<S> + Transformed<Matrix4>,
+    S: ShapeOpsSurface + Transformed<Matrix4>,
+    Plane: IncludeCurve<C> + ToSameGeometry<S>,
+    Line<Point3>: ToSameGeometry<C>,
+    <C as ExactParameterBoundary2D<S>>::BoundaryCurve: BoundedCurve
+        + BoundaryCurveFromSamples<S>
+        + Cut
+        + Clone
+        + Invertible
+        + ExactTrimBoundary2D
+        + Parallelizable,
+{
+    let bounds: BoundingBox<Point3> = solid0
+        .vertex_iter()
+        .chain(solid1.vertex_iter())
+        .map(|vertex| vertex.point())
+        .collect();
+    if bounds.is_empty() {
+        return match kind {
+            BooleanKind::And => and_raw(solid0, solid1, tol),
+            BooleanKind::Or => or_raw(solid0, solid1, tol),
+            BooleanKind::Difference => difference_raw(solid0, solid1, tol),
+        };
+    }
+    let min = bounds.min();
+    let max = bounds.max();
+    let extent = (max.x - min.x).max(max.y - min.y).max(max.z - min.z);
+    let center = bounds.center();
+    let center_norm = Vector3::new(center.x, center.y, center.z).magnitude();
+    // Keep ordinary modelling scales on the historic raw path so existing
+    // topology and tessellation baselines stay bit-identical; normalize only
+    // extreme scales or far-from-origin operands where absolute tolerances
+    // lose their scale invariance.
+    let needs_normalization = !extent.is_finite()
+        || extent <= 0.0
+        || extent < 0.1
+        || extent > 1.0e3
+        || center_norm > 8.0 * extent;
+    if !needs_normalization {
+        return match kind {
+            BooleanKind::And => and_raw(solid0, solid1, tol),
+            BooleanKind::Or => or_raw(solid0, solid1, tol),
+            BooleanKind::Difference => difference_raw(solid0, solid1, tol),
+        };
+    }
+    let scale = 1.0 / extent;
+    let to_unit = Matrix4::from_scale(scale) * Matrix4::from_translation(-center.to_vec());
+    let from_unit = Matrix4::from_translation(center.to_vec()) * Matrix4::from_scale(extent);
+    let unit0 = transformed_solid(solid0, to_unit);
+    let unit1 = transformed_solid(solid1, to_unit);
+    let unit_tol = (tol * scale).max(TOLERANCE);
+    let unit_result = match kind {
+        BooleanKind::And => and_raw(&unit0, &unit1, unit_tol),
+        BooleanKind::Or => or_raw(&unit0, &unit1, unit_tol),
+        BooleanKind::Difference => difference_raw(&unit0, &unit1, unit_tol),
+    }?;
+    Ok(transformed_solid(&unit_result, from_unit))
 }
 
 fn signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -819,9 +951,9 @@ where
                 false => (solid0, solid1, raw_volumes, raw_measure),
             };
             let solid = match kind {
-                BooleanKind::And => and(a, b, tol),
-                BooleanKind::Or => or(a, b, tol),
-                BooleanKind::Difference => difference(a, b, tol),
+                BooleanKind::And => and_raw(a, b, tol),
+                BooleanKind::Or => or_raw(a, b, tol),
+                BooleanKind::Difference => difference_raw(a, b, tol),
             }?;
             let plausible =
                 plausible_volume(kind, volumes.0, volumes.1, signed_volume(&solid, measure));
