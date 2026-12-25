@@ -72,8 +72,8 @@ fn without_backtracks(mut polyline: Polyline) -> Polyline {
     let mut i = 1;
     while i + 1 < polyline.len() {
         if polyline[i - 1].near(&polyline[i + 1]) {
-            polyline.remove(i);
-            polyline.remove(i);
+            let _ = polyline.try_remove(i);
+            let _ = polyline.try_remove(i);
             i = i.saturating_sub(1).max(1);
         } else {
             i += 1;

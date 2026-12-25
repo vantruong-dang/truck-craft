@@ -242,6 +242,7 @@ impl KnotVector {
     /// # Ok(())
     /// # }
     /// ```
+    #[optimize(speed)]
     pub fn try_bspline_basis_functions(
         &self,
         degree: usize,

@@ -59,6 +59,7 @@ fn scaled_det2x2(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
 
 /// Computes the 2x2 determinant `a * d - b * c` with Dekker/Knuth error-free
 /// transformations to prevent catastrophic cancellation near zero.
+#[optimize(speed)]
 pub fn det2x2_exact(a: f64, b: f64, c: f64, d: f64) -> f64 {
     if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
         return f64::NAN;

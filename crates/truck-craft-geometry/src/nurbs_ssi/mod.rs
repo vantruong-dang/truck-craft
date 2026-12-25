@@ -940,7 +940,7 @@ fn clean_branch_nodes(nodes: &mut Vec<trace::TraceNode>) {
             let second_step = current.distance(next);
             let chord = previous.distance(next);
             if chord <= 0.25 * (first_step + second_step) && chord > 0.0 {
-                nodes.remove(index);
+                let _ = nodes.try_remove(index);
                 removed = true;
             } else {
                 index += 1;
@@ -1042,7 +1042,7 @@ fn stitch_branches(
         };
         partner[left] = Some(right);
         partner[right] = Some(left);
-        leftover.remove(position);
+        let _ = leftover.try_remove(position);
     }
     let mut visited = vec![false; count];
     let mut result = Vec::new();

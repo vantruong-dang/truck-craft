@@ -98,7 +98,7 @@ struct PreparedTriangle {
 pub struct WindingMesh {
     vertices: Vec<Point3>,
     triangles: Vec<[usize; 3]>,
-    prepared: Vec<PreparedTriangle>,
+    prepared: Box<[PreparedTriangle]>,
     has_invalid_index: bool,
     /// Net directed boundary edges with their multiplicity, sorted.
     boundary: Vec<(usize, usize, i64)>,
@@ -172,7 +172,7 @@ impl WindingMesh {
         Self {
             vertices: vertices.to_vec(),
             triangles: triangles.to_vec(),
-            prepared,
+            prepared: prepared.into_boxed_slice(),
             has_invalid_index,
             boundary,
         }
@@ -262,6 +262,7 @@ impl WindingMesh {
     /// Signed ray-triangle intersection count, or `None` when the direction
     /// is ambiguous: a hit near a triangle edge or vertex, or a tangent ray
     /// running in a triangle's plane.
+    #[optimize(speed)]
     fn signed_intersections(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<i64> {
         self.prepared.iter().try_fold(0i64, |sum, tri| {
             let denominator = dot(tri.normal, direction);

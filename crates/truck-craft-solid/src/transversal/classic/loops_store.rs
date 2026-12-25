@@ -179,7 +179,7 @@ impl ParameterKind {
             Some(ParameterKind::Back)
         } else if t0 < t && t < t1 {
             let span = t1 - t0;
-            (!span.so_small()).then(|| ParameterKind::Inner((t - t0) / span))
+            (!span.so_small()).then_some(ParameterKind::Inner((t - t0) / span))
         } else {
             None
         }

@@ -44,7 +44,7 @@ default-members = [
 ]
 
 [workspace.package]
-rust-version = "1.100.1"
+rust-version = "1.101"
 license = "Apache-2.0"
 repository = "https://github.com/vantruong-dang/truck-craft"
 
@@ -54,6 +54,7 @@ repository = "https://github.com/vantruong-dang/truck-craft"
 # change to this workspace setting, visible in review.
 [workspace.lints.rust]
 unsafe_code = "forbid"
+let_underscore_drop_guard = "deny"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
@@ -153,6 +154,11 @@ truck-craft-traits = { version = "0.1.1", path = "crates/truck-craft-traits" }
 # Nobody debugs a build script, so this costs nothing.
 [profile.dev.build-override]
 debug = false
+
+[profile.release]
+# Strip build-machine paths from release artifacts for reproducible builds and
+# smaller WASM output (RFC 3127).
+trim-paths = "all"
 
 [profile.release.package.truck-craft-wasm]
 opt-level = "z"

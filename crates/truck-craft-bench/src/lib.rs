@@ -173,7 +173,7 @@ impl Tally {
     /// Passed cases as a percentage of non-skipped cases.
     pub fn pass_rate(self) -> Option<f64> {
         let executed = self.pass + self.fail;
-        (executed > 0).then(|| 100.0 * self.pass as f64 / executed as f64)
+        (executed > 0).then_some(100.0 * self.pass as f64 / executed as f64)
     }
 }
 

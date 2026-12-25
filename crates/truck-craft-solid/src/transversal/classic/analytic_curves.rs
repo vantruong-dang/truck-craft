@@ -889,7 +889,7 @@ fn simplify_polyline(points: Vec<Point3>) -> Vec<Point3> {
             let t = ((b - a).dot(ac) / len2).clamp(0.0, 1.0);
             let distance = (a + ac * t).distance(b);
             if distance <= TOLERANCE * 0.01 && t > 0.0 && t < 1.0 {
-                out.remove(out.len() - 2);
+                let _ = out.try_remove(out.len() - 2);
             } else {
                 break;
             }

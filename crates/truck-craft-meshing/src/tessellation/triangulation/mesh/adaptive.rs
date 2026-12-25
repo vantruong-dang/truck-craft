@@ -304,6 +304,7 @@ fn create_edge_midpoint<S: PreMeshableSurface>(
 ///
 /// Only interior edges are split, so shared trim boundaries stay fixed and
 /// watertight. Red-green triangle splits keep adjacent triangles conforming.
+#[optimize(speed)]
 pub(super) fn refine_face_for_fidelity<S: PreMeshableSurface>(
     surface: &S,
     mesh: &mut PolygonMesh,

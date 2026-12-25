@@ -223,6 +223,7 @@ impl<T> StepDisplay<T> {
 }
 
 impl<T: StepFormat> Display for StepDisplay<T> {
+    #[optimize(size)]
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         StepFormat::fmt(&self.entity, self.idx, f)
     }
@@ -383,6 +384,7 @@ impl Default for StepHeaderDescriptor {
 }
 
 impl Display for StepHeader {
+    #[optimize(size)]
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let empty_string = [String::new()];
         f.write_fmt(format_args!(

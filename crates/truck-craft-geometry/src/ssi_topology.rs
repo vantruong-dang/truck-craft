@@ -184,6 +184,7 @@ fn orthonormal_basis(axis: Vector3) -> (Vector3, Vector3) {
 impl SurfaceJet2 for CanonicalSurface {
     type Error = !;
 
+    #[optimize(speed)]
     fn eval_jet2(&self, u: f64, v: f64) -> std::result::Result<Jet2, !> {
         let jet = match self {
             Self::Plane(plane) => jet_from_surface(plane, u, v),
