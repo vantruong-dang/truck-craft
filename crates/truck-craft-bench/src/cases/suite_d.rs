@@ -11,10 +11,12 @@ use std::f64::consts::PI;
 use std::result::Result;
 use truck_craft_geometry::prelude::Point3;
 use truck_craft_io::step::load::Table;
+use truck_craft_io::step::load::step_geometry::{Curve3D, Surface as StepSurface};
 use truck_craft_io::step::save::{CompleteStepDisplay, StepHeaderDescriptor, StepModel};
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::{ShapeOpsError, shell_solid};
+use truck_craft_topology::Solid as TopologySolid;
 use truck_craft_verify::{TriangleMesh, measure_triangle_mesh};
 
 /// Returns all Suite D cases.
@@ -47,7 +49,7 @@ pub fn cases() -> Vec<BenchCase> {
         BenchCase {
             id: "d/bit_exact_parallel_parity",
             suite: Suite::D,
-            description: "Boolean/fillet/shell/tessellation signatures are bit-exact between 1-thread and 4-thread rayon pools",
+            description: "Boolean/fillet/shell/tessellation/spans/STEP signatures are bit-exact between 1-thread and 4-thread rayon pools",
             run: bit_exact_parallel_parity,
         },
     ]
@@ -173,6 +175,8 @@ struct ParitySignature {
     vertex_hash: u64,
     triangle_hash: u64,
     triangles: usize,
+    step_hash: u64,
+    spans_hash: u64,
 }
 
 fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -203,20 +207,82 @@ fn mesh_parts_hash(mesh: &TriangleMesh) -> (u64, u64) {
     (vertex_hash, triangle_hash)
 }
 
-fn parity_task(task: fn() -> Result<Solid, String>) -> Result<ParitySignature, String> {
-    let solid = task()?;
-    audit_solid("parallel parity", &solid, 0.01)?;
-    let mesh = triangle_mesh(&solid, 0.01);
-    let measured = measure_triangle_mesh(&mesh)
-        .ok_or_else(|| "parallel parity mesh could not be measured".to_owned())?;
-    let (vertex_hash, triangle_hash) = mesh_parts_hash(&mesh);
+fn step_string(solid: &Solid) -> Result<String, String> {
+    let compressed = solid.compress();
+    let step = CompleteStepDisplay::new(
+        StepModel::from(&compressed),
+        StepHeaderDescriptor {
+            organization_system: "truck-craft-bench".to_owned(),
+            time_stamp: "2000-01-01 00:00:00".to_owned(),
+            ..Default::default()
+        },
+    )
+    .to_string();
+    if !step.starts_with("ISO-10303-21;") || !step.contains("MANIFOLD_SOLID_BREP") {
+        return Err("parallel parity STEP output lacks header or MANIFOLD_SOLID_BREP".to_owned());
+    }
+    Ok(step)
+}
+
+fn step_bytes_hash(step: &str) -> u64 {
+    fnv_bytes(0xcbf2_9ce4_8422_2325_u64, step.as_bytes())
+}
+
+fn reload_step_solid(step: &str) -> Result<Solid, String> {
+    let table = Table::from_step(step)
+        .map_err(|error| format!("parallel parity STEP did not parse: {error}"))?;
+    let holder = table
+        .manifold_solid_brep
+        .values()
+        .next()
+        .ok_or_else(|| "parallel parity STEP has no MANIFOLD_SOLID_BREP".to_owned())?;
+    let compressed = table
+        .to_compressed_solid(holder)
+        .map_err(|error| format!("parallel parity STEP compress failed: {error}"))?;
+    let extracted: TopologySolid<Point3, Curve3D, StepSurface> = TopologySolid::extract(compressed)
+        .map_err(|error| format!("parallel parity STEP extract failed: {error:?}"))?;
+    extracted
+        .try_mapped(
+            |point| Some(*point),
+            |curve: &Curve3D| Curve::try_from(curve).ok(),
+            |surface: &StepSurface| Surface::try_from(surface).ok(),
+        )
+        .ok_or_else(|| "parallel parity STEP-to-modeling mapping failed".to_owned())
+}
+
+fn signature_from_mesh(
+    mesh: &TriangleMesh,
+    step_hash: u64,
+    spans_hash: u64,
+    label: &str,
+) -> Result<ParitySignature, String> {
+    let measured = measure_triangle_mesh(mesh)
+        .ok_or_else(|| format!("parallel parity {label} mesh could not be measured"))?;
+    let (vertex_hash, triangle_hash) = mesh_parts_hash(mesh);
     Ok(ParitySignature {
         volume_bits: measured.volume.to_bits(),
         area_bits: measured.surface_area.to_bits(),
         vertex_hash,
         triangle_hash,
         triangles: mesh.triangles.len(),
+        step_hash,
+        spans_hash,
     })
+}
+
+fn parity_solid_signature(
+    task: fn() -> Result<Solid, String>,
+    label: &str,
+) -> Result<ParitySignature, String> {
+    let solid = task()?;
+    audit_solid(label, &solid, 0.01)?;
+    let mesh = triangle_mesh(&solid, 0.01);
+    let step = step_string(&solid)?;
+    signature_from_mesh(&mesh, step_bytes_hash(&step), 0, label)
+}
+
+fn parity_task(task: fn() -> Result<Solid, String>) -> Result<ParitySignature, String> {
+    parity_solid_signature(task, "parallel parity")
 }
 
 fn parity_boolean() -> Result<Solid, String> {
@@ -259,14 +325,90 @@ fn parity_tessellation() -> Result<Solid, String> {
     cylinder_z(0.0, 0.0, 0.0, 3.0, 8.0, 12)
 }
 
-type ParityTaskFn = fn() -> Result<Solid, String>;
+fn polygon_mesh_to_triangle_mesh(polygon: &PolygonMesh) -> TriangleMesh {
+    TriangleMesh {
+        vertices: polygon
+            .positions()
+            .iter()
+            .map(|point| [point.x, point.y, point.z])
+            .collect(),
+        triangles: polygon
+            .faces()
+            .triangle_iter()
+            .map(|triangle| triangle.map(|vertex| vertex.pos))
+            .collect(),
+    }
+}
 
-fn parity_tasks() -> [(&'static str, ParityTaskFn); 4] {
+fn parity_spans() -> Result<ParitySignature, String> {
+    let solid = parity_tessellation()?;
+    let shell = solid
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| "parallel parity spans cylinder has no shell".to_owned())?;
+    let result = triangulate_with_spans(&shell, 0.01);
+    let polygon = result.shell.to_polygon();
+    let mesh = polygon_mesh_to_triangle_mesh(&polygon);
+    let spanned_triangles: usize = result
+        .spans
+        .face_triangles
+        .iter()
+        .map(|span| span.tri_range.end - span.tri_range.start)
+        .sum();
+    if spanned_triangles != mesh.triangles.len() {
+        return Err(format!(
+            "parallel parity spans cover {spanned_triangles} triangles, mesh has {}",
+            mesh.triangles.len()
+        ));
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for span in &result.spans.face_triangles {
+        hash = fnv_bytes(hash, &(span.tri_range.start as u64).to_le_bytes());
+        hash = fnv_bytes(hash, &(span.tri_range.end as u64).to_le_bytes());
+    }
+    for span in &result.spans.edge_polylines {
+        hash = fnv_bytes(hash, &(span.point_range.start as u64).to_le_bytes());
+        hash = fnv_bytes(hash, &(span.point_range.end as u64).to_le_bytes());
+    }
+    signature_from_mesh(&mesh, 0, hash, "spans")
+}
+
+fn parity_step_roundtrip() -> Result<ParitySignature, String> {
+    let source = parity_tessellation()?;
+    let step = step_string(&source)?;
+    let reloaded = reload_step_solid(&step)?;
+    audit_solid("parallel parity STEP reload", &reloaded, 0.01)?;
+    let mesh = triangle_mesh(&reloaded, 0.01);
+    signature_from_mesh(&mesh, step_bytes_hash(&step), 0, "STEP reload")
+}
+
+type ParityTaskFn = fn() -> Result<ParitySignature, String>;
+
+fn parity_boolean_signature() -> Result<ParitySignature, String> {
+    parity_task(parity_boolean)
+}
+
+fn parity_fillet_signature() -> Result<ParitySignature, String> {
+    parity_task(parity_fillet)
+}
+
+fn parity_shell_signature() -> Result<ParitySignature, String> {
+    parity_task(parity_shell)
+}
+
+fn parity_tessellation_signature() -> Result<ParitySignature, String> {
+    parity_task(parity_tessellation)
+}
+
+fn parity_tasks() -> [(&'static str, ParityTaskFn); 6] {
     [
-        ("boolean_union", parity_boolean),
-        ("fillet_corner", parity_fillet),
-        ("shell_box", parity_shell),
-        ("tessellate_cylinder", parity_tessellation),
+        ("boolean_union", parity_boolean_signature),
+        ("fillet_corner", parity_fillet_signature),
+        ("shell_box", parity_shell_signature),
+        ("tessellate_cylinder", parity_tessellation_signature),
+        ("triangulate_with_spans", parity_spans),
+        ("step_roundtrip", parity_step_roundtrip),
     ]
 }
 
@@ -281,7 +423,7 @@ fn run_parity_pool(threads: usize) -> Result<Vec<(&'static str, ParitySignature)
     let results: Vec<(&'static str, Result<ParitySignature, String>)> = pool.install(|| {
         tasks
             .par_iter()
-            .map(|(name, task)| (*name, parity_task(*task)))
+            .map(|(name, task)| (*name, task()))
             .collect()
     });
     let mut records = Vec::with_capacity(results.len());
@@ -296,7 +438,7 @@ fn run_parity_pool(threads: usize) -> Result<Vec<(&'static str, ParitySignature)
 fn run_parity_pool(_threads: usize) -> Result<Vec<(&'static str, ParitySignature)>, String> {
     let mut records = Vec::new();
     for (name, task) in parity_tasks() {
-        records.push((name, parity_task(task)?));
+        records.push((name, task()?));
     }
     records.sort_by_key(|(name, _)| *name);
     Ok(records)

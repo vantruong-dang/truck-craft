@@ -6,8 +6,8 @@
 //! 1e-6 with positive signed volume and a clean antipodal GWN report.
 
 use super::super::check::{PLANAR_TOL, cuboid, cylinder_z, describe_error, sphere, unique_edges};
-use super::suite_h::{open_cone_solid, planar_face_on_plane};
-use super::suite_i::{v011_boolean_tolerance, v011_cylinder, v011_sphere};
+use super::suite_h::{filleted_box_corner, open_cone_solid, planar_face_on_plane};
+use super::suite_i::{v011_boolean_tolerance, v011_cylinder, v011_sphere, v011_torus};
 use crate::check::{
     boolean_and as and, boolean_difference as difference, record_minimized_repro,
     require_watertight_and_si, solid_boundary_candidate,
@@ -27,7 +27,7 @@ use truck_craft_solid::shell_solid;
 use truck_craft_topology::FaceId;
 use truck_craft_verify::{
     BoundaryCandidate, BoundarySweepOutcome, FailureTriage, STEP_MEASUREMENT_TOLERANCE,
-    audit_fail_closed_sweep, minimize_silent_wrong,
+    audit_fail_closed_sweep, audit_fillet_c1_tangency, minimize_silent_wrong,
 };
 
 macro_rules! case {
@@ -55,9 +55,19 @@ pub fn cases() -> Vec<BenchCase> {
             shell_offset_boundaries
         ),
         case!(
+            "shell_curved_analytic_sweep",
+            "curved shell/offset analytic sweep on cylinder, sphere and torus for inward and outward thickness ratios",
+            shell_curved_analytic_sweep
+        ),
+        case!(
             "fillet_radius_boundaries",
             "parameterized fillet radius sweep on one edge, three unequal edges, twelve edges and an L-block",
             fillet_radius_boundaries
+        ),
+        case!(
+            "fillet_c1_vertex_blend_contract",
+            "chamfer and equal/unequal multi-edge vertex blend contracts with C1 tangency, SI 0 and watertightness",
+            fillet_c1_vertex_blend_contract
         ),
         case!(
             "ssi_topology_contract",
@@ -663,6 +673,219 @@ fn shell_offset_boundaries() -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CurvedShellShape {
+    Cylinder,
+    Sphere,
+    Torus,
+}
+
+impl fmt::Display for CurvedShellShape {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Cylinder => "cylinder",
+            Self::Sphere => "sphere",
+            Self::Torus => "torus",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellOffsetDirection {
+    Inward,
+    Outward,
+}
+
+impl fmt::Display for ShellOffsetDirection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Inward => "inward",
+            Self::Outward => "outward",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CurvedShellProbe {
+    shape: CurvedShellShape,
+    direction: ShellOffsetDirection,
+    ratio: f64,
+}
+
+impl fmt::Display for CurvedShellProbe {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}-{}(t/R={:.2})",
+            self.shape, self.direction, self.ratio
+        )
+    }
+}
+
+const CURVED_SHELL_SHAPES: [CurvedShellShape; 3] = [
+    CurvedShellShape::Cylinder,
+    CurvedShellShape::Sphere,
+    CurvedShellShape::Torus,
+];
+const CURVED_SHELL_DIRECTIONS: [ShellOffsetDirection; 2] =
+    [ShellOffsetDirection::Inward, ShellOffsetDirection::Outward];
+const CURVED_SHELL_RATIOS: [f64; 5] = [0.05, 0.25, 0.5, 0.9, 1.05];
+
+fn curved_shell_probes() -> Vec<CurvedShellProbe> {
+    CURVED_SHELL_SHAPES
+        .into_iter()
+        .flat_map(|shape| {
+            CURVED_SHELL_DIRECTIONS
+                .into_iter()
+                .flat_map(move |direction| {
+                    CURVED_SHELL_RATIOS
+                        .into_iter()
+                        .map(move |ratio| CurvedShellProbe {
+                            shape,
+                            direction,
+                            ratio,
+                        })
+                })
+        })
+        .collect()
+}
+
+fn curved_shell_radii(
+    shape: CurvedShellShape,
+    direction: ShellOffsetDirection,
+    ratio: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if !(ratio.is_finite() && ratio > 0.0) {
+        return None;
+    }
+    match shape {
+        CurvedShellShape::Cylinder => {
+            let (radius, height) = (5.0_f64, 10.0_f64);
+            let thickness = ratio * radius;
+            if direction == ShellOffsetDirection::Inward {
+                if thickness >= radius || thickness >= 0.5 * height {
+                    return None;
+                }
+                Some((radius, height, radius - thickness, height - 2.0 * thickness))
+            } else {
+                Some((radius + thickness, height + 2.0 * thickness, radius, height))
+            }
+        }
+        CurvedShellShape::Sphere => {
+            let radius = 5.0_f64;
+            let thickness = ratio * radius;
+            if direction == ShellOffsetDirection::Inward {
+                if thickness >= radius {
+                    return None;
+                }
+                Some((radius, radius, radius - thickness, 0.0))
+            } else {
+                Some((radius + thickness, radius, radius, 0.0))
+            }
+        }
+        CurvedShellShape::Torus => {
+            let minor = 1.0_f64;
+            let thickness = ratio * minor;
+            if direction == ShellOffsetDirection::Inward {
+                if thickness >= minor {
+                    return None;
+                }
+                Some((minor, minor, minor - thickness, 0.0))
+            } else {
+                Some((minor + thickness, minor, minor, 0.0))
+            }
+        }
+    }
+}
+
+fn curved_shell_expected(probe: CurvedShellProbe) -> Option<(f64, f64)> {
+    let (ro, ho, ri, hi) = curved_shell_radii(probe.shape, probe.direction, probe.ratio)?;
+    match probe.shape {
+        CurvedShellShape::Cylinder => Some((
+            PI * (ro * ro * ho - ri * ri * hi),
+            2.0 * PI * ro * ho + 2.0 * PI * ro * ro + 2.0 * PI * ri * hi + 2.0 * PI * ri * ri,
+        )),
+        CurvedShellShape::Sphere => Some((
+            4.0 / 3.0 * PI * (ro.powi(3) - ri.powi(3)),
+            4.0 * PI * (ro * ro + ri * ri),
+        )),
+        CurvedShellShape::Torus => {
+            let major = 3.0_f64;
+            Some((
+                2.0 * PI * PI * major * (ro * ro - ri * ri),
+                4.0 * PI * PI * major * (ro + ri),
+            ))
+        }
+    }
+}
+
+fn build_curved_shell_solid(probe: CurvedShellProbe) -> Result<Solid, String> {
+    let (ro, ho, ri, hi) = curved_shell_radii(probe.shape, probe.direction, probe.ratio)
+        .ok_or_else(|| {
+            format!("{probe}: offset thickness exceeds curvature radius (fail-closed)")
+        })?;
+    let (outer, inner) = match probe.shape {
+        CurvedShellShape::Cylinder => (
+            v011_cylinder([0.0, 0.0, -0.5 * ho], [0.0, 0.0, 1.0], ro, ho)?,
+            v011_cylinder([0.0, 0.0, -0.5 * hi], [0.0, 0.0, 1.0], ri, hi)?,
+        ),
+        CurvedShellShape::Sphere => (
+            v011_sphere([0.0, 0.0, 0.0], ro)?,
+            v011_sphere([0.0, 0.0, 0.0], ri)?,
+        ),
+        CurvedShellShape::Torus => (
+            v011_torus([0.0, 0.0, 0.0], 3.0, ro)?,
+            v011_torus([0.0, 0.0, 0.0], 3.0, ri)?,
+        ),
+    };
+    let outer_shell = outer
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| format!("{probe}: outer curved solid has no boundary shell"))?;
+    let inner_shell = inner
+        .boundaries()
+        .first()
+        .cloned()
+        .ok_or_else(|| format!("{probe}: inner curved solid has no boundary shell"))?;
+    let inverted_inner: Shell = inner_shell.face_iter().map(|face| face.inverse()).collect();
+    Solid::try_new(vec![outer_shell, inverted_inner])
+        .map_err(|error| format!("{probe}: nested curved shell solid invalid: {error:?}"))
+}
+
+fn curved_shell_probe_candidate(
+    probe: CurvedShellProbe,
+) -> Result<(BoundaryCandidate, (f64, f64)), String> {
+    let Some(expected) = curved_shell_expected(probe) else {
+        return Err(format!(
+            "{probe}: inward offset t/R > 1 has no real inner surface"
+        ));
+    };
+    let solid = build_curved_shell_solid(probe)?;
+    let label = format!("curved shell {probe}");
+    let base_radius = match probe.shape {
+        CurvedShellShape::Torus => 1.0,
+        _ => 5.0,
+    };
+    let thickness = probe.ratio * base_radius;
+    let mesh_tolerance = (thickness * 0.25).clamp(1.0e-4, 1.0e-2);
+    let structural = require_watertight_and_si(&label, &solid, mesh_tolerance);
+    let (candidate, expected) = solid_boundary_candidate(&solid, expected);
+    if structural.is_err() {
+        return Ok((
+            candidate.with_failure_signature(Some(FailureTriage::SilentWrongBoundary.code())),
+            expected,
+        ));
+    }
+    Ok((candidate, expected))
+}
+
+fn shell_curved_analytic_sweep() -> Result<(), String> {
+    let probes = curved_shell_probes();
+    let report = audit_fail_closed_sweep(&probes, 1.0e-3, curved_shell_probe_candidate)?;
+    report.into_result("matrix curved shell analytic sweep")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilletShape {
     OneEdge,
     ThreeUnequal,
@@ -806,7 +1029,7 @@ fn fillet_probe_candidate(
                 .map_err(|error| format!("{probe}: fillet refused: {error}"))?;
             let solid = Solid::try_new(vec![shell])
                 .map_err(|error| format!("{probe}: fillet output invalid: {error:?}"))?;
-            Ok(solid_boundary_candidate(&solid, expected))
+            Ok(fillet_sweep_candidate(&solid, expected))
         }
         FilletShape::ThreeUnequal => {
             let block = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
@@ -846,7 +1069,7 @@ fn fillet_probe_candidate(
                 .map_err(|error| format!("{probe}: fillet refused: {error}"))?;
             let solid = Solid::try_new(vec![shell])
                 .map_err(|error| format!("{probe}: fillet output invalid: {error:?}"))?;
-            Ok(solid_boundary_candidate(&solid, expected))
+            Ok(fillet_sweep_candidate(&solid, expected))
         }
         FilletShape::AllTwelve => {
             let block = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
@@ -863,7 +1086,7 @@ fn fillet_probe_candidate(
                 .map_err(|error| format!("{probe}: fillet refused: {error}"))?;
             let solid = Solid::try_new(vec![shell])
                 .map_err(|error| format!("{probe}: fillet output invalid: {error:?}"))?;
-            Ok(solid_boundary_candidate(&solid, expected))
+            Ok(fillet_sweep_candidate(&solid, expected))
         }
         FilletShape::LBlock => {
             let block = extruded_l_block()?;
@@ -889,7 +1112,7 @@ fn fillet_probe_candidate(
                 .map_err(|error| format!("{probe}: fillet refused: {error}"))?;
             let solid = Solid::try_new(vec![shell])
                 .map_err(|error| format!("{probe}: fillet output invalid: {error:?}"))?;
-            Ok(solid_boundary_candidate(&solid, expected))
+            Ok(fillet_sweep_candidate(&solid, expected))
         }
     }
 }
@@ -943,6 +1166,171 @@ fn fillet_radius_boundaries() -> Result<(), String> {
         fillet_probe_fields,
         fillet_probe_from_fields,
     )
+}
+
+const FILLET_C1_TOLERANCE_RADIANS: f64 = 2.0 * PI / 180.0;
+
+fn fillet_c1_audit(solid: &Solid) -> Result<(), String> {
+    let shell = solid
+        .boundaries()
+        .first()
+        .ok_or_else(|| "fillet C1 audit: solid has no boundary shell".to_owned())?;
+    let report = audit_fillet_c1_tangency(
+        std::slice::from_ref(shell),
+        8,
+        FILLET_C1_TOLERANCE_RADIANS,
+        |surface: &Surface| !matches!(surface, Surface::Plane(_)),
+    );
+    if report.passed() {
+        Ok(())
+    } else {
+        Err(format!("C1 tangency audit failed: {report:?}"))
+    }
+}
+
+fn fillet_contract_candidate(
+    solid: &Solid,
+    expected: (f64, f64),
+    mesh_tolerance: f64,
+    label: &str,
+    check_c1: bool,
+) -> (BoundaryCandidate, (f64, f64)) {
+    let structural = require_watertight_and_si(label, solid, mesh_tolerance);
+    let (candidate, expected) = solid_boundary_candidate(solid, expected);
+    let c1_ok = !check_c1 || fillet_c1_audit(solid).is_ok();
+    if structural.is_err() || !c1_ok {
+        return (
+            candidate.with_failure_signature(Some(FailureTriage::SilentWrongBoundary.code())),
+            expected,
+        );
+    }
+    (candidate, expected)
+}
+
+fn fillet_sweep_candidate(solid: &Solid, expected: (f64, f64)) -> (BoundaryCandidate, (f64, f64)) {
+    let (candidate, expected) = solid_boundary_candidate(solid, expected);
+    if candidate.failure_signature.is_some() || !(expected.0.is_finite() && expected.1.is_finite())
+    {
+        return (candidate, expected);
+    }
+    match fillet_c1_audit(solid) {
+        Ok(()) => (candidate, expected),
+        Err(_) => (
+            candidate.with_failure_signature(Some(FailureTriage::SilentWrongBoundary.code())),
+            expected,
+        ),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilletContractProbe {
+    Chamfer,
+    VertexBlendEqual,
+    VertexBlendUnequal,
+}
+
+impl fmt::Display for FilletContractProbe {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Chamfer => "chamfer-one-edge",
+            Self::VertexBlendEqual => "vertex-blend-equal",
+            Self::VertexBlendUnequal => "vertex-blend-unequal",
+        })
+    }
+}
+
+fn fillet_contract_probe_candidate(
+    probe: FilletContractProbe,
+) -> Result<(BoundaryCandidate, (f64, f64)), String> {
+    match probe {
+        FilletContractProbe::Chamfer => {
+            let block = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+            let mut shell = block
+                .boundaries()
+                .first()
+                .cloned()
+                .ok_or_else(|| "chamfer contract cube has no shell".to_owned())?;
+            let edges: Vec<Edge> = unique_edges(&shell)
+                .into_iter()
+                .filter(|edge| {
+                    let (x, y) = vertical_corner(edge);
+                    x.abs() < 1.0e-9 && y.abs() < 1.0e-9
+                })
+                .collect();
+            if edges.len() != 1 {
+                return Err(format!(
+                    "chamfer contract selected {} vertical edges",
+                    edges.len()
+                ));
+            }
+            let radius = 2.0_f64;
+            let options = FilletOptions {
+                radius: RadiusSpec::Constant(radius),
+                profile: FilletProfile::Chamfer,
+                ..Default::default()
+            };
+            fillet_edges(&mut shell, &edges, Some(&options))
+                .map_err(|error| format!("chamfer contract refused: {error}"))?;
+            let solid = Solid::try_new(vec![shell])
+                .map_err(|error| format!("chamfer contract output invalid: {error:?}"))?;
+            let expected = (
+                1000.0 - 5.0 * radius * radius,
+                600.0 - 20.0 * radius + 10.0 * std::f64::consts::SQRT_2 * radius - radius * radius,
+            );
+            Ok(fillet_contract_candidate(
+                &solid,
+                expected,
+                0.01,
+                &probe.to_string(),
+                false,
+            ))
+        }
+        FilletContractProbe::VertexBlendEqual => {
+            let solid = filleted_box_corner(&[5.0, 5.0, 5.0])?;
+            let radius = 5.0_f64;
+            let inner = 100.0 - radius;
+            let expected_volume = 100.0_f64.powi(3)
+                - (3.0 * inner * radius * radius * (1.0 - PI / 4.0)
+                    + radius.powi(3) * (1.0 - PI / 6.0));
+            let expected_area = 6.0 * 100.0_f64.powi(2)
+                + 100.0 * radius * (1.5 * PI - 6.0)
+                + radius * radius * (3.0 - PI);
+            Ok(fillet_contract_candidate(
+                &solid,
+                (expected_volume, expected_area),
+                0.01,
+                &probe.to_string(),
+                true,
+            ))
+        }
+        FilletContractProbe::VertexBlendUnequal => {
+            let solid = filleted_box_corner(&[5.0, 5.0, 10.0])?;
+            let expected_volume = 996_813.411_473_705_8;
+            let expected_area = crate::brep_measure::measure_brep_solid(&solid)
+                .map(|measured| measured.surface_area)
+                .filter(|area| area.is_finite() && *area > 0.0)
+                .ok_or_else(|| {
+                    "vertex-blend unequal B-Rep area could not be measured".to_owned()
+                })?;
+            Ok(fillet_contract_candidate(
+                &solid,
+                (expected_volume, expected_area),
+                0.01,
+                &probe.to_string(),
+                true,
+            ))
+        }
+    }
+}
+
+fn fillet_c1_vertex_blend_contract() -> Result<(), String> {
+    let probes = [
+        FilletContractProbe::Chamfer,
+        FilletContractProbe::VertexBlendEqual,
+        FilletContractProbe::VertexBlendUnequal,
+    ];
+    let report = audit_fail_closed_sweep(&probes, 5.0e-3, fillet_contract_probe_candidate)?;
+    report.into_result("matrix fillet C1 and vertex blend contract")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
