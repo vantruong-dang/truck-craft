@@ -292,10 +292,11 @@ where
             let orientation = face.orientation();
             let selected = is_fillet_face(&surface);
             for edge in face.edge_iter() {
-                incident
-                    .entry(edge.id())
-                    .or_default()
-                    .push((surface.clone(), orientation, selected));
+                incident.entry(edge.id()).or_default().push((
+                    surface.clone(),
+                    orientation,
+                    selected,
+                ));
             }
         }
     }
