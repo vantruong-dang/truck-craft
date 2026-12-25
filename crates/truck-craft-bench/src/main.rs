@@ -7,7 +7,7 @@ use truck_craft_bench::run_canary_isolated;
 use truck_craft_bench::run_suites_isolated;
 use truck_craft_bench::{
     Outcome, SsiCaseRecord, Suite, WorkerCaseResult, json_report, markdown_report_with_ssi,
-    run_case_by_id, run_oracles, run_ssi_corpus, summary_report,
+    run_case_by_id, run_oracles, run_paper_gate_isolated, run_ssi_corpus, summary_report,
 };
 #[cfg(target_arch = "wasm32")]
 use truck_craft_bench::{run_all, run_suites};
@@ -52,6 +52,7 @@ fn main() -> std::process::ExitCode {
     let mut scaling = false;
     let mut vertex_audit = false;
     let mut canary = false;
+    let mut paper_gate = false;
     let mut confirm_suspect = false;
     let mut diff_paths: Option<(String, String)> = None;
     let mut arguments = raw_arguments.into_iter();
@@ -71,6 +72,7 @@ fn main() -> std::process::ExitCode {
             "--scaling" => scaling = true,
             "--vertex-audit" => vertex_audit = true,
             "--canary" => canary = true,
+            "--paper-gate" => paper_gate = true,
             "--diff" => {
                 let Some(base) = arguments.next() else {
                     eprintln!("--diff requires <base.json> <head.json>");
@@ -207,6 +209,8 @@ fn main() -> std::process::ExitCode {
     #[cfg(not(target_arch = "wasm32"))]
     let mut records = if canary {
         run_canary_isolated()
+    } else if paper_gate {
+        run_paper_gate_isolated()
     } else {
         run_suites_isolated(if suites.is_empty() {
             &[
@@ -231,6 +235,8 @@ fn main() -> std::process::ExitCode {
     #[cfg(target_arch = "wasm32")]
     let mut records = if canary {
         truck_craft_bench::run_canary_isolated()
+    } else if paper_gate {
+        run_paper_gate_isolated()
     } else if suites.is_empty() {
         run_all()
     } else {
@@ -271,7 +277,7 @@ fn main() -> std::process::ExitCode {
     if oracle_requested {
         apply_external_volume_gate(&mut records, &oracles);
     }
-    let ssi_corpus = if ssi_requested {
+    let ssi_corpus = if ssi_requested || paper_gate {
         run_ssi_corpus()
     } else {
         Vec::new()
@@ -447,11 +453,12 @@ fn discover_roundtrip_steps() -> Vec<String> {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K|matrix|paper ...] [--strict] [--json PATH] [--canary] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW] [--confirm-suspect]\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K|matrix|paper ...] [--strict] [--json PATH] [--canary] [--paper-gate] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW] [--confirm-suspect]\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\
          and `--oracle-step STEP` supplies a STEP file (repeatable).\n\
+         `--paper-gate` runs only the paper suite, SSI corpus and named readiness hotspots.\n\
          `--canary` runs a compact parallel smoke selection; `--strict` exits non-zero\n\
          when any case fails or a strict `--diff` sees a severe perf regression.\n\
          `--confirm-suspect` with `--diff` rechecks suspected severe perf cases\n\

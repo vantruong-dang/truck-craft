@@ -341,23 +341,50 @@ pub fn run_suites(suites: &[Suite]) -> Vec<CaseRecord> {
     records
 }
 
-/// Runs native cases in child processes so panics and hung operations are isolated.
-pub fn run_suites_isolated(suites: &[Suite]) -> Vec<CaseRecord> {
+fn run_cases_isolated(cases: Vec<BenchCase>) -> Vec<CaseRecord> {
     #[cfg(not(target_arch = "wasm32"))]
     let mut records: Vec<_> = {
         use rayon::prelude::*;
-        all_cases()
-            .into_iter()
-            .filter(|case| suites.contains(&case.suite))
-            .collect::<Vec<_>>()
-            .par_iter()
-            .map(run_case_isolated)
-            .collect()
+        cases.par_iter().map(run_case_isolated).collect()
     };
     #[cfg(target_arch = "wasm32")]
-    let mut records = run_suites(suites);
+    let mut records: Vec<_> = cases.iter().map(run_case).collect();
     records.sort_by_key(|record| record.id);
     records
+}
+
+/// Runs native cases in child processes so panics and hung operations are isolated.
+pub fn run_suites_isolated(suites: &[Suite]) -> Vec<CaseRecord> {
+    let cases = all_cases()
+        .into_iter()
+        .filter(|case| suites.contains(&case.suite))
+        .collect();
+    run_cases_isolated(cases)
+}
+
+/// Hotspot cases selected by the fast `--paper-gate` command.
+pub const PAPER_GATE_HOTSPOT_IDS: &[&str] = &[
+    "m/scale_rigid_invariance",
+    "m/step_roundtrip_two_pass_revolved",
+    "i/brep410_steinmetz_union",
+    "i/brep410_aslant_drill_turn90",
+    "i/small_cylinder_raised_a_hundredth_common",
+    "matrix/shell_offset_boundaries",
+];
+
+/// Cases selected by `--paper-gate`: the paper suite plus named hotspots.
+pub fn paper_gate_cases() -> Vec<BenchCase> {
+    let mut cases: Vec<_> = all_cases()
+        .into_iter()
+        .filter(|case| case.suite == Suite::Paper || PAPER_GATE_HOTSPOT_IDS.contains(&case.id))
+        .collect();
+    cases.sort_by_key(|case| case.id);
+    cases
+}
+
+/// Runs the `--paper-gate` selection with isolated case workers.
+pub fn run_paper_gate_isolated() -> Vec<CaseRecord> {
+    run_cases_isolated(paper_gate_cases())
 }
 
 /// Canary cases selected for the pre-push smoke gate.
@@ -897,6 +924,32 @@ mod tests {
         for wanted in CANARY_IDS {
             assert!(ids.contains(wanted), "canary {wanted} is not registered");
         }
+        assert!(cases.windows(2).all(|window| window[0].id <= window[1].id));
+    }
+
+    #[test]
+    fn paper_gate_selection_is_paper_plus_hotspots() {
+        let cases = paper_gate_cases();
+        let ids: Vec<_> = cases.iter().map(|case| case.id).collect();
+        for wanted in PAPER_GATE_HOTSPOT_IDS {
+            assert!(
+                ids.contains(wanted),
+                "paper-gate hotspot {wanted} is not registered"
+            );
+        }
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|case| case.suite == Suite::Paper)
+                .count(),
+            all_cases()
+                .iter()
+                .filter(|case| case.suite == Suite::Paper)
+                .count()
+        );
+        assert!(cases.iter().all(|case| {
+            case.suite == Suite::Paper || PAPER_GATE_HOTSPOT_IDS.contains(&case.id)
+        }));
         assert!(cases.windows(2).all(|window| window[0].id <= window[1].id));
     }
 
