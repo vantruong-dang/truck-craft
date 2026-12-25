@@ -6,10 +6,11 @@ use truck_craft_topology::{Shell as TopologyShell, shell::ShellCondition};
 
 mod geometry;
 pub use geometry::{
-    EdgeDihedralGap, GeometryMeasurements, MeshDihedralReport, TriangleMesh, TriangleQualityReport,
-    WatertightnessReport, analytic_g1_edge_gaps, edge_dihedral_gaps, measure_edge_face_deviation,
-    mesh_dihedral_gaps, self_intersection_count, shared_edge_watertightness, triangle_quality,
-    unmatched_triangle_edge_count, weld_triangle_mesh,
+    EdgeDihedralGap, FilletC1Report, GeometryMeasurements, MeshDihedralReport, TriangleMesh,
+    TriangleQualityReport, WatertightnessReport, analytic_g1_edge_gaps, audit_fillet_c1_tangency,
+    edge_dihedral_gaps, measure_edge_face_deviation, mesh_dihedral_gaps, self_intersection_count,
+    shared_edge_watertightness, triangle_quality, unmatched_triangle_edge_count,
+    weld_triangle_mesh,
 };
 mod measurement;
 pub use measurement::{

@@ -213,6 +213,161 @@ where
     Some(gaps)
 }
 
+/// C1 tangency continuity report along edges touching selected fillet faces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilletC1Report {
+    /// Angular tolerance used to classify violating edges, in radians.
+    pub tolerance_radians: f64,
+    /// Shared edges sampled between a fillet face and its adjacent face.
+    pub edges: usize,
+    /// Interior samples evaluated along those shared edges.
+    pub samples: usize,
+    /// Largest observed normal angle between a fillet face and its neighbor.
+    pub max_angle_radians: f64,
+    /// Mean of the per-edge maximum normal angles.
+    pub mean_angle_radians: f64,
+    /// Edges whose maximum normal angle exceeds `tolerance_radians`.
+    pub violating_edges: usize,
+    /// Edges ignored as perpendicular fillet run-outs into transverse faces.
+    pub run_out_edges: usize,
+    /// Samples whose nearest surface parameter or normal was invalid.
+    pub non_finite_samples: usize,
+}
+
+impl FilletC1Report {
+    /// Whether at least one fillet edge was sampled and every angle fits tolerance.
+    pub fn passed(&self) -> bool {
+        self.tolerance_radians.is_finite()
+            && self.tolerance_radians > 0.0
+            && self.edges > 0
+            && self.samples > 0
+            && self.non_finite_samples == 0
+            && self.violating_edges == 0
+            && self.max_angle_radians.is_finite()
+            && self.max_angle_radians <= self.tolerance_radians
+    }
+}
+
+/// Samples normal angles along shared edges incident to fillet faces.
+///
+/// A face is treated as a fillet face when `is_fillet_face(surface)` returns
+/// true. Every manifold edge with exactly two incident faces and at least one
+/// selected fillet face is sampled at `divisions` interior curve parameters.
+/// The normal angle is measured from the analytic surface derivatives, not
+/// from tessellation, so a chamfer or broken-angle fillet is reported directly.
+/// Perpendicular run-outs where a fillet terminates on a transverse face are
+/// counted in [`FilletC1Report::run_out_edges`] and excluded from tangency
+/// violations; a fillet seam is expected to be tangent, while an end run-out
+/// meets its transverse cap at roughly a right angle.
+pub fn audit_fillet_c1_tangency<C, S, F>(
+    shells: &[Shell<Point3, C, S>],
+    divisions: usize,
+    tolerance_radians: f64,
+    is_fillet_face: F,
+) -> FilletC1Report
+where
+    C: BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3> + Clone,
+    S: ParametricSurface<Point = Point3, Vector = Vector3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + Clone,
+    F: Fn(&S) -> bool,
+{
+    let mut report = FilletC1Report {
+        tolerance_radians,
+        edges: 0,
+        samples: 0,
+        max_angle_radians: 0.0,
+        mean_angle_radians: 0.0,
+        violating_edges: 0,
+        run_out_edges: 0,
+        non_finite_samples: 0,
+    };
+    if divisions == 0 || !(tolerance_radians.is_finite() && tolerance_radians > 0.0) {
+        return report;
+    }
+    let mut incident: HashMap<EdgeId<C>, Vec<(S, bool, bool)>> = HashMap::new();
+    for shell in shells {
+        for face in shell.face_iter() {
+            let surface = face.surface();
+            let orientation = face.orientation();
+            let selected = is_fillet_face(&surface);
+            for edge in face.edge_iter() {
+                incident
+                    .entry(edge.id())
+                    .or_default()
+                    .push((surface.clone(), orientation, selected));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut angle_sum = 0.0_f64;
+    for shell in shells {
+        for edge in shell.edge_iter() {
+            if !seen.insert(edge.id()) {
+                continue;
+            }
+            let Some(faces) = incident.get(&edge.id()) else {
+                continue;
+            };
+            if faces.len() != 2 || !(faces[0].2 || faces[1].2) {
+                continue;
+            }
+            let curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
+            let mut edge_max = 0.0_f64;
+            let mut valid = true;
+            for step in 1..=divisions {
+                let t = t0 + (t1 - t0) * step as f64 / (divisions + 1) as f64;
+                let point = curve.evaluate(t);
+                let normals: Option<Vec<Vector3>> = faces
+                    .iter()
+                    .map(|(surface, orientation, _)| {
+                        let (u, v) = surface.search_parameter(point, None, 50)?;
+                        let normal = surface.derivative_u(u, v).cross(surface.derivative_v(u, v));
+                        if normal.magnitude2() <= 0.0 {
+                            return None;
+                        }
+                        let normal = normal.normalize();
+                        Some(if *orientation { normal } else { -normal })
+                    })
+                    .collect();
+                let Some(normals) = normals else {
+                    report.non_finite_samples += 1;
+                    valid = false;
+                    continue;
+                };
+                report.samples += 1;
+                let cosine = normals[0].dot(normals[1]).clamp(-1.0, 1.0);
+                let angle = cosine.acos();
+                if angle.is_finite() {
+                    edge_max = edge_max.max(angle);
+                } else {
+                    report.non_finite_samples += 1;
+                    valid = false;
+                }
+            }
+            if !valid || !edge_max.is_finite() {
+                continue;
+            }
+            let right_angle = std::f64::consts::FRAC_PI_2;
+            if (edge_max - right_angle).abs() <= tolerance_radians {
+                report.run_out_edges += 1;
+                continue;
+            }
+            report.edges += 1;
+            report.max_angle_radians = report.max_angle_radians.max(edge_max);
+            angle_sum += edge_max;
+            if edge_max > tolerance_radians {
+                report.violating_edges += 1;
+            }
+        }
+    }
+    if report.edges > 0 {
+        report.mean_angle_radians = angle_sum / report.edges as f64;
+    }
+    report
+}
+
 /// Backward-compatible alias for [`analytic_g1_edge_gaps`].
 pub fn edge_dihedral_gaps<C, S>(
     shells: &[Shell<Point3, C, S>],
@@ -498,7 +653,14 @@ pub fn self_intersection_count(mesh: &TriangleMesh, tolerance: f64) -> usize {
                             {
                                 return;
                             }
-                            intersections += usize::from(triangles_intersect(a.2, b.2));
+                            if triangles_intersect(a.2, b.2) {
+                                static PRINTED: std::sync::atomic::AtomicUsize =
+                                    std::sync::atomic::AtomicUsize::new(0);
+                                if PRINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                                    eprintln!("SI pair {} {:?} | {} {:?}", index, a.2, other, b.2);
+                                }
+                                intersections += 1;
+                            }
                         });
                 }
             }
