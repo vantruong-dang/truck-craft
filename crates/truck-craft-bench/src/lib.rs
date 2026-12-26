@@ -39,8 +39,9 @@ pub use confirm::{
 };
 pub use diff::{DiffReport, SeverePerfRegression, diff_files, diff_files_report};
 pub use scorecard::{
-    Paper, ScorecardCase, ScorecardRow, detail_si_positive, paper_tags, render_scorecard,
-    scorecard_cases, scorecard_rows,
+    Paper, ScorecardCase, ScorecardRow, Stage2Axis, Stage2ScorecardRow, detail_si_positive,
+    paper_tags, render_scorecard, render_stage2_scorecard, scorecard_cases, scorecard_rows,
+    stage2_scorecard_rows, stage2_tags,
 };
 
 use serde::Serialize;
@@ -83,6 +84,8 @@ pub enum Suite {
     Matrix,
     /// Specification-driven Paper 1--4 red-team suites.
     Paper,
+    /// Stage 2 offset/shell/fillet specification contracts.
+    Stage2,
 }
 
 impl Suite {
@@ -102,6 +105,7 @@ impl Suite {
             Self::K => "K",
             Self::Matrix => "matrix",
             Self::Paper => "paper",
+            Self::Stage2 => "stage2",
         }
     }
 
@@ -121,6 +125,7 @@ impl Suite {
             Self::K => "Multi-stage acid tests",
             Self::Matrix => "Parameterized family matrix",
             Self::Paper => "Specification-driven paper suites",
+            Self::Stage2 => "Stage 2 offset, shell and fillet contracts",
         }
     }
 
@@ -140,6 +145,7 @@ impl Suite {
             "K" => Some(Self::K),
             "MATRIX" => Some(Self::Matrix),
             "PAPER" => Some(Self::Paper),
+            "STAGE2" => Some(Self::Stage2),
             _ => None,
         }
     }
@@ -321,6 +327,7 @@ pub fn all_cases() -> Vec<BenchCase> {
     cases.extend(cases::suite_k::cases());
     cases.extend(cases::suite_matrix::cases());
     cases.extend(cases::suite_paper::cases());
+    cases.extend(cases::suite_stage2::cases());
     cases
 }
 
@@ -385,6 +392,28 @@ pub fn paper_gate_cases() -> Vec<BenchCase> {
 /// Runs the `--paper-gate` selection with isolated case workers.
 pub fn run_paper_gate_isolated() -> Vec<CaseRecord> {
     run_cases_isolated(paper_gate_cases())
+}
+
+/// Cases selected by `--stage2-gate`: Stage 2 contracts plus Stage 2 matrix and
+/// suite H hotspots.
+pub fn stage2_gate_cases() -> Vec<BenchCase> {
+    let mut cases: Vec<_> = all_cases()
+        .into_iter()
+        .filter(|case| {
+            case.suite == Suite::Stage2
+                || case.id.starts_with("matrix/shell_")
+                || case.id.starts_with("matrix/fillet_")
+                || case.id.starts_with("h/shell")
+                || case.id.starts_with("h/fillet")
+        })
+        .collect();
+    cases.sort_by_key(|case| case.id);
+    cases
+}
+
+/// Runs the `--stage2-gate` selection with isolated case workers.
+pub fn run_stage2_gate_isolated() -> Vec<CaseRecord> {
+    run_cases_isolated(stage2_gate_cases())
 }
 
 /// Canary cases selected for the pre-push smoke gate.
@@ -792,6 +821,10 @@ pub fn markdown_report_with_ssi(records: &[CaseRecord], ssi_corpus: &[SsiCaseRec
     let rows = scorecard_rows(&cases, None);
     report.push('\n');
     report.push_str(&render_scorecard(&rows));
+    report.push('\n');
+    report.push_str(&render_stage2_scorecard(&stage2_scorecard_rows(
+        &cases, None,
+    )));
     report
 }
 
@@ -815,6 +848,7 @@ pub fn summary_report(records: &[CaseRecord]) -> String {
         Suite::K,
         Suite::Matrix,
         Suite::Paper,
+        Suite::Stage2,
     ] {
         if !records.iter().any(|record| record.suite == suite) {
             continue;
@@ -857,7 +891,46 @@ mod tests {
     fn parse_suite_label() {
         assert_eq!(Suite::parse("a"), Some(Suite::A));
         assert_eq!(Suite::parse("D"), Some(Suite::D));
+        assert_eq!(Suite::parse("stage2"), Some(Suite::Stage2));
         assert_eq!(Suite::parse("Z"), None);
+    }
+
+    #[test]
+    fn stage2_gate_selection_has_all_stage2_axes_and_is_sorted() {
+        let cases = stage2_gate_cases();
+        let ids: Vec<_> = cases.iter().map(|case| case.id).collect();
+        for wanted in [
+            "stage2/offset_adjacent_open_faces",
+            "stage2/offset_vanished_face_topology",
+            "stage2/offset_curved_shells_and_rims",
+            "stage2/fillet_chamfer_valence_contract",
+            "matrix/shell_offset_boundaries",
+            "matrix/shell_curved_analytic_sweep",
+            "matrix/fillet_radius_boundaries",
+            "matrix/fillet_c1_vertex_blend_contract",
+            "h/shelling_box_hollow",
+            "h/fillet_box_all_12_edges",
+        ] {
+            assert!(ids.contains(&wanted), "stage2 gate lacks {wanted}");
+        }
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|case| case.suite == Suite::Stage2)
+                .count(),
+            all_cases()
+                .iter()
+                .filter(|case| case.suite == Suite::Stage2)
+                .count()
+        );
+        assert!(cases.iter().all(|case| {
+            case.suite == Suite::Stage2
+                || case.id.starts_with("matrix/shell_")
+                || case.id.starts_with("matrix/fillet_")
+                || case.id.starts_with("h/shell")
+                || case.id.starts_with("h/fillet")
+        }));
+        assert!(cases.windows(2).all(|window| window[0].id <= window[1].id));
     }
 
     #[test]
@@ -1065,6 +1138,11 @@ mod tests {
         }];
         let markdown = markdown_report(&records);
         assert!(markdown.contains("## Paper Readiness Scorecard"));
+        assert!(markdown.contains("## Stage 2 Readiness Scorecard"));
+        assert!(
+            markdown
+                .contains("| 2A.1 Analytic Primitives | 1/1 | 0 | 0 | 0 | 20.0 | 64.0 MiB | N/A |")
+        );
         let section = markdown
             .split("## Paper Readiness Scorecard")
             .nth(1)
