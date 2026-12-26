@@ -41,13 +41,15 @@
 //!   welding, `FxHashMap` lookup-only maps) and uses no `unsafe`.
 
 use rustc_hash::FxHashMap as HashMap;
-use std::collections::BTreeMap;
 use thiserror::Error as ThisError;
 use truck_craft_core::tolerance::TOLERANCE;
 use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
 use truck_craft_topology::{shell::ShellCondition, *};
 
+use crate::post_audit::{
+    WindingFieldDefect, signed_volume_from_triangulated, winding_field_defect_from_triangulated,
+};
 use crate::shelling_rim::{
     SplitMap, build_planar_rim_faces, build_split_chains, detect_rim_crossing, expand_wire,
     rebuild_face,
@@ -404,6 +406,7 @@ where
             });
         }
     }
+    check_mapped_inner_contacts(&rim_specs, scale)?;
     let split_chains = build_split_chains(rim_splits, scale).map_err(ShellError::InvalidOutput)?;
     let mut new_faces: Vec<Face<Point3, C, S>> = Vec::new();
     // Outer kept faces preserve their original geometry and ids.
@@ -503,19 +506,44 @@ where
     }
     let result = Solid::try_new(vec![new_shell])
         .map_err(|_| ShellError::InvalidOutput("resulting solid is invalid"))?;
+    for shell in result.boundaries() {
+        shell
+            .check_solid_boundary()
+            .map_err(|_| ShellError::InvalidOutput("resulting shell is not closed and oriented"))?;
+    }
     if !result.is_geometric_consistent() {
         return Err(ShellError::InvalidOutput(
             "resulting solid is not geometrically consistent",
         ));
     }
-    let result_volume = mesh_volume(&result, scale)?;
-    if !(result_volume.is_finite() && result_volume > 0.0 && result_volume < original_volume) {
+    let triangulated = result.triangulation_with_options(TessellationOptions {
+        tolerance: mesh_tolerance(scale),
+        repair_collapsed_poles: false,
+        ..Default::default()
+    });
+    let result_volume = signed_volume_from_triangulated(&triangulated);
+    if !result_volume.is_finite() {
+        return Err(ShellError::InvalidOutput("non-finite signed volume"));
+    }
+    if !(result_volume > 0.0 && result_volume < original_volume) {
         return Err(ShellError::WallTooThick);
     }
-    if !winding_audit_passes(&result, scale)? {
-        return Err(ShellError::InvalidOutput(
-            "Antipodal generalized winding-number audit failed",
-        ));
+    let out_bounds: BoundingBox<Point3> =
+        result.vertex_iter().map(|vertex| vertex.point()).collect();
+    let out_extent = if out_bounds.is_empty() {
+        1.0e-9
+    } else {
+        out_bounds.diameter().max(1.0e-9)
+    };
+    if let Some(defect) = winding_field_defect_from_triangulated(&triangulated, false, out_extent) {
+        return Err(ShellError::InvalidOutput(match defect {
+            WindingFieldDefect::DoubleCoverOverlap => {
+                "DOUBLE_COVER_OVERLAP: output shell self-overlaps"
+            }
+            WindingFieldDefect::InvertedShell => {
+                "INVERTED_SHELL: output shell orientation is inverted"
+            }
+        }));
     }
     Ok(result)
 }
@@ -1441,103 +1469,122 @@ where
     Ok(volume)
 }
 
-fn winding_audit_passes<C, S>(solid: &Solid<Point3, C, S>, scale: f64) -> ShellResult<bool>
+fn check_mapped_inner_contacts<C>(specs: &[RimWireSpec<C>], scale: f64) -> ShellResult<()>
 where
-    C: ParametricCurve3D
-        + BoundedCurve<Point = Point3>
-        + ParameterDivision1D<Point = Point3>
-        + Send
-        + Sync,
-    S: ParametricSurface3D
-        + ParameterDivision2D
-        + SearchParameter<SurfaceParameter, Point = Point3>
-        + Send
-        + Sync,
+    C: ParametricCurve3D<Point = Point3> + BoundedCurve<Point = Point3>,
 {
-    let tolerance = mesh_tolerance(scale);
-    let triangulated = solid.triangulation_with_options(TessellationOptions {
-        tolerance,
-        repair_collapsed_poles: false,
-        ..Default::default()
-    });
-    let weld_epsilon = scale.max(1.0) * 1.0e-8;
-    let mut vertices: Vec<Point3> = Vec::new();
-    let mut lookup: BTreeMap<[i64; 3], usize> = BTreeMap::new();
-    let mut triangles: Vec<[usize; 3]> = Vec::new();
-    let mut triangle_points: Vec<[Point3; 3]> = Vec::new();
-    for shell in triangulated.boundaries() {
-        for face in shell.face_iter() {
-            let Some(mesh) = face.surface() else {
-                continue;
-            };
-            let local: Vec<usize> = mesh
-                .positions()
-                .iter()
-                .map(|point| {
-                    let key = [
-                        (point.x / weld_epsilon).round() as i64,
-                        (point.y / weld_epsilon).round() as i64,
-                        (point.z / weld_epsilon).round() as i64,
-                    ];
-                    *lookup.entry(key).or_insert_with(|| {
-                        vertices.push(*point);
-                        vertices.len() - 1
-                    })
-                })
-                .collect();
-            let flip = !face.orientation();
-            for triangle in mesh.faces().triangle_iter() {
-                let [a, b, c] = triangle.map(|vertex| local[vertex.pos]);
-                let indices = if flip { [a, c, b] } else { [a, b, c] };
-                let (Some(pa), Some(pb), Some(pc)) = (
-                    vertices.get(indices[0]),
-                    vertices.get(indices[1]),
-                    vertices.get(indices[2]),
-                ) else {
-                    return Err(ShellError::InvalidOutput("mesh index out of range"));
-                };
-                triangles.push(indices);
-                triangle_points.push([pa, pb, pc]);
-            }
-        }
-    }
-    if triangles.len() < 4 {
-        return Err(ShellError::InvalidOutput(
-            "tessellation produced no triangles",
-        ));
-    }
-    let winding_mesh = WindingMesh::new(&vertices, &triangles);
-    const MAX_PROBES: usize = 24;
-    let stride = triangles.len().div_ceil(MAX_PROBES).max(1);
-    let delta = scale.max(1.0) * 1.0e-3;
-    let mut sampled = 0usize;
-    for index in (0..triangles.len()).step_by(stride) {
-        let Some([a, b, c]) = triangle_points.get(index) else {
+    let tolerance = 2.0e-5 * scale.max(1.0);
+    let tolerance_squared = tolerance * tolerance;
+    let wires: Vec<(usize, Vec<(Point3, Point3)>)> = specs
+        .iter()
+        .map(|spec| {
+            (
+                spec.face_idx,
+                wire_polyline_segments(&spec.mapped_wire, tolerance),
+            )
+        })
+        .collect();
+    for first in 0..wires.len() {
+        let Some((first_face, first_segments)) = wires.get(first) else {
             continue;
         };
-        let normal = (b - a).cross(c - a);
-        let normal_length = normal.magnitude();
-        if !normal_length.is_finite() || normal_length <= f64::MIN_POSITIVE {
+        for second in first + 1..wires.len() {
+            let Some((second_face, second_segments)) = wires.get(second) else {
+                continue;
+            };
+            if first_face != second_face {
+                continue;
+            }
+            for &(a0, a1) in first_segments {
+                for &(b0, b1) in second_segments {
+                    if segment_distance_squared(a0, a1, b0, b1) <= tolerance_squared {
+                        return Err(ShellError::WallTooThick);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wire_polyline_segments<C>(wire: &Wire<Point3, C>, linear_tolerance: f64) -> Vec<(Point3, Point3)>
+where
+    C: ParametricCurve3D<Point = Point3> + BoundedCurve<Point = Point3>,
+{
+    const NONLINEAR_SAMPLES: usize = 256;
+    let mut segments = Vec::new();
+    for edge in wire.iter() {
+        let curve = edge.curve();
+        let (t0, t1) = curve.range_tuple();
+        if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= f64::EPSILON {
             continue;
         }
-        let normal = normal / normal_length;
-        let centroid = Point3::new(
-            (a.x + b.x + c.x) / 3.0,
-            (a.y + b.y + c.y) / 3.0,
-            (a.z + b.z + c.z) / 3.0,
-        );
-        for side in [-1.0_f64, 1.0_f64] {
-            let probe = centroid + normal * (delta * side);
-            let winding = winding_mesh.winding_number(probe);
-            if !winding.is_finite() {
-                return Ok(false);
-            }
-            let defect = (winding - winding.round()).abs();
-            if defect > 0.05 || winding < -0.5 || winding.abs() > 1.05 {
-                return Ok(false);
+        let start = curve.evaluate(t0);
+        let end = curve.evaluate(t1);
+        let chord = end - start;
+        let chord_length_squared = chord.magnitude2();
+        let midpoint = curve.evaluate(0.5 * (t0 + t1));
+        let straight = if chord_length_squared <= f64::MIN_POSITIVE {
+            false
+        } else {
+            let relative = midpoint - start;
+            let projection = chord * (relative.dot(chord) / chord_length_squared);
+            (relative - projection).magnitude() <= linear_tolerance
+        };
+        if straight {
+            segments.push((start, end));
+            continue;
+        }
+        let points: Vec<Point3> = (0..=NONLINEAR_SAMPLES)
+            .map(|sample| {
+                let fraction = sample as f64 / NONLINEAR_SAMPLES as f64;
+                curve.evaluate(t0 + (t1 - t0) * fraction)
+            })
+            .collect();
+        segments.extend(points.windows(2).map(|window| (window[0], window[1])));
+    }
+    segments
+}
+
+fn segment_distance_squared(p1: Point3, q1: Point3, p2: Point3, q2: Point3) -> f64 {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let relative = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(relative);
+    let (mut s, mut t);
+    if a <= f64::MIN_POSITIVE && e <= f64::MIN_POSITIVE {
+        let delta = p1 - p2;
+        return delta.dot(delta);
+    } else if a <= f64::MIN_POSITIVE {
+        s = 0.0;
+        t = (f / e).clamp(0.0, 1.0);
+    } else {
+        let c = d1.dot(relative);
+        if e <= f64::MIN_POSITIVE {
+            t = 0.0;
+            s = (-c / a).clamp(0.0, 1.0);
+        } else {
+            let b = d1.dot(d2);
+            let denominator = a * e - b * b;
+            s = if denominator.abs() > f64::MIN_POSITIVE {
+                ((b * f - c * e) / denominator).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
             }
         }
-        sampled += 1;
     }
-    Ok(sampled > 0)
+    let left = p1 + d1 * s;
+    let right = p2 + d2 * t;
+    let delta = left - right;
+    delta.dot(delta)
 }

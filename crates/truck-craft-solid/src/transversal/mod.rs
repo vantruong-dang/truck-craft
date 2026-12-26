@@ -4,7 +4,7 @@
 // points in `integrate` return `ShapeOpsError::NoBackend`.
 #[cfg(feature = "marching-ssi")]
 mod classic;
-mod deterministic;
+pub(crate) mod deterministic;
 mod integrate;
 // Marching-SSI polyline chaining support consumed by the classic backend.
 #[cfg(feature = "marching-ssi")]

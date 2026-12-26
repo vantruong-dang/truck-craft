@@ -40,6 +40,7 @@
     unused_qualifications
 )]
 
+mod post_audit;
 mod transversal;
 pub use transversal::{
     PlaneCut, ShapeOpsCurve, ShapeOpsError, ShapeOpsSurface, ShellOrientationHints,

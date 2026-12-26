@@ -711,6 +711,39 @@ fn shelling_overflow_boundary() {
 }
 
 #[test]
+fn shelling_box_hole_ratio_boundaries() {
+    let block = cuboid([0.0, 0.0, 0.0], [60.0, 40.0, 20.0]);
+    let drill = cylinder_z(30.0, 20.0, -1.0, 6.0, 22.0, 16);
+    let drilled = truck_craft_solid::difference(&block, &drill, 0.05).expect("drilled");
+    let top = drilled
+        .face_iter()
+        .filter(|face| face.vertex_iter().all(|vertex| vertex.point().z > 15.0))
+        .max_by_key(|face| face.vertex_iter().count())
+        .expect("top face")
+        .id();
+    for ratio in [0.95, 1.0, 1.05] {
+        let thickness = ratio * 7.0;
+        let outcome = shell_solid(&drilled, &[top], thickness);
+        if ratio < 1.0 {
+            let hollow =
+                outcome.unwrap_or_else(|error| panic!("ratio {ratio} must shell: {error}"));
+            assert_eq!(
+                hollow.boundaries()[0].shell_condition(),
+                ShellCondition::Closed
+            );
+            assert!(hollow.is_geometric_consistent());
+            assert!(mesh_volume(&hollow) > 0.0);
+        } else {
+            let error = outcome.expect_err("box-hole at or past limit must fail closed");
+            assert!(
+                matches!(error, ShellError::WallTooThick),
+                "ratio {ratio}: unexpected error {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shelling_invalid_inputs_fail_closed() {
     let block = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
     let top = block
