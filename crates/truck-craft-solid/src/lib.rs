@@ -47,6 +47,11 @@ pub use transversal::{
     SnapCurveEndpoints, and, and_normalized, and_with_orientation_hints, clip_half_space_z,
     difference, difference_normalized, or, or_normalized, plane_cut, symmetric_difference,
 };
+mod offset;
+pub use offset::{
+    OffsetError, OffsetSide, OffsetSurface, ShellSide, ThickenInput, offset_analytic_surface,
+    offset_solid, offset_surface, shell_solid_side, shell_solid_with_side, thicken_surface,
+};
 mod shelling;
 mod shelling_rim;
 pub use shelling::{ShellError, shell_solid};

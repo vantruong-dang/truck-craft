@@ -869,7 +869,10 @@ fn scale_cylinder_control_points(
     Ok(surface)
 }
 
-fn fit_offset_surface<S>(surface: &S, distance: f64) -> ShellResult<NurbsSurface<Vector4>>
+pub(crate) fn fit_offset_surface<S>(
+    surface: &S,
+    distance: f64,
+) -> ShellResult<NurbsSurface<Vector4>>
 where
     S: ShapeOpsSurface,
 {

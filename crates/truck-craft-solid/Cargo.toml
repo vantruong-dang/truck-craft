@@ -32,6 +32,7 @@ truck-craft-core = { workspace = true }
 truck-craft-geometry = { workspace = true }
 truck-craft-traits = { workspace = true }
 truck-craft-meshing = { workspace = true }
+truck-craft-modeling = { workspace = true, features = ["fillet"] }
 truck-craft-topology = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -42,7 +43,6 @@ anyhow = { workspace = true }
 proptest = { workspace = true }
 rand = { workspace = true }
 serde_json = { workspace = true }
-truck-craft-modeling = { workspace = true, features = ["fillet"] }
 truck-craft-healing = { workspace = true }
 # Path-only ON PURPOSE: this crate publishes BEFORE truck-craft-io, so a
 # versioned dev-dependency could not resolve. cargo strips path-only

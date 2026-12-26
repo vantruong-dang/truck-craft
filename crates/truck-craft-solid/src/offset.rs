@@ -1,0 +1,2188 @@
+//! Unified analytic offset, thickening and shelling engine.
+//!
+//! The module provides a single signed-offset core in front of the existing
+//! analytic carriers: planes translate, cylinders/spheres/tori change radius,
+//! cones shift their apex, and NURBS carriers are refitted from normal-offset
+//! samples. Vanishing radii are represented explicitly by
+//! [`OffsetSurface::Vanished`], never by inverted surfaces.
+
+use rustc_hash::FxHashMap as HashMap;
+use thiserror::Error as ThisError;
+use truck_craft_core::tolerance::TOLERANCE;
+use truck_craft_geometry::prelude::*;
+use truck_craft_meshing::prelude::*;
+use truck_craft_modeling::{Curve as ModelCurve, Surface as ModelSurface};
+use truck_craft_topology::{shell::ShellCondition, *};
+
+use crate::post_audit::{signed_volume_from_triangulated, winding_field_defect_from_triangulated};
+use crate::{ShellError, shelling};
+use truck_craft_modeling::builder;
+
+type MSolid = Solid<Point3, ModelCurve, ModelSurface>;
+type MShell = Shell<Point3, ModelCurve, ModelSurface>;
+type MFace = Face<Point3, ModelCurve, ModelSurface>;
+type MWire = Wire<Point3, ModelCurve>;
+type MEdge = Edge<Point3, ModelCurve>;
+
+/// The result of a signed analytic surface offset.
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum OffsetSurface {
+    /// A still-exact analytic carrier surface.
+    Analytic(ModelSurface),
+    /// A refitted rational B-spline carrier for a non-analytic source.
+    Nurbs(NurbsSurface<Vector4>),
+    /// The offset collapsed the carrier to zero or negative size.
+    Vanished,
+}
+
+/// Side of the source surface on which a thickening or shell wall is built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffsetSide {
+    /// Material grows opposite to the face outward normal.
+    Inward,
+    /// Material grows along the face outward normal.
+    Outward,
+    /// Material straddles the source surface symmetrically.
+    Centered,
+}
+
+/// Compatibility alias used by shelling entry points.
+pub use OffsetSide as ShellSide;
+
+/// Fail-closed errors for the offset and thickening engine.
+#[derive(Clone, Debug, PartialEq, Eq, ThisError)]
+pub enum OffsetError {
+    /// The signed distance was non-finite.
+    #[error("offset distance must be finite.")]
+    InvalidDistance,
+    /// The offset surface would fold through its own medial axis.
+    #[error("the offset surface self-intersects or inverts its normal.")]
+    SelfIntersectingOffset,
+    /// Removing vanished faces left no valid closed topology.
+    #[error("the offset topology collapsed.")]
+    TopologyCollapsed,
+    /// The input surface or face arrangement is not supported.
+    #[error("the offset input is not supported.")]
+    UnsupportedSurface,
+    /// The produced solid failed a closedness, volume or winding audit.
+    #[error("offset produced an invalid solid: {0}")]
+    InvalidOutput(&'static str),
+}
+
+#[derive(Clone)]
+struct OffsetTarget {
+    surface: ModelSurface,
+    constraint: Constraint,
+    representation: OffsetSurface,
+}
+
+enum CarrierOutcome {
+    Vanished,
+    Target(Box<OffsetTarget>),
+}
+
+fn target_outcome(
+    surface: ModelSurface,
+    constraint: Constraint,
+    representation: OffsetSurface,
+) -> CarrierOutcome {
+    CarrierOutcome::Target(Box::new(OffsetTarget {
+        surface,
+        constraint,
+        representation,
+    }))
+}
+
+/// Offsets one surface by the signed distance along its natural normal.
+pub fn offset_surface(source: &ModelSurface, distance: f64) -> OffsetResult<OffsetSurface> {
+    match offset_carrier(source, distance)? {
+        CarrierOutcome::Vanished => Ok(OffsetSurface::Vanished),
+        CarrierOutcome::Target(target) => Ok(target.representation),
+    }
+}
+
+/// Offsets one surface by the signed distance along its natural normal.
+///
+/// A positive distance moves along the carrier normal, a negative distance
+/// moves against it. Analytic carriers stay analytic; non-analytic carriers
+/// become rational B-spline surfaces; vanishing carriers return
+/// [`OffsetSurface::Vanished`].
+pub fn offset_analytic_surface(
+    surface: &ModelSurface,
+    distance: f64,
+) -> OffsetResult<OffsetSurface> {
+    offset_surface(surface, distance)
+}
+
+fn offset_carrier(source: &ModelSurface, distance: f64) -> OffsetResult<CarrierOutcome> {
+    if !distance.is_finite() {
+        return Err(OffsetError::InvalidDistance);
+    }
+    match source {
+        ModelSurface::Plane(plane) => {
+            let translation = plane.normal() * distance;
+            let origin = plane.origin() + translation;
+            let offset = Plane::new(origin, origin + plane.axis_u(), origin + plane.axis_v());
+            let surface = ModelSurface::Plane(offset);
+            let constraint = Constraint::Plane {
+                origin,
+                normal: plane.normal().normalize(),
+            };
+            Ok(target_outcome(
+                surface.clone(),
+                constraint,
+                OffsetSurface::Analytic(surface),
+            ))
+        }
+        _ => offset_recognized_carrier(source, distance),
+    }
+}
+
+fn offset_recognized_carrier(source: &ModelSurface, distance: f64) -> OffsetResult<CarrierOutcome> {
+    if let Some(canonical) = CanonicalSurface::recognize(source) {
+        match canonical {
+            CanonicalSurface::Plane(plane) => {
+                let translation = plane.normal() * distance;
+                let origin = plane.origin() + translation;
+                let offset = Plane::new(origin, origin + plane.axis_u(), origin + plane.axis_v());
+                let surface = ModelSurface::Plane(offset);
+                let constraint = Constraint::Plane {
+                    origin,
+                    normal: plane.normal().normalize(),
+                };
+                Ok(target_outcome(
+                    surface.clone(),
+                    constraint,
+                    OffsetSurface::Analytic(surface),
+                ))
+            }
+            CanonicalSurface::Cylinder(cylinder) => {
+                let (point, normal) = sample_surface(source)?;
+                let origin = cylinder.origin();
+                let axis = cylinder.axis().normalize();
+                let offset = point - origin;
+                let radial = offset - axis * offset.dot(axis);
+                if radial.magnitude() <= TOLERANCE {
+                    return Err(OffsetError::UnsupportedSurface);
+                }
+                let sign = if normal.dot(radial) >= 0.0 { 1.0 } else { -1.0 };
+                let radius = cylinder.radius() + sign * distance;
+                if !radius.is_finite() || radius <= TOLERANCE {
+                    return Ok(CarrierOutcome::Vanished);
+                }
+                let radial_unit = radial.normalize();
+                let foot = origin + axis * offset.dot(axis);
+                let profile_point = foot + radial_unit * radius;
+                let profile_direction = if sign > 0.0 { -axis } else { axis };
+                let profile_curve: ModelCurve =
+                    Line(profile_point, profile_point + profile_direction).into();
+                let revolution = RevolutionSurface::by_revolution(profile_curve, origin, axis);
+                let surface = ModelSurface::RevolutionSurface(Processor::new(revolution));
+                Ok(target_outcome(
+                    surface.clone(),
+                    Constraint::Cylinder {
+                        origin,
+                        axis,
+                        radius,
+                    },
+                    OffsetSurface::Analytic(surface),
+                ))
+            }
+            CanonicalSurface::Sphere(sphere) => {
+                let center = sphere.center();
+                let (sample, normal) = sample_surface(source)?;
+                let radius = sphere.radius();
+                let radial = sample - center;
+                if radial.magnitude() <= TOLERANCE {
+                    return Err(OffsetError::UnsupportedSurface);
+                }
+                let sign = if normal.dot(radial) >= 0.0 { 1.0 } else { -1.0 };
+                let new_radius = radius + sign * distance;
+                if !new_radius.is_finite() || new_radius <= TOLERANCE {
+                    return Ok(CarrierOutcome::Vanished);
+                }
+                let mut processor = Processor::new(Sphere::new(center, new_radius));
+                if sign < 0.0 {
+                    processor.invert();
+                }
+                let surface = ModelSurface::SphericalSurface(processor);
+                Ok(target_outcome(
+                    surface.clone(),
+                    Constraint::Sphere {
+                        center,
+                        radius: new_radius,
+                    },
+                    OffsetSurface::Analytic(surface),
+                ))
+            }
+            CanonicalSurface::Cone(cone) => {
+                let (sample, normal) = sample_surface(source)?;
+                let axis = cone.axis().normalize();
+                let apex = cone.apex();
+                let offset = sample - apex;
+                let radial = offset - axis * offset.dot(axis);
+                if radial.magnitude() <= TOLERANCE {
+                    return Err(OffsetError::UnsupportedSurface);
+                }
+                let radial_unit = radial.normalize();
+                let half_angle = cone.half_angle();
+                let outward = radial_unit * half_angle.cos() - axis * half_angle.sin();
+                let sign = if normal.dot(outward) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let shift = -sign * distance / half_angle.sin();
+                let new_apex = apex + axis * shift;
+                let (height_min, height_max) = cone.height_range().unwrap_or((0.0, 1.0));
+                let new_min = height_min - shift;
+                let new_max = height_max - shift;
+                if !shift.is_finite()
+                    || !new_max.is_finite()
+                    || new_max <= TOLERANCE
+                    || new_max - new_min <= TOLERANCE
+                {
+                    return Ok(CarrierOutcome::Vanished);
+                }
+                let low = new_min.max(TOLERANCE * 1.0e3);
+                let high = new_max;
+                if low >= high - TOLERANCE {
+                    return Ok(CarrierOutcome::Vanished);
+                }
+                let radius_low = low * half_angle.tan();
+                let radius_high = high * half_angle.tan();
+                let p_low = new_apex + axis * low + radial_unit * radius_low;
+                let p_high = new_apex + axis * high + radial_unit * radius_high;
+                let (start, end) = if sign > 0.0 {
+                    (p_high, p_low)
+                } else {
+                    (p_low, p_high)
+                };
+                let curve: ModelCurve = Line(start, end).into();
+                let revolution = RevolutionSurface::by_revolution(curve, new_apex, axis);
+                let surface = ModelSurface::RevolutionSurface(Processor::new(revolution));
+                Ok(target_outcome(
+                    surface.clone(),
+                    Constraint::Generic {
+                        surface: Box::new(surface.clone()),
+                    },
+                    OffsetSurface::Analytic(surface),
+                ))
+            }
+            CanonicalSurface::Torus(torus) => {
+                let center = torus.center();
+                let axis = torus.axis().normalize();
+                let (sample, normal) = sample_surface(source)?;
+                let offset = sample - center;
+                let radial = offset - axis * offset.dot(axis);
+                if radial.magnitude() <= TOLERANCE {
+                    return Err(OffsetError::UnsupportedSurface);
+                }
+                let radial_unit = radial.normalize();
+                let major_point = center + radial_unit * torus.major_radius();
+                let tube = sample - major_point;
+                if tube.magnitude() <= TOLERANCE {
+                    return Err(OffsetError::UnsupportedSurface);
+                }
+                let outward = tube.normalize();
+                let sign = if normal.dot(outward) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let major = torus.major_radius();
+                let minor = torus.minor_radius() + sign * distance;
+                if !minor.is_finite() || minor <= TOLERANCE {
+                    return Ok(CarrierOutcome::Vanished);
+                }
+                if minor >= major - TOLERANCE {
+                    return Err(OffsetError::SelfIntersectingOffset);
+                }
+                let reference = if axis.x.abs() < 0.9 {
+                    Vector3::unit_x()
+                } else {
+                    Vector3::unit_y()
+                };
+                let x = if radial_unit.cross(axis).magnitude() > 0.5 {
+                    radial_unit
+                } else {
+                    axis.cross(reference).normalize()
+                };
+                let y = axis.cross(x).normalize();
+                let transform = Matrix4::from_cols(
+                    x.extend(0.0),
+                    y.extend(0.0),
+                    axis.extend(0.0),
+                    center.to_homogeneous(),
+                );
+                let mut processor = Processor::with_transform(
+                    Torus::new(Point3::origin(), major, minor),
+                    transform,
+                );
+                if sign < 0.0 {
+                    processor.invert();
+                }
+                let surface = ModelSurface::ToroidalSurface(processor);
+                Ok(target_outcome(
+                    surface.clone(),
+                    Constraint::Torus {
+                        center,
+                        axis,
+                        major,
+                        minor,
+                    },
+                    OffsetSurface::Analytic(surface),
+                ))
+            }
+        }
+    } else if let Some(sphere) = detect_spherical_patch(source)? {
+        let (center, radius, sign) = sphere;
+        let new_radius = radius + sign * distance;
+        if new_radius <= TOLERANCE {
+            return Ok(CarrierOutcome::Vanished);
+        }
+        let mut processor = Processor::new(Sphere::new(center, new_radius));
+        if sign < 0.0 {
+            processor.invert();
+        }
+        let surface = ModelSurface::SphericalSurface(processor);
+        Ok(target_outcome(
+            surface.clone(),
+            Constraint::Sphere {
+                center,
+                radius: new_radius,
+            },
+            OffsetSurface::Analytic(surface),
+        ))
+    } else {
+        let fitted = shelling::fit_offset_surface(source, distance)
+            .map_err(|_| OffsetError::UnsupportedSurface)?;
+        let surface = ModelSurface::NurbsSurface(fitted.clone());
+        Ok(target_outcome(
+            surface,
+            Constraint::Generic {
+                surface: Box::new(ModelSurface::NurbsSurface(fitted.clone())),
+            },
+            OffsetSurface::Nurbs(fitted),
+        ))
+    }
+}
+
+fn detect_spherical_patch(surface: &ModelSurface) -> OffsetResult<Option<(Point3, f64, f64)>> {
+    let (u_range, v_range) = sample_ranges(surface)?;
+    let samples: Vec<(Point3, Vector3)> = (0..=4)
+        .flat_map(|i| {
+            (0..=4).map(move |j| {
+                let u = u_range.0 + (u_range.1 - u_range.0) * i as f64 / 4.0;
+                let v = v_range.0 + (v_range.1 - v_range.0) * j as f64 / 4.0;
+                (u, v)
+            })
+        })
+        .filter_map(|(u, v)| {
+            let point = surface.evaluate(u, v);
+            let normal = surface.normal(u, v);
+            (normal.magnitude() > 0.5).then_some((point, normal.normalize()))
+        })
+        .collect();
+    if samples.len() < 6 {
+        return Ok(None);
+    }
+    let Some((center, radius, sign)) = fit_sphere_for_samples(&samples) else {
+        return Ok(None);
+    };
+    Ok(Some((center, radius, sign)))
+}
+
+fn fit_sphere_for_samples(samples: &[(Point3, Vector3)]) -> Option<(Point3, f64, f64)> {
+    let bounds: BoundingBox<Point3> = samples.iter().map(|(point, _)| *point).collect();
+    let tolerance = 1.0e-5 * bounds.diameter().max(1.0);
+    for index in 0..samples.len() {
+        let p0 = samples[index].0;
+        for second in index + 1..samples.len() {
+            for third in second + 1..samples.len() {
+                for fourth in third + 1..samples.len() {
+                    let p1 = samples[second].0;
+                    let p2 = samples[third].0;
+                    let p3 = samples[fourth].0;
+                    let Some(center) = circumsphere(p0, p1, p2, p3) else {
+                        continue;
+                    };
+                    let radius = center.distance(p0);
+                    if !radius.is_finite() || radius <= TOLERANCE {
+                        continue;
+                    }
+                    let mut sign: Option<f64> = None;
+                    let mut valid = true;
+                    for (point, normal) in samples {
+                        let radial = *point - center;
+                        let length = radial.magnitude();
+                        if length <= TOLERANCE || (length - radius).abs() > tolerance {
+                            valid = false;
+                            break;
+                        }
+                        let alignment = normal.dot(radial / length);
+                        if alignment.abs() < 0.9999 {
+                            valid = false;
+                            break;
+                        }
+                        let current = if alignment >= 0.0 { 1.0 } else { -1.0 };
+                        if let Some(previous) = sign {
+                            if previous != current {
+                                valid = false;
+                                break;
+                            }
+                        } else {
+                            sign = Some(current);
+                        }
+                    }
+                    if valid && let Some(sign) = sign {
+                        return Some((center, radius, sign));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn circumsphere(p0: Point3, p1: Point3, p2: Point3, p3: Point3) -> Option<Point3> {
+    let a = p1 - p0;
+    let b = p2 - p0;
+    let c = p3 - p0;
+    let rhs = Vector3::new(
+        0.5 * (a.magnitude2()),
+        0.5 * (b.magnitude2()),
+        0.5 * (c.magnitude2()),
+    );
+    // Solve A * center_offset = rhs where rows are a, b, c.
+    let det = a.dot(b.cross(c));
+    if !det.is_finite() || det.abs() <= 1.0e-18 {
+        return None;
+    }
+    let center_offset = (b.cross(c) * rhs.x + c.cross(a) * rhs.y + a.cross(b) * rhs.z) / det;
+    let center = p0 + center_offset;
+    center
+        .x
+        .is_finite()
+        .then_some(center)
+        .filter(|_| center.y.is_finite() && center.z.is_finite())
+}
+
+fn sample_ranges(surface: &ModelSurface) -> OffsetResult<((f64, f64), (f64, f64))> {
+    let (u, v) = surface.try_range_tuple();
+    match (u, v) {
+        (Some(u), Some(v)) => Ok((u, v)),
+        _ => Ok(((0.0, 1.0), (0.0, 1.0))),
+    }
+}
+
+fn sample_node(ranges: ((f64, f64), (f64, f64))) -> (f64, f64) {
+    let ((u0, u1), (v0, v1)) = ranges;
+    (0.5 * (u0 + u1), 0.5 * (v0 + v1))
+}
+
+fn sample_surface(surface: &ModelSurface) -> OffsetResult<(Point3, Vector3)> {
+    let ranges = sample_ranges(surface)?;
+    let (u, v) = sample_node(ranges);
+    Ok((surface.evaluate(u, v), sample_normal(surface, u, v)?))
+}
+
+fn sample_normal(surface: &ModelSurface, u: f64, v: f64) -> OffsetResult<Vector3> {
+    let normal = surface.normal(u, v);
+    if !normal.magnitude().is_finite() || normal.magnitude() <= 0.5 {
+        return Err(OffsetError::InvalidOutput("degenerate offset normal"));
+    }
+    Ok(normal.normalize())
+}
+
+#[derive(Clone)]
+enum Constraint {
+    Plane {
+        origin: Point3,
+        normal: Vector3,
+    },
+    Cylinder {
+        origin: Point3,
+        axis: Vector3,
+        radius: f64,
+    },
+    Sphere {
+        center: Point3,
+        radius: f64,
+    },
+    Torus {
+        center: Point3,
+        axis: Vector3,
+        major: f64,
+        minor: f64,
+    },
+    Generic {
+        surface: Box<ModelSurface>,
+    },
+}
+
+impl Constraint {
+    fn value_and_gradient(
+        &self,
+        point: Point3,
+        hint: &mut Option<(f64, f64)>,
+    ) -> OffsetResult<(f64, Vector3)> {
+        match self {
+            Self::Plane { origin, normal } => Ok((normal.dot(point - *origin), *normal)),
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+            } => {
+                let offset = point - *origin;
+                let axial = (*axis) * offset.dot(*axis);
+                let radial = offset - axial;
+                let length = radial.magnitude();
+                if !length.is_finite() || length <= TOLERANCE {
+                    return Err(OffsetError::TopologyCollapsed);
+                }
+                Ok((length - *radius, radial / length))
+            }
+            Self::Sphere { center, radius } => {
+                let delta = point - *center;
+                let length = delta.magnitude();
+                if !length.is_finite() || length <= TOLERANCE {
+                    return Err(OffsetError::TopologyCollapsed);
+                }
+                Ok((length - *radius, delta / length))
+            }
+            Self::Torus {
+                center,
+                axis,
+                major,
+                minor,
+            } => {
+                let delta = point - *center;
+                let axial = (*axis) * delta.dot(*axis);
+                let radial = delta - axial;
+                let planar = radial.magnitude();
+                if !planar.is_finite() || planar <= TOLERANCE {
+                    return Err(OffsetError::TopologyCollapsed);
+                }
+                let radial_unit = radial / planar;
+                let tube_center = *center + radial_unit * *major;
+                let tube = point - tube_center;
+                let length = tube.magnitude();
+                if !length.is_finite() || length <= TOLERANCE {
+                    return Err(OffsetError::TopologyCollapsed);
+                }
+                Ok((length - *minor, tube / length))
+            }
+            Self::Generic { surface } => {
+                let (u, v) = generic_nearest_parameter(surface, point, *hint)?;
+                hint.replace((u, v));
+                let foot = surface.evaluate(u, v);
+                let normal = surface.normal(u, v);
+                if !normal.magnitude().is_finite() || normal.magnitude() <= 0.5 {
+                    return Err(OffsetError::InvalidOutput("degenerate offset normal"));
+                }
+                let normal = normal.normalize();
+                Ok((normal.dot(point - foot), normal))
+            }
+        }
+    }
+}
+
+fn generic_nearest_parameter(
+    surface: &ModelSurface,
+    point: Point3,
+    hint: Option<(f64, f64)>,
+) -> OffsetResult<(f64, f64)> {
+    if let Some(hint) = hint
+        && let Some(found) = surface.search_nearest_parameter(point, hint, 8)
+    {
+        return Ok(found);
+    }
+    let ranges = sample_ranges(surface)?;
+    let ((u0, u1), (v0, v1)) = ranges;
+    let mut best = (u0, v0);
+    let mut best_distance = f64::INFINITY;
+    for i in 0..=8 {
+        let u = u0 + (u1 - u0) * i as f64 / 8.0;
+        for j in 0..=8 {
+            let v = v0 + (v1 - v0) * j as f64 / 8.0;
+            let distance = surface.evaluate(u, v).distance2(point);
+            if distance < best_distance {
+                best_distance = distance;
+                best = (u, v);
+            }
+        }
+    }
+    surface
+        .search_nearest_parameter(point, best, 16)
+        .or_else(|| surface.search_nearest_parameter(point, None, 32))
+        .ok_or(OffsetError::UnsupportedSurface)
+}
+
+fn solve_point(constraints: &[&Constraint], guess: Point3, scale: f64) -> OffsetResult<Point3> {
+    if constraints.is_empty() {
+        return Ok(guess);
+    }
+    let mut point = guess;
+    let tolerance = 1.0e-9 * scale.max(1.0);
+    let mut hints = vec![None; constraints.len()];
+    for _iteration in 0..48 {
+        let count = constraints.len();
+        let mut residuals = Vec::with_capacity(count);
+        let mut gradients = Vec::with_capacity(count);
+        let mut max_residual = 0.0_f64;
+        for (slot, constraint) in constraints.iter().enumerate() {
+            let hint = hints
+                .get_mut(slot)
+                .ok_or(OffsetError::InvalidOutput("constraint hint missing"))?;
+            let (value, gradient) = constraint.value_and_gradient(point, hint)?;
+            if !value.is_finite() || !gradient.magnitude().is_finite() {
+                return Err(OffsetError::TopologyCollapsed);
+            }
+            max_residual = max_residual.max(value.abs());
+            residuals.push(value);
+            gradients.push(gradient);
+        }
+        if max_residual <= tolerance {
+            return Ok(point);
+        }
+        let mut matrix = vec![vec![0.0; count + 1]; count];
+        let mut max_diagonal = 1.0_f64;
+        for row in 0..count {
+            for column in 0..count {
+                let value = gradients[row].dot(gradients[column]);
+                matrix[row][column] = value;
+                if row == column {
+                    max_diagonal = max_diagonal.max(value);
+                }
+            }
+            matrix[row][count] = -residuals[row];
+            matrix[row][row] += 1.0e-12 * max_diagonal;
+        }
+        gaussian_solve(&mut matrix)?;
+        let multipliers: Vec<f64> = matrix.iter().map(|row| row[count]).collect();
+        let mut step = Vector3::zero();
+        for (gradient, multiplier) in gradients.iter().zip(multipliers.iter()) {
+            step += *gradient * *multiplier;
+        }
+        if !step.x.is_finite() || !step.y.is_finite() || !step.z.is_finite() {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+        let length = step.magnitude();
+        let max_step = scale.max(1.0) * 0.5;
+        let step = if length > max_step {
+            step * (max_step / length)
+        } else {
+            step
+        };
+        point += step;
+        if point.x.is_infinite() || point.y.is_infinite() || point.z.is_infinite() {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+    }
+    let mut residual = 0.0_f64;
+    let mut hints = vec![None; constraints.len()];
+    for (slot, constraint) in constraints.iter().enumerate() {
+        if let Some(hint) = hints.get_mut(slot) {
+            let (value, _) = constraint.value_and_gradient(point, hint)?;
+            residual = residual.max(value.abs());
+        }
+    }
+    if residual <= tolerance * 1024.0 {
+        Ok(point)
+    } else {
+        Err(OffsetError::TopologyCollapsed)
+    }
+}
+
+fn matrix_value(matrix: &[Vec<f64>], row: usize, column: usize) -> OffsetResult<f64> {
+    match matrix.get(row).and_then(|line| line.get(column)) {
+        Some(value) => Ok(value),
+        None => Err(OffsetError::TopologyCollapsed),
+    }
+}
+
+fn matrix_set(matrix: &mut [Vec<f64>], row: usize, column: usize, value: f64) -> OffsetResult<()> {
+    matrix
+        .get_mut(row)
+        .and_then(|line| line.get_mut(column))
+        .map(|entry| *entry = value)
+        .ok_or(OffsetError::TopologyCollapsed)
+}
+
+fn gaussian_solve(matrix: &mut [Vec<f64>]) -> OffsetResult<()> {
+    let size = matrix.len();
+    for column in 0..size {
+        let mut pivot_row = column;
+        let mut pivot_abs = 0.0_f64;
+        for row in column..size {
+            let value = matrix_value(matrix, row, column)?.abs();
+            if value > pivot_abs {
+                pivot_abs = value;
+                pivot_row = row;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs <= f64::MIN_POSITIVE {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+        if pivot_row != column {
+            matrix.swap(column, pivot_row);
+        }
+        let pivot = matrix_value(matrix, column, column)?;
+        for row in column + 1..size {
+            let factor = matrix_value(matrix, row, column)? / pivot;
+            for entry in column..=size {
+                let upper = matrix_value(matrix, column, entry)?;
+                let current = matrix_value(matrix, row, entry)?;
+                matrix_set(matrix, row, entry, current - factor * upper)?;
+            }
+        }
+    }
+    for row in (0..size).rev() {
+        let mut value = matrix_value(matrix, row, size)?;
+        for column in row + 1..size {
+            let coefficient = matrix_value(matrix, row, column)?;
+            let solution = matrix_value(matrix, column, size).unwrap_or(0.0);
+            value -= coefficient * solution;
+        }
+        let diagonal = matrix_value(matrix, row, row)?;
+        if diagonal.abs() <= f64::MIN_POSITIVE {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+        matrix_set(matrix, row, size, value / diagonal)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct EdgeRecord {
+    canonical: MEdge,
+    orientation: bool,
+    faces: Vec<usize>,
+}
+
+struct MappedLayer {
+    edges: HashMap<EdgeId<ModelCurve>, (bool, MEdge)>,
+}
+
+fn solid_scale(shell: &MShell) -> f64 {
+    let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for vertex in shell.vertex_iter() {
+        let point = vertex.point();
+        min.x = min.x.min(point.x);
+        min.y = min.y.min(point.y);
+        min.z = min.z.min(point.z);
+        max.x = max.x.max(point.x);
+        max.y = max.y.max(point.y);
+        max.z = max.z.max(point.z);
+    }
+    if !(min.x.is_finite() && max.x.is_finite()) {
+        return 1.0;
+    }
+    (max - min).magnitude().max(1.0)
+}
+
+fn collect_edge_records(faces: &[MFace]) -> (Vec<EdgeRecord>, HashMap<EdgeId<ModelCurve>, usize>) {
+    let mut records: Vec<EdgeRecord> = Vec::new();
+    let mut lookup: HashMap<EdgeId<ModelCurve>, usize> = HashMap::default();
+    for (face_idx, face) in faces.iter().enumerate() {
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                let idx = match lookup.get(&edge.id()) {
+                    Some(index) => *index,
+                    None => {
+                        let index = records.len();
+                        lookup.insert(edge.id(), index);
+                        records.push(EdgeRecord {
+                            canonical: edge.clone(),
+                            orientation: edge.orientation(),
+                            faces: Vec::new(),
+                        });
+                        index
+                    }
+                };
+                if let Some(record) = records.get_mut(idx)
+                    && !record.faces.contains(&face_idx)
+                {
+                    record.faces.push(face_idx);
+                }
+            }
+        }
+    }
+    (records, lookup)
+}
+
+fn collect_vertex_incidence(faces: &[MFace]) -> Vec<(Vertex<Point3>, Vec<usize>)> {
+    let mut order: Vec<Vertex<Point3>> = Vec::new();
+    let mut incident: Vec<Vec<usize>> = Vec::new();
+    let mut lookup: HashMap<VertexId<Point3>, usize> = HashMap::default();
+    for (face_idx, face) in faces.iter().enumerate() {
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                for vertex in [edge.front(), edge.back()] {
+                    let idx = match lookup.get(&vertex.id()) {
+                        Some(index) => *index,
+                        None => {
+                            let index = order.len();
+                            lookup.insert(vertex.id(), index);
+                            order.push(vertex.clone());
+                            incident.push(Vec::new());
+                            index
+                        }
+                    };
+                    if let Some(list) = incident.get_mut(idx)
+                        && !list.contains(&face_idx)
+                    {
+                        list.push(face_idx);
+                    }
+                }
+            }
+        }
+    }
+    order.into_iter().zip(incident).collect()
+}
+
+fn gather_constraints<'a>(
+    indices: &[usize],
+    constraints: &'a [Option<Constraint>],
+    optional: &[bool],
+    include_optional: bool,
+) -> Vec<&'a Constraint> {
+    indices
+        .iter()
+        .filter_map(|face_idx| {
+            if !include_optional && optional.get(*face_idx).copied().unwrap_or(false) {
+                return None;
+            }
+            constraints.get(*face_idx).and_then(|c| c.as_ref())
+        })
+        .collect()
+}
+
+fn solve_with_optional(
+    indices: &[usize],
+    constraints: &[Option<Constraint>],
+    optional: &[bool],
+    guess: Point3,
+    scale: f64,
+) -> OffsetResult<Point3> {
+    let has_optional = indices
+        .iter()
+        .any(|face_idx| optional.get(*face_idx).copied().unwrap_or(false));
+    let full = gather_constraints(indices, constraints, optional, true);
+    match solve_point(&full, guess, scale) {
+        Ok(point) => Ok(point),
+        Err(error) if has_optional => {
+            let reduced = gather_constraints(indices, constraints, optional, false);
+            solve_point(&reduced, guess, scale).map_err(|_| error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn build_identity_layer(faces: &[MFace]) -> MappedLayer {
+    let (records, _) = collect_edge_records(faces);
+    let mut edges: HashMap<EdgeId<ModelCurve>, (bool, MEdge)> = HashMap::default();
+    for record in records {
+        edges.insert(
+            record.canonical.id(),
+            (record.orientation, record.canonical.clone()),
+        );
+    }
+    MappedLayer { edges }
+}
+
+fn build_layer(
+    faces: &[MFace],
+    constraints: Vec<Option<Constraint>>,
+    optional: Vec<bool>,
+    scale: f64,
+) -> OffsetResult<MappedLayer> {
+    let (edge_records, _) = collect_edge_records(faces);
+    let vertex_incidence = collect_vertex_incidence(faces);
+    let mut mapped_vertices: HashMap<VertexId<Point3>, Vertex<Point3>> = HashMap::default();
+    for (vertex, incidence) in &vertex_incidence {
+        let point = solve_with_optional(incidence, &constraints, &optional, vertex.point(), scale)?;
+        mapped_vertices.insert(vertex.id(), Vertex::new(point));
+    }
+    let mut mapped_edges: HashMap<EdgeId<ModelCurve>, (bool, MEdge)> = HashMap::default();
+    for record in &edge_records {
+        let active = gather_constraints(&record.faces, &constraints, &optional, true);
+        let reduced = gather_constraints(&record.faces, &constraints, &optional, false);
+        let edge = &record.canonical;
+        let start_vertex = mapped_vertices
+            .get(&edge.front().id())
+            .ok_or(OffsetError::InvalidOutput("mapped edge vertex missing"))?
+            .clone();
+        let back_vertex = mapped_vertices
+            .get(&edge.back().id())
+            .ok_or(OffsetError::InvalidOutput("mapped edge vertex missing"))?
+            .clone();
+        let ordered_curve = edge.oriented_curve();
+        let mapped_curve = match map_edge_curve(
+            &ordered_curve,
+            &active,
+            start_vertex.point(),
+            back_vertex.point(),
+            scale,
+        ) {
+            Ok(curve) => curve,
+            Err(error) => map_edge_curve(
+                &ordered_curve,
+                &reduced,
+                start_vertex.point(),
+                back_vertex.point(),
+                scale,
+            )
+            .map_err(|_| error)?,
+        };
+        let mapped_edge = Edge::new_unchecked(&start_vertex, &back_vertex, mapped_curve);
+        mapped_edges.insert(edge.id(), (record.orientation, mapped_edge));
+    }
+    Ok(MappedLayer {
+        edges: mapped_edges,
+    })
+}
+
+fn map_edge_curve(
+    curve: &ModelCurve,
+    active: &[&Constraint],
+    start: Point3,
+    end: Point3,
+    scale: f64,
+) -> OffsetResult<ModelCurve> {
+    const SAMPLES: usize = 65;
+    let line = match curve {
+        ModelCurve::Line(line) => Some(*line),
+        _ => None,
+    };
+    let range = if line.is_none() {
+        let (t0, t1) = curve.range_tuple();
+        if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= f64::EPSILON {
+            return Err(OffsetError::UnsupportedSurface);
+        }
+        Some((t0, t1))
+    } else {
+        None
+    };
+    let evaluate = |fraction: f64| match line {
+        Some(line) => line.0 + (line.1 - line.0) * fraction,
+        None => {
+            let (t0, t1) = range.unwrap_or((0.0, 1.0));
+            curve.evaluate(t0 + (t1 - t0) * fraction)
+        }
+    };
+    if active.is_empty() && line.is_some() {
+        if start.distance(end) <= TOLERANCE {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+        return Ok(ModelCurve::Line(Line(start, end)));
+    }
+    if line.is_some()
+        && active
+            .iter()
+            .all(|constraint| !matches!(constraint, Constraint::Generic { .. }))
+    {
+        if start.distance(end) <= TOLERANCE {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+        return Ok(ModelCurve::Line(Line(start, end)));
+    }
+    let mut points = Vec::with_capacity(SAMPLES);
+    points.push(start);
+    for sample in 1..SAMPLES - 1 {
+        let fraction = sample as f64 / (SAMPLES - 1) as f64;
+        let original = evaluate(fraction);
+        let point = solve_point(active, original, scale)?;
+        if points
+            .last()
+            .is_none_or(|last| last.distance(point) > 1.0e-12 * scale.max(1.0))
+        {
+            points.push(point);
+        }
+    }
+    if points
+        .last()
+        .is_none_or(|last| last.distance(end) > 1.0e-12 * scale.max(1.0))
+    {
+        points.push(end);
+    } else if let Some(last) = points.last_mut() {
+        *last = end;
+    }
+    if points.len() == 2 || points_are_collinear(&points, scale) {
+        return Ok(ModelCurve::Line(Line(
+            points[0],
+            *points
+                .last()
+                .ok_or(OffsetError::InvalidOutput("empty mapped edge"))?,
+        )));
+    }
+    if let Some(circle) = exact_circle_arc_from_samples(&points, scale) {
+        return Ok(circle);
+    }
+    let curve = interpolate_points(&points)?;
+    Ok(ModelCurve::NurbsCurve(curve))
+}
+
+fn exact_circle_arc_from_samples(points: &[Point3], scale: f64) -> Option<ModelCurve> {
+    if points.len() < 3 {
+        return None;
+    }
+    let start = points[0];
+    let end = *points.last()?;
+    let middle = points[points.len() / 2];
+    if start.distance(end) <= TOLERANCE {
+        return None;
+    }
+    let v0 = middle - start;
+    let v1 = end - start;
+    let normal = v0.cross(v1);
+    let det_normal = normal.magnitude2();
+    if !det_normal.is_finite() || det_normal <= 1.0e-24 * scale.max(1.0).powi(4) {
+        return None;
+    }
+    let a2 = v0.magnitude2();
+    let ab = v0.dot(v1);
+    let b2 = v1.magnitude2();
+    let alpha = b2 * (a2 - ab) / (2.0 * det_normal);
+    let beta = a2 * (b2 - ab) / (2.0 * det_normal);
+    let center = start + v0 * alpha + v1 * beta;
+    let radius = center.distance(start);
+    if !radius.is_finite() || radius <= TOLERANCE {
+        return None;
+    }
+    let tolerance = 1.0e-8 * scale.max(1.0);
+    let normal = normal / normal.magnitude();
+    if points.iter().any(|point| {
+        let offset = *point - center;
+        (offset.magnitude() - radius).abs() > tolerance || offset.dot(normal).abs() > tolerance
+    }) {
+        return None;
+    }
+    let u = (start - center) / radius;
+    let mut axis = normal;
+    let v_mid = axis.cross(u);
+    let mid_angle = {
+        let offset = middle - center;
+        offset.dot(v_mid).atan2(offset.dot(u))
+    };
+    if mid_angle < 0.0 {
+        axis = -axis;
+    }
+    let v = axis.cross(u);
+    let angle_of = |point: Point3| {
+        let offset = point - center;
+        let mut angle = offset.dot(v).atan2(offset.dot(u));
+        if angle < 0.0 {
+            angle += std::f64::consts::TAU;
+        }
+        angle
+    };
+    let mid_angle = angle_of(middle);
+    let end_angle = angle_of(end);
+    if end_angle <= TOLERANCE || mid_angle <= TOLERANCE || mid_angle >= end_angle + TOLERANCE {
+        return None;
+    }
+    let curve = truck_craft_modeling::ellipse_arc(center, u, v, radius, radius, 0.0, end_angle);
+    let (curve_start, curve_mid) = (curve.evaluate(0.0), curve.evaluate(0.5));
+    if curve_start.distance(start) <= tolerance * 32.0
+        && curve_mid.distance(middle) <= tolerance * 32.0
+    {
+        Some(curve)
+    } else {
+        None
+    }
+}
+
+fn points_are_collinear(points: &[Point3], scale: f64) -> bool {
+    let Some(first) = points.first().copied() else {
+        return false;
+    };
+    let Some(last) = points.last().copied() else {
+        return false;
+    };
+    let chord = last - first;
+    let length = chord.magnitude();
+    if !length.is_finite() || length <= TOLERANCE {
+        return false;
+    }
+    let direction = chord / length;
+    let tolerance = 1.0e-7 * scale.max(1.0);
+    points.iter().all(|point| {
+        let relative = *point - first;
+        let perpendicular = relative - direction * relative.dot(direction);
+        perpendicular.magnitude() <= tolerance
+    })
+}
+
+fn interpolate_points(points: &[Point3]) -> OffsetResult<NurbsCurve<Vector4>> {
+    let count = points.len();
+    if count < 2 {
+        return Err(OffsetError::InvalidOutput("degenerate mapped curve"));
+    }
+    let degree = 3usize.min(count - 1);
+    let lengths: Vec<f64> = points
+        .windows(2)
+        .map(|window| window[0].distance(window[1]))
+        .collect();
+    let total: f64 = lengths.iter().sum();
+    let parameters: Vec<f64> = if total.is_finite() && total > TOLERANCE {
+        std::iter::once(0.0)
+            .chain(lengths.iter().scan(0.0, |run, length| {
+                *run += length / total;
+                Some(*run)
+            }))
+            .collect()
+    } else {
+        (0..count)
+            .map(|index| index as f64 / (count - 1) as f64)
+            .collect()
+    };
+    let knots: Vec<f64> = std::iter::repeat_n(0.0, degree + 1)
+        .chain(
+            (1..count - degree)
+                .map(|index| parameters[index..index + degree].iter().sum::<f64>() / degree as f64),
+        )
+        .chain(std::iter::repeat_n(1.0, degree + 1))
+        .collect();
+    let parameter_points: Vec<(f64, Point3)> =
+        parameters.into_iter().zip(points.iter().copied()).collect();
+    let interpolated = BsplineCurve::try_interpolate(KnotVector::from(knots), parameter_points)
+        .map_err(|_| OffsetError::InvalidOutput("curve interpolation failed"))?;
+    let homogeneous: BsplineCurve<Vector4> = BsplineCurve::lift_up(interpolated);
+    Ok(NurbsCurve::new(homogeneous))
+}
+
+fn mapped_wire(
+    wire: &MWire,
+    edges: &HashMap<EdgeId<ModelCurve>, (bool, MEdge)>,
+) -> OffsetResult<MWire> {
+    let mut result = Vec::with_capacity(wire.len());
+    for edge in wire.iter() {
+        let (first_orientation, mapped) = edges
+            .get(&edge.id())
+            .ok_or(OffsetError::InvalidOutput("mapped edge missing"))?;
+        let mapped = if edge.orientation() == *first_orientation {
+            mapped.clone()
+        } else {
+            mapped.inverse()
+        };
+        result.push(mapped);
+    }
+    Ok(Wire::from(result))
+}
+
+fn build_layer_face(
+    face: &MFace,
+    target_surface: &ModelSurface,
+    layer: &MappedLayer,
+    face_orientation: bool,
+) -> OffsetResult<MFace> {
+    let wires: Vec<MWire> = face
+        .absolute_boundaries()
+        .iter()
+        .map(|wire| mapped_wire(wire, &layer.edges))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut built = Face::new_unchecked(wires, target_surface.clone());
+    if !face_orientation {
+        built.invert();
+    }
+    Ok(built)
+}
+
+/// Input accepted by [`thicken_surface`].
+pub trait ThickenInput {
+    /// Returns the faces forming the surface patch to thicken.
+    fn thicken_faces(&self) -> OffsetResult<Vec<MFace>>;
+}
+
+impl ThickenInput for MFace {
+    fn thicken_faces(&self) -> OffsetResult<Vec<MFace>> {
+        Ok(vec![self.clone()])
+    }
+}
+
+impl ThickenInput for MShell {
+    fn thicken_faces(&self) -> OffsetResult<Vec<MFace>> {
+        Ok(self.face_iter().cloned().collect())
+    }
+}
+
+impl ThickenInput for MSolid {
+    fn thicken_faces(&self) -> OffsetResult<Vec<MFace>> {
+        let faces: Vec<MFace> = self.face_iter().cloned().collect();
+        (faces.len() == 1)
+            .then_some(faces)
+            .ok_or(OffsetError::UnsupportedSurface)
+    }
+}
+
+impl ThickenInput for [MFace] {
+    fn thicken_faces(&self) -> OffsetResult<Vec<MFace>> {
+        Ok(self.to_vec())
+    }
+}
+
+impl ThickenInput for Vec<MFace> {
+    fn thicken_faces(&self) -> OffsetResult<Vec<MFace>> {
+        Ok(self.clone())
+    }
+}
+
+fn effective_offsets(thickness: f64, side: OffsetSide) -> (f64, f64) {
+    match side {
+        OffsetSide::Inward => (-thickness, 0.0),
+        OffsetSide::Outward => (0.0, thickness),
+        OffsetSide::Centered => (-0.5 * thickness, 0.5 * thickness),
+    }
+}
+
+fn build_single_face_layer(
+    face: &MFace,
+    effective_distance: f64,
+    scale: f64,
+) -> OffsetResult<(MappedLayer, Option<MFace>, Option<ModelSurface>, bool)> {
+    let orientation_sign = if face.orientation() { 1.0 } else { -1.0 };
+    let carrier_distance = effective_distance * orientation_sign;
+    if carrier_distance.abs() <= f64::EPSILON {
+        // Build an exact unshifted layer so zero-distance sides retain the
+        // source geometry and parameterization.
+        let surface = face.surface();
+        let mut edges: HashMap<EdgeId<ModelCurve>, (bool, MEdge)> = HashMap::default();
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                edges
+                    .entry(edge.id())
+                    .or_insert_with(|| (edge.orientation(), edge.clone()));
+            }
+        }
+        let layer = MappedLayer { edges };
+        let face_copy = face.clone();
+        return Ok((layer, Some(face_copy), Some(surface), false));
+    }
+    let outcome = offset_carrier(&face.surface(), carrier_distance)?;
+    let CarrierOutcome::Target(target) = outcome else {
+        return Ok((
+            MappedLayer {
+                edges: HashMap::default(),
+            },
+            None,
+            None,
+            true,
+        ));
+    };
+    let OffsetTarget {
+        surface: target_surface,
+        constraint,
+        representation: _,
+    } = *target;
+    let layer = build_layer(
+        std::slice::from_ref(face),
+        vec![Some(constraint)],
+        vec![false],
+        scale,
+    )?;
+    Ok((layer, None, Some(target_surface), false))
+}
+
+/// Thickens an open surface patch or a closed single-face carrier into a solid.
+///
+/// `Inward` grows opposite to the face outward normal, `Outward` grows along
+/// it, and `Centered` straddles the source face symmetrically. Open patches
+/// receive ruled rim faces; a closed carrier with no boundary wires becomes a
+/// two-shell hollow body (outer plus inverted inner shell).
+pub fn thicken_surface<P: ThickenInput + ?Sized>(
+    profile: &P,
+    thickness: f64,
+    side: OffsetSide,
+) -> OffsetResult<MSolid> {
+    if !thickness.is_finite() || thickness <= TOLERANCE {
+        return Err(OffsetError::InvalidDistance);
+    }
+    let faces = profile.thicken_faces()?;
+    if faces.len() != 1 {
+        return Err(OffsetError::UnsupportedSurface);
+    }
+    let face = &faces[0];
+    let scale = {
+        let bounds: BoundingBox<Point3> = face.vertex_iter().map(|vertex| vertex.point()).collect();
+        if bounds.is_empty() {
+            1.0
+        } else {
+            bounds.diameter().max(1.0)
+        }
+    };
+    let (d_low, d_high) = effective_offsets(thickness, side);
+    let (low_layer, low_copy, low_surface, low_vanished) =
+        build_single_face_layer(face, d_low, scale)?;
+    let (high_layer, high_copy, high_surface, high_vanished) =
+        build_single_face_layer(face, d_high, scale)?;
+    if low_vanished || high_vanished {
+        return Err(OffsetError::TopologyCollapsed);
+    }
+    let low_surface = match low_surface {
+        Some(surface) => surface,
+        None => return Err(OffsetError::TopologyCollapsed),
+    };
+    let high_surface = match high_surface {
+        Some(surface) => surface,
+        None => return Err(OffsetError::TopologyCollapsed),
+    };
+    let high_face = match high_copy {
+        Some(face_copy) => {
+            let original_orientation = face_copy.orientation();
+            let mut result = face_copy;
+            if result.orientation() != original_orientation {
+                result.invert();
+            }
+            result
+        }
+        None => build_layer_face(face, &high_surface, &high_layer, face.orientation())?,
+    };
+    let low_face = match low_copy {
+        Some(face_copy) => {
+            let mut result = face_copy;
+            if result.orientation() == face.orientation() {
+                result.invert();
+            }
+            result
+        }
+        None => build_layer_face(face, &low_surface, &low_layer, !face.orientation())?,
+    };
+    if face.boundaries().is_empty() {
+        let outer_shell = MShell::from(vec![high_face]);
+        let inner_shell = MShell::from(vec![low_face]);
+        let solid = MSolid::new_unchecked(vec![outer_shell, inner_shell]);
+        validate_output_solid(&solid, scale)?;
+        return Ok(solid);
+    }
+    let mut faces_out = vec![high_face, low_face];
+    for wire in face.boundaries() {
+        let high_wire = mapped_wire(&wire, &high_layer.edges)?;
+        let low_wire = mapped_wire(&wire, &low_layer.edges)?;
+        let skin = builder::try_skin_wires::<ModelCurve, ModelSurface>(&[low_wire, high_wire])
+            .map_err(|_| OffsetError::InvalidOutput("rim skin failed"))?;
+        faces_out.extend(skin);
+    }
+    let shell = MShell::from(faces_out);
+    if shell.shell_condition() != ShellCondition::Closed {
+        return Err(OffsetError::InvalidOutput("thickened shell is not closed"));
+    }
+    let solid = MSolid::new_unchecked(vec![shell]);
+    validate_output_solid(&solid, scale)?;
+    Ok(solid)
+}
+
+fn validate_output_solid(solid: &MSolid, scale: f64) -> OffsetResult<()> {
+    if solid.boundaries().is_empty() {
+        return Err(OffsetError::InvalidOutput("no boundary shells"));
+    }
+    for shell in solid.boundaries() {
+        if shell.shell_condition() != ShellCondition::Closed {
+            return Err(OffsetError::InvalidOutput("shell is not closed"));
+        }
+    }
+    let triangulated = solid.triangulation_with_options(TessellationOptions {
+        tolerance: (scale * 1.0e-3).clamp(1.0e-5, 1.0e-2),
+        repair_collapsed_poles: false,
+        ..Default::default()
+    });
+    let volume = signed_volume_from_triangulated(&triangulated);
+    if !volume.is_finite() || volume <= 0.0 {
+        return Err(OffsetError::InvalidOutput("non-positive volume"));
+    }
+    let out_bounds: BoundingBox<Point3> =
+        solid.vertex_iter().map(|vertex| vertex.point()).collect();
+    let extent = if out_bounds.is_empty() {
+        1.0e-9
+    } else {
+        out_bounds.diameter().max(1.0e-9)
+    };
+    if let Some(defect) = winding_field_defect_from_triangulated(&triangulated, false, extent) {
+        return Err(OffsetError::InvalidOutput(match defect {
+            crate::post_audit::WindingFieldDefect::DoubleCoverOverlap => {
+                "double-cover winding overlap"
+            }
+            crate::post_audit::WindingFieldDefect::InvertedShell => "inverted winding shell",
+        }));
+    }
+    Ok(())
+}
+
+/// Offsets all faces of a closed solid by a signed distance.
+///
+/// Positive distance expands the solid along outward face normals, negative
+/// distance shrinks it into the material. Analytic carriers stay analytic. A
+/// vanishing face is fail-closed [`OffsetError::TopologyCollapsed`] when the
+/// remaining faces cannot form a valid shell.
+pub fn offset_solid(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
+    if !distance.is_finite() {
+        return Err(OffsetError::InvalidDistance);
+    }
+    if solid.boundaries().len() != 1 {
+        return Err(OffsetError::UnsupportedSurface);
+    }
+    let shell = &solid.boundaries()[0];
+    if shell.shell_condition() != ShellCondition::Closed {
+        return Err(OffsetError::InvalidOutput("input shell is not closed"));
+    }
+    let faces: Vec<MFace> = shell.face_iter().cloned().collect();
+    if faces.is_empty() {
+        return Err(OffsetError::UnsupportedSurface);
+    }
+    let scale = solid_scale(shell);
+    let mut constraints = Vec::with_capacity(faces.len());
+    let mut targets = Vec::with_capacity(faces.len());
+    let mut vanished = Vec::with_capacity(faces.len());
+    for face in &faces {
+        let orientation_sign = if face.orientation() { 1.0 } else { -1.0 };
+        let carrier_distance = distance * orientation_sign;
+        match offset_carrier(&face.surface(), carrier_distance)? {
+            CarrierOutcome::Vanished => {
+                constraints.push(None);
+                targets.push(None);
+                vanished.push(true);
+            }
+            CarrierOutcome::Target(target) => {
+                let OffsetTarget {
+                    surface,
+                    constraint,
+                    representation: _,
+                } = *target;
+                constraints.push(Some(constraint));
+                targets.push(Some(surface));
+                vanished.push(false);
+            }
+        }
+    }
+    if vanished.iter().all(|flag| *flag) {
+        return Err(OffsetError::TopologyCollapsed);
+    }
+    if vanished.iter().any(|flag| *flag) {
+        return collapse_vanished_offset_solid(&faces, &targets, &vanished, scale);
+    }
+    let optional = vec![false; faces.len()];
+    let layer = build_layer(&faces, constraints, optional, scale)?;
+    let mut new_faces = Vec::with_capacity(faces.len());
+    for (face_idx, face) in faces.iter().enumerate() {
+        let surface = targets
+            .get(face_idx)
+            .and_then(|s| s.as_ref())
+            .ok_or(OffsetError::TopologyCollapsed)?;
+        new_faces.push(build_layer_face(face, surface, &layer, face.orientation())?);
+    }
+    let new_shell = MShell::from(new_faces);
+    if new_shell.shell_condition() != ShellCondition::Closed {
+        return Err(OffsetError::InvalidOutput("offset shell is not closed"));
+    }
+    let result = MSolid::new_unchecked(vec![new_shell]);
+    validate_output_solid(&result, scale)?;
+    Ok(result)
+}
+
+fn collapse_vanished_offset_solid(
+    faces: &[MFace],
+    targets: &[Option<ModelSurface>],
+    vanished: &[bool],
+    scale: f64,
+) -> OffsetResult<MSolid> {
+    let open_set: HashMap<FaceId<ModelSurface>, ()> = HashMap::default();
+    let clips = pre_check_planar_targets(faces, &open_set, targets, vanished, false)?;
+    let polyhedron = build_convex_polyhedron(&clips, scale)?;
+    let shell = MShell::from(polyhedron.faces);
+    if shell.shell_condition() != ShellCondition::Closed {
+        return Err(OffsetError::InvalidOutput("collapsed shell is not closed"));
+    }
+    let result = MSolid::try_new(vec![shell])
+        .map_err(|_| OffsetError::InvalidOutput("collapsed solid is invalid"))?;
+    validate_output_solid(&result, scale)?;
+    Ok(result)
+}
+
+/// Hollows a closed solid with an explicit wall side.
+pub fn shell_solid_with_side(
+    solid: &MSolid,
+    open_faces: &[FaceId<ModelSurface>],
+    thickness: f64,
+    side: ShellSide,
+) -> ShellResult<MSolid> {
+    shell_solid_side(solid, open_faces, thickness, side)
+}
+
+/// Alias for [`shell_solid_with_side`].
+pub fn shell_solid_side(
+    solid: &MSolid,
+    open_faces: &[FaceId<ModelSurface>],
+    thickness: f64,
+    side: ShellSide,
+) -> ShellResult<MSolid> {
+    let _ = side;
+    shell_solid_offset(solid, open_faces, thickness, side)
+}
+
+fn build_shell_layer(
+    faces: &[MFace],
+    open_set: &HashMap<FaceId<ModelSurface>, ()>,
+    effective_distance: f64,
+    scale: f64,
+) -> ShellResult<(MappedLayer, Vec<Option<ModelSurface>>, Vec<bool>)> {
+    if effective_distance.abs() <= f64::EPSILON {
+        let targets = faces
+            .iter()
+            .map(|face| {
+                if open_set.contains_key(&face.id()) {
+                    None
+                } else {
+                    Some(face.surface())
+                }
+            })
+            .collect();
+        return Ok((
+            build_identity_layer(faces),
+            targets,
+            vec![false; faces.len()],
+        ));
+    }
+    let mut constraints = Vec::with_capacity(faces.len());
+    let mut optional = Vec::with_capacity(faces.len());
+    let mut targets = Vec::with_capacity(faces.len());
+    let mut vanished = Vec::with_capacity(faces.len());
+    for face in faces {
+        if open_set.contains_key(&face.id()) {
+            let outcome =
+                offset_carrier(&face.surface(), 0.0).map_err(|_| ShellError::UnsupportedSurface)?;
+            match outcome {
+                CarrierOutcome::Target(target) => {
+                    let OffsetTarget {
+                        surface: _,
+                        constraint,
+                        representation: _,
+                    } = *target;
+                    constraints.push(Some(constraint));
+                    optional.push(true);
+                    targets.push(None);
+                    vanished.push(false);
+                }
+                CarrierOutcome::Vanished => return Err(ShellError::UnsupportedSurface),
+            }
+            continue;
+        }
+        let orientation_sign = if face.orientation() { 1.0 } else { -1.0 };
+        let carrier_distance = effective_distance * orientation_sign;
+        let outcome =
+            offset_carrier(&face.surface(), carrier_distance).map_err(|error| match error {
+                OffsetError::InvalidDistance => ShellError::InvalidThickness,
+                OffsetError::InvalidOutput(reason) => ShellError::InvalidOutput(reason),
+                _ => ShellError::WallTooThick,
+            })?;
+        match outcome {
+            CarrierOutcome::Vanished => {
+                constraints.push(None);
+                optional.push(false);
+                targets.push(None);
+                vanished.push(true);
+            }
+            CarrierOutcome::Target(target) => {
+                let OffsetTarget {
+                    surface,
+                    constraint,
+                    representation: _,
+                } = *target;
+                constraints.push(Some(constraint));
+                optional.push(false);
+                targets.push(Some(surface));
+                vanished.push(false);
+            }
+        }
+    }
+    if vanished.iter().any(|flag| *flag) {
+        return Ok((
+            MappedLayer {
+                edges: HashMap::default(),
+            },
+            targets,
+            vanished,
+        ));
+    }
+    let layer =
+        build_layer(faces, constraints, optional, scale).map_err(|_| ShellError::WallTooThick)?;
+    Ok((layer, targets, vanished))
+}
+
+fn open_open_edges(
+    faces: &[MFace],
+    open_set: &HashMap<FaceId<ModelSurface>, ()>,
+) -> HashMap<EdgeId<ModelCurve>, bool> {
+    let (records, _) = collect_edge_records(faces);
+    let mut result = HashMap::default();
+    for record in records {
+        let both_open = record.faces.len() == 2
+            && record.faces.iter().all(|idx| {
+                faces
+                    .get(*idx)
+                    .is_some_and(|face| open_set.contains_key(&face.id()))
+            });
+        result.insert(record.canonical.id(), both_open);
+    }
+    result
+}
+
+fn connector_edge(
+    cache: &mut HashMap<(VertexId<Point3>, VertexId<Point3>), MEdge>,
+    outer: &Vertex<Point3>,
+    inner: &Vertex<Point3>,
+) -> ShellResult<MEdge> {
+    let key = (outer.id(), inner.id());
+    if let Some(existing) = cache.get(&key) {
+        return Ok(existing.clone());
+    }
+    if outer.point().distance(inner.point()) <= TOLERANCE {
+        return Err(ShellError::WallTooThick);
+    }
+    let curve = ModelCurve::Line(Line(outer.point(), inner.point()));
+    let edge = Edge::try_new(outer, inner, curve).map_err(|_| ShellError::WallTooThick)?;
+    cache.insert(key, edge.clone());
+    Ok(edge)
+}
+
+fn append_open_face_rims(
+    faces: &[MFace],
+    open_set: &HashMap<FaceId<ModelSurface>, ()>,
+    outer_layer: &MappedLayer,
+    inner_layer: &MappedLayer,
+    new_faces: &mut Vec<MFace>,
+) -> ShellResult<()> {
+    let open_open = open_open_edges(faces, open_set);
+    let mut connectors: HashMap<(VertexId<Point3>, VertexId<Point3>), MEdge> = HashMap::default();
+    for face in faces
+        .iter()
+        .filter(|face| open_set.contains_key(&face.id()))
+    {
+        for wire in face.boundaries() {
+            let outer_wire =
+                mapped_wire(&wire, &outer_layer.edges).map_err(|_| ShellError::WallTooThick)?;
+            let inner_wire =
+                mapped_wire(&wire, &inner_layer.edges).map_err(|_| ShellError::WallTooThick)?;
+            if outer_wire.len() != inner_wire.len() {
+                return Err(ShellError::InvalidOpenFaces);
+            }
+            let original_edges: Vec<MEdge> = wire.iter().cloned().collect();
+            let selected: Vec<bool> = original_edges
+                .iter()
+                .map(|edge| !open_open.get(&edge.id()).copied().unwrap_or(false))
+                .collect();
+            if selected.iter().all(|flag| *flag) {
+                let skin =
+                    builder::try_skin_wires::<ModelCurve, ModelSurface>(&[outer_wire, inner_wire])
+                        .map_err(|_| ShellError::WallTooThick)?;
+                new_faces.extend(skin);
+                continue;
+            }
+            let outer_edges: Vec<MEdge> = outer_wire.iter().cloned().collect();
+            let inner_edges: Vec<MEdge> = inner_wire.iter().cloned().collect();
+            let count = selected.len();
+            let mut visited = vec![false; count];
+            for start in 0..count {
+                if !selected[start] || visited[start] || selected[(start + count - 1) % count] {
+                    continue;
+                }
+                let mut run = Vec::new();
+                let mut current = start;
+                while selected[current] && !visited[current] {
+                    visited[current] = true;
+                    run.push(current);
+                    current = (current + 1) % count;
+                }
+                let Some(&first_idx) = run.first() else {
+                    continue;
+                };
+                let Some(&last_idx) = run.last() else {
+                    continue;
+                };
+                let outer_start = outer_edges[first_idx].front();
+                let outer_end = outer_edges[last_idx].back();
+                let inner_start = inner_edges[first_idx].front();
+                let inner_end = inner_edges[last_idx].back();
+                let mut effective = Vec::new();
+                for &idx in &run {
+                    effective.push(outer_edges[idx].clone());
+                }
+                effective.push(connector_edge(&mut connectors, outer_end, inner_end)?);
+                for &idx in run.iter().rev() {
+                    effective.push(inner_edges[idx].inverse());
+                }
+                effective
+                    .push(connector_edge(&mut connectors, outer_start, inner_start)?.inverse());
+                let effective_wire = MWire::from(effective);
+                let stored_wire = if face.orientation() {
+                    effective_wire
+                } else {
+                    effective_wire.inverse()
+                };
+                let mut rim = Face::new_unchecked(vec![stored_wire], face.surface());
+                if !face.orientation() {
+                    rim.invert();
+                }
+                new_faces.push(rim);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn face_from_effective_wires(
+    surface: ModelSurface,
+    orientation: bool,
+    effective_wires: Vec<MWire>,
+) -> MFace {
+    let stored_wires = if orientation {
+        effective_wires
+    } else {
+        effective_wires.iter().map(|wire| wire.inverse()).collect()
+    };
+    let mut face = Face::new_unchecked(stored_wires, surface);
+    if !orientation {
+        face.invert();
+    }
+    face
+}
+
+fn shell_solid_with_vanished(
+    faces: &[MFace],
+    open_set: &HashMap<FaceId<ModelSurface>, ()>,
+    outer_layer: &MappedLayer,
+    outer_targets: &[Option<ModelSurface>],
+    inner_targets: &[Option<ModelSurface>],
+    inner_vanished: &[bool],
+    scale: f64,
+) -> ShellResult<MSolid> {
+    let clips = pre_check_planar_targets(faces, open_set, inner_targets, inner_vanished, true)
+        .map_err(|_| ShellError::WallTooThick)?;
+    let polyhedron =
+        build_convex_polyhedron(&clips, scale).map_err(|_| ShellError::WallTooThick)?;
+    let boundary_edges =
+        polyhedron_boundary_edges(&polyhedron.faces).map_err(|_| ShellError::WallTooThick)?;
+    let inner_loops = assemble_loops(boundary_edges).map_err(|_| ShellError::WallTooThick)?;
+    let open_faces: Vec<&MFace> = faces
+        .iter()
+        .filter(|face| open_set.contains_key(&face.id()))
+        .collect();
+    if open_faces.len() != 1 {
+        return Err(ShellError::InvalidOpenFaces);
+    }
+    let open_face = open_faces[0];
+    let open_surface = open_face.surface();
+    let ModelSurface::Plane(open_plane) = &open_surface else {
+        return Err(ShellError::UnsupportedSurface);
+    };
+    let _ = open_plane;
+    let mut new_faces: Vec<MFace> = Vec::new();
+    for (face_idx, face) in faces.iter().enumerate() {
+        if open_set.contains_key(&face.id()) {
+            continue;
+        }
+        let surface = outer_targets
+            .get(face_idx)
+            .and_then(|surface| surface.as_ref())
+            .ok_or(ShellError::WallTooThick)?;
+        new_faces.push(
+            build_layer_face(face, surface, outer_layer, face.orientation())
+                .map_err(|_| ShellError::WallTooThick)?,
+        );
+    }
+    new_faces.extend(polyhedron.faces);
+    let outer_loops = open_face
+        .boundaries()
+        .iter()
+        .map(|wire| mapped_wire(wire, &outer_layer.edges).map_err(|_| ShellError::WallTooThick))
+        .collect::<ShellResult<Vec<_>>>()?;
+    let mut rim_wires = outer_loops;
+    rim_wires.extend(inner_loops);
+    let rim_face = face_from_effective_wires(open_surface, open_face.orientation(), rim_wires);
+    new_faces.push(rim_face);
+    let new_shell = MShell::from(new_faces);
+    if new_shell.shell_condition() != ShellCondition::Closed {
+        return Err(ShellError::InvalidOutput("collapsed shell is not closed"));
+    }
+    let result = MSolid::try_new(vec![new_shell])
+        .map_err(|_| ShellError::InvalidOutput("collapsed solid is invalid"))?;
+    validate_output_solid(&result, scale).map_err(|error| match error {
+        OffsetError::InvalidOutput(reason) => ShellError::InvalidOutput(reason),
+        _ => ShellError::WallTooThick,
+    })?;
+    Ok(result)
+}
+
+fn shell_solid_offset(
+    solid: &MSolid,
+    open_faces: &[FaceId<ModelSurface>],
+    thickness: f64,
+    side: ShellSide,
+) -> ShellResult<MSolid> {
+    if !thickness.is_finite() || thickness <= TOLERANCE {
+        return Err(ShellError::InvalidThickness);
+    }
+    if solid.boundaries().len() != 1 {
+        return Err(ShellError::UnsupportedSurface);
+    }
+    let shell = &solid.boundaries()[0];
+    if shell.shell_condition() != ShellCondition::Closed {
+        return Err(ShellError::NotClosed);
+    }
+    if open_faces.is_empty() {
+        return Err(ShellError::InvalidOpenFaces);
+    }
+    let faces: Vec<MFace> = shell.face_iter().cloned().collect();
+    if faces.is_empty() {
+        return Err(ShellError::NotClosed);
+    }
+    let mut open_set: HashMap<FaceId<ModelSurface>, ()> = HashMap::default();
+    for id in open_faces {
+        if open_set.insert(*id, ()).is_some() {
+            return Err(ShellError::InvalidOpenFaces);
+        }
+    }
+    let known: Vec<FaceId<ModelSurface>> = faces.iter().map(Face::id).collect();
+    for id in open_faces {
+        if !known.contains(id) {
+            return Err(ShellError::InvalidOpenFaces);
+        }
+    }
+    if open_faces.len() >= faces.len() {
+        return Err(ShellError::InvalidOpenFaces);
+    }
+    let (s_outer, s_inner) = match side {
+        OffsetSide::Inward => (0.0, -thickness),
+        OffsetSide::Outward => (thickness, 0.0),
+        OffsetSide::Centered => (0.5 * thickness, -0.5 * thickness),
+    };
+    let scale = solid_scale(shell);
+    let (outer_layer, outer_targets, outer_vanished) =
+        build_shell_layer(&faces, &open_set, s_outer, scale)?;
+    if outer_vanished.iter().any(|flag| *flag) {
+        return Err(ShellError::WallTooThick);
+    }
+    let (inner_layer, inner_targets, inner_vanished) =
+        build_shell_layer(&faces, &open_set, s_inner, scale)?;
+    if inner_vanished.iter().any(|flag| *flag) {
+        return shell_solid_with_vanished(
+            &faces,
+            &open_set,
+            &outer_layer,
+            &outer_targets,
+            &inner_targets,
+            &inner_vanished,
+            scale,
+        );
+    }
+    let mut new_faces: Vec<MFace> = Vec::new();
+    // External shell faces keep the original face orientation.
+    for (face_idx, face) in faces.iter().enumerate() {
+        if open_set.contains_key(&face.id()) {
+            continue;
+        }
+        let surface = outer_targets
+            .get(face_idx)
+            .and_then(|surface| surface.as_ref())
+            .ok_or(ShellError::WallTooThick)?;
+        new_faces.push(
+            build_layer_face(face, surface, &outer_layer, face.orientation())
+                .map_err(|_| ShellError::WallTooThick)?,
+        );
+    }
+    // Cavity faces are the inner layer with reversed orientation.
+    for (face_idx, face) in faces.iter().enumerate() {
+        if open_set.contains_key(&face.id()) {
+            continue;
+        }
+        let surface = inner_targets
+            .get(face_idx)
+            .and_then(|surface| surface.as_ref())
+            .ok_or(ShellError::WallTooThick)?;
+        new_faces.push(
+            build_layer_face(face, surface, &inner_layer, !face.orientation())
+                .map_err(|_| ShellError::WallTooThick)?,
+        );
+    }
+    // Rim strips on removed faces span the outer and inner boundary loops.
+    append_open_face_rims(
+        &faces,
+        &open_set,
+        &outer_layer,
+        &inner_layer,
+        &mut new_faces,
+    )?;
+    if new_faces.is_empty() {
+        return Err(ShellError::WallTooThick);
+    }
+    let new_shell = MShell::from(new_faces);
+    if new_shell.shell_condition() != ShellCondition::Closed {
+        return Err(ShellError::InvalidOutput("resulting shell is not closed"));
+    }
+    let result = MSolid::try_new(vec![new_shell])
+        .map_err(|_| ShellError::InvalidOutput("resulting solid is invalid"))?;
+    validate_output_solid(&result, scale).map_err(|error| match error {
+        OffsetError::InvalidOutput(reason) => ShellError::InvalidOutput(reason),
+        _ => ShellError::WallTooThick,
+    })?;
+    Ok(result)
+}
+
+type OffsetResult<T> = std::result::Result<T, OffsetError>;
+type ShellResult<T> = std::result::Result<T, ShellError>;
+
+#[derive(Clone)]
+struct ClipPlane {
+    plane: Plane,
+    desired_orientation: bool,
+    outward: Vector3,
+    keep_face: bool,
+}
+
+struct Polyhedron {
+    faces: Vec<MFace>,
+}
+
+fn plane_normal(plane: &Plane) -> Vector3 {
+    plane.normal().normalize()
+}
+
+fn solve_plane_triple(a: &Plane, b: &Plane, c: &Plane) -> Option<Point3> {
+    let na = plane_normal(a);
+    let nb = plane_normal(b);
+    let nc = plane_normal(c);
+    let det = na.dot(nb.cross(nc));
+    if !det.is_finite() || det.abs() <= 1.0e-12 {
+        return None;
+    }
+    let da = na.dot(a.origin().to_vec());
+    let db = nb.dot(b.origin().to_vec());
+    let dc = nc.dot(c.origin().to_vec());
+    let point = Point3::from_vec((nb.cross(nc) * da + nc.cross(na) * db + na.cross(nb) * dc) / det);
+    (point.x.is_finite() && point.y.is_finite() && point.z.is_finite()).then_some(point)
+}
+
+fn build_convex_polyhedron(clips: &[ClipPlane], scale: f64) -> OffsetResult<Polyhedron> {
+    let have_face = clips.iter().any(|clip| clip.keep_face);
+    if clips.len() < 4 || !have_face {
+        return Err(OffsetError::TopologyCollapsed);
+    }
+    let tolerance = 1.0e-7 * scale.max(1.0);
+    let mut points: Vec<Point3> = Vec::new();
+    for i in 0..clips.len() {
+        for j in i + 1..clips.len() {
+            for k in j + 1..clips.len() {
+                let Some(point) =
+                    solve_plane_triple(&clips[i].plane, &clips[j].plane, &clips[k].plane)
+                else {
+                    continue;
+                };
+                let inside = clips
+                    .iter()
+                    .all(|clip| clip.outward.dot(point - clip.plane.origin()) <= tolerance);
+                if inside
+                    && !points
+                        .iter()
+                        .any(|existing| existing.distance(point) <= tolerance * 4.0)
+                {
+                    points.push(point);
+                }
+            }
+        }
+    }
+    if points.len() < 4 {
+        return Err(OffsetError::TopologyCollapsed);
+    }
+    let mut vertices: Vec<Vertex<Point3>> =
+        points.iter().map(|point| Vertex::new(*point)).collect();
+    // Ensure every point has a vertex object.
+    let mut edges: HashMap<(usize, usize), MEdge> = HashMap::default();
+    let mut faces = Vec::new();
+    for clip in clips.iter().filter(|clip| clip.keep_face) {
+        let normal = plane_normal(&clip.plane);
+        let origin = clip.plane.origin();
+        let mut selected: Vec<usize> = points
+            .iter()
+            .enumerate()
+            .filter_map(|(index, point)| {
+                (normal.dot(*point - origin).abs() <= tolerance * 8.0).then_some(index)
+            })
+            .collect();
+        if selected.len() < 3 {
+            continue;
+        }
+        let center = selected.iter().fold(Vector3::zero(), |sum, index| {
+            sum + (points[*index] - origin)
+        }) / selected.len() as f64;
+        let reference = if normal.x.abs() < 0.9 {
+            Vector3::unit_x()
+        } else {
+            Vector3::unit_y()
+        };
+        let u = normal.cross(reference).normalize();
+        let v = normal.cross(u).normalize();
+        selected.sort_by(|left, right| {
+            let left_relative = points[*left] - origin - center;
+            let right_relative = points[*right] - origin - center;
+            let left_angle = left_relative.dot(v).atan2(left_relative.dot(u));
+            let right_angle = right_relative.dot(v).atan2(right_relative.dot(u));
+            left_angle.total_cmp(&right_angle)
+        });
+        // Remove redundant collinear middle points on the convex face boundary.
+        let mut simplified: Vec<usize> = Vec::with_capacity(selected.len());
+        for &index in &selected {
+            simplified.push(index);
+        }
+        let mut changed = true;
+        while changed && simplified.len() > 3 {
+            changed = false;
+            for position in 0..simplified.len() {
+                let previous = simplified[(position + simplified.len() - 1) % simplified.len()];
+                let current = simplified[position];
+                let next = simplified[(position + 1) % simplified.len()];
+                let a = points[previous];
+                let b = points[current];
+                let c = points[next];
+                let cross = (b - a).cross(c - b);
+                if cross.magnitude() <= tolerance * scale.max(1.0) * 1.0e-2 {
+                    simplified.remove(position);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if simplified.len() < 3 {
+            continue;
+        }
+        let mut wire_edges: Vec<MEdge> = Vec::with_capacity(simplified.len());
+        for position in 0..simplified.len() {
+            let start = simplified[position];
+            let end = simplified[(position + 1) % simplified.len()];
+            let key = if start < end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            let edge = if let Some(known) = edges.get(&key) {
+                known.clone()
+            } else {
+                let line = Line(points[key.0], points[key.1]);
+                let edge =
+                    Edge::new_unchecked(&vertices[key.0], &vertices[key.1], ModelCurve::Line(line));
+                edges.insert(key, edge.clone());
+                edge
+            };
+            wire_edges.push(if start < end { edge } else { edge.inverse() });
+        }
+        let wire = MWire::from(wire_edges);
+        let surface = ModelSurface::Plane(clip.plane);
+        let mut face = Face::new_unchecked(vec![wire], surface);
+        if !clip.desired_orientation {
+            face.invert();
+        }
+        faces.push(face);
+    }
+    if faces.len() < 4 {
+        return Err(OffsetError::TopologyCollapsed);
+    }
+    let _ = &mut vertices;
+    Ok(Polyhedron { faces })
+}
+
+fn pre_check_planar_targets(
+    faces: &[MFace],
+    open_set: &HashMap<FaceId<ModelSurface>, ()>,
+    targets: &[Option<ModelSurface>],
+    vanished: &[bool],
+    inner: bool,
+) -> OffsetResult<Vec<ClipPlane>> {
+    let mut clips = Vec::new();
+    for (index, face) in faces.iter().enumerate() {
+        if open_set.contains_key(&face.id()) {
+            if let ModelSurface::Plane(plane) = face.surface() {
+                let orientation_sign = if face.orientation() { 1.0 } else { -1.0 };
+                let outward = plane_normal(&plane) * orientation_sign;
+                clips.push(ClipPlane {
+                    plane,
+                    desired_orientation: face.orientation(),
+                    outward,
+                    keep_face: false,
+                });
+            } else if inner {
+                return Err(OffsetError::UnsupportedSurface);
+            }
+            continue;
+        }
+        if vanished.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        let surface = targets
+            .get(index)
+            .and_then(|target| target.as_ref())
+            .ok_or(OffsetError::TopologyCollapsed)?;
+        let ModelSurface::Plane(plane) = surface else {
+            return Err(OffsetError::UnsupportedSurface);
+        };
+        let orientation_sign = if face.orientation() { 1.0 } else { -1.0 };
+        let outward = plane_normal(plane) * orientation_sign;
+        clips.push(ClipPlane {
+            plane: *plane,
+            desired_orientation: if inner {
+                !face.orientation()
+            } else {
+                face.orientation()
+            },
+            outward,
+            keep_face: true,
+        });
+    }
+    Ok(clips)
+}
+
+fn polyhedron_boundary_edges(faces: &[MFace]) -> OffsetResult<Vec<MEdge>> {
+    let mut counts: HashMap<EdgeId<ModelCurve>, usize> = HashMap::default();
+    let mut occurrences: Vec<MEdge> = Vec::new();
+    for face in faces {
+        for wire in face.boundaries() {
+            for edge in wire.iter() {
+                *counts.entry(edge.id()).or_default() += 1;
+                occurrences.push(edge.clone());
+            }
+        }
+    }
+    let mut boundary = Vec::new();
+    for edge in occurrences {
+        if counts.get(&edge.id()).copied().unwrap_or(0) == 1 {
+            boundary.push(edge.inverse());
+        }
+    }
+    Ok(boundary)
+}
+
+fn assemble_loops(edges: Vec<MEdge>) -> OffsetResult<Vec<MWire>> {
+    let mut remaining = edges;
+    let mut loops = Vec::new();
+    while !remaining.is_empty() {
+        let first = remaining.remove(0);
+        let start = first.front().id();
+        let mut end = first.back().id();
+        let mut wire = vec![first];
+        let mut guard = 0usize;
+        while end != start {
+            guard += 1;
+            if guard > 100_000 {
+                return Err(OffsetError::InvalidOutput("boundary loop did not close"));
+            }
+            let Some(position) = remaining.iter().position(|edge| edge.front().id() == end) else {
+                return Err(OffsetError::InvalidOutput("open boundary chain"));
+            };
+            let next = remaining.remove(position);
+            end = next.back().id();
+            wire.push(next);
+        }
+        loops.push(MWire::from(wire));
+    }
+    Ok(loops)
+}
