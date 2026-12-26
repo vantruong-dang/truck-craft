@@ -14,6 +14,7 @@ use super::suite_i::{v011_boolean_tolerance, v011_cylinder, v011_sphere, v011_to
 use super::suite_matrix::{
     HOLDOUT_SEED, SplitMix64, ssi_bilinear_patch, ssi_domain, ssi_eval_patch, ssi_plane_patch,
 };
+use crate::brep_measure::measure_brep_solid;
 use crate::check::{boolean_and as and, boolean_difference as difference, boolean_or as or};
 use crate::{BenchCase, Suite};
 use std::f64::consts::{PI, TAU};
@@ -26,6 +27,7 @@ use truck_craft_geometry::prelude::{
 };
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
+use truck_craft_solid::ShapeOpsError;
 use truck_craft_verify::{
     FailureTriage, MetamorphicTransform, MinimizedRepro, TriangleMesh, WindingQuery,
     antipodal_winding_report, audit_winding_boundary_probes, audit_winding_purity,
@@ -227,10 +229,38 @@ fn brep_fidelity_guard(
     scale: f64,
     expected_faces: usize,
 ) -> Result<(), String> {
+    brep_quality_guard(label, solid, scale, expected_faces, true, false)
+}
+
+fn brep_quality_guard(
+    label: &str,
+    solid: &Solid,
+    scale: f64,
+    expected_faces: usize,
+    require_curved: bool,
+    split_shells_watertight: bool,
+) -> Result<(), String> {
     let chord = (2.0e-4 * scale.max(1.0e-9)).clamp(1.0e-7, 0.5);
     let mesh_tolerance = (chord * 4.0).clamp(1.0e-6, 0.5);
-    require_watertight_and_si(label, solid, mesh_tolerance)
-        .map_err(|error| format!("[SILENT_WRONG_BOUNDARY] {label}: {error}"))?;
+    let watertight = if split_shells_watertight {
+        solid
+            .boundaries()
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, shell)| {
+                let single = Solid::try_new(vec![shell.clone()]).map_err(|error| {
+                    format!("{label}: shell {index} is not a valid solid: {error:?}")
+                })?;
+                require_watertight_and_si(
+                    &format!("{label} shell {index}"),
+                    &single,
+                    mesh_tolerance,
+                )
+            })
+    } else {
+        require_watertight_and_si(label, solid, mesh_tolerance)
+    };
+    watertight.map_err(|error| format!("[SILENT_WRONG_BOUNDARY] {label}: {error}"))?;
     let mesh = triangle_mesh(solid, mesh_tolerance);
     let winding = antipodal_winding_report(&mesh, 0.0, 256);
     if !winding.is_consistent(0.05) {
@@ -253,7 +283,7 @@ fn brep_fidelity_guard(
         ));
     }
     let curved = curved_face_count(solid);
-    if curved == 0 {
+    if require_curved && curved == 0 {
         return Err(format!(
             "[OVER_FACETED] {label}: result lost every curved or NURBS carrier face (faces={faces}, triangles={triangles})"
         ));
@@ -306,6 +336,83 @@ fn paper1_law_pair(
     brep_fidelity_guard(&format!("{label} union"), &union_ab, scale, expected_faces)
 }
 
+fn paper1_contact_law_pair(
+    label: &str,
+    a: &Solid,
+    b: &Solid,
+    scale: f64,
+    expected_faces: usize,
+) -> Result<(), String> {
+    let tolerance = v011_boolean_tolerance(a, b);
+    let union_ab = or(a, b, tolerance)
+        .map_err(|error| format!("{label}: A union B refused: {}", describe_error(&error)))?;
+    match and(a, b, tolerance) {
+        Err(ShapeOpsError::EmptyOutputShell { .. }) => {}
+        Ok(_) => {
+            return Err(format!(
+                "{label}: A intersect B returned a solid for 0D/1D contact; expected EmptyOutputShell"
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "{label}: A intersect B refused with unexpected error: {}",
+                describe_error(&error)
+            ));
+        }
+    }
+    let differ_ab = difference(a, b, tolerance)
+        .map_err(|error| format!("{label}: A minus B refused: {}", describe_error(&error)))?;
+    let volume_a = paper_volume(&format!("{label} A"), a, scale)?;
+    let volume_b = paper_volume(&format!("{label} B"), b, scale)?;
+    let volume_union = paper_volume(&format!("{label} A union B"), &union_ab, scale)?;
+    let inclusion = ((volume_union - (volume_a + volume_b)).abs())
+        / (volume_a + volume_b).abs().max(f64::MIN_POSITIVE);
+    if !inclusion.is_finite() || inclusion > PAPER_LAW_TOL {
+        return Err(format!(
+            "{label}: zero-volume contact inclusion-exclusion residual {inclusion:.3e} > {PAPER_LAW_TOL:.1e} (A={volume_a:.9}, B={volume_b:.9}, union={volume_union:.9})"
+        ));
+    }
+    let expected_measure = measure_brep_solid(a)
+        .ok_or_else(|| format!("{label}: could not measure operand A B-Rep"))?;
+    let differ_measure = measure_brep_solid(&differ_ab)
+        .ok_or_else(|| format!("{label}: could not measure A minus B B-Rep"))?;
+    let volume_residual = relative_residual(differ_measure.volume, expected_measure.volume);
+    let area_residual =
+        relative_residual(differ_measure.surface_area, expected_measure.surface_area);
+    let centroid_extent = expected_measure.volume.abs().cbrt().max(1.0e-12);
+    let centroid_residual = (0..3)
+        .map(|axis| (differ_measure.centroid[axis] - expected_measure.centroid[axis]).abs())
+        .fold(0.0_f64, f64::max)
+        / centroid_extent;
+    if !volume_residual.is_finite()
+        || !area_residual.is_finite()
+        || !centroid_residual.is_finite()
+        || volume_residual > PAPER_LAW_TOL
+        || area_residual > PAPER_LAW_TOL
+        || centroid_residual > PAPER_LAW_TOL
+    {
+        return Err(format!(
+            "{label}: A minus B differs from A (volume residual {volume_residual:.3e}, area residual {area_residual:.3e}, centroid residual {centroid_residual:.3e} > {PAPER_LAW_TOL:.1e})"
+        ));
+    }
+    brep_quality_guard(
+        &format!("{label} union"),
+        &union_ab,
+        scale,
+        expected_faces,
+        false,
+        true,
+    )?;
+    brep_quality_guard(
+        &format!("{label} A minus B"),
+        &differ_ab,
+        scale,
+        expected_faces,
+        false,
+        true,
+    )
+}
+
 fn paper1_inclusion_exclusion_curved() -> Result<(), String> {
     let mut errors = Vec::new();
     let cylinder_x = v011_cylinder([-6.0, 0.0, 0.0], [1.0, 0.0, 0.0], 3.0, 12.0)?;
@@ -342,12 +449,14 @@ fn paper1_inclusion_exclusion_mixed_shared() -> Result<(), String> {
     }
     let edge_a = cuboid([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]);
     let edge_b = cuboid([2.0, 2.0, 0.0], [4.0, 4.0, 2.0]);
-    if let Err(error) = paper1_law_pair("edge-shared cubes", &edge_a, &edge_b, 4.0, 16) {
+    if let Err(error) = paper1_contact_law_pair("edge-shared cubes", &edge_a, &edge_b, 4.0, 16) {
         errors.push(error);
     }
     let vertex_a = cuboid([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]);
     let vertex_b = cuboid([2.0, 2.0, 2.0], [4.0, 4.0, 4.0]);
-    if let Err(error) = paper1_law_pair("vertex-shared cubes", &vertex_a, &vertex_b, 4.0, 16) {
+    if let Err(error) =
+        paper1_contact_law_pair("vertex-shared cubes", &vertex_a, &vertex_b, 4.0, 16)
+    {
         errors.push(error);
     }
     collect_errors(errors)
