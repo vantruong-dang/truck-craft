@@ -13,3 +13,4 @@ pub mod suite_k;
 pub mod suite_m;
 pub mod suite_matrix;
 pub mod suite_paper;
+pub mod suite_stage2;

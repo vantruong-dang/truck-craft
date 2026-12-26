@@ -1323,7 +1323,7 @@ fn fillet_contract_probe_candidate(
     }
 }
 
-fn fillet_c1_vertex_blend_contract() -> Result<(), String> {
+pub(crate) fn fillet_c1_vertex_blend_contract() -> Result<(), String> {
     let probes = [
         FilletContractProbe::Chamfer,
         FilletContractProbe::VertexBlendEqual,

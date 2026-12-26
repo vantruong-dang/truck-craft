@@ -1,7 +1,9 @@
 //! Regression and performance diff between two benchmark JSON reports.
 
 use crate::PhaseTimings;
-use crate::scorecard::{ScorecardCase, render_scorecard, scorecard_rows};
+use crate::scorecard::{
+    ScorecardCase, render_scorecard, render_stage2_scorecard, scorecard_rows, stage2_scorecard_rows,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use truck_craft_verify::FailureTriage;
@@ -820,8 +822,14 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
     }
 
     let scorecard = render_scorecard(&scorecard_rows(&scorecard_head, Some(&scorecard_base)));
+    let stage2_scorecard = render_stage2_scorecard(&stage2_scorecard_rows(
+        &scorecard_head,
+        Some(&scorecard_base),
+    ));
     let mut output = String::new();
     output.push_str(&scorecard);
+    output.push('\n');
+    output.push_str(&stage2_scorecard);
     output.push_str("\n## Fixed\n\n");
     if fixed.is_empty() {
         output.push_str("_(none)_\n");
@@ -1510,6 +1518,10 @@ mod tests {
             .filter(|line| line.starts_with("| Paper ") && !line.starts_with("| Paper |"))
             .count();
         assert_eq!(section, 4);
+        assert!(report.markdown.contains("## Stage 2 Readiness Scorecard"));
+        assert!(report.markdown.contains(
+            "| 2A.1 Analytic Primitives | 0/1 | 1 | 0 | 0 | 20.0 | 64.0 MiB | N/A (+1 new) |"
+        ));
 
         let empty_base = json!({"cases": [], "oracles": [], "ssi_corpus": []});
         let legacy_report = build_diff_report(&empty_base, &head);
