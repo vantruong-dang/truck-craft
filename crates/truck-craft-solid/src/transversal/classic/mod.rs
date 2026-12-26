@@ -408,9 +408,12 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         poly_shell0.as_ref(),
         shell1,
         poly_shell1.as_ref(),
-        flat.then_some(layers.coplanar_eps),
-        tol,
-        &curved.skip_pairs,
+        loops_store::LoopsStoreRequest {
+            flat: flat.then_some(layers.coplanar_eps),
+            boundary_tol: tol,
+            skip_pairs: &curved.skip_pairs,
+            synchronize_boundary_splits: geometric_only || flat,
+        },
     )?;
     if geometric_only {
         loops_store0.clear_status();
@@ -479,25 +482,36 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         let poly_shell0 = poly_shell0.as_ref().unwrap();
         // SAFETY: as above.
         let poly_shell1 = poly_shell1.as_ref().unwrap();
-        let meshes0: HashMap<FaceId<S>, PolygonMesh> = shell0
-            .face_iter()
-            .zip(poly_shell0.face_iter())
-            .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
-            .collect();
-        let meshes1: HashMap<FaceId<S>, PolygonMesh> = shell1
-            .face_iter()
-            .zip(poly_shell1.face_iter())
-            .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
-            .collect();
         let bounds0 = shell_mesh_bounds(poly_shell0);
         let bounds1 = shell_mesh_bounds(poly_shell1);
         let face_bounds0 = face_mesh_bounds(shell0, poly_shell0);
         let face_bounds1 = face_mesh_bounds(shell1, poly_shell1);
+        // Hybrid classification is on-demand: use the winding-number oracle
+        // for coplanar/curved overlaps, singular wires, geometric retries and
+        // cases that will need sewing, and keep the fast classic ray path for
+        // ordinary Boolean cases.
+        let use_hybrid =
+            geometric_only || flat || has_curved_overlap || has_singular || loops_need_sew;
+        let meshes0: Option<HashMap<FaceId<S>, PolygonMesh>> = use_hybrid.then(|| {
+            shell0
+                .face_iter()
+                .zip(poly_shell0.face_iter())
+                .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
+                .collect()
+        });
+        let meshes1: Option<HashMap<FaceId<S>, PolygonMesh>> = use_hybrid.then(|| {
+            shell1
+                .face_iter()
+                .zip(poly_shell1.face_iter())
+                .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
+                .collect()
+        });
         let probe = |face: &Face<Point3, C, S>| -> Point3 {
             let from_mesh = || {
                 let mesh = meshes0
-                    .get(&face.id())
-                    .or_else(|| meshes1.get(&face.id()))?;
+                    .as_ref()
+                    .and_then(|meshes| meshes.get(&face.id()))
+                    .or_else(|| meshes1.as_ref().and_then(|meshes| meshes.get(&face.id())))?;
                 let positions = mesh.positions();
                 mesh.faces()
                     .triangle_iter()
@@ -523,12 +537,8 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
             isize::from(poly.to_polygon().volume() < 0.0)
         };
         let (shift0, shift1) = (inverted(poly_shell0), inverted(poly_shell1));
-        // General hybrid classification: triangulation spans feed interior
-        // probe points into the Antipodal winding-number oracle for both
-        // operands. The historic ray cast remains only as a fallback when no
-        // triangulated probe is available.
-        let winding0 = winding_mesh_of(poly_shell0);
-        let winding1 = winding_mesh_of(poly_shell1);
+        let winding0 = use_hybrid.then(|| winding_mesh_of(poly_shell0)).flatten();
+        let winding1 = use_hybrid.then(|| winding_mesh_of(poly_shell1)).flatten();
         let classifier_extent = bounds0
             .as_ref()
             .map(|bounds| bounds.diameter())
@@ -542,18 +552,32 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
             .max(1.0e-9);
         let unknown0_faces: Vec<_> = unknown0.into_iter().collect();
         let unknown1_faces: Vec<_> = unknown1.into_iter().collect();
-        let need_probes0: Vec<_> = unknown0_faces
-            .iter()
-            .filter(|face| !meshes0.contains_key(&face.id()))
-            .cloned()
-            .collect();
-        let need_probes1: Vec<_> = unknown1_faces
-            .iter()
-            .filter(|face| !meshes1.contains_key(&face.id()))
-            .cloned()
-            .collect();
-        let batch_probes0 = batch_probe_clouds(&need_probes0, tol);
-        let batch_probes1 = batch_probe_clouds(&need_probes1, tol);
+        let (batch_probes0, batch_probes1) = if use_hybrid {
+            let need_probes0: Vec<_> = unknown0_faces
+                .iter()
+                .filter(|face| {
+                    meshes0
+                        .as_ref()
+                        .is_some_and(|meshes| !meshes.contains_key(&face.id()))
+                })
+                .cloned()
+                .collect();
+            let need_probes1: Vec<_> = unknown1_faces
+                .iter()
+                .filter(|face| {
+                    meshes1
+                        .as_ref()
+                        .is_some_and(|meshes| !meshes.contains_key(&face.id()))
+                })
+                .cloned()
+                .collect();
+            (
+                batch_probe_clouds(&need_probes0, tol),
+                batch_probe_clouds(&need_probes1, tol),
+            )
+        } else {
+            (HashMap::default(), HashMap::default())
+        };
         unknown0_faces.into_iter().try_for_each(|face| {
             // Far-feature fast path: an untouched face whose mesh bounds are
             // disjoint from the other operand cannot lie inside it, so it has the
@@ -569,10 +593,15 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                 }
                 return Some(());
             }
-            let probes = batch_probes0
-                .get(&face.id())
-                .cloned()
-                .unwrap_or_else(|| face_probe_candidates(&face, tol, meshes0.get(&face.id())));
+            let probes = if use_hybrid {
+                let mesh = meshes0.as_ref().and_then(|meshes| meshes.get(&face.id()));
+                batch_probes0
+                    .get(&face.id())
+                    .cloned()
+                    .unwrap_or_else(|| face_probe_candidates(&face, tol, mesh))
+            } else {
+                Vec::new()
+            };
             let pt = probes
                 .first()
                 .map_or_else(|| probe(&face), |(point, _)| *point);
@@ -628,10 +657,15 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                 }
                 return Some(());
             }
-            let probes = batch_probes1
-                .get(&face.id())
-                .cloned()
-                .unwrap_or_else(|| face_probe_candidates(&face, tol, meshes1.get(&face.id())));
+            let probes = if use_hybrid {
+                let mesh = meshes1.as_ref().and_then(|meshes| meshes.get(&face.id()));
+                batch_probes1
+                    .get(&face.id())
+                    .cloned()
+                    .unwrap_or_else(|| face_probe_candidates(&face, tol, mesh))
+            } else {
+                Vec::new()
+            };
             let pt = probes
                 .first()
                 .map_or_else(|| probe(&face), |(point, _)| *point);

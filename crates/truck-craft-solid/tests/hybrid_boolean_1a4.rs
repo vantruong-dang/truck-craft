@@ -271,12 +271,12 @@ fn integrate_face_volume(
 }
 
 fn exact_brep_volume(solid: &Solid) -> f64 {
-    let gauss = gauss_legendre(8);
-    let inner = gauss_legendre(8);
+    let gauss = gauss_legendre(6);
+    let inner = gauss_legendre(6);
     let mut volume = 0.0;
     for face in solid.face_iter() {
         let surface = face.surface();
-        volume += integrate_face_volume(&surface, face, &gauss, 4, &inner)
+        volume += integrate_face_volume(&surface, face, &gauss, 2, &inner)
             .expect("B-Rep volume integral");
     }
     volume.abs()

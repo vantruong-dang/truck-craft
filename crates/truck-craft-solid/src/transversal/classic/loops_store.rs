@@ -1269,14 +1269,19 @@ where
     true
 }
 
+pub(super) struct LoopsStoreRequest<'a, S> {
+    pub(super) flat: Option<f64>,
+    pub(super) boundary_tol: f64,
+    pub(super) skip_pairs: &'a rustc_hash::FxHashSet<(FaceId<S>, FaceId<S>)>,
+    pub(super) synchronize_boundary_splits: bool,
+}
+
 pub(super) fn create_loops_stores<C, S>(
     geom_shell0: &Shell<Point3, C, S>,
     poly_shell0: Option<&Shell<Point3, PolylineCurve, Option<PolygonMesh>>>,
     geom_shell1: &Shell<Point3, C, S>,
     poly_shell1: Option<&Shell<Point3, PolylineCurve, Option<PolygonMesh>>>,
-    flat: Option<f64>,
-    boundary_tol: f64,
-    skip_pairs: &rustc_hash::FxHashSet<(FaceId<S>, FaceId<S>)>,
+    request: LoopsStoreRequest<'_, S>,
 ) -> Option<LoopsStoreQuadruple<C>>
 where
     C: SearchNearestParameter<CurveParameter, Point = Point3>
@@ -1307,6 +1312,12 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
+    let LoopsStoreRequest {
+        flat,
+        boundary_tol,
+        skip_pairs,
+        synchronize_boundary_splits,
+    } = request;
     let mut geom_loops_store0: LoopsStore<_, _> = geom_shell0.face_iter().collect();
     let store0_len = geom_loops_store0.len();
     let mut poly_loops_store0: LoopsStore<_, _> = match poly_shell0 {
@@ -1986,8 +1997,10 @@ where
             }
         }
     }
-    sync_boundary_splits(geom_shell0, &mut geom_loops_store0, boundary_tol);
-    sync_boundary_splits(geom_shell1, &mut geom_loops_store1, boundary_tol);
+    if synchronize_boundary_splits || has_singular || needs_sew {
+        sync_boundary_splits(geom_shell0, &mut geom_loops_store0, boundary_tol);
+        sync_boundary_splits(geom_shell1, &mut geom_loops_store1, boundary_tol);
+    }
     split_self_touching_wires(&mut geom_loops_store0);
     split_self_touching_wires(&mut geom_loops_store1);
     Some(LoopsStoreQuadruple {
