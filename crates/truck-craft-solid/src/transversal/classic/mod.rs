@@ -303,7 +303,8 @@ fn classify_probe_cloud(
             outside_votes += 1;
         }
     }
-    (inside_votes + outside_votes > 0).then_some(inside_votes >= outside_votes)
+    (inside_votes + outside_votes > 0 && inside_votes != outside_votes)
+        .then_some(inside_votes > outside_votes)
 }
 
 /// Signed volume of a solid measured from its own tessellation.
@@ -918,19 +919,25 @@ fn process_one_pair_with_retry<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 ) -> ClassicResult<Shell<Point3, C, S>> {
     let part = process_one_pair_of_shells(shell0, shell1, tol, keep_and)
         .map(|shell| split_singular_vertices(&shell).unwrap_or(shell));
-    if let Some(part) = part.as_ref()
-        && shell_components_are_valid(part)
-    {
-        return Ok(part.clone());
+    if let Some(current) = part.as_ref() {
+        let part = current.clone();
+        if shell_components_are_valid(&part) {
+            return Ok(part);
+        }
     }
     let retry = process_one_pair_of_shells_classified(shell0, shell1, tol, keep_and, true)
         .map(|shell| split_singular_vertices(&shell).unwrap_or(shell));
-    if let Some(retry) = retry
-        && shell_components_are_valid(&retry)
-    {
-        return Ok(retry);
-    }
-    part.ok_or(ShapeOpsError::EmptyOutputShell { operation })
+    let part = match part {
+        Some(part) => part,
+        None => match retry.as_ref() {
+            Some(retry) if shell_components_are_valid(retry) => return Ok(retry.clone()),
+            _ => return Err(ShapeOpsError::EmptyOutputShell { operation }),
+        },
+    };
+    Ok(match retry {
+        Some(retry) if shell_components_are_valid(&retry) => retry,
+        _ => part,
+    })
 }
 
 fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(

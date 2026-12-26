@@ -913,9 +913,11 @@ fn split_self_touching_wire<P: Copy, C: Clone>(wire: &Wire<P, C>) -> Vec<Wire<P,
     if edges.len() < 3 {
         return vec![wire.clone()];
     }
-    fn decompose<P: Copy, C: Clone>(sequence: &[Edge<P, C>], out: &mut Vec<Wire<P, C>>) {
+    let mut pending = vec![edges];
+    let mut out = Vec::new();
+    while let Some(sequence) = pending.pop() {
         if sequence.len() < 3 {
-            return;
+            continue;
         }
         let n = sequence.len();
         let repeated = (0..n).find_map(|i| {
@@ -924,17 +926,15 @@ fn split_self_touching_wire<P: Copy, C: Clone>(wire: &Wire<P, C>) -> Vec<Wire<P,
                 .map(|j| (i, j))
         });
         if let Some((i, j)) = repeated {
-            decompose(&sequence[i..j], out);
             let mut rest = Vec::with_capacity(n - (j - i));
             rest.extend_from_slice(&sequence[j..]);
             rest.extend_from_slice(&sequence[..i]);
-            decompose(&rest, out);
+            pending.push(rest);
+            pending.push(sequence[i..j].to_vec());
         } else {
-            out.push(Wire::from(sequence.to_vec()));
+            out.push(Wire::from(sequence));
         }
     }
-    let mut out = Vec::new();
-    decompose(&edges, &mut out);
     if out.is_empty() {
         vec![wire.clone()]
     } else {

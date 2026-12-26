@@ -1704,7 +1704,7 @@ where
             .copied()
             .find(|&sp| sp.distance(p) <= sp_exact_tol)
     };
-    let vertex_snap_tolerance = 24.0
+    let vertex_snap_tolerance = 2.0
         * BOUNDARY_CHORD_TOLERANCE
         * trim0
             .bounds
