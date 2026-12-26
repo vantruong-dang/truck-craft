@@ -103,6 +103,16 @@ where
     S: Clone + ParametricSurface3D + SearchParameter<SurfaceParameter, Point = Point3>,
 {
     let surface = face.surface();
+    if face.edge_iter().next().is_none() {
+        let (u_range, v_range) = surface.parameter_range();
+        let pick = |bound: std::ops::Bound<f64>| match bound {
+            std::ops::Bound::Included(value) | std::ops::Bound::Excluded(value) => value,
+            std::ops::Bound::Unbounded => 0.0,
+        };
+        let u = 0.5 * (pick(u_range.0) + pick(u_range.1));
+        let v = 0.5 * (pick(v_range.0) + pick(v_range.1));
+        return Some(surface.evaluate(u, v));
+    }
     let mut map = HashMap::default();
     let polygons: Vec<(PolylineCurve<Point2>, f64)> = face
         .boundaries()
@@ -113,6 +123,36 @@ where
             Some((poly, area))
         })
         .collect();
+    let period_u = surface.period_u();
+    let period_v = surface.period_v();
+    if (period_u.is_some() || period_v.is_some())
+        && !polygons.is_empty()
+        && polygons.iter().all(|(_, area)| *area < 0.0)
+    {
+        let (u_range, v_range) = surface.parameter_range();
+        let pick = |bound: std::ops::Bound<f64>| match bound {
+            std::ops::Bound::Included(value) | std::ops::Bound::Excluded(value) => value,
+            std::ops::Bound::Unbounded => 0.0,
+        };
+        let (u0, u1) = (pick(u_range.0), pick(u_range.1));
+        let (v0, v1) = (pick(v_range.0), pick(v_range.1));
+        const GRID: usize = 8;
+        let candidate = (0..GRID)
+            .flat_map(|i| {
+                (0..GRID).map(move |j| {
+                    Point2::new(
+                        u0 + (u1 - u0) * (i as f64 + 0.5) / GRID as f64,
+                        v0 + (v1 - v0) * (j as f64 + 0.5) / GRID as f64,
+                    )
+                })
+            })
+            .find(|point| {
+                !polygons
+                    .iter()
+                    .any(|(poly, _)| include_periodic(poly, *point, period_u, period_v))
+            })?;
+        return Some(surface.evaluate(candidate.x, candidate.y));
+    }
     let (outer_index, (outer, outer_area)) = polygons
         .iter()
         .enumerate()
@@ -180,6 +220,359 @@ fn beside(poly: &PolylineCurve<Point2>) -> Point2 {
         )
 }
 
+struct ClosedLoopChunk<'a, C> {
+    poly: PolylineCurve<Point2>,
+    wire: &'a BoundaryWire<Point3, C>,
+    winding_u: i32,
+    winding_v: i32,
+    area: f64,
+}
+
+fn parameter_winding(
+    poly: &PolylineCurve<Point2>,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+) -> (i32, i32) {
+    let (Some(first), Some(last)) = (poly.first().copied(), poly.last().copied()) else {
+        return (0, 0);
+    };
+    let winding = |delta: f64, period: Option<f64>| match period {
+        Some(period) if period > 0.0 => (delta / period).round() as i32,
+        _ => 0,
+    };
+    (
+        winding(last.x - first.x, period_u),
+        winding(last.y - first.y, period_v),
+    )
+}
+
+fn closed_loop_parameters<C, S>(
+    surface: &S,
+    wire: &Wire<Point3, C>,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+) -> Option<PolylineCurve<Point2>>
+where
+    C: BoundedCurve<Point = Point3>,
+    S: ParametricSurface3D<Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    const SAMPLES_PER_EDGE: usize = 32;
+    let mut points: Vec<Point2> = Vec::new();
+    let mut hint: Option<Point2> = None;
+    for edge in wire.edge_iter() {
+        let (t0, t1) = edge.with_curve(|curve| curve.range_tuple());
+        let (start, end) = if edge.orientation() {
+            (t0, t1)
+        } else {
+            (t1, t0)
+        };
+        let first_sample = usize::from(!points.is_empty());
+        for index in first_sample..=SAMPLES_PER_EDGE {
+            let parameter = start + (end - start) * index as f64 / SAMPLES_PER_EDGE as f64;
+            let world = edge.with_curve(|curve| curve.evaluate(parameter));
+            let hint_pair = hint.map(|point| (point.x, point.y));
+            let raw: Point2 = surface
+                .search_nearest_parameter(world, hint_pair, 100)?
+                .into();
+            let parameter = match hint {
+                Some(previous) => shift_parameter_near(raw, previous, period_u, period_v),
+                None => raw,
+            };
+            hint = Some(parameter);
+            if points
+                .last()
+                .is_none_or(|previous| previous.distance(parameter) > 1.0e-12)
+            {
+                points.push(parameter);
+            }
+        }
+    }
+    (points.len() >= 2).then_some(PolylineCurve(points))
+}
+
+fn world_polyline<S>(poly: &PolylineCurve<Point2>, surface: &S) -> Vec<Point3>
+where
+    S: ParametricSurface3D<Point = Point3>,
+{
+    poly.iter()
+        .map(|point| surface.evaluate(point.x, point.y))
+        .collect()
+}
+
+fn point_to_polyline_distance(point: Point3, polyline: &[Point3]) -> f64 {
+    if polyline.len() < 2 {
+        return polyline
+            .first()
+            .map_or(f64::INFINITY, |first| first.distance(point));
+    }
+    polyline
+        .windows(2)
+        .map(|pair| {
+            let along = pair[1] - pair[0];
+            let t =
+                ((point - pair[0]).dot(along) / along.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
+            (pair[0] + along * t).distance(point)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn same_loop_geometry<S>(
+    poly0: &PolylineCurve<Point2>,
+    poly1: &PolylineCurve<Point2>,
+    surface: &S,
+    tolerance: f64,
+) -> bool
+where
+    S: ParametricSurface3D<Point = Point3>,
+{
+    let points0 = world_polyline(poly0, surface);
+    let points1 = world_polyline(poly1, surface);
+    if points0.len() < 2 || points1.len() < 2 {
+        return false;
+    }
+    let sample = |points: &[Point3]| -> Vec<Point3> {
+        let n = points.len();
+        if n <= 16 {
+            points.to_vec()
+        } else {
+            (0..=16).map(|index| points[index * (n - 1) / 16]).collect()
+        }
+    };
+    sample(&points0)
+        .into_iter()
+        .all(|point| point_to_polyline_distance(point, &points1) <= tolerance)
+        && sample(&points1)
+            .into_iter()
+            .all(|point| point_to_polyline_distance(point, &points0) <= tolerance)
+}
+
+fn combined_status(statuses: impl IntoIterator<Item = ShapesOpStatus>) -> ShapesOpStatus {
+    let mut result: Option<ShapesOpStatus> = None;
+    for status in statuses {
+        if status == ShapesOpStatus::Unknown {
+            continue;
+        }
+        match result {
+            None => result = Some(status),
+            Some(known) if known != status => return ShapesOpStatus::Unknown,
+            Some(_) => {}
+        }
+    }
+    result.unwrap_or(ShapesOpStatus::Unknown)
+}
+
+fn closed_face_part<C, S>(
+    face: &Face<Point3, C, S>,
+    wires: Vec<Wire<Point3, C>>,
+    status: ShapesOpStatus,
+) -> Option<(Face<Point3, C, S>, ShapesOpStatus)>
+where
+    C: Clone,
+    S: Clone,
+{
+    if wires
+        .iter()
+        .any(|wire| wire.is_empty() || !wire.is_closed() || !wire.is_simple())
+    {
+        return None;
+    }
+    let mut new_face = Face::new_unchecked(wires, face.surface());
+    if !face.orientation() {
+        new_face.invert();
+    }
+    Some((new_face, status))
+}
+
+/// Divides a closed face (no boundary wires) along intersection loops.
+///
+/// Contractible loops split the face into one cap per positively oriented loop
+/// and a complementary face carrying every negatively oriented loop as a hole.
+/// Non-contractible loops that wrap a periodic axis split the face into bands
+/// stacked along the other parameter axis.
+fn divide_closed_face<C, S>(
+    face: &Face<Point3, C, S>,
+    loops: &Loops<Point3, C>,
+    tol: f64,
+) -> Option<Vec<FaceWithShapesOpStatus<C, S>>>
+where
+    C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3> + ParameterBoundary2D<S>,
+    S: Clone
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>
+        + ParametricSurface3D,
+{
+    let surface = face.surface();
+    let surface_ref = &surface;
+    let period_u = surface_ref.period_u();
+    let period_v = surface_ref.period_v();
+    let chunks: Vec<ClosedLoopChunk<'_, C>> = loops
+        .iter()
+        .filter_map(|wire| {
+            let poly = closed_loop_parameters(surface_ref, wire, period_u, period_v)?;
+            let (winding_u, winding_v) = parameter_winding(&poly, period_u, period_v);
+            Some(ClosedLoopChunk {
+                area: poly.area(),
+                poly,
+                wire,
+                winding_u,
+                winding_v,
+            })
+        })
+        .collect();
+    if chunks.is_empty() {
+        return Some(vec![(face.clone(), ShapesOpStatus::Unknown)]);
+    }
+    let has_winding = chunks
+        .iter()
+        .any(|chunk| chunk.winding_u != 0 || chunk.winding_v != 0);
+    if !has_winding {
+        if chunks
+            .iter()
+            .any(|chunk| match (chunk.poly.first(), chunk.poly.last()) {
+                (Some(&front), Some(&back)) => front.distance(back) > tol.max(TOLERANCE),
+                _ => true,
+            })
+        {
+            return None;
+        }
+        let positive: Vec<&ClosedLoopChunk<'_, C>> =
+            chunks.iter().filter(|chunk| chunk.area > 0.0).collect();
+        let negative: Vec<&ClosedLoopChunk<'_, C>> =
+            chunks.iter().filter(|chunk| chunk.area < 0.0).collect();
+        if positive.is_empty() && negative.is_empty() {
+            return Some(vec![(face.clone(), ShapesOpStatus::Unknown)]);
+        }
+        let mut parts = Vec::with_capacity(positive.len() + usize::from(!negative.is_empty()));
+        for chunk in &positive {
+            parts.push(closed_face_part(
+                face,
+                vec![chunk.wire.deref().clone()],
+                chunk.wire.status(),
+            )?);
+        }
+        if !negative.is_empty() {
+            let wires = negative
+                .iter()
+                .map(|chunk| chunk.wire.deref().clone())
+                .collect();
+            let status = combined_status(negative.iter().map(|chunk| chunk.wire.status()));
+            parts.push(closed_face_part(face, wires, status)?);
+        }
+        return Some(parts);
+    }
+    let any_u = chunks.iter().any(|chunk| chunk.winding_u != 0);
+    let any_v = chunks.iter().any(|chunk| chunk.winding_v != 0);
+    if any_u && any_v {
+        return None;
+    }
+    if chunks
+        .iter()
+        .any(|chunk| chunk.winding_u == 0 && chunk.winding_v == 0)
+    {
+        return None;
+    }
+    let winding_axis = usize::from(any_v);
+    let winding_of = |chunk: &ClosedLoopChunk<'_, C>| match winding_axis {
+        0 => chunk.winding_u,
+        _ => chunk.winding_v,
+    };
+    if chunks.iter().any(|chunk| winding_of(chunk).abs() != 1) {
+        return None;
+    }
+    let positive: Vec<usize> = (0..chunks.len())
+        .filter(|&index| winding_of(&chunks[index]) > 0)
+        .collect();
+    let negative: Vec<usize> = (0..chunks.len())
+        .filter(|&index| winding_of(&chunks[index]) < 0)
+        .collect();
+    if positive.len() != negative.len() {
+        return None;
+    }
+    let scale = world_polyline(&chunks[0].poly, surface_ref)
+        .first()
+        .map_or(1.0, |point| 1.0 + point.to_vec().magnitude());
+    let geometry_tolerance = (tol * 1.0e-2).max(TOLERANCE * 100.0) * scale.max(1.0);
+    let stacking_axis = 1 - winding_axis;
+    let stacking_period = if stacking_axis == 0 {
+        period_u
+    } else {
+        period_v
+    };
+    let mut used = vec![false; chunks.len()];
+    let mut bands: Vec<(f64, usize, usize)> = Vec::with_capacity(positive.len());
+    for &positive_index in &positive {
+        let negative_index = negative.iter().copied().find(|&candidate| {
+            !used[candidate]
+                && same_loop_geometry(
+                    &chunks[positive_index].poly,
+                    &chunks[candidate].poly,
+                    surface_ref,
+                    geometry_tolerance,
+                )
+        });
+        let negative_index = negative_index?;
+        used[positive_index] = true;
+        used[negative_index] = true;
+        let average = chunks[positive_index]
+            .poly
+            .iter()
+            .map(|point| point[stacking_axis])
+            .sum::<f64>()
+            / chunks[positive_index].poly.len().max(1) as f64;
+        let level = match stacking_period {
+            Some(period) if period > 0.0 => average.rem_euclid(period),
+            _ => average,
+        };
+        bands.push((level, positive_index, negative_index));
+    }
+    if used.iter().any(|used| !used) {
+        return None;
+    }
+    bands.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+    if bands
+        .windows(2)
+        .any(|pair| (pair[1].0 - pair[0].0).abs() <= TOLERANCE)
+    {
+        return None;
+    }
+    let wire_of = |index: usize| chunks[index].wire.deref().clone();
+    let status_of = |index: usize| chunks[index].wire.status();
+    let mut parts = Vec::new();
+    let count = bands.len();
+    if stacking_period.is_some() {
+        for index in 0..count {
+            let next = (index + 1) % count;
+            let (_, positive_index, _) = bands[index];
+            let (_, _, negative_index) = bands[next];
+            let wires = vec![wire_of(positive_index), wire_of(negative_index)];
+            let status = combined_status([status_of(positive_index), status_of(negative_index)]);
+            parts.push(closed_face_part(face, wires, status)?);
+        }
+    } else {
+        let (_, _, first_negative) = bands[0];
+        parts.push(closed_face_part(
+            face,
+            vec![wire_of(first_negative)],
+            status_of(first_negative),
+        )?);
+        for pair in bands.windows(2) {
+            let (_, lower_positive, _) = pair[0];
+            let (_, _, upper_negative) = pair[1];
+            let wires = vec![wire_of(lower_positive), wire_of(upper_negative)];
+            let status = combined_status([status_of(lower_positive), status_of(upper_negative)]);
+            parts.push(closed_face_part(face, wires, status)?);
+        }
+        let (_, last_positive, _) = bands[count - 1];
+        parts.push(closed_face_part(
+            face,
+            vec![wire_of(last_positive)],
+            status_of(last_positive),
+        )?);
+    }
+    Some(parts)
+}
+
 #[derive(Clone, Debug)]
 struct WireChunk<'a, C> {
     poly: PolylineCurve<Point2>,
@@ -194,12 +587,28 @@ fn divide_one_face<C, S>(
 ) -> Option<Vec<FaceWithShapesOpStatus<C, S>>>
 where
     C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3> + ParameterBoundary2D<S>,
-    S: Clone + SearchParameter<SurfaceParameter, Point = Point3> + ParametricSurface3D,
+    S: Clone
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>
+        + ParametricSurface3D,
 {
     let (mut pre_faces, mut negative_wires) = (Vec::new(), Vec::new());
     let mut map = HashMap::default();
     let surface = face.surface();
     let surface_ref = &surface;
+    if face.edge_iter().next().is_none() {
+        return divide_closed_face(face, loops, tol);
+    }
+    let (period_u, period_v) = (surface_ref.period_u(), surface_ref.period_v());
+    let periodic = period_u.is_some() || period_v.is_some();
+    let is_complement_face = periodic
+        && !face.absolute_boundaries().is_empty()
+        && face.absolute_boundaries().iter().all(|wire| {
+            closed_loop_parameters(surface_ref, wire, period_u, period_v).is_some_and(|poly| {
+                let (winding_u, winding_v) = parameter_winding(&poly, period_u, period_v);
+                winding_u == 0 && winding_v == 0 && poly.area() < 0.0
+            })
+        });
     let scale = |at: Point2| {
         surface
             .uder(at.x, at.y)
@@ -208,6 +617,9 @@ where
     };
     let area_tolerance = (tol * 1.0e-3).max(TOLERANCE).powi(2);
     let negligible = |area: f64, at: Point2| (area * scale(at)).abs() < area_tolerance;
+    if is_complement_face {
+        return divide_closed_face(face, loops, tol);
+    }
     loops.iter().try_for_each(|wire| {
         let poly = create_parameter_boundary(surface_ref, wire, &mut map, tol)?;
         let area = poly.area();
@@ -299,6 +711,7 @@ where
         + Sync,
     S: Clone
         + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>
         + ParametricSurface3D
         + Send
         + Sync,

@@ -244,6 +244,14 @@ fn add_boundary_constraint_through_existing_vertices(
 }
 
 fn surface_is_nearly_planar(surface: &impl PreMeshableSurface, boundary: &PolyBoundary) -> bool {
+    if surface.supports_periodic_complement_boundary()
+        && (surface.period_u().is_some() || surface.period_v().is_some())
+    {
+        // A closed periodic analytic carrier is never planar, and the
+        // five-point corner check aliases full-period domains (a full torus
+        // samples only identical normals at symmetric parameter corners).
+        return false;
+    }
     let u0 = boundary.uv_min.x;
     let u1 = boundary.uv_max.x;
     let v0 = boundary.uv_min.y;
@@ -326,6 +334,164 @@ where
     mesh
 }
 
+fn canonical_domain_uv<S: PreMeshableSurface>(surface: &S, uv: Point2) -> Point2 {
+    let (u_range, v_range) = surface.try_range_tuple();
+    let (Some((u0, u1)), Some((v0, v1))) = (u_range, v_range) else {
+        return uv;
+    };
+    let snap_periodic = |value: f64, base: f64, period: f64| -> f64 {
+        let wrapped = (value - base).rem_euclid(period);
+        let snapped = if wrapped >= period - 1.0e-9 * period.max(1.0) {
+            0.0
+        } else {
+            wrapped
+        };
+        base + snapped
+    };
+    let periodic_u = surface.period_u().is_some();
+    let periodic_v = surface.period_v().is_some();
+    let (mut u, mut v) = (uv.x, uv.y);
+    if let Some(period) = surface.period_u() {
+        u = snap_periodic(u, u0, period);
+    }
+    if let Some(period) = surface.period_v() {
+        v = snap_periodic(v, v0, period);
+    }
+    let mid_u = 0.5 * (u0 + u1);
+    let mid_v = 0.5 * (v0 + v1);
+    if !periodic_u && periodic_v {
+        let tolerance = 1.0e-7 * (u1 - u0).abs().max(1.0e-12);
+        if (u - u0).abs() <= tolerance || (u - u1).abs() <= tolerance {
+            let pole_radius = surface.derivative_v(u, mid_v).magnitude();
+            let typical_radius = surface.derivative_v(mid_u, mid_v).magnitude();
+            if pole_radius <= 1.0e-8 * typical_radius.max(1.0e-12) {
+                u = if (u - u0).abs() <= tolerance { u0 } else { u1 };
+                v = v0;
+            }
+        }
+    } else if periodic_u && !periodic_v {
+        let tolerance = 1.0e-7 * (v1 - v0).abs().max(1.0e-12);
+        if (v - v0).abs() <= tolerance || (v - v1).abs() <= tolerance {
+            let pole_radius = surface.derivative_u(mid_u, v).magnitude();
+            let typical_radius = surface.derivative_u(mid_u, mid_v).magnitude();
+            if pole_radius <= 1.0e-8 * typical_radius.max(1.0e-12) {
+                v = if (v - v0).abs() <= tolerance { v0 } else { v1 };
+                u = u0;
+            }
+        }
+    }
+    Point2::new(u, v)
+}
+
+/// Welds the periodic seams and collapsed poles of a fundamental-domain mesh.
+///
+/// The CDT works in the unwrapped parameter rectangle, so the seam rows and
+/// pole rows arrive as separate vertices with slightly different coordinates.
+/// Re-keying each vertex by its canonical parameter position and re-evaluating
+/// it on the carrier merges those twins, and dropping degenerate triangles
+/// leaves a closed, consistently wound mesh in 3D.
+fn weld_periodic_domain_mesh<S: PreMeshableSurface>(surface: &S, mesh: &mut PolygonMesh) {
+    let (u_range, v_range) = surface.try_range_tuple();
+    let (Some((u0, u1)), Some((v0, v1))) = (u_range, v_range) else {
+        return;
+    };
+    let quantum_u = 1.0e-8 * (u1 - u0).abs().max(1.0);
+    let quantum_v = 1.0e-8 * (v1 - v0).abs().max(1.0);
+    let old_uv = mesh.uv_coords().to_vec();
+    let old_faces: Vec<Vec<StandardVertex>> =
+        mesh.faces().face_iter().map(|face| face.to_vec()).collect();
+    if old_faces.is_empty() || old_uv.is_empty() {
+        return;
+    }
+    let mut face_indices: Vec<Vec<usize>> = Vec::with_capacity(old_faces.len());
+    let mut unique_uvs: Vec<Point2> = Vec::new();
+    let mut key_to_index: std::collections::HashMap<(i64, i64), usize> =
+        std::collections::HashMap::new();
+    for face in &old_faces {
+        let mut indices = Vec::with_capacity(face.len());
+        for vertex in face {
+            let Some(uv_index) = vertex.uv else {
+                return;
+            };
+            let Some(uv) = old_uv.get(uv_index) else {
+                return;
+            };
+            let canonical = canonical_domain_uv(surface, Point2::new(uv.x, uv.y));
+            let key = (
+                ((canonical.x - u0) / quantum_u).round() as i64,
+                ((canonical.y - v0) / quantum_v).round() as i64,
+            );
+            let index = match key_to_index.get(&key).copied() {
+                Some(existing) => existing,
+                None => {
+                    let index = unique_uvs.len();
+                    key_to_index.insert(key, index);
+                    unique_uvs.push(canonical);
+                    index
+                }
+            };
+            indices.push(index);
+        }
+        face_indices.push(indices);
+    }
+    let positions: Vec<Point3> = unique_uvs
+        .iter()
+        .map(|uv| surface.evaluate(uv.x, uv.y))
+        .collect();
+    let uv_coords: Vec<Vector2> = unique_uvs
+        .iter()
+        .map(|uv| Vector2::new(uv.x, uv.y))
+        .collect();
+    let normals: Vec<Vector3> = unique_uvs
+        .iter()
+        .map(|uv| surface.normal(uv.x, uv.y))
+        .collect();
+    let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for point in &positions {
+        min.x = min.x.min(point.x);
+        min.y = min.y.min(point.y);
+        min.z = min.z.min(point.z);
+        max.x = max.x.max(point.x);
+        max.y = max.y.max(point.y);
+        max.z = max.z.max(point.z);
+    }
+    let extent = (max - min).magnitude().max(1.0e-12);
+    let area_epsilon = 1.0e-12 * extent * extent;
+    let mut tri_faces: Vec<[StandardVertex; 3]> = Vec::new();
+    for indices in &face_indices {
+        if indices.len() < 3 {
+            continue;
+        }
+        for corner in 1..indices.len() - 1 {
+            let (a, b, c) = (indices[0], indices[corner], indices[corner + 1]);
+            if a == b || b == c || c == a {
+                continue;
+            }
+            let area = (positions[b] - positions[a])
+                .cross(positions[c] - positions[a])
+                .magnitude();
+            if !area.is_finite() || area <= area_epsilon {
+                continue;
+            }
+            let vertex = |index: usize| StandardVertex {
+                pos: index,
+                uv: Some(index),
+                nor: Some(index),
+            };
+            tri_faces.push([vertex(a), vertex(b), vertex(c)]);
+        }
+    }
+    *mesh = PolygonMesh::debug_new(
+        StandardAttributes {
+            positions,
+            uv_coords,
+            normals,
+        },
+        Faces::from_tri_and_quad_faces(tri_faces, Vec::new()),
+    );
+}
+
 /// Tessellates one surface trimmed by polyline.
 pub(super) fn trimming_tessellation<S>(
     surface: &S,
@@ -378,6 +544,77 @@ where
 }
 
 pub(super) fn trimming_tessellation_with_curvature<S>(
+    surface: &S,
+    polyboundary: &PolyBoundary,
+    tolerance: f64,
+    primitive_config: TessellationPrimitiveOptions,
+    face_idx: usize,
+    force_curvature: bool,
+    repair_collapsed_poles: bool,
+) -> PolygonMesh
+where
+    S: PreMeshableSurface,
+{
+    let mut mesh = build_trimming_tessellation_with_curvature(
+        surface,
+        polyboundary,
+        tolerance,
+        primitive_config,
+        face_idx,
+        force_curvature,
+        repair_collapsed_poles,
+    );
+    if uses_fundamental_periodic_domain(surface, polyboundary) {
+        weld_periodic_domain_mesh(surface, &mut mesh);
+    }
+    mesh
+}
+
+fn uses_fundamental_periodic_domain<S: PreMeshableSurface>(
+    surface: &S,
+    boundary: &PolyBoundary,
+) -> bool {
+    if !surface.supports_periodic_complement_boundary()
+        || (surface.period_u().is_none() && surface.period_v().is_none())
+    {
+        return false;
+    }
+    if ![
+        boundary.uv_min.x,
+        boundary.uv_min.y,
+        boundary.uv_max.x,
+        boundary.uv_max.y,
+    ]
+    .into_iter()
+    .all(f64::is_finite)
+    {
+        return false;
+    }
+    let (u_range, v_range) = surface.try_range_tuple();
+    let spans = |period: Option<f64>, range: Option<(f64, f64)>, min: f64, max: f64| {
+        let span = max - min;
+        match period {
+            Some(period) if period > 0.0 => span >= period * (1.0 - 1.0e-6),
+            _ => range.is_some_and(|(low, high)| {
+                let expected = (high - low).abs();
+                span >= expected * (1.0 - 1.0e-6)
+            }),
+        }
+    };
+    spans(
+        surface.period_u(),
+        u_range,
+        boundary.uv_min.x,
+        boundary.uv_max.x,
+    ) && spans(
+        surface.period_v(),
+        v_range,
+        boundary.uv_min.y,
+        boundary.uv_max.y,
+    )
+}
+
+fn build_trimming_tessellation_with_curvature<S>(
     surface: &S,
     polyboundary: &PolyBoundary,
     tolerance: f64,

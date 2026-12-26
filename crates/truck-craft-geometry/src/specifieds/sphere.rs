@@ -93,6 +93,10 @@ impl ParametricSurface for Sphere {
 
 impl ParametricSurface3D for Sphere {
     #[inline(always)]
+    fn supports_periodic_complement_boundary(&self) -> bool {
+        true
+    }
+    #[inline(always)]
     fn normal(&self, u: f64, v: f64) -> Vector3 {
         Vector3::new(
             f64::sin(u) * f64::cos(v),

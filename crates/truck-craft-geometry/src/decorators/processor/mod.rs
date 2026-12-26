@@ -316,6 +316,11 @@ where
     T: Transform<Point3> + SquareMatrix<Scalar = f64> + Clone,
 {
     #[inline(always)]
+    fn supports_periodic_complement_boundary(&self) -> bool {
+        self.entity.supports_periodic_complement_boundary()
+    }
+
+    #[inline(always)]
     fn normal(&self, u: f64, v: f64) -> Self::Vector {
         let n = match self.orientation {
             true => self.entity.normal(u, v),

@@ -530,7 +530,28 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
             coplanar::inner_point(face, tol)
                 .or_else(|| divide_face::face_interior_point(face, tol))
                 .or_else(from_mesh)
-                .unwrap_or_else(|| face.boundaries()[0].vertex_iter().next().unwrap().point())
+                .unwrap_or_else(|| {
+                    if let Some(point) = face
+                        .boundaries()
+                        .first()
+                        .and_then(|wire| wire.vertex_iter().next())
+                        .map(|vertex| vertex.point())
+                    {
+                        return point;
+                    }
+                    face.with_surface(|surface| {
+                        let (u_range, v_range) = surface.parameter_range();
+                        let pick = |bound: std::ops::Bound<f64>| match bound {
+                            std::ops::Bound::Included(value) | std::ops::Bound::Excluded(value) => {
+                                value
+                            }
+                            std::ops::Bound::Unbounded => 0.0,
+                        };
+                        let u = 0.5 * (pick(u_range.0) + pick(u_range.1));
+                        let v = 0.5 * (pick(v_range.0) + pick(v_range.1));
+                        surface.evaluate(u, v)
+                    })
+                })
         };
         // An inverted operand has negative signed volume even when not flat.
         // Its winding count must be shifted for the inside test.

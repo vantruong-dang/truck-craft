@@ -137,6 +137,11 @@ pub(super) struct FaceTrim {
     period_u: Option<f64>,
     period_v: Option<f64>,
     fast: Option<FastMap>,
+    /// A closed face without boundary wires covers its entire carrier surface.
+    full: bool,
+    /// A periodic face bounded only by clockwise holes covers the complement
+    /// of those holes on the closed carrier surface.
+    complement: bool,
 }
 
 // Periodic face trims are stored on one unwrapped parameter branch.
@@ -372,11 +377,28 @@ where
         Some(AnalyticSurfaceKind::Plane(_) | AnalyticSurfaceKind::HomogeneousExtrusion(_))
     );
     let (period_u, period_v) = periodic_periods(surface);
+    if face.edge_iter().next().is_none() {
+        let bounds = full_surface_bounds(surface)?;
+        return Some(FaceTrim {
+            loops: Vec::new(),
+            loop_bounds: Vec::new(),
+            edge_bounds: Vec::new(),
+            bounds,
+            param_tol: Point2::new(1.0e-9, 1.0e-9),
+            period_u,
+            period_v,
+            fast,
+            full: true,
+            complement: false,
+        });
+    }
     let mut loops = Vec::new();
     let mut loop_bounds = Vec::new();
     let mut edge_bounds = Vec::new();
     let mut bounds = BoundingBox::<Point3>::new();
     let mut edge_endpoints = BoundingBox::<Point3>::new();
+    let mut saw_wire = false;
+    let mut complement_candidate = period_u.is_some() || period_v.is_some();
     for edge in face.edge_iter() {
         let (start, end) = edge.with_curve(|curve| {
             let (t0, t1) = curve.range_tuple();
@@ -454,7 +476,9 @@ where
             }
         }
         if polygon.len() >= 2 {
+            saw_wire = true;
             if let Some((axis, period)) = wrapping_period(&polygon, period_u, period_v) {
+                complement_candidate = false;
                 let other = 1 - axis;
                 let center =
                     polygon.iter().map(|point| point[other]).sum::<f64>() / polygon.len() as f64;
@@ -469,7 +493,12 @@ where
                     polygon.pop();
                 }
                 if polygon.len() >= 3 {
+                    if signed_parameter_area(&polygon) >= 0.0 {
+                        complement_candidate = false;
+                    }
                     ready_loops.push(polygon);
+                } else {
+                    complement_candidate = false;
                 }
             }
         }
@@ -516,6 +545,7 @@ where
     if loops.is_empty() || bounds.is_empty() {
         return None;
     }
+    let complement = saw_wire && complement_candidate;
     let param_span = (param_max.x - param_min.x)
         .abs()
         .max((param_max.y - param_min.y).abs())
@@ -555,6 +585,11 @@ where
             .unwrap_or(fallback_tol)
             .max(1.0e-12),
     );
+    let bounds = if complement {
+        full_surface_bounds(surface).unwrap_or(bounds)
+    } else {
+        bounds
+    };
     Some(FaceTrim {
         loops,
         loop_bounds,
@@ -564,7 +599,75 @@ where
         period_u,
         period_v,
         fast,
+        full: false,
+        complement,
     })
+}
+
+fn signed_parameter_area(polygon: &[Point2]) -> f64 {
+    let count = polygon.len();
+    (0..count)
+        .map(|index| {
+            let p = polygon[index];
+            let q = polygon[(index + 1) % count];
+            (q.x + p.x) * (q.y - p.y)
+        })
+        .sum::<f64>()
+        * 0.5
+}
+
+/// Bounding box of a closed face whose carrier covers its full parameter range.
+fn full_surface_bounds<S>(surface: &S) -> Option<BoundingBox<Point3>>
+where
+    S: ParametricSurface3D<Point = Point3>,
+{
+    let (urange, vrange) = surface.parameter_range();
+    let bound_value = |bound: std::ops::Bound<f64>, fallback: f64| -> f64 {
+        match bound {
+            std::ops::Bound::Included(value) | std::ops::Bound::Excluded(value) => value,
+            std::ops::Bound::Unbounded => fallback,
+        }
+    };
+    let (u0, u1) = (bound_value(urange.0, 0.0), bound_value(urange.1, 0.0));
+    let (v0, v1) = (bound_value(vrange.0, 0.0), bound_value(vrange.1, 0.0));
+    if ![u0, u1, v0, v1].into_iter().all(f64::is_finite) {
+        return None;
+    }
+    let mut bounds = BoundingBox::<Point3>::new();
+    const DIVISIONS: usize = 16;
+    for i in 0..=DIVISIONS {
+        let u = u0 + (u1 - u0) * i as f64 / DIVISIONS as f64;
+        for j in 0..=DIVISIONS {
+            let v = v0 + (v1 - v0) * j as f64 / DIVISIONS as f64;
+            bounds.push(surface.evaluate(u, v));
+        }
+    }
+    if bounds.is_empty() {
+        return None;
+    }
+    let margin = 1.0e-6 * (1.0 + bounds.diameter());
+    let (min, max) = (bounds.min(), bounds.max());
+    let mut expanded = BoundingBox::<Point3>::new();
+    for index in 0..8 {
+        expanded.push(Point3::new(
+            if index & 1 == 0 {
+                min.x - margin
+            } else {
+                max.x + margin
+            },
+            if index & 2 == 0 {
+                min.y - margin
+            } else {
+                max.y + margin
+            },
+            if index & 4 == 0 {
+                min.z - margin
+            } else {
+                max.z + margin
+            },
+        ));
+    }
+    Some(expanded)
 }
 
 fn inside_trim<S>(
@@ -579,6 +682,9 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
+    if trim.full {
+        return true;
+    }
     // `trim.bounds` is the bounding box of the boundary edges in 3D, which for
     // a curved surface (a wavy B-spline cap, for example) need not contain the
     // surface interior: its boundary can lie in one plane while the face
@@ -590,14 +696,15 @@ where
         return false;
     };
     *hint = Some((parameter.x, parameter.y));
-    point_in_polygon(
+    let inside = point_in_polygon(
         &trim.loops,
         &trim.loop_bounds,
         parameter,
         trim.param_tol,
         trim.period_u,
         trim.period_v,
-    )
+    );
+    if trim.complement { !inside } else { inside }
 }
 
 fn clip_segment_to_bounds(
@@ -1069,20 +1176,25 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
+    if trim.full {
+        return 0.0;
+    }
     let Some(parameter) =
         point_parameter_fast(surface, trim.fast.as_ref(), point, None, TOLERANCE * 1000.0)
     else {
         return f64::INFINITY;
     };
     let tight = Point2::new(1.0e-9, 1.0e-9);
-    if point_in_polygon(
+    let inside = point_in_polygon(
         &trim.loops,
         &trim.loop_bounds,
         parameter,
         tight,
         trim.period_u,
         trim.period_v,
-    ) {
+    );
+    let inside = if trim.complement { !inside } else { inside };
+    if inside {
         return 0.0;
     }
     trim.loops
@@ -1238,6 +1350,9 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
+    if trim.full {
+        return false;
+    }
     let margin = TOLERANCE.max(1.0e-7);
     if (0..3).any(|axis| {
         point[axis] < trim.bounds.min()[axis] - margin
@@ -1448,8 +1563,12 @@ where
         return None;
     }
     points = decimate_by_chord_length(&points, MAX_INTERPOLATION_SAMPLES);
+    let closed_loop = points
+        .first()
+        .zip(points.last())
+        .is_some_and(|(first, last)| first.distance(*last) <= TOLERANCE);
     let simplify_uv = |points: Vec<Point2>| -> Vec<Point2> {
-        if points.len() <= 2 {
+        if points.len() <= 2 || closed_loop {
             return points;
         }
         let first = points[0];
@@ -1457,7 +1576,7 @@ where
         let chord = last - first;
         let length = chord.magnitude();
         if length <= 1.0e-12 {
-            return vec![first, last];
+            return points;
         }
         let tolerance = 1.0e-8 * (1.0 + length);
         let collinear = points.iter().all(|point| {
@@ -1845,6 +1964,9 @@ fn point_on_trim_boundary(trim: &FaceTrim, point: Point2) -> bool {
 }
 
 fn point_in_trim_strict(trim: &FaceTrim, point: Point2) -> bool {
+    if trim.full {
+        return true;
+    }
     if point_on_trim_boundary(trim, point) {
         return false;
     }
@@ -1862,7 +1984,7 @@ fn point_in_trim_strict(trim: &FaceTrim, point: Point2) -> bool {
             }
         }
     }
-    inside
+    if trim.complement { !inside } else { inside }
 }
 
 struct PlaneLineIntervals {
@@ -2077,6 +2199,31 @@ where
                 singular_points: Vec::new(),
             },
         );
+    }
+    let plane_torus_general = match (canonical0, canonical1) {
+        (CanonicalSurface::Plane(plane), CanonicalSurface::Torus(torus))
+        | (CanonicalSurface::Torus(torus), CanonicalSurface::Plane(plane)) => {
+            let alignment = plane.normal().dot(torus.axis()).abs();
+            if alignment >= 1.0 - 1.0e-9 {
+                false
+            } else if alignment <= 1.0e-9 {
+                let offset = plane.normal().dot(plane.origin() - torus.center());
+                let scale = 1.0
+                    + torus.major_radius()
+                    + torus.minor_radius()
+                    + torus.center().to_vec().magnitude()
+                    + plane.origin().to_vec().magnitude();
+                offset.abs() > 1.0e-7 * scale
+            } else {
+                true
+            }
+        }
+        _ => false,
+    };
+    if plane_torus_general {
+        // Only axis-aligned planes have a closed-form plane/torus section;
+        // let the general NURBS or marching paths intersect oblique ones.
+        return None;
     }
     let result = intersect_canonical(canonical0, canonical1)?;
     if result.branches.is_empty() && result.singular_points.is_empty() {

@@ -225,6 +225,15 @@ impl<S: ParametricSurface<Point = Point2, Vector = Vector2>> ParametricSurface2D
 
 /// 3D parametric surface
 pub trait ParametricSurface3D: ParametricSurface<Point = Point3, Vector = Vector3> {
+    /// Whether a full-domain periodic trim on this carrier may denote the
+    /// complement of its boundary loops (for example a sphere minus a cap).
+    ///
+    /// Analytic closed periodic primitives opt in; open or trimmed periodic
+    /// revolution patches keep the default single-loop interpretation.
+    #[inline]
+    fn supports_periodic_complement_boundary(&self) -> bool {
+        false
+    }
     /// Whether coarse-face curvature detection should refine this carrier.
     ///
     /// Freeform spline carriers use the curvature-adaptive fidelity pass.
@@ -278,6 +287,10 @@ pub trait ParametricSurface3D: ParametricSurface<Point = Point3, Vector = Vector
 
 impl<S: ParametricSurface3D> ParametricSurface3D for &S {
     #[inline(always)]
+    fn supports_periodic_complement_boundary(&self) -> bool {
+        (*self).supports_periodic_complement_boundary()
+    }
+    #[inline(always)]
     fn needs_curvature_adaptive_refinement(&self) -> bool {
         (*self).needs_curvature_adaptive_refinement()
     }
@@ -288,6 +301,10 @@ impl<S: ParametricSurface3D> ParametricSurface3D for &S {
 }
 
 impl<S: ParametricSurface3D> ParametricSurface3D for Box<S> {
+    #[inline(always)]
+    fn supports_periodic_complement_boundary(&self) -> bool {
+        (**self).supports_periodic_complement_boundary()
+    }
     #[inline(always)]
     fn needs_curvature_adaptive_refinement(&self) -> bool {
         (**self).needs_curvature_adaptive_refinement()

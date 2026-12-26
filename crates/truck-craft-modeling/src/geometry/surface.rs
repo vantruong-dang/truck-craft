@@ -70,6 +70,10 @@ macro_rules! derive_surface_self_method {
 
 impl ParametricSurface3D for Surface {
     #[inline(always)]
+    fn supports_periodic_complement_boundary(&self) -> bool {
+        matches!(self, Self::SphericalSurface(_) | Self::ToroidalSurface(_))
+    }
+    #[inline(always)]
     fn needs_curvature_adaptive_refinement(&self) -> bool {
         match self {
             Self::BsplineSurface(surface) => surface.try_into_analytic_surface_kind().is_none(),

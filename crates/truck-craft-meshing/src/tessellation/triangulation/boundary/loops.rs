@@ -279,11 +279,119 @@ impl PolyBoundary {
             }
             _ => {}
         }
-        if closed.len() == 1 && !loop_orientation(&closed[0]) {
+        let complement_domain = open.is_empty()
+            && surface.supports_periodic_complement_boundary()
+            && (surface.period_u().is_some() || surface.period_v().is_some())
+            && !closed.is_empty()
+            && closed.iter().all(|curve| !loop_orientation(curve));
+        if closed.len() == 1 && !loop_orientation(&closed[0]) && !complement_domain {
             closed[0].reverse();
         }
+        let (mut urange, mut vrange) = surface.try_range_tuple();
+        if complement_domain {
+            for axis in 0..2 {
+                let (period, range) = if axis == 0 {
+                    (surface.period_u(), &mut urange)
+                } else {
+                    (surface.period_v(), &mut vrange)
+                };
+                let Some(period) = period.filter(|period| *period > 0.0) else {
+                    continue;
+                };
+                let Some((base, _)) = *range else {
+                    continue;
+                };
+                let epsilon = 1.0e-9 * period;
+                let coordinate = |point: SurfacePoint, axis: usize| -> f64 {
+                    if axis == 0 { point.uv.x } else { point.uv.y }
+                };
+                let mut intervals: Vec<(f64, f64)> = Vec::new();
+                let mut full_span = false;
+                for curve in &closed {
+                    let min = curve
+                        .iter()
+                        .map(|point| coordinate(*point, axis))
+                        .fold(f64::INFINITY, f64::min);
+                    let max = curve
+                        .iter()
+                        .map(|point| coordinate(*point, axis))
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    if !min.is_finite() || !max.is_finite() {
+                        continue;
+                    }
+                    let width = max - min;
+                    if width >= period - epsilon {
+                        full_span = true;
+                        break;
+                    }
+                    let start = (min - base).rem_euclid(period);
+                    let end = start + width;
+                    if end <= period {
+                        intervals.push((start, end));
+                    } else {
+                        intervals.push((start, period));
+                        intervals.push((0.0, end - period));
+                    }
+                }
+                if full_span || intervals.is_empty() {
+                    continue;
+                }
+                intervals.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+                let mut merged: Vec<(f64, f64)> = Vec::new();
+                for (start, end) in intervals {
+                    if let Some(last) = merged.last_mut()
+                        && start <= last.1 + epsilon
+                    {
+                        last.1 = last.1.max(end);
+                        continue;
+                    }
+                    merged.push((start, end));
+                }
+                let first_start = merged.first().map_or(0.0, |interval| interval.0);
+                let last_end = merged.last().map_or(period, |interval| interval.1);
+                let mut best_gap = 0.0_f64;
+                let mut seam_offset: Option<f64> = None;
+                for pair in merged.windows(2) {
+                    let gap = pair[1].0 - pair[0].1;
+                    if gap > best_gap {
+                        best_gap = gap;
+                        seam_offset = Some(pair[0].1 + 0.5 * gap);
+                    }
+                }
+                let wrap_gap = first_start + period - last_end;
+                if wrap_gap > best_gap {
+                    best_gap = wrap_gap;
+                    seam_offset = Some((last_end + 0.5 * wrap_gap).rem_euclid(period));
+                }
+                if best_gap <= epsilon {
+                    continue;
+                }
+                let Some(offset) = seam_offset else {
+                    continue;
+                };
+                let seam = base + offset;
+                for curve in closed.iter_mut() {
+                    let min = curve
+                        .iter()
+                        .map(|point| coordinate(*point, axis))
+                        .fold(f64::INFINITY, f64::min);
+                    if !min.is_finite() {
+                        continue;
+                    }
+                    let shift = ((seam - min) / period).ceil() * period;
+                    for point in curve.iter_mut() {
+                        if axis == 0 {
+                            point.uv.x += shift;
+                        } else {
+                            point.uv.y += shift;
+                        }
+                    }
+                }
+                *range = Some((seam, seam + period));
+            }
+        }
         if !closed.iter().any(|curve| loop_orientation(curve))
-            && let (Some((u0, u1)), Some((v0, v1))) = surface.try_range_tuple()
+            && let (Some((u0, u1)), Some((v0, v1))) = (urange, vrange)
         {
             let p = [
                 surface_point_with_cache(surface, Point2::new(u0, v0), &mut point_cache),

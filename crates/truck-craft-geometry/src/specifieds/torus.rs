@@ -113,6 +113,10 @@ impl ParametricSurface for Torus {
 
 impl ParametricSurface3D for Torus {
     #[inline(always)]
+    fn supports_periodic_complement_boundary(&self) -> bool {
+        true
+    }
+    #[inline(always)]
     fn normal(&self, u: f64, v: f64) -> Vector3 {
         let sv = Vector2::new(f64::cos(v), f64::sin(v));
         Vector3::new(sv.x * f64::cos(u), sv.x * f64::sin(u), sv.y)
