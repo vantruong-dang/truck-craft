@@ -393,6 +393,18 @@ impl ToSameGeometry<Surface> for Plane {
     }
 }
 
+impl ToSameGeometry<Surface> for Sphere {
+    fn to_same_geometry(&self) -> Surface {
+        Surface::SphericalSurface(Processor::new(*self))
+    }
+}
+
+impl ToSameGeometry<Surface> for Torus {
+    fn to_same_geometry(&self) -> Surface {
+        Surface::ToroidalSurface(Processor::new(*self))
+    }
+}
+
 impl ToSameGeometry<Surface> for RevolutionSurface<Curve> {
     fn to_same_geometry(&self) -> Surface {
         Surface::RevolutionSurface(Processor::new(self.clone()))

@@ -206,6 +206,13 @@ impl CanonicalSurface {
             AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => {
                 cylinder_from_extrusion(&extrusion).map(Self::Cylinder)
             }
+            AnalyticSurfaceKind::Toroidal(torus) => Torus::new(
+                torus.center,
+                torus.axis,
+                torus.major_radius,
+                torus.minor_radius,
+            )
+            .map(Self::Torus),
             AnalyticSurfaceKind::ConicalRevolution(cone) => {
                 Cone::new(cone.apex, cone.axis, cone.half_angle)
                     .map(|c| Self::Cone(c.with_height_range(cone.height_range)))

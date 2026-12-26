@@ -49,6 +49,21 @@ pub struct SphericalRevolutionSurface {
     pub revolution_range: (f64, f64),
 }
 
+/// Toroidal surface represented by its canonical frame and radii.
+#[derive(Clone, Copy, Debug)]
+pub struct ToroidalSurface {
+    /// Center of the torus.
+    pub center: Point3,
+    /// Unit axis of revolution.
+    pub axis: Vector3,
+    /// Unit radial direction at the zero revolution parameter.
+    pub meridian_direction: Vector3,
+    /// Major radius from the axis to the tube center.
+    pub major_radius: f64,
+    /// Minor radius of the tube.
+    pub minor_radius: f64,
+}
+
 /// Conical patch represented as a surface of revolution.
 #[derive(Clone, Debug)]
 pub struct ConicalRevolutionSurface {
@@ -75,6 +90,8 @@ pub enum AnalyticSurfaceKind {
     HomogeneousExtrusion(HomogeneousExtrusionSurface),
     /// Spherical patch represented by a surface of revolution.
     SphericalRevolution(SphericalRevolutionSurface),
+    /// Canonical toroidal surface.
+    Toroidal(ToroidalSurface),
     /// Conical patch represented by a surface of revolution.
     ConicalRevolution(ConicalRevolutionSurface),
 }
@@ -304,29 +321,42 @@ impl TryIntoAnalyticSurfaceKind for Tmesh<Point3> {
     }
 }
 
-/// `None`, deliberately -- see [`TryIntoAnalyticSurfaceKind for Torus`].
-///
-/// A sphere IS a [`SphericalRevolutionSurface`], and answering so here would
-/// hand the symbolic SSI an exact sphere identity it does not get today. But
-/// spec 012 U1.2 moved spheres from the rational-net variant to the analytic
-/// one for their TESSELLATION, and while they were nets this call answered
-/// `None` (`NurbsSurface::try_into_analytic_surface_kind` recognises only a
-/// plane or a homogeneous extrusion, and a sphere net is neither). Returning
-/// `Some` here would therefore be a boolean-engine change riding along on a
-/// display-path fix. Recorded as follow-on work, not landed.
 impl TryIntoAnalyticSurfaceKind for Sphere {
     #[inline]
     fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> {
-        None
+        let radius = self.radius();
+        (radius.is_finite() && radius > TOLERANCE).then(|| {
+            AnalyticSurfaceKind::SphericalRevolution(SphericalRevolutionSurface {
+                center: self.center(),
+                radius,
+                axis: Vector3::unit_z(),
+                meridian_direction: Vector3::unit_x(),
+                profile_range: (0.0, std::f64::consts::PI),
+                revolution_range: (0.0, std::f64::consts::TAU),
+            })
+        })
     }
 }
 
-/// `None`: no [`AnalyticSurfaceKind`] variant describes a torus, and its net
-/// answered `None` too.
 impl TryIntoAnalyticSurfaceKind for Torus {
     #[inline]
     fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> {
-        None
+        let (large_radius, small_radius) = (self.large_radius(), self.small_radius());
+        (large_radius.is_finite()
+            && small_radius.is_finite()
+            && large_radius > TOLERANCE
+            && small_radius > TOLERANCE
+            && small_radius - large_radius
+                <= SPHERICAL_REVOLUTION_TOLERANCE * (large_radius + small_radius))
+            .then(|| {
+                AnalyticSurfaceKind::Toroidal(ToroidalSurface {
+                    center: self.center(),
+                    axis: Vector3::unit_z(),
+                    meridian_direction: Vector3::unit_x(),
+                    major_radius: large_radius,
+                    minor_radius: small_radius,
+                })
+            })
     }
 }
 
@@ -511,6 +541,33 @@ fn transform_spherical_revolution(
         })
 }
 
+fn transform_toroidal_surface(
+    torus: ToroidalSurface,
+    transform: Matrix4,
+) -> Option<ToroidalSurface> {
+    let transverse = torus.axis.cross(torus.meridian_direction).normalize();
+    let axis = transform.transform_vector(torus.axis);
+    let meridian = transform.transform_vector(torus.meridian_direction);
+    let transverse = transform.transform_vector(transverse);
+    let meridian_scale = meridian.magnitude();
+    let transverse_scale = transverse.magnitude();
+    let axis_scale = axis.magnitude();
+    let scale_tolerance = SPHERICAL_REVOLUTION_TOLERANCE * meridian_scale.max(1.0);
+    (meridian_scale > SPHERICAL_REVOLUTION_TOLERANCE
+        && axis_scale > SPHERICAL_REVOLUTION_TOLERANCE
+        && (transverse_scale - meridian_scale).abs() <= scale_tolerance
+        && axis.dot(meridian).abs() <= scale_tolerance
+        && axis.dot(transverse).abs() <= scale_tolerance
+        && meridian.dot(transverse).abs() <= scale_tolerance)
+        .then(|| ToroidalSurface {
+            center: transform.transform_point(torus.center),
+            axis: axis.normalize(),
+            meridian_direction: meridian.normalize(),
+            major_radius: torus.major_radius * meridian_scale,
+            minor_radius: torus.minor_radius * meridian_scale,
+        })
+}
+
 fn transform_analytic_surface_kind(
     kind: AnalyticSurfaceKind,
     transform: Matrix4,
@@ -531,6 +588,10 @@ fn transform_analytic_surface_kind(
             .then(|| transform_spherical_revolution(sphere, transform))
             .flatten()
             .map(AnalyticSurfaceKind::SphericalRevolution),
+        AnalyticSurfaceKind::Toroidal(torus) => orientation
+            .then(|| transform_toroidal_surface(torus, transform))
+            .flatten()
+            .map(AnalyticSurfaceKind::Toroidal),
         AnalyticSurfaceKind::ConicalRevolution(cone) => {
             let axis = transform.transform_vector(cone.axis);
             let axis_scale = axis.magnitude();

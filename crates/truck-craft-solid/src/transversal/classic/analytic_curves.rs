@@ -300,7 +300,9 @@ where
     let map = match kind {
         AnalyticSurfaceKind::Plane(plane) => FastMap::Plane(plane),
         AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => FastMap::Extrusion(extrusion),
-        AnalyticSurfaceKind::SphericalRevolution(_) | AnalyticSurfaceKind::ConicalRevolution(_) => {
+        AnalyticSurfaceKind::SphericalRevolution(_)
+        | AnalyticSurfaceKind::Toroidal(_)
+        | AnalyticSurfaceKind::ConicalRevolution(_) => {
             return None;
         }
     };
@@ -2246,9 +2248,9 @@ where
     match surface.try_into_analytic_surface_kind()? {
         AnalyticSurfaceKind::Plane(plane) => Some(FastMap::Plane(plane)),
         AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => Some(FastMap::Extrusion(extrusion)),
-        AnalyticSurfaceKind::SphericalRevolution(_) | AnalyticSurfaceKind::ConicalRevolution(_) => {
-            None
-        }
+        AnalyticSurfaceKind::SphericalRevolution(_)
+        | AnalyticSurfaceKind::Toroidal(_)
+        | AnalyticSurfaceKind::ConicalRevolution(_) => None,
     }
 }
 

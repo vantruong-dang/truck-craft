@@ -1060,6 +1060,13 @@ impl StepFormat for Processor<Sphere, Matrix4> {
 }
 impl_const_step_length!(Processor<Sphere, Matrix4>, 5);
 
+impl StepSurface for Processor<Sphere, Matrix4> {
+    #[inline(always)]
+    fn same_sense(&self) -> bool {
+        self.orientation()
+    }
+}
+
 impl StepFormat for Sphere {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
         StepFormat::fmt(&Processor::new(*self), idx, f)
@@ -1517,21 +1524,8 @@ impl StepFormat for ModelingSurface {
                 let bsp = t_mesh.to_bspline_surface(4);
                 StepFormat::fmt(&bsp, idx, f)
             }
-            // Saved as the exact rational net, which is BYTE-IDENTICAL to what
-            // these faces emitted before spec 012 U1.2 moved them onto the
-            // analytic variants -- they were that net. Emitting a real
-            // `SPHERICAL_SURFACE` / `TOROIDAL_SURFACE` would be better save
-            // fidelity and is recorded as follow-on work, but it is a save
-            // OUTPUT change and this track is the tessellation one.
-            ModelingSurface::SphericalSurface(_) | ModelingSurface::ToroidalSurface(_) => {
-                match self.try_into_homogeneous_bspline_surface() {
-                    Some(bsp) => StepFormat::fmt(&NurbsSurface::new(bsp), idx, f),
-                    // Unreachable through the loader: the variant is only built
-                    // behind the builder's own representability predicate. An
-                    // honest formatter error rather than a panic (ledger C11).
-                    None => Err(std::fmt::Error),
-                }
-            }
+            ModelingSurface::SphericalSurface(x) => StepFormat::fmt(x, idx, f),
+            ModelingSurface::ToroidalSurface(x) => StepFormat::fmt(x, idx, f),
         }
     }
 }
@@ -1557,10 +1551,12 @@ impl StepLength for ModelingSurface {
                 let bsp = t_mesh.to_bspline_surface(4);
                 bsp.step_length()
             }
-            // Must agree with `StepFormat::fmt` above, which emits the net.
-            ModelingSurface::SphericalSurface(_) | ModelingSurface::ToroidalSurface(_) => self
-                .try_into_homogeneous_bspline_surface()
-                .map_or(0, |bsp| NurbsSurface::new(bsp).step_length()),
+            ModelingSurface::SphericalSurface(_) => {
+                <Processor<Sphere, Matrix4> as ConstStepLength>::LENGTH
+            }
+            ModelingSurface::ToroidalSurface(_) => {
+                <Processor<Torus, Matrix4> as ConstStepLength>::LENGTH
+            }
         }
     }
 }
@@ -1579,6 +1575,8 @@ impl StepSurface for ModelingSurface {
                     !surface.orientation()
                 }
             }
+            ModelingSurface::SphericalSurface(surface) => StepSurface::same_sense(surface),
+            ModelingSurface::ToroidalSurface(surface) => StepSurface::same_sense(surface),
             _ => true,
         }
     }

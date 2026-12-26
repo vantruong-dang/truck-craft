@@ -1,4 +1,4 @@
-use crate::builder;
+use crate::{Curve, builder};
 use std::f64::consts::PI;
 use truck_craft_geometry::prelude::*;
 use truck_craft_topology::*;
@@ -193,6 +193,123 @@ where
     shell.push(Face::new_unchecked(vec![wire5], plane5.to_same_geometry()));
 
     Solid::new(vec![shell])
+}
+
+/// Analytic sphere with exactly one spherical face.
+pub fn sphere<C, S>(center: Point3, radius: f64) -> Solid<Point3, C, S>
+where
+    Sphere: ToSameGeometry<S>,
+{
+    let surface = Sphere::new(center, radius).to_same_geometry();
+    single_surface_solid(surface)
+}
+
+/// Analytic torus with exactly one toroidal face.
+pub fn torus<C, S>(
+    center: Point3,
+    axis: Vector3,
+    major_radius: f64,
+    minor_radius: f64,
+) -> Solid<Point3, C, S>
+where
+    Processor<Torus, Matrix4>: ToSameGeometry<S>,
+{
+    let axis = axis.normalize();
+    let helper = if axis.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
+    };
+    let x = axis.cross(helper).normalize();
+    let y = axis.cross(x).normalize();
+    let transform = Matrix4::from_cols(
+        x.extend(0.0),
+        y.extend(0.0),
+        axis.extend(0.0),
+        center.to_homogeneous(),
+    );
+    let torus = Torus::new(Point3::origin(), major_radius, minor_radius);
+    let surface = Processor::with_transform(torus, transform).to_same_geometry();
+    single_surface_solid(surface)
+}
+
+/// Analytic ellipsoid represented by an affine-scaled unit sphere.
+pub fn ellipsoid<C, S>(center: Point3, rx: f64, ry: f64, rz: f64) -> Solid<Point3, C, S>
+where
+    Processor<Sphere, Matrix4>: ToSameGeometry<S>,
+{
+    let transform = Matrix4::from_cols(
+        Vector4::new(rx, 0.0, 0.0, 0.0),
+        Vector4::new(0.0, ry, 0.0, 0.0),
+        Vector4::new(0.0, 0.0, rz, 0.0),
+        center.to_homogeneous(),
+    );
+    let surface =
+        Processor::with_transform(Sphere::new(Point3::origin(), 1.0), transform).to_same_geometry();
+    single_surface_solid(surface)
+}
+
+/// Exact cone or frustum: one conical face and one or two planar caps.
+pub fn cone<C, S>(
+    base_center: Point3,
+    axis: Vector3,
+    r_bottom: f64,
+    r_top: f64,
+    height: f64,
+) -> Solid<Point3, C, S>
+where
+    C: ParametricCurve3D + BoundedCurve + Cut + Invertible + Transformed<Matrix4>,
+    S: Invertible + Transformed<Matrix4>,
+    Processor<TrimmedCurve<UnitCircle<Point3>>, Matrix4>: ToSameGeometry<C>,
+    Line<Point3>: ToSameGeometry<C>,
+    RevolutionSurface<Curve>: ToSameGeometry<S>,
+    Plane: IncludeCurve<C> + ToSameGeometry<S>,
+{
+    let axis = axis.normalize();
+    let helper = if axis.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
+    };
+    let radial = axis.cross(helper).normalize();
+    let top_center = base_center + axis * height;
+    let start_bottom = base_center + radial * r_bottom;
+    let bottom_wire = circle(start_bottom, base_center, axis, 2);
+    let profile: Curve =
+        ToSameGeometry::<Curve>::to_same_geometry(&Line(start_bottom, top_center + radial * r_top));
+    let mut lateral_surface: S =
+        RevolutionSurface::by_revolution(profile, base_center, axis).to_same_geometry();
+    lateral_surface.invert();
+    let bottom_plane = Plane::new(
+        base_center,
+        base_center + radial,
+        base_center + radial.cross(axis),
+    );
+    let bottom_cap =
+        Face::new_unchecked(vec![bottom_wire.inverse()], bottom_plane.to_same_geometry());
+    let mut lateral_wires = vec![bottom_wire];
+    let mut shell = Shell::from(vec![bottom_cap]);
+    if r_top > TOLERANCE {
+        let start_top = top_center + radial * r_top;
+        let top_wire = circle(start_top, top_center, axis, 2);
+        lateral_wires.push(top_wire.inverse());
+        let top_plane = Plane::new(
+            top_center,
+            top_center + radial,
+            top_center + axis.cross(radial),
+        );
+        shell.push(Face::new_unchecked(
+            vec![top_wire],
+            top_plane.to_same_geometry(),
+        ));
+    }
+    shell.push(Face::new_unchecked(lateral_wires, lateral_surface));
+    Solid::new_unchecked(vec![shell])
+}
+
+fn single_surface_solid<C, S>(surface: S) -> Solid<Point3, C, S> {
+    let face = Face::new_unchecked(Vec::new(), surface);
+    Solid::new_unchecked(vec![Shell::from(vec![face])])
 }
 
 #[cfg(test)]

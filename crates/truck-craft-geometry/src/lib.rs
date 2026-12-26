@@ -86,7 +86,7 @@ pub mod prelude {
     };
     pub use analytic_surface::{
         AnalyticSurfaceKind, HomogeneousExtrusionSurface, SphericalRevolutionSurface,
-        SurfaceParameterAxis, TryIntoAnalyticSurfaceKind,
+        SurfaceParameterAxis, ToroidalSurface, TryIntoAnalyticSurfaceKind,
     };
     pub use base::*;
     pub use bspline_conversion::{
