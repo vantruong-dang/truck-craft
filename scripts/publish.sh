@@ -15,6 +15,10 @@
 # waits/retries on HTTP 429 as well.
 set -euo pipefail
 
+# Published workspace crates depend on sibling versions uploaded seconds ago;
+# bypass the 7-day dependency cooldown for this controlled release sequence.
+export CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE="${CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE:-allow}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$WORKSPACE_ROOT"
