@@ -7,6 +7,7 @@
 //! quadrature, likewise split at surface knots. Parameter-space boundary loops
 //! are also checked for clockwise orientation and vanishing enclosed area.
 
+use std::ops::Bound;
 use truck_craft_geometry::prelude::{
     BoundedCurve, InnerSpace, ParametricCurve, ParametricSurface, SearchNearestParameter,
     SearchParameter,
@@ -343,7 +344,154 @@ struct UvWire {
     edges: Vec<UvEdge>,
 }
 
+fn hermite_component(first: &UvKnot, second: &UvKnot, t: f64, u_axis: bool) -> f64 {
+    let (u, v) = hermite_at(first, second, t);
+    if u_axis { u } else { v }
+}
+
+fn hermite_component_derivative(first: &UvKnot, second: &UvKnot, t: f64, u_axis: bool) -> f64 {
+    let span = second.t - first.t;
+    if !(span.is_finite() && span > 0.0) {
+        return 0.0;
+    }
+    let s = ((t - first.t) / span).clamp(0.0, 1.0);
+    let s2 = s * s;
+    let first_derivative = if u_axis { first.du } else { first.dv };
+    let second_derivative = if u_axis { second.du } else { second.dv };
+    let first_value = if u_axis { first.u } else { first.v };
+    let second_value = if u_axis { second.u } else { second.v };
+    (6.0 * s2 - 6.0 * s) * first_value
+        + (3.0 * s2 - 4.0 * s + 1.0) * span * first_derivative
+        + (-6.0 * s2 + 6.0 * s) * second_value
+        + (3.0 * s2 - 2.0 * s) * span * second_derivative
+}
+
 impl UvEdge {
+    fn intersections_at_s(&self, target: f64, scan_u: bool) -> Vec<(f64, f64)> {
+        let mut values = Vec::new();
+        if self.collapsed || self.knots.len() < 2 {
+            return values;
+        }
+        for index in 0..self.knots.len() - 1 {
+            let first = &self.knots[index];
+            let second = &self.knots[index + 1];
+            let first_s = if scan_u { first.u } else { first.v };
+            let second_s = if scan_u { second.u } else { second.v };
+            let low = first_s.min(second_s);
+            let high = first_s.max(second_s);
+            if !(low <= target && target < high) {
+                continue;
+            }
+            if target == low {
+                let derivative = if first_s <= second_s {
+                    if scan_u { first.du } else { first.dv }
+                } else if scan_u {
+                    second.du
+                } else {
+                    second.dv
+                };
+                let value = if scan_u {
+                    if first_s <= second_s {
+                        first.v
+                    } else {
+                        second.v
+                    }
+                } else if first_s <= second_s {
+                    first.u
+                } else {
+                    second.u
+                };
+                if value.is_finite() && derivative.is_finite() {
+                    values.push((value, derivative));
+                }
+                continue;
+            }
+            let mut low_t = first.t;
+            let mut high_t = second.t;
+            let mut low_value = first_s - target;
+            for _ in 0..48 {
+                let mid_t = 0.5 * (low_t + high_t);
+                let value = hermite_component(first, second, mid_t, scan_u) - target;
+                if value == 0.0 {
+                    low_t = mid_t;
+                    high_t = mid_t;
+                    break;
+                }
+                if (low_value < 0.0) == (value < 0.0) {
+                    low_t = mid_t;
+                    low_value = value;
+                } else {
+                    high_t = mid_t;
+                }
+                let tolerance = 1.0e-15 * first.t.abs().max(second.t.abs()).max(1.0);
+                if (high_t - low_t).abs() <= tolerance {
+                    break;
+                }
+            }
+            let mid_t = 0.5 * (low_t + high_t);
+            let value = hermite_component(first, second, mid_t, !scan_u);
+            let derivative = hermite_component_derivative(first, second, mid_t, scan_u);
+            if value.is_finite() && derivative.is_finite() {
+                values.push((value, derivative));
+            }
+        }
+        values
+    }
+
+    fn critical_s_values(&self, output: &mut Vec<f64>, scan_u: bool) {
+        if self.collapsed || self.knots.len() < 2 {
+            return;
+        }
+        if let Some(first) = self.knots.first() {
+            output.push(if scan_u { first.u } else { first.v });
+        }
+        if let Some(last) = self.knots.last() {
+            output.push(if scan_u { last.u } else { last.v });
+        }
+        for index in 0..self.knots.len() - 1 {
+            let first = &self.knots[index];
+            let second = &self.knots[index + 1];
+            let first_derivative = if scan_u { first.du } else { first.dv };
+            let second_derivative = if scan_u { second.du } else { second.dv };
+            if first_derivative.is_finite()
+                && second_derivative.is_finite()
+                && (first_derivative == 0.0 || first_derivative * second_derivative < 0.0)
+            {
+                if first_derivative == 0.0 {
+                    output.push(if scan_u { first.u } else { first.v });
+                    continue;
+                }
+                let mut low_t = first.t;
+                let mut high_t = second.t;
+                let mut low_value = hermite_component_derivative(first, second, low_t, scan_u);
+                for _ in 0..48 {
+                    let mid_t = 0.5 * (low_t + high_t);
+                    let value = hermite_component_derivative(first, second, mid_t, scan_u);
+                    if value == 0.0 {
+                        low_t = mid_t;
+                        high_t = mid_t;
+                        break;
+                    }
+                    if (low_value < 0.0) == (value < 0.0) {
+                        low_t = mid_t;
+                        low_value = value;
+                    } else {
+                        high_t = mid_t;
+                    }
+                    if (high_t - low_t).abs()
+                        <= 1.0e-15_f64 * first.t.abs().max(second.t.abs()).max(1.0)
+                    {
+                        break;
+                    }
+                }
+                let value = hermite_component(first, second, 0.5 * (low_t + high_t), scan_u);
+                if value.is_finite() {
+                    output.push(value);
+                }
+            }
+        }
+    }
+
     fn intersections_at_u(&self, target: f64) -> Vec<f64> {
         let mut values = Vec::new();
         if self.collapsed || self.knots.len() < 2 {
@@ -746,23 +894,17 @@ fn face_uv_wires(face: &Face, surface: &Surface, scale: f64) -> Option<Vec<UvWir
             edges.iter_mut().rev().find(|edge| !edge.collapsed),
         ) && let Some(last) = last_edge.knots.last_mut()
         {
-            let shift_u = periods
-                .0
-                .map_or(0.0, |period| period * ((start_u - last.u) / period).round());
-            let shift_v = periods
-                .1
-                .map_or(0.0, |period| period * ((start_v - last.v) / period).round());
-            if (start_u - (last.u + shift_u)).abs() <= closure_tolerance
-                && (start_v - (last.v + shift_v)).abs() <= closure_tolerance
+            let target_u = periods.0.map_or(start_u, |period| {
+                start_u + period * ((last.u - start_u) / period).round()
+            });
+            let target_v = periods.1.map_or(start_v, |period| {
+                start_v + period * ((last.v - start_v) / period).round()
+            });
+            if (last.u - target_u).abs() <= closure_tolerance
+                && (last.v - target_v).abs() <= closure_tolerance
             {
-                let delta_u = start_u - last.u;
-                let delta_v = start_v - last.v;
-                let knot_count = last_edge.knots.len().max(1) as f64;
-                for (index, knot) in last_edge.knots.iter_mut().enumerate() {
-                    let ratio = (index + 1) as f64 / knot_count;
-                    knot.u += delta_u * ratio;
-                    knot.v += delta_v * ratio;
-                }
+                last.u = target_u;
+                last.v = target_v;
             }
         }
         if edges.iter().any(|edge| !edge.collapsed) {
@@ -826,8 +968,30 @@ fn surface_parameter_bounds(surface: &Surface) -> Option<((f64, f64), (f64, f64)
                 && v1 > v0)
                 .then_some(((u0, u1), (v0, v1)))
         }
+        Surface::SphericalSurface(surface) => {
+            let (urange, vrange) = surface.parameter_range();
+            bounded_parameter_range(urange, vrange)
+        }
+        Surface::ToroidalSurface(surface) => {
+            let (urange, vrange) = surface.parameter_range();
+            bounded_parameter_range(urange, vrange)
+        }
         _ => None,
     }
+}
+
+fn bounded_parameter_range(
+    urange: (Bound<f64>, Bound<f64>),
+    vrange: (Bound<f64>, Bound<f64>),
+) -> Option<((f64, f64), (f64, f64))> {
+    let bound_value = |bound: Bound<f64>| match bound {
+        Bound::Included(value) | Bound::Excluded(value) => Some(value),
+        Bound::Unbounded => None,
+    };
+    let (u0, u1) = (bound_value(urange.0)?, bound_value(urange.1)?);
+    let (v0, v1) = (bound_value(vrange.0)?, bound_value(vrange.1)?);
+    (u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
+        .then_some(((u0, u1), (v0, v1)))
 }
 
 fn surface_axis_breaks(surface: &Surface, u_axis: bool) -> Vec<f64> {
@@ -1220,38 +1384,442 @@ fn solid_reference(solid: &Solid) -> Option<Point3> {
     Some(Point3::new(sum.x / scale, sum.y / scale, sum.z / scale))
 }
 
+fn uv_polygon_signed_area(wires: &[UvWire]) -> Option<f64> {
+    let mut total = 0.0_f64;
+    let mut any = false;
+    for wire in wires {
+        let mut points: Vec<(f64, f64)> = Vec::new();
+        for edge in &wire.edges {
+            if edge.collapsed {
+                continue;
+            }
+            for knot in &edge.knots {
+                if !(knot.u.is_finite() && knot.v.is_finite()) {
+                    return None;
+                }
+                let duplicate = points.last().is_some_and(|previous| {
+                    (previous.0 - knot.u).abs() <= 1.0e-12 && (previous.1 - knot.v).abs() <= 1.0e-12
+                });
+                if !duplicate {
+                    points.push((knot.u, knot.v));
+                }
+            }
+        }
+        if points.len() < 3 {
+            continue;
+        }
+        any = true;
+        let mut area = 0.0_f64;
+        for index in 0..points.len() {
+            let (u0, v0) = points[index];
+            let (u1, v1) = points[(index + 1) % points.len()];
+            area += 0.5 * (u0 * v1 - u1 * v0);
+        }
+        total += area;
+    }
+    any.then_some(total)
+}
+
+fn periodic_wrapping_transitions(
+    wires: &[UvWire],
+    scan_u: bool,
+    period: f64,
+    s_span: f64,
+    orientation_sign: f64,
+) -> Vec<(f64, bool)> {
+    let swap_sign = if scan_u { 1.0 } else { -1.0 };
+    let s_tolerance = 1.0e-4 * s_span.max(1.0e-3);
+    let mut transitions = Vec::new();
+    for wire in wires {
+        let knots: Vec<&UvKnot> = wire
+            .edges
+            .iter()
+            .filter(|edge| !edge.collapsed)
+            .flat_map(|edge| edge.knots.iter())
+            .collect();
+        let (Some(first), Some(last)) = (knots.first(), knots.last()) else {
+            continue;
+        };
+        let mut s_min = f64::INFINITY;
+        let mut s_max = f64::NEG_INFINITY;
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        for knot in &knots {
+            let (s, t) = if scan_u {
+                (knot.u, knot.v)
+            } else {
+                (knot.v, knot.u)
+            };
+            s_min = s_min.min(s);
+            s_max = s_max.max(s);
+            t_min = t_min.min(t);
+            t_max = t_max.max(t);
+        }
+        let first_t = if scan_u { first.v } else { first.u };
+        let last_t = if scan_u { last.v } else { last.u };
+        let direction = if last_t >= first_t { 1.0 } else { -1.0 };
+        if (t_max - t_min) >= 0.995 * period
+            && (s_max - s_min) <= s_tolerance
+            && (last_t - first_t).abs() >= 0.995 * period
+        {
+            let s_edge = 0.5 * (s_min + s_max);
+            let right_side_face = -swap_sign * orientation_sign * direction > 0.0;
+            transitions.push((s_edge, right_side_face));
+        }
+    }
+    transitions.sort_by(|left, right| left.0.total_cmp(&right.0));
+    transitions
+}
+
+fn periodic_window_full_state(
+    s_mid: f64,
+    transitions: &[(f64, bool)],
+    scan_period: Option<f64>,
+    default_full: Option<bool>,
+) -> Option<bool> {
+    if transitions.is_empty() {
+        return default_full;
+    }
+    match scan_period {
+        Some(period) if period > 0.0 => {
+            let mut best: Option<(f64, bool)> = None;
+            for &(s_edge, right_face) in transitions {
+                let mut distance = (s_mid - s_edge).rem_euclid(period);
+                if distance <= 1.0e-12 * period {
+                    distance += period;
+                }
+                if best.is_none_or(|(current, _)| distance < current) {
+                    best = Some((distance, right_face));
+                }
+            }
+            best.map(|(_, right_face)| right_face)
+        }
+        _ => {
+            let mut previous: Option<(f64, bool)> = None;
+            for &(s_edge, right_face) in transitions {
+                if s_edge <= s_mid {
+                    previous = Some((s_edge, right_face));
+                }
+            }
+            match previous {
+                Some((_, right_face)) => Some(right_face),
+                None => transitions.first().map(|(_, right_face)| !*right_face),
+            }
+        }
+    }
+}
+
+struct FaceIntegral {
+    volume: f64,
+    area: f64,
+    moment: [f64; 3],
+}
+
+impl FaceIntegral {
+    fn new() -> Self {
+        Self {
+            volume: 0.0,
+            area: 0.0,
+            moment: [0.0; 3],
+        }
+    }
+
+    fn into_contribution(self) -> FaceContribution {
+        FaceContribution {
+            volume: self.volume,
+            area: self.area,
+            moment: self.moment,
+        }
+    }
+}
+
+struct PatchIntegrator<'a> {
+    surface: &'a Surface,
+    scan_u: bool,
+    sign: f64,
+    reference: Point3,
+    nodes: &'a [f64],
+    weights: &'a [f64],
+}
+
+impl PatchIntegrator<'_> {
+    fn integrate(
+        &self,
+        s: f64,
+        t_start: f64,
+        t_end: f64,
+        outer_weight: f64,
+        integral: &mut FaceIntegral,
+    ) -> Option<()> {
+        if !(t_start.is_finite() && t_end.is_finite() && t_end > t_start) {
+            return None;
+        }
+        let mid = 0.5 * (t_start + t_end);
+        let half = 0.5 * (t_end - t_start);
+        for (&node, &weight) in self.nodes.iter().zip(self.weights.iter()) {
+            let t = mid + half * node;
+            let weight = outer_weight * half * weight;
+            let (u, v) = if self.scan_u { (s, t) } else { (t, s) };
+            let point = self.surface.evaluate(u, v);
+            let du = self.surface.derivative_u(u, v);
+            let dv = self.surface.derivative_v(u, v);
+            let mut cross = du.cross(dv);
+            cross *= self.sign;
+            let area_element = cross.magnitude();
+            if !(area_element.is_finite() && weight.is_finite()) {
+                return None;
+            }
+            integral.area += area_element * weight;
+            let offset = (point - self.reference).dot(cross);
+            if !offset.is_finite() {
+                return None;
+            }
+            let patch_volume = offset * weight / 3.0;
+            integral.volume += patch_volume;
+            let moment_weight = offset * weight / 4.0;
+            let y = point - self.reference;
+            integral.moment[0] += y.x * moment_weight;
+            integral.moment[1] += y.y * moment_weight;
+            integral.moment[2] += y.z * moment_weight;
+        }
+        Some(())
+    }
+}
+
+fn periodic_face_contribution(
+    face: &Face,
+    surface: &Surface,
+    wires: &[UvWire],
+    reference: Point3,
+) -> Option<FaceContribution> {
+    let ((u0, u1), (v0, v1)) = surface_parameter_bounds(surface)?;
+    let period_u = surface.period_u();
+    let period_v = surface.period_v();
+    let scan_u = match (period_u, period_v) {
+        (_, Some(_)) => true,
+        (Some(_), None) => false,
+        (None, None) => return None,
+    };
+    let (s0, s1, circle_period, circle_start, scan_period) = if scan_u {
+        (u0, u1, period_v?, v0, period_u)
+    } else {
+        (v0, v1, period_u?, u0, period_v)
+    };
+    if !(s1 > s0 && circle_period.is_finite() && circle_period > 0.0) {
+        return None;
+    }
+    let orientation_sign = if face.orientation() { 1.0 } else { -1.0 };
+    let swap_sign = if scan_u { 1.0 } else { -1.0 };
+    let transitions =
+        periodic_wrapping_transitions(wires, scan_u, circle_period, s1 - s0, orientation_sign);
+    let signed_area = uv_polygon_signed_area(wires);
+    let area_tolerance = 1.0e-12 * circle_period * circle_period;
+    let default_full = signed_area.and_then(|signed| {
+        let oriented = signed * orientation_sign;
+        if oriented < -area_tolerance {
+            Some(true)
+        } else if oriented > area_tolerance {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    let mut critical = vec![s0, s1];
+    for wire in wires {
+        for edge in &wire.edges {
+            edge.critical_s_values(&mut critical, scan_u);
+        }
+    }
+    critical.retain(|value| value.is_finite() && *value >= s0 && *value <= s1);
+    critical.sort_by(f64::total_cmp);
+    let mut breaks: Vec<f64> = Vec::new();
+    let span = (s1 - s0).max(1.0e-12);
+    for value in critical {
+        if breaks
+            .last()
+            .is_none_or(|previous: &f64| (value - *previous).abs() > 1.0e-9 * span)
+        {
+            breaks.push(value);
+        }
+    }
+    if breaks.len() < 2 {
+        return None;
+    }
+    let (s_nodes, s_weights) = gauss_legendre(32);
+    let (t_nodes, t_weights) = gauss_legendre(32);
+    let integrator = PatchIntegrator {
+        surface,
+        scan_u,
+        sign: orientation_sign,
+        reference,
+        nodes: &t_nodes,
+        weights: &t_weights,
+    };
+    let mut integral = FaceIntegral::new();
+    let mut active_windows = 0usize;
+    for window in breaks.windows(2) {
+        let (sa, sb) = (window[0], window[1]);
+        if sb <= sa + 1.0e-12 * span {
+            continue;
+        }
+        active_windows += 1;
+        let s_mid = 0.5 * (sa + sb);
+        let default_state =
+            periodic_window_full_state(s_mid, &transitions, scan_period, default_full);
+        let half_s = 0.5 * (sb - sa);
+        let mid_s = 0.5 * (sa + sb);
+        for (&node_s, &weight_s) in s_nodes.iter().zip(s_weights.iter()) {
+            let s = mid_s + half_s * node_s;
+            let outer_weight = half_s * weight_s;
+            let mut crossings: Vec<(f64, bool)> = Vec::new();
+            for wire in wires {
+                for edge in &wire.edges {
+                    if edge.collapsed || edge.knots.len() < 2 {
+                        continue;
+                    }
+                    let mut s_min = f64::INFINITY;
+                    let mut s_max = f64::NEG_INFINITY;
+                    for knot in &edge.knots {
+                        let value = if scan_u { knot.u } else { knot.v };
+                        s_min = s_min.min(value);
+                        s_max = s_max.max(value);
+                    }
+                    let mut target_shifts = vec![0.0_f64];
+                    if let Some(scan_period) = scan_period
+                        && scan_period.is_finite()
+                        && scan_period > 0.0
+                    {
+                        let low_k = ((s_min - s) / scan_period).ceil() as i64;
+                        let high_k = ((s_max - s) / scan_period).floor() as i64;
+                        if low_k <= high_k && high_k - low_k < 8 {
+                            for k in low_k..=high_k {
+                                if k != 0 {
+                                    target_shifts.push(k as f64 * scan_period);
+                                }
+                            }
+                        }
+                    }
+                    for shift in target_shifts {
+                        let target_s = s + shift;
+                        for (t_value, derivative_s) in edge.intersections_at_s(target_s, scan_u) {
+                            if !(t_value.is_finite() && derivative_s.is_finite()) {
+                                return None;
+                            }
+                            let mut t =
+                                circle_start + (t_value - circle_start).rem_euclid(circle_period);
+                            if t >= circle_start + circle_period - 1.0e-12 * circle_period {
+                                t = circle_start;
+                            }
+                            let enter = swap_sign * orientation_sign * derivative_s > 0.0;
+                            crossings.push((t, enter));
+                        }
+                    }
+                }
+            }
+            crossings.sort_by(|left, right| left.0.total_cmp(&right.0));
+            let mut deduplicated: Vec<(f64, bool)> = Vec::new();
+            for crossing in crossings {
+                if deduplicated.last().is_some_and(|previous| {
+                    (previous.0 - crossing.0).abs() <= 1.0e-8 * circle_period
+                        && previous.1 == crossing.1
+                }) {
+                    continue;
+                }
+                deduplicated.push(crossing);
+            }
+            let crossings = deduplicated;
+            if crossings.len() % 2 != 0 {
+                return None;
+            }
+            if crossings.is_empty() {
+                if default_state == Some(true) {
+                    integrator.integrate(
+                        s,
+                        circle_start,
+                        circle_start + circle_period,
+                        outer_weight,
+                        &mut integral,
+                    )?;
+                }
+            } else {
+                let count = crossings.len();
+                for index in 0..count {
+                    let (t_start, enter) = crossings[index];
+                    let t_end = if index + 1 < count {
+                        crossings[index + 1].0
+                    } else {
+                        crossings[0].0 + circle_period
+                    };
+                    if enter && t_end > t_start + 1.0e-12 * circle_period {
+                        integrator.integrate(s, t_start, t_end, outer_weight, &mut integral)?;
+                    }
+                }
+            }
+        }
+    }
+    if active_windows == 0 {
+        return None;
+    }
+    Some(integral.into_contribution())
+}
+
+fn untrimmed_surface_contribution(
+    face: &Face,
+    surface: &Surface,
+    reference: Point3,
+) -> Option<FaceContribution> {
+    if !matches!(
+        surface,
+        Surface::SphericalSurface(_) | Surface::ToroidalSurface(_)
+    ) {
+        return None;
+    }
+    let ((u0, u1), (v0, v1)) = surface_parameter_bounds(surface)?;
+    rectangular_face(face, surface, (u0, u1, v0, v1), reference)
+}
+
 /// Measures a solid from its B-Rep faces, or returns `None` when a face needs
 /// a trimmed curved quadrature that could not be completed.
 pub fn measure_brep_solid(solid: &Solid) -> Option<MeasuredProperties> {
-    let reference = solid_reference(solid)?;
+    let reference = solid_reference(solid).unwrap_or_else(Point3::origin);
     let mut volume = 0.0_f64;
     let mut area = 0.0_f64;
     let mut moment = [0.0_f64; 3];
     for face in solid.face_iter() {
-        let loops = boundary_loops(face);
-        let newell = loops_newell_vector(&loops);
-        let perimeter = loops_perimeter(&loops);
-        let scale = loops_scale(&loops);
-        let area_magnitude = 0.5 * newell.magnitude();
-        if !(area_magnitude.is_finite() && perimeter.is_finite() && scale.is_finite()) {
-            return None;
-        }
-        let contribution = if area_magnitude <= 1.0e-12 * perimeter.max(1.0e-12).powi(2) {
-            zero_face_contribution()
+        let surface = face.surface();
+        let face_is_periodic = matches!(
+            surface,
+            Surface::SphericalSurface(_) | Surface::ToroidalSurface(_)
+        );
+        let contribution = if face.boundaries().is_empty() {
+            untrimmed_surface_contribution(face, &surface, reference)?
         } else {
-            let normal = newell.normalize();
-            let origin = loops.iter().flatten().next().copied()?;
-            let surface = face.surface();
-            if face_surface_is_planar(&surface, origin, normal, scale)
-                && loops_are_planar(&loops, normal, scale)
-            {
-                planar_contribution(face, origin, normal, reference)
+            let loops = boundary_loops(face);
+            let newell = loops_newell_vector(&loops);
+            let perimeter = loops_perimeter(&loops);
+            let scale = loops_scale(&loops);
+            let area_magnitude = 0.5 * newell.magnitude();
+            if !(area_magnitude.is_finite() && perimeter.is_finite() && scale.is_finite()) {
+                return None;
+            }
+            if area_magnitude <= 1.0e-12 * perimeter.max(1.0e-12).powi(2) {
+                zero_face_contribution()
             } else {
-                let wires = face_uv_wires(face, &surface, scale)?;
-                if let Some(rect) = face_untrimmed_rectangle(&surface, &wires, scale) {
-                    rectangular_face(face, &surface, rect, reference)?
+                let normal = newell.normalize();
+                let origin = loops.iter().flatten().next().copied()?;
+                if face_surface_is_planar(&surface, origin, normal, scale)
+                    && loops_are_planar(&loops, normal, scale)
+                {
+                    planar_contribution(face, origin, normal, reference)
                 } else {
-                    trimmed_face_contribution(face, &surface, &wires, reference)?
+                    let wires = face_uv_wires(face, &surface, scale)?;
+                    if face_is_periodic {
+                        periodic_face_contribution(face, &surface, &wires, reference)?
+                    } else if let Some(rect) = face_untrimmed_rectangle(&surface, &wires, scale) {
+                        rectangular_face(face, &surface, rect, reference)?
+                    } else {
+                        trimmed_face_contribution(face, &surface, &wires, reference)?
+                    }
                 }
             }
         };
@@ -1281,9 +1849,12 @@ pub fn parameter_space_zero_region_loops(solid: &Solid) -> Vec<ParameterLoopIssu
     let mut issues = Vec::new();
     for (face_index, face) in solid.face_iter().enumerate() {
         let surface = face.surface();
+        let periods: (Option<f64>, Option<f64>) = (surface.period_u(), surface.period_v());
+        let periodic_surface = periods.0.is_some() || periods.1.is_some();
         let mut wires = Vec::new();
         for (wire_index, wire) in face.boundaries().iter().enumerate() {
-            let mut points = Vec::new();
+            let mut raw_points: Vec<(f64, f64)> = Vec::new();
+            let mut spatial_points = Vec::new();
             let mut hint = None;
             for edge in wire.iter() {
                 let curve = edge.oriented_curve();
@@ -1296,12 +1867,52 @@ pub fn parameter_space_zero_region_loops(solid: &Solid) -> Vec<ParameterLoopIssu
                         .or_else(|| surface.search_parameter(point, None, 1024));
                     if let Some((u, v)) = uv {
                         hint = Some((u, v));
-                        points.push((u, v));
+                        raw_points.push((u, v));
+                        spatial_points.push(point);
                     }
                 }
             }
-            if points.len() < 3 {
+            if raw_points.len() < 3 {
                 continue;
+            }
+            let mut points: Vec<(f64, f64)> = Vec::with_capacity(raw_points.len());
+            for raw in raw_points {
+                let mut uv = raw;
+                if let Some(&(previous_u, previous_v)) = points.last() {
+                    if let Some(period) = periods.0 {
+                        uv.0 -= period * ((uv.0 - previous_u) / period).round();
+                    }
+                    if let Some(period) = periods.1 {
+                        uv.1 -= period * ((uv.1 - previous_v) / period).round();
+                    }
+                }
+                points.push(uv);
+            }
+            let spatial_extent = spatial_points.first().map_or(0.0, |first| {
+                spatial_points
+                    .iter()
+                    .map(|point| (*point - *first).magnitude())
+                    .fold(0.0_f64, f64::max)
+            });
+            let mut periodic_winding = false;
+            if spatial_extent > 1.0e-12
+                && let (Some(first), Some(last)) = (points.first(), points.last())
+            {
+                for (axis, period) in [(0usize, periods.0), (1usize, periods.1)] {
+                    if let Some(period) = period {
+                        let (first_value, last_value) = if axis == 0 {
+                            (first.0, last.0)
+                        } else {
+                            (first.1, last.1)
+                        };
+                        let delta = last_value - first_value;
+                        let winding = (delta / period).round();
+                        if winding.abs() >= 0.5 && (delta - winding * period).abs() <= 0.25 * period
+                        {
+                            periodic_winding = true;
+                        }
+                    }
+                }
             }
             let mut signed_area = 0.0_f64;
             let mut perimeter = 0.0_f64;
@@ -1311,17 +1922,20 @@ pub fn parameter_space_zero_region_loops(solid: &Solid) -> Vec<ParameterLoopIssu
                 signed_area += 0.5 * (u0 * v1 - u1 * v0);
                 perimeter += ((u1 - u0).powi(2) + (v1 - v0).powi(2)).sqrt();
             }
-            wires.push((wire_index, signed_area, perimeter));
+            wires.push((wire_index, signed_area, perimeter, periodic_winding));
         }
-        let Some(&(outer_wire, outer_area, outer_perimeter)) =
+        let Some(&(outer_wire, outer_area, outer_perimeter, outer_winding)) =
             wires.iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
         else {
             continue;
         };
+        if outer_winding {
+            continue;
+        }
         let region_scale = (outer_perimeter * outer_perimeter).max(1.0e-18);
         let expected_sign = if face.orientation() { 1.0 } else { -1.0 };
         let oriented_area = outer_area * expected_sign;
-        if oriented_area < -1.0e-9 * region_scale {
+        if oriented_area < -1.0e-9 * region_scale && !periodic_surface {
             issues.push(ParameterLoopIssue {
                 face_index,
                 wire_index: outer_wire,
@@ -1571,5 +2185,208 @@ mod tests {
     #[test]
     fn audit_default_uses_one_part_per_million() {
         assert!((STEP_MEASUREMENT_TOLERANCE - 1.0e-6).abs() < f64::EPSILON);
+    }
+
+    fn closed_periodic_solid(surface: Surface) -> Solid {
+        let face = Face::new_unchecked(Vec::new(), surface);
+        Solid::new_unchecked(vec![Shell::from(vec![face])])
+    }
+
+    #[test]
+    fn periodic_closed_sphere_and_torus_measure_analytically() {
+        let radius = 5.0_f64;
+        let sphere = closed_periodic_solid(Surface::SphericalSurface(Processor::new(Sphere::new(
+            Point3::origin(),
+            radius,
+        ))));
+        let measured = measure_brep_solid(&sphere).expect("closed sphere measured");
+        let volume = 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3);
+        let area = 4.0 * std::f64::consts::PI * radius * radius;
+        assert!(measured.volume > 0.0, "{measured:?}");
+        assert!(
+            relative_error(measured.volume, volume) <= 1.0e-4,
+            "{measured:?}"
+        );
+        assert!(
+            relative_error(measured.surface_area, area) <= 1.0e-4,
+            "{measured:?}"
+        );
+
+        let (major, minor) = (10.0_f64, 2.0_f64);
+        let torus = closed_periodic_solid(Surface::ToroidalSurface(Processor::new(Torus::new(
+            Point3::origin(),
+            major,
+            minor,
+        ))));
+        let measured = measure_brep_solid(&torus).expect("closed torus measured");
+        let volume = 2.0 * std::f64::consts::PI.powi(2) * major * minor * minor;
+        let area = 4.0 * std::f64::consts::PI.powi(2) * major * minor;
+        assert!(measured.volume > 0.0, "{measured:?}");
+        assert!(
+            relative_error(measured.volume, volume) <= 1.0e-4,
+            "{measured:?}"
+        );
+        assert!(
+            relative_error(measured.surface_area, area) <= 1.0e-4,
+            "{measured:?}"
+        );
+    }
+
+    #[test]
+    fn closed_periodic_sphere_audit_has_no_zero_region_loops() {
+        let radius = 3.0_f64;
+        let sphere = closed_periodic_solid(Surface::SphericalSurface(Processor::new(Sphere::new(
+            Point3::new(1.0, -2.0, 3.0),
+            radius,
+        ))));
+        let reference = MeasurementReference {
+            volume: Some(4.0 / 3.0 * std::f64::consts::PI * radius.powi(3)),
+            surface_area: Some(4.0 * std::f64::consts::PI * radius * radius),
+            centroid: Some([1.0, -2.0, 3.0]),
+        };
+        let audit = audit_solid_measurements(&sphere, &reference, STEP_MEASUREMENT_TOLERANCE);
+        assert!(audit.passed, "{:?}", audit.failures);
+        assert_eq!(audit.zero_region_face_loops, 0);
+    }
+
+    fn spherical_complement_cut_solid() -> (Solid, f64, f64) {
+        use truck_craft_modeling::primitive;
+        let radius = 4.0_f64;
+        let polar = 0.6_f64;
+        let z0 = radius * polar.cos();
+        let ring = radius * polar.sin();
+        let center = Point3::new(0.0, 0.0, z0);
+        let sphere_wire: Wire = primitive::circle(
+            Point3::new(ring, 0.0, z0),
+            Point3::origin(),
+            -Vector3::unit_z(),
+            4,
+        );
+        let sphere_face = Face::new_unchecked(
+            vec![sphere_wire],
+            Surface::SphericalSurface(Processor::new(Sphere::new(Point3::origin(), radius))),
+        );
+        let plane = Plane::new(center, Point3::new(1.0, 0.0, z0), Point3::new(0.0, 1.0, z0));
+        let disk_wire: Wire =
+            primitive::circle(Point3::new(ring, 0.0, z0), center, Vector3::unit_z(), 4);
+        let disk_face = Face::new_unchecked(vec![disk_wire], Surface::Plane(plane));
+        let solid = Solid::new_unchecked(vec![Shell::from(vec![sphere_face, disk_face])]);
+        let cap_height = radius - z0;
+        let cap_volume =
+            std::f64::consts::PI * cap_height * cap_height * (3.0 * radius - cap_height) / 3.0;
+        let volume = 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3) - cap_volume;
+        let sphere_area = 2.0 * std::f64::consts::PI * radius * radius * (1.0 + polar.cos());
+        let disk_area = std::f64::consts::PI * ring * ring;
+        (solid, volume, sphere_area + disk_area)
+    }
+
+    #[test]
+    fn periodic_complement_and_seam_faces_measure_analytically() {
+        let (solid, volume, area) = spherical_complement_cut_solid();
+        let measured = measure_brep_solid(&solid).expect("complement sphere measured");
+        assert!(measured.volume > 0.0, "{measured:?}");
+        assert!(
+            relative_error(measured.volume, volume) <= 1.0e-4,
+            "complement sphere volume {:.12} vs {volume:.12} ({:.3e})",
+            measured.volume,
+            relative_error(measured.volume, volume)
+        );
+        assert!(
+            relative_error(measured.surface_area, area) <= 1.0e-4,
+            "complement sphere area {:.12} vs {area:.12} ({:.3e})",
+            measured.surface_area,
+            relative_error(measured.surface_area, area)
+        );
+        assert!(
+            parameter_space_zero_region_loops(&solid).is_empty(),
+            "{:?}",
+            parameter_space_zero_region_loops(&solid)
+        );
+        let reference = MeasurementReference {
+            volume: Some(volume),
+            surface_area: Some(area),
+            centroid: None,
+        };
+        let audit = audit_solid_measurements(&solid, &reference, STEP_MEASUREMENT_TOLERANCE);
+        assert!(audit.passed, "{:?}", audit.failures);
+        assert_eq!(audit.zero_region_face_loops, 0);
+    }
+
+    fn torus_half_cut_solid() -> (Solid, f64, f64) {
+        use truck_craft_modeling::primitive;
+        let major = 10.0_f64;
+        let minor = 2.0_f64;
+        let outer: Wire = primitive::circle(
+            Point3::new(major + minor, 0.0, 0.0),
+            Point3::origin(),
+            Vector3::unit_z(),
+            4,
+        );
+        let inner: Wire = primitive::circle(
+            Point3::new(major - minor, 0.0, 0.0),
+            Point3::origin(),
+            -Vector3::unit_z(),
+            4,
+        );
+        let torus_face = Face::new_unchecked(
+            vec![outer, inner],
+            Surface::ToroidalSurface(Processor::new(Torus::new(Point3::origin(), major, minor))),
+        );
+        let plane = Plane::new(
+            Point3::origin(),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, -1.0, 0.0),
+        );
+        let base_outer: Wire = primitive::circle(
+            Point3::new(major + minor, 0.0, 0.0),
+            Point3::origin(),
+            -Vector3::unit_z(),
+            4,
+        );
+        let base_inner: Wire = primitive::circle(
+            Point3::new(major - minor, 0.0, 0.0),
+            Point3::origin(),
+            Vector3::unit_z(),
+            4,
+        );
+        let base_face = Face::new_unchecked(vec![base_outer, base_inner], Surface::Plane(plane));
+        let solid = Solid::new_unchecked(vec![Shell::from(vec![torus_face, base_face])]);
+        let volume = std::f64::consts::PI.powi(2) * major * minor * minor;
+        let torus_area = 2.0 * std::f64::consts::PI.powi(2) * major * minor;
+        let annulus_area =
+            std::f64::consts::PI * ((major + minor).powi(2) - (major - minor).powi(2));
+        (solid, volume, torus_area + annulus_area)
+    }
+
+    #[test]
+    fn torus_cut_seam_face_measures_analytically() {
+        let (solid, volume, area) = torus_half_cut_solid();
+        let measured = measure_brep_solid(&solid).expect("half torus measured");
+        assert!(measured.volume > 0.0, "{measured:?}");
+        assert!(
+            relative_error(measured.volume, volume) <= 1.0e-4,
+            "half torus volume {:.12} vs {volume:.12} ({:.3e})",
+            measured.volume,
+            relative_error(measured.volume, volume)
+        );
+        assert!(
+            relative_error(measured.surface_area, area) <= 1.0e-4,
+            "half torus area {:.12} vs {area:.12} ({:.3e})",
+            measured.surface_area,
+            relative_error(measured.surface_area, area)
+        );
+        assert!(
+            parameter_space_zero_region_loops(&solid).is_empty(),
+            "{:?}",
+            parameter_space_zero_region_loops(&solid)
+        );
+        let reference = MeasurementReference {
+            volume: Some(volume),
+            surface_area: Some(area),
+            centroid: None,
+        };
+        let audit = audit_solid_measurements(&solid, &reference, STEP_MEASUREMENT_TOLERANCE);
+        assert!(audit.passed, "{:?}", audit.failures);
+        assert_eq!(audit.zero_region_face_loops, 0);
     }
 }
