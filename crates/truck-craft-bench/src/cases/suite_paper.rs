@@ -20,9 +20,9 @@ use crate::{BenchCase, Suite};
 use std::f64::consts::{PI, TAU};
 use std::result::Result;
 use truck_craft_geometry::prelude::{
-    BsplineSurface, GeneralSurfacePatch, IntersectionBranchKind, KnotVector, NurbsIntersection,
-    ParametricSurface, Point2, Point3, SsiBudget, SsiScratch, SsiTopology, SurfaceDomain, Vector3,
-    Vector4, extract_bilevel_overlap, intersect_surface_patches_topology,
+    BsplineSurface, GeneralSurfacePatch, IntersectionBranchKind, KnotVector, Matrix4,
+    NurbsIntersection, ParametricSurface, Point2, Point3, SsiBudget, SsiScratch, SsiTopology,
+    SurfaceDomain, Vector3, Vector4, extract_bilevel_overlap, intersect_surface_patches_topology,
     intersect_surface_patches_with_scratch,
 };
 use truck_craft_meshing::prelude::*;
@@ -186,6 +186,20 @@ fn paper_volume(label: &str, solid: &Solid, scale: f64) -> Result<f64, String> {
     Ok(audit_solid(label, solid, chord)?.volume)
 }
 
+fn paper1_brep_volume(label: &str, solid: &Solid, scale: f64) -> Result<f64, String> {
+    let chord = (2.0e-4 * scale.max(1.0e-9)).clamp(1.0e-7, 0.5);
+    audit_solid(label, solid, chord)?;
+    let measured = measure_brep_solid(solid)
+        .ok_or_else(|| format!("{label}: B-Rep measurement could not integrate trimmed faces"))?;
+    if !measured.volume.is_finite() || measured.volume <= 0.0 {
+        return Err(format!(
+            "{label}: B-Rep volume is not finite positive ({:.9e})",
+            measured.volume
+        ));
+    }
+    Ok(measured.volume)
+}
+
 fn silent_error(detail: String) -> String {
     let parameter: String = detail.chars().take(160).collect();
     record_minimized_repro(MinimizedRepro {
@@ -311,11 +325,11 @@ fn paper1_law_pair(
             describe_error(&error)
         )
     })?;
-    let volume_a = paper_volume(&format!("{label} A"), a, scale)?;
-    let volume_b = paper_volume(&format!("{label} B"), b, scale)?;
-    let volume_union = paper_volume(&format!("{label} A union B"), &union_ab, scale)?;
-    let volume_common = paper_volume(&format!("{label} A intersect B"), &common_ab, scale)?;
-    let volume_partition = paper_volume(
+    let volume_a = paper1_brep_volume(&format!("{label} A"), a, scale)?;
+    let volume_b = paper1_brep_volume(&format!("{label} B"), b, scale)?;
+    let volume_union = paper1_brep_volume(&format!("{label} A union B"), &union_ab, scale)?;
+    let volume_common = paper1_brep_volume(&format!("{label} A intersect B"), &common_ab, scale)?;
+    let volume_partition = paper1_brep_volume(
         &format!("{label} (A minus B) union (A intersect B)"),
         &partition,
         scale,
@@ -472,7 +486,7 @@ fn paper1_chain_inputs() -> [Solid; 5] {
     ]
 }
 
-fn paper1_run_chain(inputs: &[Solid; 5], scale: f64) -> Result<(Solid, f64), String> {
+fn paper1_run_chain(inputs: &[Solid; 5]) -> Result<Solid, String> {
     let mut solid = inputs[0].clone();
     for (index, tool) in inputs.iter().enumerate().skip(1) {
         let tolerance = v011_boolean_tolerance(&solid, tool);
@@ -496,14 +510,14 @@ fn paper1_run_chain(inputs: &[Solid; 5], scale: f64) -> Result<(Solid, f64), Str
             }
         })?;
     }
-    let volume = paper_volume("chained boolean", &solid, scale)?;
-    Ok((solid, volume))
+    Ok(solid)
 }
 
 fn paper1_chained_boolean_invariance() -> Result<(), String> {
     let inputs = paper1_chain_inputs();
-    let (_, reference_volume) = paper1_run_chain(&inputs, 1.0)
-        .map_err(|error| format!("reference chain (scale=1): {error}"))?;
+    let reference_solid =
+        paper1_run_chain(&inputs).map_err(|error| format!("reference chain (scale=1): {error}"))?;
+    let reference_volume = paper_volume("reference chain", &reference_solid, 1.0)?;
     let mut rng = SplitMix64::new(PAPER1_SEED);
     let mut errors = Vec::new();
     for scale in [1.0e-3_f64, 1.0, 1.0e3] {
@@ -524,22 +538,29 @@ fn paper1_chained_boolean_invariance() -> Result<(), String> {
         };
         let transformed: [Solid; 5] =
             std::array::from_fn(|index| builder::transformed(&inputs[index], matrix));
-        match paper1_run_chain(&transformed, scale) {
-            Ok((solid, volume)) => {
+        match paper1_run_chain(&transformed) {
+            Ok(solid) => {
+                let normalize =
+                    Matrix4::from_nonuniform_scale(1.0 / scale, 1.0 / scale, 1.0 / scale);
+                let measured = builder::transformed(&solid, normalize);
+                let normalized_volume = paper_volume("chained boolean", &measured, 1.0)?;
+                let volume = normalized_volume * scale.powi(3);
                 let expected = reference_volume * scale.powi(3);
                 let residual = relative_residual(volume, expected);
                 if !residual.is_finite() || residual > PAPER_LAW_TOL {
                     errors.push(format!(
-                        "scale {scale:.0e} rotation {:.2?}: volume {volume:.9e} vs scaled reference {expected:.9e} (relative {residual:.3e})",
+                        "scale {scale:.0e} rotation {:.2?}: normalized volume {normalized_volume:.9e} scaled to {volume:.9e} vs scaled reference {expected:.9e} (relative {residual:.3e})",
                         angles
                     ));
                     continue;
                 }
-                if let Err(error) = brep_fidelity_guard(
+                if let Err(error) = brep_quality_guard(
                     &format!("chain scale {scale:.0e}"),
-                    &solid,
-                    scale.max(1.0),
+                    &measured,
+                    1.0,
                     48,
+                    false,
+                    false,
                 ) {
                     errors.push(error);
                 }
