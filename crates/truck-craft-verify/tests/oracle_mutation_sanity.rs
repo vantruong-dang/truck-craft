@@ -6,7 +6,8 @@ use truck_craft_verify::{
     BoundaryCandidate, FailureTriage, METAMORPHIC_EULER_DEGREES, MeasurementReference,
     MetamorphicTransform, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, antipodal_winding_report,
     audit_fail_closed_sweep, audit_fillet_c1_tangency, audit_measurements, audit_winding_purity,
-    measure_triangle_mesh, zero_area_face_count,
+    measure_triangle_mesh, shared_edge_watertightness, unmatched_triangle_edge_count,
+    zero_area_face_count,
 };
 
 fn cube_mesh() -> TriangleMesh {
@@ -258,4 +259,46 @@ fn mutation_09_broken_fillet_tangency_is_caught() {
     assert_eq!(report.edges, 1);
     assert!(report.violating_edges > 0, "{report:?}");
     assert!(report.max_angle_radians > 0.1, "{report:?}");
+}
+
+#[test]
+fn mutation_10_unwelded_periodic_seam_is_caught() {
+    let base = cube_mesh();
+    assert!(
+        shared_edge_watertightness(&base, 1.0e-9).is_watertight(),
+        "clean cube must be watertight"
+    );
+    let mut mutant = base.clone();
+    let seam = [[1, 2, 6, 5], [8, 9, 10, 11]];
+    let mut remap = [0usize; 12];
+    remap
+        .iter_mut()
+        .enumerate()
+        .for_each(|(index, slot)| *slot = index);
+    seam[0]
+        .iter()
+        .zip(seam[1].iter())
+        .for_each(|(&old, &new)| remap[old] = new);
+    let seam_vertices = [
+        base.vertices[1],
+        base.vertices[2],
+        base.vertices[6],
+        base.vertices[5],
+    ];
+    mutant.vertices.extend(seam_vertices);
+    for triangle in mutant.triangles.iter_mut().skip(6).take(2) {
+        triangle
+            .iter_mut()
+            .for_each(|vertex| *vertex = remap[*vertex]);
+    }
+    let report = shared_edge_watertightness(&mutant, 1.0e-9);
+    assert!(
+        !report.is_watertight(),
+        "unwelded seam must be open: {report:?}"
+    );
+    assert!(
+        report.open_boundary_edges >= 4,
+        "seam must expose open boundary edges: {report:?}"
+    );
+    assert!(unmatched_triangle_edge_count(&mutant) > 0);
 }
