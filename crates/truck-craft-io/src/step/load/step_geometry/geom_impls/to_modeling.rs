@@ -338,6 +338,13 @@ impl TryFrom<&Surface> for ModelingSurface {
                     )
                 },
             ))),
+            Surface::SweepSurface(SweepSurface::RevolutionSurface(surface)) => {
+                let curve = ModelingCurve::try_from(surface.entity().entity_curve())?;
+                let mapped = surface.map_ref(|revolution| {
+                    RevolutionSurface::by_revolution(curve, revolution.origin(), revolution.axis())
+                });
+                Ok(ModelingSurface::RevolutionSurface(mapped))
+            }
             // `map_ref` again: the `Matrix4` and the orientation flag ride
             // across untouched, only the STEP newtype's `(u, v)` relabeling is
             // dropped. That relabeling has Jacobian determinant +1, so the

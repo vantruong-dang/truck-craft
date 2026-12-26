@@ -28,12 +28,14 @@ use truck_craft_traits::SnapCurveEndpoints;
 // browser performance clock on wasm32, where `std::time::Instant::now()` panics.
 use web_time::Instant;
 
+mod conic_arcs;
 mod content_hash;
 mod curve;
 mod domain_projection;
 mod parameter_curves;
 mod surface;
 
+pub use conic_arcs::{ellipse_arc, hyperbola_segment, parabola_segment};
 pub use curve::{Conic2D, Curve, Curve2D};
 pub use parameter_curves::{ToCompressedTrimmedParameterCurves, ToTrimmedParameterCurves};
 pub use surface::Surface;

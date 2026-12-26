@@ -125,20 +125,42 @@ where
         .iter()
         .map(|edge| edge.curve.step_points())
         .collect::<Vec<_>>();
+    // Translate to the vertex centroid: the loop estimate is a sum of tetrahedron
+    // volumes, so a distant origin would bury the volume in cancellation noise.
+    let (sum, count) = vertices
+        .iter()
+        .filter_map(|vertex| vertex.step_point())
+        .fold((Vector3::zero(), 0usize), |(sum, count), point| {
+            (sum + point.to_vec(), count + 1)
+        });
+    let origin = match count {
+        0 => Point3::origin(),
+        _ => Point3::from_vec(sum / count as f64),
+    };
     let mut total = 0.0;
+    let mut absolute = 0.0;
     for (orientation, wires) in faces {
         let sign = if orientation { 1.0 } else { -1.0 };
         for wire in wires {
             let points = loop_points(vertices, edges, &samples, wire)?;
-            let p0 = points[0];
+            let p0 = points[0] - origin;
             for index in 1..points.len() - 1 {
-                let p1 = points[index];
-                let p2 = points[index + 1];
-                total += sign * p0.to_vec().dot(p1.to_vec().cross(p2.to_vec())) / 6.0;
+                let p1 = points[index] - origin;
+                let p2 = points[index + 1] - origin;
+                let term = sign * p0.dot(p1.cross(p2)) / 6.0;
+                total += term;
+                absolute += term.abs();
             }
         }
     }
-    Some(total)
+    // A curved face bounded only by circles shared with its neighbours has a
+    // loop estimate that cancels exactly in exact arithmetic. Keep the sign
+    // only when cancellation did not swallow the volume.
+    if absolute > 0.0 && total.abs() <= 1.0e-9 * absolute {
+        None
+    } else {
+        Some(total)
+    }
 }
 
 /// An edge-to-geometry association captured before surface entity indices are

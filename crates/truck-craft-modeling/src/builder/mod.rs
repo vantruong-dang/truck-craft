@@ -4,6 +4,7 @@ use crate::{
     geom_impls::{self, ArcConnector, ExtrudeConnector, LineConnector, RevoluteConnector},
     topo_traits::*,
 };
+pub use crate::{ellipse_arc, hyperbola_segment, parabola_segment};
 use truck_craft_geometry::prelude::*;
 use truck_craft_topology::*;
 const PI: Rad<f64> = Rad(std::f64::consts::PI);
@@ -1037,5 +1038,9 @@ where
     revolve_wire(wire, origin, axis, sweep, division)
 }
 
+mod analytic;
 #[cfg(test)]
 mod partial_torus;
+pub use analytic::{
+    AnalyticRevolveAngle, ArcSweepProfile, revolve_analytic, sweep_along_arc_analytic,
+};

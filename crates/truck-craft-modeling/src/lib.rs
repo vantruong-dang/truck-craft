@@ -113,6 +113,9 @@ pub type Result<T> = std::result::Result<T, errors::Error>;
 pub mod bounding;
 /// the building model utility API
 pub mod builder;
+pub use builder::{
+    AnalyticRevolveAngle, ArcSweepProfile, revolve_analytic, sweep_along_arc_analytic,
+};
 mod closed_sweep;
 /// declare errors
 pub mod errors;

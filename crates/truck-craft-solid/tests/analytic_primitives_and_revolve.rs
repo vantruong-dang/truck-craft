@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 
 use truck_craft_geometry::prelude::*;
 use truck_craft_io::step::load::Table;
+use truck_craft_io::step::load::step_geometry::{Curve3D, Surface as StepSurface};
 use truck_craft_io::step::save::{CompleteStepDisplay, StepHeaderDescriptor, StepModel};
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
+use truck_craft_topology::Solid as TopologySolid;
 use truck_craft_topology::shell::ShellCondition;
 
 type TSolid = truck_craft_modeling::Solid;
@@ -39,6 +41,132 @@ fn assert_closed(solid: &TSolid, label: &str) {
     );
     let polygon = solid.triangulation(0.01).to_polygon();
     assert!(polygon.volume() > 0.0, "{label}: positive volume");
+}
+
+fn line_profile(points: &[Point3]) -> Wire {
+    let vertices: Vec<Vertex> = points.iter().map(|point| Vertex::new(*point)).collect();
+    let edges: Vec<Edge> = (0..points.len() - 1)
+        .map(|index| builder::line(&vertices[index], &vertices[index + 1]))
+        .collect();
+    Wire::from(edges)
+}
+
+fn closed_line_profile(points: &[Point3]) -> Wire {
+    let vertices: Vec<Vertex> = points.iter().map(|point| Vertex::new(*point)).collect();
+    let count = points.len();
+    let edges: Vec<Edge> = (0..count)
+        .map(|index| builder::line(&vertices[index], &vertices[(index + 1) % count]))
+        .collect();
+    Wire::from(edges)
+}
+
+fn conic_profile(curve: Curve) -> Wire {
+    let (t0, t1) = curve.range_tuple();
+    let front = Vertex::new(curve.evaluate(t0));
+    let back = Vertex::new(curve.evaluate(t1));
+    Wire::from(vec![Edge::new_unchecked(&front, &back, curve)])
+}
+
+fn load_step_solid(text: &str) -> TSolid {
+    let table = Table::from_step(text).expect("emitted STEP must parse");
+    let holder = table
+        .manifold_solid_brep
+        .values()
+        .next()
+        .expect("emitted STEP must contain one solid");
+    let compressed = table
+        .to_compressed_solid(holder)
+        .expect("emitted STEP solid must compress");
+    let extracted: TopologySolid<Point3, Curve3D, StepSurface> =
+        TopologySolid::extract(compressed).expect("emitted STEP solid must extract");
+    extracted
+        .try_mapped(
+            |point| Some(*point),
+            |curve: &Curve3D| Curve::try_from(curve).ok(),
+            |surface: &StepSurface| Surface::try_from(surface).ok(),
+        )
+        .expect("emitted STEP solid must map to modeling geometry")
+}
+
+fn mesh_area(polygon: &PolygonMesh) -> f64 {
+    polygon
+        .faces()
+        .triangle_iter()
+        .map(|triangle| {
+            let [a, b, c] = triangle.map(|vertex| polygon.positions()[vertex.pos]);
+            (b - a).cross(c - a).magnitude() * 0.5
+        })
+        .sum()
+}
+
+fn assert_non_faceted_solid(
+    label: &str,
+    solid: &TSolid,
+    expected_faces: usize,
+    expected_volume: f64,
+    expected_area: f64,
+) -> TSolid {
+    assert_eq!(
+        solid.face_iter().count(),
+        expected_faces,
+        "{label}: face count"
+    );
+    assert_eq!(solid.boundaries().len(), 1, "{label}: one shell");
+    assert_eq!(
+        solid.boundaries()[0].shell_condition(),
+        ShellCondition::Closed,
+        "{label}: shell must be closed"
+    );
+    assert!(
+        solid.is_geometric_consistent(),
+        "{label}: geometric consistency"
+    );
+    let polygon = merged_polygon(solid, 0.01);
+    let volume = polygon.volume();
+    assert!(
+        volume.is_finite()
+            && volume > 0.0
+            && (volume - expected_volume).abs() <= expected_volume * 0.01,
+        "{label}: mesh volume {volume} against analytic {expected_volume}"
+    );
+    let area = mesh_area(&polygon);
+    assert!(
+        area.is_finite() && (area - expected_area).abs() <= expected_area * 0.01,
+        "{label}: mesh area {area} against analytic {expected_area}"
+    );
+    assert_eq!(
+        edge_watertightness(&polygon),
+        (0, 0, 0),
+        "{label}: mesh is not watertight"
+    );
+    assert!(
+        !has_self_intersection(&polygon, 0.01),
+        "{label}: mesh has self-intersections"
+    );
+    let reloaded = load_step_solid(&step_text(solid));
+    assert_eq!(
+        reloaded.face_iter().count(),
+        expected_faces,
+        "{label}: STEP round-trip face count"
+    );
+    assert!(
+        reloaded.is_geometric_consistent(),
+        "{label}: STEP round-trip geometric consistency"
+    );
+    let reloaded_polygon = merged_polygon(&reloaded, 0.01);
+    let reloaded_volume = reloaded_polygon.volume();
+    assert!(
+        reloaded_volume.is_finite()
+            && reloaded_volume > 0.0
+            && (reloaded_volume - expected_volume).abs() <= expected_volume * 0.015,
+        "{label}: STEP round-trip volume {reloaded_volume} against analytic {expected_volume}"
+    );
+    assert_eq!(
+        edge_watertightness(&reloaded_polygon),
+        (0, 0, 0),
+        "{label}: STEP round-trip mesh is not watertight"
+    );
+    reloaded
 }
 
 #[test]
@@ -500,6 +628,25 @@ fn two_balls_common_tiny_overlap_1face() {
             "{label}: tiny lens took {:?}",
             start.elapsed()
         );
+        let step = step_text(&common);
+        let reloaded = load_step_solid(&step);
+        assert!(
+            reloaded.is_geometric_consistent(),
+            "{label}: reloaded lens B-rep must stay geometrically consistent"
+        );
+        let reloaded_polygon = merged_polygon(&reloaded, 0.0001);
+        let reloaded_volume = reloaded_polygon.volume();
+        assert!(
+            reloaded_volume.is_finite()
+                && reloaded_volume > 0.0
+                && (reloaded_volume - expected).abs() <= expected * 0.01,
+            "{label}: STEP round-trip lens volume {reloaded_volume:.12} must stay positive near {expected:.12}"
+        );
+        assert_eq!(
+            edge_watertightness(&reloaded_polygon),
+            (0, 0, 0),
+            "{label}: reloaded lens mesh is not watertight"
+        );
     }
 }
 
@@ -624,6 +771,172 @@ fn torus_1face_boolean_cut() {
     assert!(
         !has_self_intersection(&cut_polygon, 0.01),
         "torus patch cut mesh has self-intersections"
+    );
+}
+
+#[test]
+fn non_faceted_revolve_and_arc_sweep_face_counts() {
+    let shaft_profile = line_profile(&[
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(4.0, 0.0, 0.0),
+        Point3::new(4.0, 0.0, 3.0),
+        Point3::new(2.5, 0.0, 3.0),
+        Point3::new(2.5, 0.0, 5.0),
+        Point3::new(1.5, 0.0, 8.0),
+        Point3::new(1.5, 0.0, 10.0),
+        Point3::new(0.0, 0.0, 10.0),
+    ]);
+    let shaft: TSolid = builder::revolve_analytic(
+        &shaft_profile,
+        Point3::origin(),
+        Vector3::unit_z(),
+        builder::SweepAngle::Closed,
+    );
+    let shaft_volume = PI * (48.0 + 12.5 + 12.25 + 4.5);
+    let shaft_area = PI * 68.0 + 4.0 * PI * 10.0_f64.sqrt();
+    assert_non_faceted_solid("turned shaft", &shaft, 7, shaft_volume, shaft_area);
+    let shaft_step = step_text(&shaft);
+    let shaft_table = Table::from_step(&shaft_step).expect("shaft STEP parses");
+    assert!(shaft_step.contains("CYLINDRICAL_SURFACE"));
+    assert!(shaft_step.contains("CONICAL_SURFACE"));
+    assert!(shaft_step.contains("PLANE("));
+    assert_eq!(shaft_table.cylindrical_surface.len(), 3);
+    assert_eq!(shaft_table.conical_surface.len(), 1);
+    assert_eq!(shaft_table.plane.len(), 3);
+    assert!(shaft_table.surface_of_revolution.is_empty());
+
+    let pulley_profile = closed_line_profile(&[
+        Point3::new(4.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 2.0),
+        Point3::new(7.0, 0.0, 3.0),
+        Point3::new(10.0, 0.0, 4.0),
+        Point3::new(10.0, 0.0, 6.0),
+        Point3::new(4.0, 0.0, 6.0),
+    ]);
+    let pulley: TSolid = builder::revolve_analytic(
+        &pulley_profile,
+        Point3::origin(),
+        Vector3::unit_z(),
+        Rad(2.0 * PI),
+    );
+    let pulley_volume = PI * (600.0 - 96.0 - 54.0);
+    let pulley_area = PI * 296.0 + 34.0 * PI * 10.0_f64.sqrt();
+    assert_non_faceted_solid("v-belt pulley", &pulley, 7, pulley_volume, pulley_area);
+    let pulley_step = step_text(&pulley);
+    let pulley_table = Table::from_step(&pulley_step).expect("pulley STEP parses");
+    assert!(pulley_step.contains("CYLINDRICAL_SURFACE"));
+    assert!(pulley_step.contains("CONICAL_SURFACE"));
+    assert_eq!(pulley_table.cylindrical_surface.len(), 3);
+    assert_eq!(pulley_table.conical_surface.len(), 2);
+    assert_eq!(pulley_table.plane.len(), 2);
+
+    let hyperbola = hyperbola_segment(
+        Point3::origin(),
+        Vector3::unit_x(),
+        Vector3::unit_z(),
+        3.0,
+        4.0,
+        -0.8,
+        0.8,
+    );
+    let hyperboloid_profile = conic_profile(hyperbola);
+    let hyperboloid: TSolid = builder::revolve_analytic(
+        &hyperboloid_profile,
+        Point3::origin(),
+        Vector3::unit_z(),
+        2.0 * PI,
+    );
+    let a = 3.0_f64;
+    let b = 4.0_f64;
+    let t_end = 0.8_f64;
+    let hyperboloid_volume = 2.0 * PI * a * a * b * (t_end.sinh() + t_end.sinh().powi(3) / 3.0);
+    let intervals = 4096usize;
+    let step = 2.0 * t_end / intervals as f64;
+    let lateral_integrand = |t: f64| {
+        let dr = a * t.cosh();
+        let ds = ((a * t.sinh()).powi(2) + (b * t.cosh()).powi(2)).sqrt();
+        2.0 * PI * dr * ds
+    };
+    let mut simpson = lateral_integrand(-t_end) + lateral_integrand(t_end);
+    for index in 1..intervals {
+        let t = -t_end + step * index as f64;
+        let coefficient = if index % 2 == 0 { 2.0 } else { 4.0 };
+        simpson += coefficient * lateral_integrand(t);
+    }
+    let lateral_area = simpson * step / 3.0;
+    let cap_radius = a * t_end.cosh();
+    let hyperboloid_area = lateral_area + 2.0 * PI * cap_radius * cap_radius;
+    assert_non_faceted_solid(
+        "hyperboloid",
+        &hyperboloid,
+        3,
+        hyperboloid_volume,
+        hyperboloid_area,
+    );
+    let hyperboloid_step = step_text(&hyperboloid);
+    let hyperboloid_table = Table::from_step(&hyperboloid_step).expect("hyperboloid STEP parses");
+    assert!(hyperboloid_step.contains("SURFACE_OF_REVOLUTION"));
+    assert!(hyperboloid_step.contains("RATIONAL_B_SPLINE_CURVE"));
+    assert_eq!(hyperboloid_table.surface_of_revolution.len(), 1);
+    assert_eq!(hyperboloid_table.plane.len(), 2);
+
+    let sweep_angle = 350.0_f64.to_radians();
+    let profile_center = Point3::new(10.0, 0.0, 0.0);
+    let profile_start = Point3::new(12.0, 0.0, 0.0);
+    let profile_circle: Wire =
+        primitive::circle(profile_start, profile_center, Vector3::unit_y(), 2);
+    let sweep: TSolid = builder::sweep_along_arc_analytic(
+        &profile_circle,
+        Point3::origin(),
+        Vector3::unit_z(),
+        Rad(sweep_angle),
+    );
+    let fraction = sweep_angle / (2.0 * PI);
+    let sweep_volume = 2.0 * PI * PI * 10.0 * 4.0 * fraction;
+    let sweep_area = 4.0 * PI * PI * 10.0 * 2.0 * fraction + 2.0 * PI * 4.0;
+    assert_non_faceted_solid(
+        "350 degree circle sweep",
+        &sweep,
+        3,
+        sweep_volume,
+        sweep_area,
+    );
+    assert_eq!(
+        sweep
+            .face_iter()
+            .filter(|face| matches!(face.surface(), Surface::ToroidalSurface(_)))
+            .count(),
+        1,
+        "circle sweep must keep one toroidal face"
+    );
+    assert_eq!(
+        sweep
+            .face_iter()
+            .filter(|face| matches!(face.surface(), Surface::Plane(_)))
+            .count(),
+        2,
+        "circle sweep must keep two planar caps"
+    );
+    let sweep_step = step_text(&sweep);
+    let sweep_table = Table::from_step(&sweep_step).expect("sweep STEP parses");
+    assert!(sweep_step.contains("TOROIDAL_SURFACE"));
+    assert_eq!(sweep_table.toroidal_surface.len(), 1);
+    assert_eq!(sweep_table.plane.len(), 2);
+
+    let profile_face = builder::try_attach_plane::<Curve, Surface>(vec![profile_circle.clone()])
+        .expect("circular profile plane");
+    let sweep_from_face: TSolid = builder::sweep_along_arc_analytic(
+        &profile_face,
+        Point3::origin(),
+        Vector3::unit_z(),
+        Rad(sweep_angle),
+    );
+    assert_eq!(sweep_from_face.face_iter().count(), 3);
+    assert_eq!(
+        solid_fingerprint(&sweep, 0.01),
+        solid_fingerprint(&sweep_from_face, 0.01),
+        "wire and face sweep inputs must produce the same solid"
     );
 }
 

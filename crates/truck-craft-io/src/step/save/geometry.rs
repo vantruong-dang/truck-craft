@@ -1415,8 +1415,15 @@ fn conical_surface_from_revolution(
     let revolution = surface.entity();
     let axis = transform.transform_vector(revolution.axis()).normalize();
     let origin = transform.transform_point(revolution.origin());
-    let p0 = transform.transform_point(profile.0);
-    let p1 = transform.transform_point(profile.1);
+    let raw_p0 = transform.transform_point(profile.0);
+    let raw_p1 = transform.transform_point(profile.1);
+    let p0_axial = (raw_p0 - origin).dot(axis);
+    let p1_axial = (raw_p1 - origin).dot(axis);
+    let (p0, p1) = if p0_axial <= p1_axial {
+        (raw_p0, raw_p1)
+    } else {
+        (raw_p1, raw_p0)
+    };
     let offset = p0 - origin;
     let axial = axis * offset.dot(axis);
     let foot = origin + axial;
@@ -1444,7 +1451,12 @@ fn conical_surface_from_revolution(
     } else {
         1.0
     };
-    let base_same_sense = det_sign < 0.0;
+    let direction_sign = if (raw_p1 - raw_p0).dot(axis) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let base_same_sense = det_sign * direction_sign < 0.0;
     Some(ConicalSurfaceData {
         location: foot,
         axis,
@@ -1513,9 +1525,6 @@ impl StepFormat for ModelingSurface {
                     StepFormat::fmt(&cylinder, idx, f)
                 } else if let Some(cone) = conical_surface_from_revolution(x) {
                     StepFormat::fmt(&cone, idx, f)
-                } else if let Some(bsp) = x.try_into_homogeneous_bspline_surface() {
-                    let nurbs = NurbsSurface::new(bsp);
-                    StepFormat::fmt(&nurbs, idx, f)
                 } else {
                     StepFormat::fmt(x, idx, f)
                 }
@@ -1541,10 +1550,8 @@ impl StepLength for ModelingSurface {
                     CylindricalSurfaceData::LENGTH
                 } else if conical_surface_from_revolution(x).is_some() {
                     ConicalSurfaceData::LENGTH
-                } else if let Some(bsp) = x.try_into_homogeneous_bspline_surface() {
-                    NurbsSurface::new(bsp).step_length()
                 } else {
-                    x.entity().step_length()
+                    x.step_length()
                 }
             }
             ModelingSurface::TsplineSurface(t_mesh) => {
@@ -1569,8 +1576,6 @@ impl StepSurface for ModelingSurface {
                     cylinder.same_sense
                 } else if let Some(cone) = conical_surface_from_revolution(surface) {
                     cone.same_sense
-                } else if surface.try_into_homogeneous_bspline_surface().is_some() {
-                    true
                 } else {
                     !surface.orientation()
                 }
