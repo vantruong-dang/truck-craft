@@ -1104,7 +1104,12 @@ pub(crate) fn difference<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     tol: f64,
 ) -> ClassicResult<Solid<Point3, C, S>> {
     let mut neg = solid1.clone();
-    neg.not();
+    // An inverted operand already carries the reversed shell orientation of a
+    // geometric solid's complement. Keep it as the negative operand instead of
+    // flipping it back into a positive intersection tool.
+    if solid_signed_volume(solid1, tol) >= 0.0 {
+        neg.not();
+    }
     let result = and_inner(solid0, &neg, tol, "difference")?;
     audit::audit_boolean_output(audit::BooleanOp::Difference, solid0, solid1, result, tol)
 }

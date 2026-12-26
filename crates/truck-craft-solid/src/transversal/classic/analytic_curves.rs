@@ -307,7 +307,10 @@ where
         AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => FastMap::Extrusion(extrusion),
         AnalyticSurfaceKind::SphericalRevolution(_)
         | AnalyticSurfaceKind::Toroidal(_)
-        | AnalyticSurfaceKind::ConicalRevolution(_) => {
+        | AnalyticSurfaceKind::ConicalRevolution(_)
+        | AnalyticSurfaceKind::Cylindrical(_)
+        | AnalyticSurfaceKind::Conical(_)
+        | AnalyticSurfaceKind::Spherical(_) => {
             return None;
         }
     };
@@ -2397,7 +2400,10 @@ where
         AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => Some(FastMap::Extrusion(extrusion)),
         AnalyticSurfaceKind::SphericalRevolution(_)
         | AnalyticSurfaceKind::Toroidal(_)
-        | AnalyticSurfaceKind::ConicalRevolution(_) => None,
+        | AnalyticSurfaceKind::ConicalRevolution(_)
+        | AnalyticSurfaceKind::Cylindrical(_)
+        | AnalyticSurfaceKind::Conical(_)
+        | AnalyticSurfaceKind::Spherical(_) => None,
     }
 }
 

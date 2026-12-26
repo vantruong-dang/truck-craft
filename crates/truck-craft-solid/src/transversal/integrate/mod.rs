@@ -894,7 +894,7 @@ fn plausible_volume(kind: BooleanKind, a: f64, b: f64, result: f64) -> bool {
         BooleanKind::And if b < 0.0 => (a + b, a),
         BooleanKind::And => (0.0, a.min(b)),
         BooleanKind::Or => (a.max(b), a + b),
-        BooleanKind::Difference => (a - b, a),
+        BooleanKind::Difference => (a - b.abs(), a),
     };
     result > low - slack && result < high + slack && result > slack
 }

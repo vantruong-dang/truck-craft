@@ -86,6 +86,12 @@ pub struct ConicalRevolutionSurface {
 pub enum AnalyticSurfaceKind {
     /// Affine plane.
     Plane(Plane),
+    /// Canonical right circular cylinder.
+    Cylindrical(Cylinder),
+    /// Canonical right circular cone.
+    Conical(Cone),
+    /// Canonical sphere.
+    Spherical(Sphere),
     /// Homogeneous curve extrusion.
     HomogeneousExtrusion(HomogeneousExtrusionSurface),
     /// Spherical patch represented by a surface of revolution.
@@ -568,6 +574,87 @@ fn transform_toroidal_surface(
         })
 }
 
+fn transform_cylinder(cylinder: Cylinder, transform: Matrix4) -> Option<Cylinder> {
+    let axis = cylinder.axis();
+    let origin = transform.transform_point(cylinder.origin());
+    let axis_vector = transform.transform_vector(axis);
+    let axis_scale = axis_vector.magnitude();
+    if !(axis_scale.is_finite() && axis_scale > SPHERICAL_REVOLUTION_TOLERANCE) {
+        return None;
+    }
+    let helper = if axis.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
+    };
+    let radial = axis.cross(helper).normalize();
+    let radial_transformed = transform.transform_vector(radial);
+    let radial_scale = radial_transformed.magnitude();
+    if !(radial_scale.is_finite() && radial_scale > SPHERICAL_REVOLUTION_TOLERANCE) {
+        return None;
+    }
+    let scale_tolerance = SPHERICAL_REVOLUTION_TOLERANCE * radial_scale.max(1.0);
+    if (radial_scale - axis_scale).abs() > scale_tolerance
+        || radial_transformed.dot(axis_vector).abs() > scale_tolerance * axis_scale
+    {
+        return None;
+    }
+    Cylinder::new(origin, axis_vector, cylinder.radius() * radial_scale)
+}
+
+fn transform_cone(cone: Cone, transform: Matrix4) -> Option<Cone> {
+    let axis = cone.axis();
+    let apex = transform.transform_point(cone.apex());
+    let axis_vector = transform.transform_vector(axis);
+    let axis_scale = axis_vector.magnitude();
+    if !(axis_scale.is_finite() && axis_scale > SPHERICAL_REVOLUTION_TOLERANCE) {
+        return None;
+    }
+    let helper = if axis.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
+    };
+    let radial = axis.cross(helper).normalize();
+    let radial_transformed = transform.transform_vector(radial);
+    let radial_scale = radial_transformed.magnitude();
+    if !(radial_scale.is_finite() && radial_scale > SPHERICAL_REVOLUTION_TOLERANCE) {
+        return None;
+    }
+    let scale_tolerance = SPHERICAL_REVOLUTION_TOLERANCE * radial_scale.max(1.0);
+    if (radial_scale - axis_scale).abs() > scale_tolerance
+        || radial_transformed.dot(axis_vector).abs() > scale_tolerance * axis_scale
+    {
+        return None;
+    }
+    let mut transformed = Cone::new(apex, axis_vector, cone.half_angle())?;
+    if let Some((low, high)) = cone.height_range() {
+        transformed = transformed.with_height_range((low * axis_scale, high * axis_scale));
+    }
+    Some(transformed)
+}
+
+fn transform_sphere(sphere: Sphere, transform: Matrix4) -> Option<Sphere> {
+    let center = transform.transform_point(sphere.center());
+    let x = transform.transform_vector(Vector3::unit_x());
+    let y = transform.transform_vector(Vector3::unit_y());
+    let z = transform.transform_vector(Vector3::unit_z());
+    let scale = x.magnitude();
+    let scale_y = y.magnitude();
+    let scale_z = z.magnitude();
+    let tolerance = SPHERICAL_REVOLUTION_TOLERANCE * scale.max(1.0);
+    if !(scale.is_finite() && scale > SPHERICAL_REVOLUTION_TOLERANCE)
+        || (scale_y - scale).abs() > tolerance
+        || (scale_z - scale).abs() > tolerance
+        || x.dot(y).abs() > tolerance * scale
+        || x.dot(z).abs() > tolerance * scale
+        || y.dot(z).abs() > tolerance * scale
+    {
+        return None;
+    }
+    Some(Sphere::new(center, sphere.radius() * scale))
+}
+
 fn transform_analytic_surface_kind(
     kind: AnalyticSurfaceKind,
     transform: Matrix4,
@@ -577,6 +664,15 @@ fn transform_analytic_surface_kind(
         AnalyticSurfaceKind::Plane(plane) => {
             Some(AnalyticSurfaceKind::Plane(plane.transformed(transform)))
         }
+        AnalyticSurfaceKind::Cylindrical(cylinder) => Some(AnalyticSurfaceKind::Cylindrical(
+            transform_cylinder(cylinder, transform)?,
+        )),
+        AnalyticSurfaceKind::Conical(cone) => Some(AnalyticSurfaceKind::Conical(transform_cone(
+            cone, transform,
+        )?)),
+        AnalyticSurfaceKind::Spherical(sphere) => Some(AnalyticSurfaceKind::Spherical(
+            transform_sphere(sphere, transform)?,
+        )),
         AnalyticSurfaceKind::HomogeneousExtrusion(extrusion) => {
             let mut extrusion = transform_homogeneous_extrusion(extrusion, transform);
             if !orientation {

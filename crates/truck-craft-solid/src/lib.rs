@@ -52,6 +52,11 @@ pub use offset::{
     OffsetError, OffsetSide, OffsetSurface, ShellSide, ThickenInput, offset_analytic_surface,
     offset_solid, offset_surface, shell_solid_side, shell_solid_with_side, thicken_surface,
 };
+mod section;
+pub use section::section_solid_by_plane;
+pub use truck_craft_modeling::{
+    AnalyticCurveKind, AnalyticSurfaceKind, edge_analytic_curve, face_analytic_carrier,
+};
 mod shelling;
 mod shelling_rim;
 pub use shelling::{ShellError, shell_solid};

@@ -200,6 +200,9 @@ impl CanonicalSurface {
     pub fn from_analytic_kind(kind: AnalyticSurfaceKind) -> Option<Self> {
         match kind {
             AnalyticSurfaceKind::Plane(plane) => Some(Self::Plane(plane)),
+            AnalyticSurfaceKind::Cylindrical(cylinder) => Some(Self::Cylinder(cylinder)),
+            AnalyticSurfaceKind::Conical(cone) => Some(Self::Cone(cone)),
+            AnalyticSurfaceKind::Spherical(sphere) => Some(Self::Sphere(sphere)),
             AnalyticSurfaceKind::SphericalRevolution(sphere) => {
                 Some(Self::Sphere(Sphere::new(sphere.center, sphere.radius)))
             }

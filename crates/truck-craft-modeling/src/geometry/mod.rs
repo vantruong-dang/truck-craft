@@ -1,14 +1,20 @@
 use super::*;
 use derive_more::From;
 use truck_craft_core::{ContentHasher, DeterministicContentHash};
+pub use truck_craft_geometry::prelude::{
+    AnalyticCircle, AnalyticCurveKind, AnalyticEllipse, AnalyticSurfaceKind, CanonicalSurface,
+    Cone, Cylinder,
+};
 use truck_craft_geometry::prelude::{
-    AnalyticSurfaceKind, BoundaryCurve2D, HomogeneousSurfaceConversion, SupportsExactPatchDomains,
+    BoundaryCurve2D, HomogeneousSurfaceConversion, SupportsExactPatchDomains,
     SurfaceParameterRectangle, TryIntoAnalyticSurfaceKind, TryIntoBsplineSurface,
     TryIntoHomogeneousBsplineCurve, TryIntoHomogeneousBsplineSurface,
 };
 #[doc(hidden)]
 pub use truck_craft_geometry::prelude::{algo, inv_or_zero};
 pub use truck_craft_geometry::{decorators::*, nurbs::*, specifieds::*, t_spline::*};
+mod analytic_metadata;
+pub use analytic_metadata::{edge_analytic_curve, face_analytic_carrier};
 pub use truck_craft_mesh::PolylineCurve;
 use truck_craft_topology::compress::{CompressedTrimmedShell, CompressedTrimmedSolid};
 use truck_craft_topology::trimmed::{TrimmedShell, TrimmedSolid};
