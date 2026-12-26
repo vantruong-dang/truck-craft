@@ -772,6 +772,9 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
             let Some(head_case) = head_cases.get(id) else {
                 continue;
             };
+            if base_case.outcome != "pass" || head_case.outcome != "pass" {
+                continue;
+            }
             let (Some(base_duration), Some(head_duration)) =
                 (base_case.duration, head_case.duration)
             else {
@@ -1518,5 +1521,48 @@ mod tests {
                 .markdown
                 .contains("| Paper 2 (NURBS SSI) | 0/0 | 0 | 0 | 0 | N/A | N/A | N/A |")
         );
+    }
+
+    #[test]
+    fn fixed_and_failed_cases_are_excluded_from_perf_deltas() {
+        let base = json!({
+            "cases": [
+                {
+                    "id": "i/fixed",
+                    "outcome": "fail",
+                    "detail": "invalid output shell",
+                    "duration": {"secs": 0, "nanos": 20_000_000}
+                },
+                {
+                    "id": "i/regressed",
+                    "outcome": "pass",
+                    "duration": {"secs": 0, "nanos": 20_000_000}
+                }
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let head = json!({
+            "cases": [
+                {
+                    "id": "i/fixed",
+                    "outcome": "pass",
+                    "duration": {"secs": 0, "nanos": 80_000_000}
+                },
+                {
+                    "id": "i/regressed",
+                    "outcome": "fail",
+                    "detail": "invalid output shell",
+                    "duration": {"secs": 0, "nanos": 80_000_000}
+                }
+            ],
+            "oracles": [],
+            "ssi_corpus": []
+        });
+        let report = build_diff_report(&base, &head);
+        assert_eq!(report.severe_perf_regressions, 0);
+        assert!(report.suspected_perf.is_empty());
+        assert!(!report.markdown.contains("| `i/fixed` | 20.0 | 80.0 |"));
+        assert!(!report.markdown.contains("| `i/regressed` | 20.0 | 80.0 |"));
     }
 }
