@@ -537,7 +537,11 @@ pub fn stage2_tags(case_id: &str) -> Vec<Stage2Axis> {
         if name.starts_with("fillet_") || name.starts_with("chamfer_") {
             add_stage2_tag(&mut tags, Stage2Axis::GeneralFilletChamfer);
         }
-        if name.starts_with("analytic_") || name.starts_with("primitive_") {
+        if name.starts_with("analytic_")
+            || name.starts_with("primitive_")
+            || name.starts_with("primitives_")
+            || name.starts_with("periodic_")
+        {
             add_stage2_tag(&mut tags, Stage2Axis::AnalyticPrimitives);
         }
         if name.starts_with("direct_")
@@ -560,6 +564,8 @@ pub fn stage2_tags(case_id: &str) -> Vec<Stage2Axis> {
         || case_id == "matrix/shell_curved_analytic_sweep"
         || case_id.starts_with("stage2/analytic_")
         || case_id.starts_with("stage2/primitive_")
+        || case_id.starts_with("stage2/primitives_")
+        || case_id.starts_with("stage2/periodic_")
     {
         add_stage2_tag(&mut tags, Stage2Axis::AnalyticPrimitives);
     }
@@ -824,6 +830,21 @@ mod tests {
         );
         assert!(
             stage2_tags("h/shelling_box_hollow").contains(&Stage2Axis::UnifiedOffsetShellThicken)
+        );
+        assert_eq!(
+            stage2_tags("stage2/primitives_1face_and_revolve_contract"),
+            vec![Stage2Axis::AnalyticPrimitives]
+        );
+        assert_eq!(
+            stage2_tags("stage2/periodic_boolean_ring_and_torus"),
+            vec![Stage2Axis::AnalyticPrimitives]
+        );
+        assert_eq!(
+            stage2_tags("stage2/thicken_curved_sheet_and_outward_offset"),
+            vec![
+                Stage2Axis::UnifiedOffsetShellThicken,
+                Stage2Axis::DirectEditSweepLoft,
+            ]
         );
         assert!(stage2_tags("unknown/case").is_empty());
     }

@@ -976,6 +976,10 @@ fn surface_parameter_bounds(surface: &Surface) -> Option<((f64, f64), (f64, f64)
             let (urange, vrange) = surface.parameter_range();
             bounded_parameter_range(urange, vrange)
         }
+        Surface::RevolutionSurface(surface) => {
+            let (urange, vrange) = surface.parameter_range();
+            bounded_parameter_range(urange, vrange)
+        }
         _ => None,
     }
 }
@@ -1789,7 +1793,9 @@ pub fn measure_brep_solid(solid: &Solid) -> Option<MeasuredProperties> {
         let surface = face.surface();
         let face_is_periodic = matches!(
             surface,
-            Surface::SphericalSurface(_) | Surface::ToroidalSurface(_)
+            Surface::SphericalSurface(_)
+                | Surface::ToroidalSurface(_)
+                | Surface::RevolutionSurface(_)
         );
         let contribution = if face.boundaries().is_empty() {
             untrimmed_surface_contribution(face, &surface, reference)?
