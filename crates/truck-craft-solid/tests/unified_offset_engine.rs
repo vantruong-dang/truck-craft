@@ -10,13 +10,15 @@ use truck_craft_io::step::save::{CompleteStepDisplay, StepHeaderDescriptor, Step
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::{
-    OffsetSide, ShellSide, offset_solid, offset_surface, shell_solid_with_side, thicken_surface,
+    OffsetSide, ShellError, ShellSide, offset_solid, offset_surface, shell_solid_with_side,
+    thicken_surface,
 };
 use truck_craft_topology::Solid as TopologySolid;
 use truck_craft_topology::shell::ShellCondition;
 
 type TSolid = truck_craft_modeling::Solid;
 type TWire = truck_craft_modeling::Wire;
+type TEdge = truck_craft_modeling::Edge;
 
 fn step_text(solid: &TSolid) -> String {
     let compressed = solid.compress();
@@ -661,4 +663,211 @@ fn offset_surface_core_reports_vanishing_and_analytic_offsets() {
         offset_surface(&cylinder, -2.0).expect("cylinder vanish"),
         truck_craft_solid::OffsetSurface::Vanished
     ));
+}
+
+fn solid_fingerprint(solid: &TSolid, tolerance: f64) -> (u64, u64, usize, usize) {
+    let polygon = merged_polygon(solid, tolerance);
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for point in polygon.positions() {
+        for value in [point.x, point.y, point.z] {
+            feed(&value.to_bits().to_le_bytes());
+        }
+    }
+    let triangle_count = polygon.faces().triangle_iter().count();
+    for triangle in polygon.faces().triangle_iter() {
+        for vertex in triangle {
+            feed(&vertex.pos.to_le_bytes());
+        }
+    }
+    (
+        polygon.volume().to_bits(),
+        hash,
+        solid.face_iter().count(),
+        triangle_count,
+    )
+}
+
+fn unique_edges(shell: &Shell) -> Vec<TEdge> {
+    shell.edge_iter().fold(Vec::new(), |mut edges, edge| {
+        if !edges.iter().any(|known: &TEdge| known.id() == edge.id()) {
+            edges.push(edge.clone());
+        }
+        edges
+    })
+}
+
+fn filleted_corner_cube() -> TSolid {
+    let cube: TSolid = cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
+    let mut shell = cube.boundaries()[0].clone();
+    let corner = Point3::new(100.0, 100.0, 100.0);
+    let edges: Vec<TEdge> = unique_edges(&shell)
+        .into_iter()
+        .filter(|edge| {
+            let (front, back) = edge.ends();
+            (front.point() - corner).magnitude() < 1.0e-9
+                || (back.point() - corner).magnitude() < 1.0e-9
+        })
+        .collect();
+    assert_eq!(edges.len(), 3);
+    let options = FilletOptions {
+        radius: RadiusSpec::PerEdge(vec![5.0, 5.0, 5.0]),
+        ..Default::default()
+    };
+    fillet_edges(&mut shell, &edges, Some(&options)).expect("3-edge corner fillet");
+    TSolid::try_new(vec![shell]).expect("filleted solid")
+}
+
+#[test]
+fn shell_adjacent_open_faces_2_and_3() {
+    let thickness = 1.0_f64;
+    let block = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    let top = block
+        .face_iter()
+        .find(|face| face.vertex_iter().all(|vertex| vertex.point().z > 9.9))
+        .expect("top face")
+        .id();
+    let front = block
+        .face_iter()
+        .find(|face| face.vertex_iter().all(|vertex| vertex.point().y < 0.1))
+        .expect("front face")
+        .id();
+    let left = block
+        .face_iter()
+        .find(|face| face.vertex_iter().all(|vertex| vertex.point().x < 0.1))
+        .expect("left face")
+        .id();
+    let two_open = shell_solid_with_side(&block, &[top, front], thickness, ShellSide::Inward)
+        .expect("two adjacent open faces");
+    let expected_two =
+        20.0 * 20.0 * 10.0 - (20.0 - 2.0 * thickness) * (20.0 - thickness) * (10.0 - thickness);
+    let volume_two = merged_polygon(&two_open, 0.01).volume();
+    assert!(
+        (volume_two - expected_two).abs() <= expected_two * 0.01,
+        "two adjacent open faces volume {volume_two} against {expected_two}"
+    );
+    assert_clean_solid("two adjacent open faces", &two_open, 0.01);
+
+    let three_open =
+        shell_solid_with_side(&block, &[top, front, left], thickness, ShellSide::Inward)
+            .expect("three adjacent open faces");
+    let expected_three = 20.0 * 20.0 * 10.0 - (20.0 - thickness).powi(2) * (10.0 - thickness);
+    let volume_three = merged_polygon(&three_open, 0.01).volume();
+    assert!(
+        (volume_three - expected_three).abs() <= expected_three * 0.01,
+        "three adjacent open faces volume {volume_three} against {expected_three}"
+    );
+    assert_clean_solid("three adjacent open faces", &three_open, 0.01);
+}
+
+#[test]
+fn shell_sphere_open_at_cut() {
+    let radius = 10.0_f64;
+    let thickness = 1.0_f64;
+    let sphere = sphere_hemisphere(Point3::origin(), radius);
+    let open = sphere
+        .face_iter()
+        .find(|face| matches!(face.surface(), Surface::Plane(_)))
+        .expect("cut face")
+        .id();
+    let hollow = shell_solid_with_side(&sphere, &[open], thickness, ShellSide::Inward)
+        .expect("sphere open at cut");
+    let expected = 0.5 * 4.0 / 3.0 * PI * (radius.powi(3) - (radius - thickness).powi(3));
+    let volume = merged_polygon(&hollow, 0.01).volume();
+    assert!(
+        (volume - expected).abs() <= expected * 0.01,
+        "sphere open shell volume {volume} against {expected}"
+    );
+    assert_clean_solid("sphere open shell", &hollow, 0.01);
+    assert_step_positive("sphere open shell", &hollow);
+}
+
+#[test]
+fn shell_after_3edge_fillet_both_regimes() {
+    let filleted = filleted_corner_cube();
+    let open = filleted
+        .face_iter()
+        .filter(|face| face.vertex_iter().all(|vertex| vertex.point().z > 99.0))
+        .max_by_key(|face| face.vertex_iter().count())
+        .expect("top open face")
+        .id();
+    let original_volume = merged_polygon(&filleted, 0.005).volume();
+    let keep_inner_fillet = shell_solid_with_side(&filleted, &[open], 2.0, ShellSide::Inward)
+        .expect("shell with surviving inner fillet");
+    assert_clean_solid("fillet shell t < r", &keep_inner_fillet, 0.02);
+    let thin_volume = merged_polygon(&keep_inner_fillet, 0.02).volume();
+    assert!(
+        thin_volume > 0.0 && thin_volume < original_volume,
+        "fillet shell t < r volume {thin_volume} must stay inside input {original_volume}"
+    );
+    let vanished_fillet = shell_solid_with_side(&filleted, &[open], 6.0, ShellSide::Inward)
+        .expect("shell with vanished inner fillet");
+    assert_clean_solid("fillet shell t >= r", &vanished_fillet, 0.02);
+    let cavity_volume = (100.0_f64 - 12.0).powi(2) * 94.0_f64;
+    let expected = original_volume - cavity_volume;
+    let thick_volume = merged_polygon(&vanished_fillet, 0.02).volume();
+    assert!(
+        (thick_volume - expected).abs() <= expected * 0.01,
+        "fillet shell t >= r volume {thick_volume} against {expected}"
+    );
+    let error = shell_solid_with_side(&filleted, &[open], 51.0, ShellSide::Inward)
+        .expect_err("wall too thick must fail closed");
+    assert!(matches!(error, ShellError::WallTooThick), "{error}");
+}
+
+#[test]
+fn offset_solid_vanished_fillet_face() {
+    let filleted = filleted_corner_cube();
+    let offset = offset_solid(&filleted, -6.0).expect("vanished fillet offset");
+    assert_eq!(offset.face_iter().count(), 6, "sharp offset has six planes");
+    assert!(
+        offset
+            .face_iter()
+            .all(|face| matches!(face.surface(), Surface::Plane(_))),
+        "vanished fillet offset must be planar"
+    );
+    let expected = 88.0_f64.powi(3);
+    let volume = merged_polygon(&offset, 0.02).volume();
+    assert!(
+        (volume - expected).abs() <= expected * 0.005,
+        "vanished fillet offset volume {volume} against {expected}"
+    );
+    assert_clean_solid("vanished fillet offset", &offset, 0.02);
+}
+
+type Fingerprint = (u64, u64, usize, usize);
+
+#[test]
+fn unified_offset_parallel_bit_exact() {
+    let run = |threads: usize| -> (Fingerprint, Fingerprint) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("rayon pool");
+        pool.install(|| {
+            let block = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+            let top = block
+                .face_iter()
+                .find(|face| face.vertex_iter().all(|vertex| vertex.point().z > 9.9))
+                .expect("top")
+                .id();
+            let outward = shell_solid_with_side(&block, &[top], 1.5, ShellSide::Outward)
+                .expect("outward shell");
+            let offset = offset_solid(&block, 1.0).expect("offset");
+            (
+                solid_fingerprint(&outward, 0.01),
+                solid_fingerprint(&offset, 0.01),
+            )
+        })
+    };
+    assert_eq!(
+        run(1),
+        run(4),
+        "offset engine must be bit-exact across thread counts"
+    );
 }

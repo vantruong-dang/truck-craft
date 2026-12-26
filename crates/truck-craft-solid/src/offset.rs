@@ -954,9 +954,25 @@ fn map_edge_curve(
     scale: f64,
 ) -> OffsetResult<ModelCurve> {
     const SAMPLES: usize = 65;
-    let line = match curve {
-        ModelCurve::Line(line) => Some(*line),
-        _ => None,
+    let line = if let ModelCurve::Line(line) = curve {
+        Some(*line)
+    } else {
+        let (t0, t1) = curve.range_tuple();
+        if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= f64::EPSILON {
+            return Err(OffsetError::UnsupportedSurface);
+        }
+        let probes: Vec<Point3> = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .into_iter()
+            .map(|fraction| curve.evaluate(t0 + (t1 - t0) * fraction))
+            .collect();
+        let bounds: BoundingBox<Point3> = probes.iter().copied().collect();
+        let line_scale = bounds.diameter().max(1.0);
+        points_are_collinear(&probes, line_scale).then(|| {
+            Line(
+                *probes.first().unwrap_or(&probes[0]),
+                *probes.last().unwrap_or(&probes[0]),
+            )
+        })
     };
     let range = if line.is_none() {
         let (t0, t1) = curve.range_tuple();
