@@ -2,7 +2,7 @@
 
 use super::super::super::integrate::{ShapeOpsCurve, ShapeOpsSurface};
 use truck_craft_geometry::prelude::*;
-use truck_craft_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedShell};
+use truck_craft_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFace};
 use truck_craft_topology::*;
 
 pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -51,7 +51,7 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 })
         })
         .collect();
-    let faces = compressed
+    let faces: Vec<CompressedFace<S>> = compressed
         .faces
         .into_iter()
         .map(|mut face| {
@@ -65,13 +65,49 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             face
         })
         .collect();
-    Shell::extract(CompressedShell {
-        vertices,
-        edges,
-        faces,
-        vertex_stable_ids: None,
-        edge_stable_ids: None,
-        face_stable_ids: None,
-    })
-    .ok()
+    let vertex_objects: Vec<Vertex<Point3>> = vertices.into_iter().map(Vertex::new).collect();
+    let edge_objects: Vec<Edge<Point3, C>> = edges
+        .iter()
+        .map(|edge| {
+            Edge::try_new(
+                &vertex_objects[edge.vertices.0],
+                &vertex_objects[edge.vertices.1],
+                edge.curve.clone(),
+            )
+            .ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let face_objects: Vec<Face<Point3, C, S>> = faces
+        .into_iter()
+        .map(|face| {
+            let wires: Vec<Wire<Point3, C>> = face
+                .boundaries
+                .into_iter()
+                .map(|boundary| {
+                    boundary
+                        .into_iter()
+                        .map(|use_| {
+                            if use_.orientation {
+                                edge_objects[use_.index].clone()
+                            } else {
+                                edge_objects[use_.index].inverse()
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            if wires
+                .iter()
+                .any(|wire| wire.is_empty() || !wire.is_closed() || !wire.is_simple())
+            {
+                return None;
+            }
+            let mut new_face = Face::new_unchecked(wires, face.surface);
+            if !face.orientation {
+                new_face.invert();
+            }
+            Some(new_face)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Shell::from(face_objects))
 }

@@ -1074,11 +1074,16 @@ pub(super) fn arrange_uv_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         let wires: Vec<Wire<Point3, C>> = once(o)
             .chain(holes_of[o].iter().copied())
             .map(|k| {
-                shapes[k]
-                    .0
-                    .iter()
-                    .map(|&h| halves[h].edge.clone())
-                    .collect()
+                let cycle = &shapes[k].0;
+                if flip_y {
+                    cycle
+                        .iter()
+                        .rev()
+                        .map(|&h| halves[h].edge.inverse())
+                        .collect()
+                } else {
+                    cycle.iter().map(|&h| halves[h].edge.clone()).collect()
+                }
             })
             .collect();
         let mut piece = Face::new_unchecked(wires, surface.clone());

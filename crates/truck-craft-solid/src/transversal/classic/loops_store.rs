@@ -734,6 +734,232 @@ where
     (projected.distance(q) <= TOLERANCE.max(1.0e-7)).then_some((q, t, parameter))
 }
 
+/// Splits original shell boundary edges in every face using the same cached
+/// split vertices introduced on one face by a singular intersection endpoint.
+fn sync_boundary_splits<C, S>(
+    shell: &Shell<Point3, C, S>,
+    store: &mut LoopsStore<Point3, C>,
+    boundary_tol: f64,
+) where
+    C: Clone
+        + BoundedCurve<Point = Point3>
+        + ParametricCurve<Point = Point3, Vector = Vector3>
+        + Cut<Point = Point3, Vector = Vector3>
+        + SearchNearestParameter<CurveParameter, Point = Point3>
+        + ParameterDivision1D<Point = Point3>
+        + TryIntoHomogeneousBsplineCurve,
+{
+    let mut original_edges: Vec<Edge<Point3, C>> = Vec::new();
+    for face in shell.face_iter() {
+        for edge in face
+            .absolute_boundaries()
+            .iter()
+            .flat_map(|wire| wire.edge_iter())
+        {
+            if !original_edges.iter().any(|known| known.id() == edge.id()) {
+                original_edges.push(edge.absolute_clone());
+            }
+        }
+    }
+    let original_vertices: Vec<Vertex<Point3>> = shell.vertex_iter().collect();
+    let mut candidate_points: Vec<Point3> = Vec::new();
+    for loops in store.iter() {
+        for wire in loops.iter() {
+            for edge in wire.edge_iter() {
+                for vertex in [edge.front(), edge.back()] {
+                    if original_vertices
+                        .iter()
+                        .any(|original| original.id() == vertex.id())
+                    {
+                        continue;
+                    }
+                    let point = vertex.point();
+                    if !candidate_points
+                        .iter()
+                        .any(|known| known.distance(point) <= TOLERANCE * 4.0)
+                    {
+                        candidate_points.push(point);
+                    }
+                }
+            }
+        }
+    }
+    if candidate_points.is_empty() {
+        return;
+    }
+    let on_edge_tol = (boundary_tol * 0.1).max(TOLERANCE * 10.0).max(1.0e-6);
+    let endpoint_skip = TOLERANCE * 8.0;
+    let mut split_map: HashMap<EdgeId<C>, Vec<Edge<Point3, C>>> = HashMap::default();
+    for edge in &original_edges {
+        let base = edge.absolute_clone();
+        let curve = base.curve();
+        let (t0, t1) = curve.range_tuple();
+        let front = base.absolute_front().point();
+        let back = base.absolute_back().point();
+        let mut bounds_min = [f64::INFINITY; 3];
+        let mut bounds_max = [f64::NEG_INFINITY; 3];
+        let mut include = |point: Point3| {
+            for (axis, coordinate) in [point.x, point.y, point.z].into_iter().enumerate() {
+                bounds_min[axis] = bounds_min[axis].min(coordinate);
+                bounds_max[axis] = bounds_max[axis].max(coordinate);
+            }
+        };
+        edge.with_curve(|curve| {
+            if let Some(homogeneous) = curve.try_into_homogeneous_bspline_curve() {
+                let control_points = homogeneous.control_points();
+                if !control_points.is_empty()
+                    && control_points.iter().all(|point| point.w > 1.0e-15)
+                {
+                    control_points.iter().for_each(|point| {
+                        include(Point3::new(
+                            point.x / point.w,
+                            point.y / point.w,
+                            point.z / point.w,
+                        ));
+                    });
+                    return;
+                }
+            }
+            let (t0, t1) = curve.range_tuple();
+            (0..=32).for_each(|index| {
+                include(curve.evaluate(t0 + (t1 - t0) * index as f64 / 32.0));
+            });
+        });
+        let bounds_pad = on_edge_tol * 2.0;
+        let mut splits: Vec<(f64, Point3)> = Vec::new();
+        for &point in &candidate_points {
+            if point.distance(front) <= endpoint_skip || point.distance(back) <= endpoint_skip {
+                continue;
+            }
+            if point.x < bounds_min[0] - bounds_pad
+                || point.x > bounds_max[0] + bounds_pad
+                || point.y < bounds_min[1] - bounds_pad
+                || point.y > bounds_max[1] + bounds_pad
+                || point.z < bounds_min[2] - bounds_pad
+                || point.z > bounds_max[2] + bounds_pad
+            {
+                continue;
+            }
+            let Some(t) = curve.search_nearest_parameter(point, None, 100) else {
+                continue;
+            };
+            if t <= t0 || t >= t1 || curve.subs(t).distance(point) > on_edge_tol {
+                continue;
+            }
+            if !splits
+                .iter()
+                .any(|(known_t, _)| (*known_t - t).abs() <= 1.0e-10)
+            {
+                splits.push((t, curve.subs(t)));
+            }
+        }
+        if splits.is_empty() {
+            continue;
+        }
+        splits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut rest = curve;
+        let mut from = base.absolute_front().clone();
+        let mut pieces = Vec::new();
+        for (_, point) in splits {
+            let Some(t) = rest.search_nearest_parameter(point, None, 100) else {
+                continue;
+            };
+            let (rt0, rt1) = rest.range_tuple();
+            if t <= rt0 || t >= rt1 {
+                continue;
+            }
+            let tail = rest.cut(t);
+            let vertex = Vertex::new(point);
+            let Ok(piece) = Edge::try_new(&from, &vertex, rest.clone()) else {
+                continue;
+            };
+            pieces.push(piece);
+            rest = tail;
+            from = vertex;
+        }
+        if let Ok(piece) = Edge::try_new(&from, base.absolute_back(), rest) {
+            pieces.push(piece);
+            if pieces.len() > 1 {
+                split_map.insert(edge.id(), pieces);
+            }
+        }
+    }
+    if split_map.is_empty() {
+        return;
+    }
+    store.iter_mut().for_each(|loops| {
+        loops.iter_mut().for_each(|wire| {
+            let edges: Vec<Edge<Point3, C>> = wire
+                .iter()
+                .flat_map(|edge| match split_map.get(&edge.id()) {
+                    Some(pieces) if edge.orientation() => pieces.clone(),
+                    Some(pieces) => pieces.iter().rev().map(Edge::inverse).collect(),
+                    None => vec![edge.clone()],
+                })
+                .collect();
+            **wire = Wire::from(edges);
+        });
+    });
+}
+
+/// Splits a closed wire that revisits a vertex into simple directed loops.
+///
+/// When two intersection branches meet tangentially at a singular point, the
+/// edge-stitching pass can produce one figure-8 wire containing the same
+/// vertex twice. `divide_face` expects each wire to bound one simple loop, so
+/// decompose the cyclic edge sequence at repeated vertices before division.
+fn split_self_touching_wire<P: Copy, C: Clone>(wire: &Wire<P, C>) -> Vec<Wire<P, C>> {
+    let edges: Vec<Edge<P, C>> = wire.iter().cloned().collect();
+    if edges.len() < 3 {
+        return vec![wire.clone()];
+    }
+    fn decompose<P: Copy, C: Clone>(sequence: &[Edge<P, C>], out: &mut Vec<Wire<P, C>>) {
+        if sequence.len() < 3 {
+            return;
+        }
+        let n = sequence.len();
+        let repeated = (0..n).find_map(|i| {
+            (i + 1..n)
+                .find(|&j| sequence[i].front().id() == sequence[j].front().id())
+                .map(|j| (i, j))
+        });
+        if let Some((i, j)) = repeated {
+            decompose(&sequence[i..j], out);
+            let mut rest = Vec::with_capacity(n - (j - i));
+            rest.extend_from_slice(&sequence[j..]);
+            rest.extend_from_slice(&sequence[..i]);
+            decompose(&rest, out);
+        } else {
+            out.push(Wire::from(sequence.to_vec()));
+        }
+    }
+    let mut out = Vec::new();
+    decompose(&edges, &mut out);
+    if out.is_empty() {
+        vec![wire.clone()]
+    } else {
+        out
+    }
+}
+
+fn split_self_touching_wires<P: Copy, C: Clone>(store: &mut LoopsStore<P, C>) {
+    store.iter_mut().for_each(|loops| {
+        let wires: Vec<(Wire<P, C>, ShapesOpStatus)> = loops
+            .iter()
+            .flat_map(|boundary| {
+                split_self_touching_wire(&boundary.wire)
+                    .into_iter()
+                    .map(move |wire| (wire, boundary.status))
+            })
+            .collect();
+        *loops = Loops::from_iter(
+            wires
+                .into_iter()
+                .map(|(wire, status)| BoundaryWire::new(wire, status)),
+        );
+    });
+}
+
 fn create_independent_loop<P, C, D>(mut poly_curve0: C) -> Option<Wire<P, D>>
 where
     C: Cut<Point = P>,
@@ -1149,8 +1375,17 @@ where
             canonical.is_some() || face.with_surface(super::analytic_curves::has_nurbs_patch)
         })
         .collect();
-    let mut pairs: Vec<(usize, usize)> = (0..store0_len)
-        .flat_map(|i| (0..store1_len).map(move |j| (i, j)))
+    let max_diameter = bounds0
+        .iter()
+        .chain(bounds1.iter())
+        .filter_map(|bounds| bounds.as_ref().map(|bounds| bounds.diameter()))
+        .fold(0.0_f64, f64::max);
+    let broad_margin = 2.0 * max_diameter * 1.0e-6 + TOLERANCE;
+    let broad0 = super::broad_phase::BroadPhase::from_bounds(&bounds0);
+    let broad1 = super::broad_phase::BroadPhase::from_bounds(&bounds1);
+    let mut pairs: Vec<(usize, usize)> = broad0
+        .overlapping_pairs(&broad1, broad_margin)
+        .into_iter()
         .filter(|&(i, j)| match (&bounds0[i], &bounds1[j]) {
             (Some(a), Some(b)) => {
                 if planes0[i].is_some() && planes1[j].is_some() {
@@ -1751,6 +1986,10 @@ where
             }
         }
     }
+    sync_boundary_splits(geom_shell0, &mut geom_loops_store0, boundary_tol);
+    sync_boundary_splits(geom_shell1, &mut geom_loops_store1, boundary_tol);
+    split_self_touching_wires(&mut geom_loops_store0);
+    split_self_touching_wires(&mut geom_loops_store1);
     Some(LoopsStoreQuadruple {
         geom_loops_store0,
         poly_loops_store0,

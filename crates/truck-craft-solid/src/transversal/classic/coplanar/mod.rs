@@ -289,8 +289,36 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let planes1: Vec<Option<PlaneOf>> = shell1.face_iter().map(plane_of).collect();
     let faces0: Vec<Face<Point3, C, S>> = shell0.face_iter().cloned().collect();
     let faces1: Vec<Face<Point3, C, S>> = shell1.face_iter().cloned().collect();
-    let pairs: Vec<(usize, usize)> = (0..faces0.len())
-        .flat_map(|i| (0..faces1.len()).map(move |j| (i, j)))
+    let face_bounds = |faces: &[Face<Point3, C, S>], planes: &[Option<PlaneOf>]| {
+        faces
+            .iter()
+            .zip(planes.iter())
+            .map(|(face, plane)| {
+                let plane = (*plane)?;
+                let frame = Frame::new(plane);
+                let mut bounds = BoundingBox::<Point3>::new();
+                for polygon in outline(face, &frame, tol) {
+                    for point in polygon {
+                        bounds.push(frame.lift(point));
+                    }
+                }
+                (!bounds.is_empty()).then_some(bounds)
+            })
+            .collect::<Vec<_>>()
+    };
+    let bounds0 = face_bounds(&faces0, &planes0);
+    let bounds1 = face_bounds(&faces1, &planes1);
+    let max_diameter = bounds0
+        .iter()
+        .chain(bounds1.iter())
+        .filter_map(|bounds| bounds.as_ref().map(|bounds| bounds.diameter()))
+        .fold(0.0_f64, f64::max);
+    let broad_margin = 1.0e-3 * max_diameter + tol;
+    let broad0 = super::broad_phase::BroadPhase::from_bounds(&bounds0);
+    let broad1 = super::broad_phase::BroadPhase::from_bounds(&bounds1);
+    let pairs: Vec<(usize, usize)> = broad0
+        .overlapping_pairs(&broad1, broad_margin)
+        .into_iter()
         .filter(|&(i, j)| match (planes0[i], planes1[j]) {
             (Some(a), Some(b)) if coplanar(a, b, tol) => {
                 overlapping(&faces0[i], &faces1[j], &Frame::new(a), tol)
@@ -443,9 +471,14 @@ fn split_planar_by_other_edges<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 {
                     continue;
                 }
-                if points.iter().any(|p| {
-                    let flat = frame.flat(*p);
-                    !inside(&own_outline, flat) && !on_outline(&own_outline, flat, tol)
+                let flats: Vec<Point2> = points.iter().map(|p| frame.flat(*p)).collect();
+                if flats.iter().any(|flat| {
+                    !inside(&own_outline, *flat) && !on_outline(&own_outline, *flat, tol)
+                }) {
+                    continue;
+                }
+                if !flats.iter().any(|flat| {
+                    inside(&own_outline, *flat) && !on_outline(&own_outline, *flat, tol)
                 }) {
                     continue;
                 }

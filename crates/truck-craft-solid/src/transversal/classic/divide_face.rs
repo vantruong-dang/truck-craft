@@ -265,7 +265,17 @@ where
                 .into_iter()
                 .map(|chunk| chunk.wire.deref().clone())
                 .collect();
-            let mut new_face = Face::debug_new(wires, surface_ref.clone()).ok()?;
+            if wires
+                .iter()
+                .any(|wire| wire.is_empty() || !wire.is_closed() || !wire.is_simple())
+            {
+                return None;
+            }
+            // Distinct loops may meet at an isolated singular vertex while each
+            // individual loop stays simple; `Face::try_new` rejects that even
+            // though the downstream sew/singular-vertex split restores manifold
+            // topology.
+            let mut new_face = Face::new_unchecked(wires, surface_ref.clone());
             if !face.orientation() {
                 new_face.invert();
             }
@@ -295,10 +305,18 @@ where
 {
     let mut res = FacesClassification::<Point3, C, S>::default();
     let divide = |(face, loops): (&Face<Point3, C, S>, &Loops<Point3, C>)| -> Option<Vec<FaceWithShapesOpStatus<C, S>>> {
-        if !force_division
+        let only_original_boundary = {
+            let original: Vec<_> = face.edge_iter().map(|edge| edge.id()).collect();
+            loops
+                .iter()
+                .flat_map(|wire| wire.edge_iter())
+                .all(|edge| original.iter().any(|original| *original == edge.id()))
+        };
+        if (!force_division
             && loops
                 .iter()
-                .all(|wire| wire.status() == ShapesOpStatus::Unknown)
+                .all(|wire| wire.status() == ShapesOpStatus::Unknown))
+            || (force_division && only_original_boundary)
         {
             Some(vec![(face.clone(), ShapesOpStatus::Unknown)])
         } else {

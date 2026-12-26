@@ -20,6 +20,7 @@
 
 mod analytic_curves;
 mod audit;
+mod broad_phase;
 mod coplanar;
 mod curved_overlap;
 mod divide_face;
@@ -98,6 +99,213 @@ fn winding_mesh_of(
     Some(WindingMesh::new(&vertices, &triangles))
 }
 
+fn collect_probe_candidates(
+    positions: &[Point3],
+    triangles: impl IntoIterator<Item = [usize; 3]>,
+    flip_normal: bool,
+    out: &mut Vec<(Point3, Vector3)>,
+) {
+    let mut scored: Vec<(f64, Point3, Vector3)> = Vec::with_capacity(4);
+    for triangle in triangles {
+        let [Some(a), Some(b), Some(c)] = triangle.map(|index| positions.get(index).copied())
+        else {
+            continue;
+        };
+        let cross = (b - a).cross(c - a);
+        let area = cross.magnitude();
+        if !area.is_finite() || area <= f64::MIN_POSITIVE {
+            continue;
+        }
+        let normal = cross / area;
+        let normal = if flip_normal { -normal } else { normal };
+        let centroid = Point3::from_vec((a.to_vec() + b.to_vec() + c.to_vec()) / 3.0);
+        if scored.len() < 4 {
+            scored.push((area, centroid, normal));
+        } else if let Some((index, _)) = scored
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+            && let Some(slot) = scored.get_mut(index)
+            && area > slot.0
+        {
+            *slot = (area, centroid, normal);
+        }
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out.extend(scored.into_iter().map(|(_, p, n)| (p, n)));
+}
+
+/// Interior probe points and outward normals of a face, preferring the
+/// triangulation spans of that face.
+fn face_probe_candidates<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    face: &Face<Point3, C, S>,
+    tolerance: f64,
+    existing_mesh: Option<&PolygonMesh>,
+) -> Vec<(Point3, Vector3)> {
+    let mut probes = Vec::new();
+    if let Some(mesh) = existing_mesh {
+        let positions = mesh.positions();
+        collect_probe_candidates(
+            positions,
+            mesh.faces()
+                .triangle_iter()
+                .map(|triangle| triangle.map(|vertex| vertex.pos)),
+            !face.orientation(),
+            &mut probes,
+        );
+        if !probes.is_empty() {
+            return probes;
+        }
+    }
+    // Divided sub-faces have fresh ids and no cached mesh. A parameter-domain
+    // interior point is much cheaper than re-tessellating every sub-face and
+    // still gives a deterministic winding probe away from the trim boundary.
+    let interior_probe = |point: Point3| -> (Point3, Vector3) {
+        let normal = face
+            .with_surface(|surface| {
+                let uv = surface
+                    .search_nearest_parameter(point, None, 64)
+                    .or_else(|| surface.search_parameter(point, None, 64))?;
+                Some(surface.normal(uv.0, uv.1))
+            })
+            .unwrap_or_else(Vector3::zero);
+        (point, normal)
+    };
+    if let Some(point) = divide_face::face_interior_point(face, tolerance) {
+        probes.push(interior_probe(point));
+        if let Some(point) = coplanar::inner_point(face, tolerance)
+            && probes[0].0.distance(point) > TOLERANCE * 4.0
+        {
+            probes.push(interior_probe(point));
+        }
+        return probes;
+    }
+    let shell: Shell<Point3, C, S> = std::iter::once(face.clone()).collect();
+    let triangulated = triangulate_with_spans_with_options(
+        &shell,
+        TessellationOptions {
+            tolerance: tolerance.max(TOLERANCE),
+            repair_collapsed_poles: false,
+            ..Default::default()
+        },
+    );
+    let merged = triangulated.shell.to_polygon();
+    let positions = merged.positions();
+    let all_triangles: Vec<[usize; 3]> = merged
+        .faces()
+        .triangle_iter()
+        .map(|triangle| triangle.map(|vertex| vertex.pos))
+        .collect();
+    triangulated.spans.face_triangles.iter().for_each(|span| {
+        let end = span.tri_range.end.min(all_triangles.len());
+        let start = span.tri_range.start.min(end);
+        collect_probe_candidates(
+            positions,
+            all_triangles[start..end].iter().copied(),
+            !face.orientation(),
+            &mut probes,
+        );
+    });
+    if probes.is_empty()
+        && let Some(point) = divide_face::face_interior_point(face, tolerance)
+    {
+        probes.push((point, Vector3::zero()));
+    }
+    probes
+}
+
+/// Batch-triangulates divided sub-faces once and extracts their interior
+/// triangle-centroid probes from `FaceTriangleSpan` ranges.
+fn batch_probe_clouds<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    faces: &[Face<Point3, C, S>],
+    tolerance: f64,
+) -> HashMap<FaceId<S>, Vec<(Point3, Vector3)>> {
+    let mut probes = HashMap::default();
+    if faces.is_empty() {
+        return probes;
+    }
+    let shell: Shell<Point3, C, S> = faces.iter().cloned().collect();
+    let triangulated = triangulate_with_spans_with_options(
+        &shell,
+        TessellationOptions {
+            tolerance: tolerance.max(TOLERANCE),
+            repair_collapsed_poles: false,
+            ..Default::default()
+        },
+    );
+    let merged = triangulated.shell.to_polygon();
+    let positions = merged.positions();
+    let all_triangles: Vec<[usize; 3]> = merged
+        .faces()
+        .triangle_iter()
+        .map(|triangle| triangle.map(|vertex| vertex.pos))
+        .collect();
+    let flip_by_id: HashMap<FaceId<S>, bool> = faces
+        .iter()
+        .map(|face| (face.id(), !face.orientation()))
+        .collect();
+    for span in &triangulated.spans.face_triangles {
+        let end = span.tri_range.end.min(all_triangles.len());
+        let start = span.tri_range.start.min(end);
+        let mut local = Vec::new();
+        collect_probe_candidates(
+            positions,
+            all_triangles[start..end].iter().copied(),
+            flip_by_id.get(&span.face_id).copied().unwrap_or(false),
+            &mut local,
+        );
+        if !local.is_empty() {
+            probes.insert(span.face_id, local);
+        }
+    }
+    probes
+}
+
+/// Majority vote of generalized winding numbers at interior probe points,
+/// with a small normal-offset pair probe for coincident faces.
+fn classify_probe_cloud(
+    winding: &WindingMesh,
+    shift: isize,
+    probes: &[(Point3, Vector3)],
+    extent: f64,
+) -> Option<bool> {
+    let offset = (extent * 1.0e-5).max(TOLERANCE * 10.0);
+    let integer_like = |value: f64| value.is_finite() && (value - value.round()).abs() <= 0.25;
+    let mut inside_votes = 0usize;
+    let mut outside_votes = 0usize;
+    for &(point, normal) in probes {
+        let value = winding.winding_number(point) + shift as f64;
+        if integer_like(value) {
+            if value >= 0.5 {
+                inside_votes += 1;
+            } else {
+                outside_votes += 1;
+            }
+            continue;
+        }
+        if normal.magnitude2() <= 0.0 {
+            continue;
+        }
+        let unit = normal.normalize();
+        let body = winding.winding_number(point - unit * offset) + shift as f64;
+        let outer = winding.winding_number(point + unit * offset) + shift as f64;
+        if !integer_like(body) || !integer_like(outer) {
+            continue;
+        }
+        if body >= 0.5 {
+            inside_votes += 1;
+        } else {
+            outside_votes += 1;
+        }
+        if outer >= 0.5 {
+            inside_votes += 1;
+        } else {
+            outside_votes += 1;
+        }
+    }
+    (inside_votes + outside_votes > 0).then_some(inside_votes >= outside_votes)
+}
+
 /// Signed volume of a solid measured from its own tessellation.
 pub(super) fn solid_signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
@@ -168,22 +376,30 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     let skip_polygon_shells =
         !flat && !has_curved_overlap && loops_store::can_skip_polygon_shells(shell0, shell1, tol);
     let mut poly_shell0 = (!skip_polygon_shells).then(|| {
-        shell0.triangulation_with_options(TessellationOptions {
-            tolerance: tol,
-            repair_collapsed_poles: false,
-            ..Default::default()
-        })
+        triangulate_with_spans_with_options(
+            shell0,
+            TessellationOptions {
+                tolerance: tol,
+                repair_collapsed_poles: false,
+                ..Default::default()
+            },
+        )
+        .shell
     });
     let mut poly_shell1 = (!skip_polygon_shells).then(|| {
-        shell1.triangulation_with_options(TessellationOptions {
-            tolerance: tol,
-            repair_collapsed_poles: false,
-            ..Default::default()
-        })
+        triangulate_with_spans_with_options(
+            shell1,
+            TessellationOptions {
+                tolerance: tol,
+                repair_collapsed_poles: false,
+                ..Default::default()
+            },
+        )
+        .shell
     });
     let loops_store::LoopsStoreQuadruple {
         geom_loops_store0: mut loops_store0,
-        geom_loops_store1: loops_store1,
+        geom_loops_store1: mut loops_store1,
         has_singular,
         needs_sew: loops_need_sew,
         ..
@@ -198,10 +414,11 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     )?;
     if geometric_only {
         loops_store0.clear_status();
+        loops_store1.clear_status();
     }
     let cls0 = divide_face::divide_faces(shell0, &loops_store0, tol, geometric_only);
     let mut cls0 = cls0?;
-    let cls1 = divide_face::divide_faces(shell1, &loops_store1, tol, false);
+    let cls1 = divide_face::divide_faces(shell1, &loops_store1, tol, geometric_only);
     let mut cls1 = cls1?;
     let (mut taken0, mut taken1) = match &imprinted {
         Some(found) => {
@@ -236,40 +453,51 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     if !unknown0.is_empty() || !unknown1.is_empty() {
         if poly_shell0.is_none() || poly_shell1.is_none() {
             poly_shell0.get_or_insert_with(|| {
-                shell0.triangulation_with_options(TessellationOptions {
-                    tolerance: tol,
-                    repair_collapsed_poles: false,
-                    ..Default::default()
-                })
+                triangulate_with_spans_with_options(
+                    shell0,
+                    TessellationOptions {
+                        tolerance: tol,
+                        repair_collapsed_poles: false,
+                        ..Default::default()
+                    },
+                )
+                .shell
             });
             poly_shell1.get_or_insert_with(|| {
-                shell1.triangulation_with_options(TessellationOptions {
-                    tolerance: tol,
-                    repair_collapsed_poles: false,
-                    ..Default::default()
-                })
+                triangulate_with_spans_with_options(
+                    shell1,
+                    TessellationOptions {
+                        tolerance: tol,
+                        repair_collapsed_poles: false,
+                        ..Default::default()
+                    },
+                )
+                .shell
             });
         }
         // SAFETY: the block above fills both polygon shells when either is missing.
         let poly_shell0 = poly_shell0.as_ref().unwrap();
         // SAFETY: as above.
         let poly_shell1 = poly_shell1.as_ref().unwrap();
-        let meshes: HashMap<FaceId<S>, PolygonMesh> = match flat {
-            true => shell0
-                .face_iter()
-                .zip(poly_shell0.face_iter())
-                .chain(shell1.face_iter().zip(poly_shell1.face_iter()))
-                .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
-                .collect(),
-            false => Default::default(),
-        };
+        let meshes0: HashMap<FaceId<S>, PolygonMesh> = shell0
+            .face_iter()
+            .zip(poly_shell0.face_iter())
+            .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
+            .collect();
+        let meshes1: HashMap<FaceId<S>, PolygonMesh> = shell1
+            .face_iter()
+            .zip(poly_shell1.face_iter())
+            .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
+            .collect();
         let bounds0 = shell_mesh_bounds(poly_shell0);
         let bounds1 = shell_mesh_bounds(poly_shell1);
         let face_bounds0 = face_mesh_bounds(shell0, poly_shell0);
         let face_bounds1 = face_mesh_bounds(shell1, poly_shell1);
         let probe = |face: &Face<Point3, C, S>| -> Point3 {
             let from_mesh = || {
-                let mesh = meshes.get(&face.id())?;
+                let mesh = meshes0
+                    .get(&face.id())
+                    .or_else(|| meshes1.get(&face.id()))?;
                 let positions = mesh.positions();
                 mesh.faces()
                     .triangle_iter()
@@ -295,16 +523,38 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
             isize::from(poly.to_polygon().volume() < 0.0)
         };
         let (shift0, shift1) = (inverted(poly_shell0), inverted(poly_shell1));
-        // The winding-number classifier is reserved for the geometric retry:
-        // the status-guided path keeps the historic ray cast, whose behaviour
-        // on grazing contacts is locked by existing regression guards.
-        let winding0 = geometric_only
-            .then(|| winding_mesh_of(poly_shell0))
-            .flatten();
-        let winding1 = geometric_only
-            .then(|| winding_mesh_of(poly_shell1))
-            .flatten();
-        unknown0.into_iter().try_for_each(|face| {
+        // General hybrid classification: triangulation spans feed interior
+        // probe points into the Antipodal winding-number oracle for both
+        // operands. The historic ray cast remains only as a fallback when no
+        // triangulated probe is available.
+        let winding0 = winding_mesh_of(poly_shell0);
+        let winding1 = winding_mesh_of(poly_shell1);
+        let classifier_extent = bounds0
+            .as_ref()
+            .map(|bounds| bounds.diameter())
+            .unwrap_or(0.0_f64)
+            .max(
+                bounds1
+                    .as_ref()
+                    .map(|bounds| bounds.diameter())
+                    .unwrap_or(0.0_f64),
+            )
+            .max(1.0e-9);
+        let unknown0_faces: Vec<_> = unknown0.into_iter().collect();
+        let unknown1_faces: Vec<_> = unknown1.into_iter().collect();
+        let need_probes0: Vec<_> = unknown0_faces
+            .iter()
+            .filter(|face| !meshes0.contains_key(&face.id()))
+            .cloned()
+            .collect();
+        let need_probes1: Vec<_> = unknown1_faces
+            .iter()
+            .filter(|face| !meshes1.contains_key(&face.id()))
+            .cloned()
+            .collect();
+        let batch_probes0 = batch_probe_clouds(&need_probes0, tol);
+        let batch_probes1 = batch_probe_clouds(&need_probes1, tol);
+        unknown0_faces.into_iter().try_for_each(|face| {
             // Far-feature fast path: an untouched face whose mesh bounds are
             // disjoint from the other operand cannot lie inside it, so it has the
             // same winding count (zero) as a ray test without paying for the scan.
@@ -319,35 +569,46 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                 }
                 return Some(());
             }
-            let pt = probe(&face);
-            let inside = match &winding1 {
-                Some(winding) => winding.winding_number(pt) + shift1 as f64 >= 0.5,
-                None => {
+            let probes = batch_probes0
+                .get(&face.id())
+                .cloned()
+                .unwrap_or_else(|| face_probe_candidates(&face, tol, meshes0.get(&face.id())));
+            let pt = probes
+                .first()
+                .map_or_else(|| probe(&face), |(point, _)| *point);
+            let inside = winding1
+                .as_ref()
+                .and_then(|winding| {
+                    classify_probe_cloud(winding, shift1, &probes, classifier_extent)
+                })
+                .unwrap_or_else(|| {
                     let rays = if flat { 5 } else { 1 };
                     let mut inside = 0;
                     for k in 0..rays {
                         let dir = hash::take_one_unit(
                             pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
                         );
-                        let count = poly_shell1.iter().try_fold(0, |count, face| {
-                            let poly = face.surface()?;
-                            let crossed = poly.signed_crossing_faces(pt, dir);
-                            Some(
-                                count
-                                    + if face.orientation() {
-                                        crossed
-                                    } else {
-                                        -crossed
-                                    },
-                            )
-                        })?;
+                        let count = poly_shell1
+                            .iter()
+                            .try_fold(0, |count, face| {
+                                let poly = face.surface()?;
+                                let crossed = poly.signed_crossing_faces(pt, dir);
+                                Some(
+                                    count
+                                        + if face.orientation() {
+                                            crossed
+                                        } else {
+                                            -crossed
+                                        },
+                                )
+                            })
+                            .unwrap_or(0);
                         if count + shift1 >= 1 {
                             inside += 1;
                         }
                     }
                     inside * 2 > rays
-                }
-            };
+                });
             if inside {
                 and0.push(face);
             } else {
@@ -355,7 +616,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
             }
             Some(())
         })?;
-        unknown1.into_iter().try_for_each(|face| {
+        unknown1_faces.into_iter().try_for_each(|face| {
             if let (Some(face_bounds), Some(other_bounds)) =
                 (face_bounds1.get(&face.id()), bounds0.as_ref())
                 && bounds_disjoint(face_bounds, other_bounds, tol)
@@ -367,35 +628,46 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                 }
                 return Some(());
             }
-            let pt = probe(&face);
-            let inside = match &winding0 {
-                Some(winding) => winding.winding_number(pt) + shift0 as f64 >= 0.5,
-                None => {
+            let probes = batch_probes1
+                .get(&face.id())
+                .cloned()
+                .unwrap_or_else(|| face_probe_candidates(&face, tol, meshes1.get(&face.id())));
+            let pt = probes
+                .first()
+                .map_or_else(|| probe(&face), |(point, _)| *point);
+            let inside = winding0
+                .as_ref()
+                .and_then(|winding| {
+                    classify_probe_cloud(winding, shift0, &probes, classifier_extent)
+                })
+                .unwrap_or_else(|| {
                     let rays = if flat { 5 } else { 1 };
                     let mut inside = 0;
                     for k in 0..rays {
                         let dir = hash::take_one_unit(
                             pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
                         );
-                        let count = poly_shell0.iter().try_fold(0, |count, face| {
-                            let poly = face.surface()?;
-                            let crossed = poly.signed_crossing_faces(pt, dir);
-                            Some(
-                                count
-                                    + if face.orientation() {
-                                        crossed
-                                    } else {
-                                        -crossed
-                                    },
-                            )
-                        })?;
+                        let count = poly_shell0
+                            .iter()
+                            .try_fold(0, |count, face| {
+                                let poly = face.surface()?;
+                                let crossed = poly.signed_crossing_faces(pt, dir);
+                                Some(
+                                    count
+                                        + if face.orientation() {
+                                            crossed
+                                        } else {
+                                            -crossed
+                                        },
+                                )
+                            })
+                            .unwrap_or(0);
                         if count + shift0 >= 1 {
                             inside += 1;
                         }
                     }
                     inside * 2 > rays
-                }
-            };
+                });
             if inside {
                 and1.push(face);
             } else {
@@ -432,6 +704,161 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     }
 }
 
+/// Splits a vertex whose incident edges form multiple manifold link cycles
+/// into one coincident vertex per cycle.
+///
+/// At a tangential contact point (for example a sphere-minus-cylinder pinched
+/// at the tangency), the boundary can touch itself at one geometric point while
+/// being a valid closed shell once each local manifold fan owns its own vertex.
+fn split_singular_vertices<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    shell: &Shell<Point3, C, S>,
+) -> Option<Shell<Point3, C, S>> {
+    type EdgeAdjacency<C> = HashMap<EdgeId<C>, Vec<EdgeId<C>>>;
+    let mut unique_vertices: Vec<Vertex<Point3>> = Vec::new();
+    let mut edge_order: Vec<EdgeId<C>> = Vec::new();
+    let mut edge_reps: HashMap<EdgeId<C>, Edge<Point3, C>> = HashMap::default();
+    let mut adjacency: HashMap<Vertex<Point3>, EdgeAdjacency<C>> = HashMap::default();
+    for face in shell.face_iter() {
+        for wire in face.absolute_boundaries() {
+            if wire.is_empty() {
+                continue;
+            }
+            let first = &wire[0];
+            for (index, edge) in wire.iter().enumerate() {
+                edge_reps.entry(edge.id()).or_insert_with(|| {
+                    edge_order.push(edge.id());
+                    edge.clone()
+                });
+                let next_edge = wire.get((index + 1) % wire.len()).unwrap_or(first);
+                let shared = edge.back().clone();
+                if !unique_vertices.iter().any(|v| v.id() == shared.id()) {
+                    unique_vertices.push(shared.clone());
+                }
+                let map = adjacency.entry(shared).or_default();
+                map.entry(edge.id()).or_default().push(next_edge.id());
+                map.entry(next_edge.id()).or_default().push(edge.id());
+            }
+        }
+    }
+    let mut splits: HashMap<Vertex<Point3>, HashMap<EdgeId<C>, Vertex<Point3>>> =
+        HashMap::default();
+    for vertex in &unique_vertices {
+        let Some(links) = adjacency.get(vertex) else {
+            continue;
+        };
+        let mut remaining: Vec<EdgeId<C>> = links.keys().copied().collect();
+        let mut components: Vec<Vec<EdgeId<C>>> = Vec::new();
+        while let Some(seed) = remaining.pop() {
+            let mut component = Vec::new();
+            let mut stack = vec![seed];
+            while let Some(edge_id) = stack.pop() {
+                component.push(edge_id);
+                if let Some(neighbors) = links.get(&edge_id) {
+                    for neighbor in neighbors {
+                        if let Some(position) = remaining
+                            .iter()
+                            .position(|candidate| *candidate == *neighbor)
+                        {
+                            remaining.swap_remove(position);
+                            stack.push(*neighbor);
+                        }
+                    }
+                }
+            }
+            components.push(component);
+        }
+        if components.len() <= 1 {
+            continue;
+        }
+        // Keep the vertex assignment deterministic by ordering components by
+        // the first incident edge in face traversal order.
+        let mut assignment = HashMap::default();
+        let mut ordered_components: Vec<Vec<EdgeId<C>>> = Vec::new();
+        for edge_id in &edge_order {
+            let Some(edge) = edge_reps.get(edge_id) else {
+                continue;
+            };
+            if edge.front().id() != vertex.id() && edge.back().id() != vertex.id() {
+                continue;
+            }
+            if let Some(component) = components
+                .iter()
+                .find(|component| component.contains(edge_id))
+                && !ordered_components.iter().any(|known| known == component)
+            {
+                ordered_components.push(component.clone());
+            }
+        }
+        for component in &components {
+            if !ordered_components.iter().any(|known| known == component) {
+                ordered_components.push(component.clone());
+            }
+        }
+        for component in ordered_components {
+            let new_vertex = Vertex::new(vertex.point());
+            for edge_id in component {
+                assignment.insert(edge_id, new_vertex.clone());
+            }
+        }
+        splits.insert(vertex.clone(), assignment);
+    }
+    if splits.is_empty() {
+        return Some(shell.clone());
+    }
+    let mut rebuilt_edges: HashMap<EdgeId<C>, Edge<Point3, C>> = HashMap::default();
+    let mut edge_orientations: HashMap<EdgeId<C>, bool> = HashMap::default();
+    for edge_id in &edge_order {
+        let Some(edge) = edge_reps.get(edge_id) else {
+            continue;
+        };
+        let map_endpoint = |vertex: &Vertex<Point3>| -> Vertex<Point3> {
+            splits
+                .get(vertex)
+                .and_then(|assignment| assignment.get(edge_id))
+                .cloned()
+                .unwrap_or_else(|| vertex.clone())
+        };
+        let front = map_endpoint(edge.absolute_front());
+        let back = map_endpoint(edge.absolute_back());
+        let mut rebuilt = Edge::try_new(&front, &back, edge.curve()).ok()?;
+        if !edge.orientation() {
+            rebuilt.invert();
+        }
+        edge_orientations.insert(*edge_id, edge.orientation());
+        rebuilt_edges.insert(*edge_id, rebuilt);
+    }
+    let faces: Vec<Face<Point3, C, S>> = shell
+        .face_iter()
+        .map(|face| {
+            let wires: Vec<Wire<Point3, C>> = face
+                .absolute_boundaries()
+                .iter()
+                .map(|wire| {
+                    let edges: Vec<Edge<Point3, C>> = wire
+                        .iter()
+                        .filter_map(|edge| {
+                            let rebuilt = rebuilt_edges.get(&edge.id())?;
+                            let orientation = *edge_orientations.get(&edge.id())?;
+                            Some(if edge.orientation() == orientation {
+                                rebuilt.clone()
+                            } else {
+                                rebuilt.inverse()
+                            })
+                        })
+                        .collect();
+                    Wire::from(edges)
+                })
+                .collect();
+            let mut new_face = Face::new_unchecked(wires, face.surface());
+            if !face.orientation() {
+                new_face.invert();
+            }
+            new_face
+        })
+        .collect();
+    Some(Shell::from(faces))
+}
+
 /// Whether every connected component of `shell` is a valid solid boundary.
 fn shell_components_are_valid<C, S>(shell: &Shell<Point3, C, S>) -> bool {
     let components = shell.connected_components();
@@ -456,15 +883,20 @@ fn process_one_pair_with_retry<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     operation: &'static str,
 ) -> ClassicResult<Shell<Point3, C, S>> {
     let part = process_one_pair_of_shells(shell0, shell1, tol, keep_and)
-        .ok_or(ShapeOpsError::EmptyOutputShell { operation })?;
-    if shell_components_are_valid(&part) {
-        return Ok(part);
+        .map(|shell| split_singular_vertices(&shell).unwrap_or(shell));
+    if let Some(part) = part.as_ref()
+        && shell_components_are_valid(part)
+    {
+        return Ok(part.clone());
     }
-    let retry = process_one_pair_of_shells_classified(shell0, shell1, tol, keep_and, true);
-    Ok(match retry {
-        Some(retry) if shell_components_are_valid(&retry) => retry,
-        _ => part,
-    })
+    let retry = process_one_pair_of_shells_classified(shell0, shell1, tol, keep_and, true)
+        .map(|shell| split_singular_vertices(&shell).unwrap_or(shell));
+    if let Some(retry) = retry
+        && shell_components_are_valid(&retry)
+    {
+        return Ok(retry);
+    }
+    part.ok_or(ShapeOpsError::EmptyOutputShell { operation })
 }
 
 fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -480,6 +912,7 @@ fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     if shell.face_iter().next().is_none() {
         return Err(ShapeOpsError::EmptyOutputShell { operation });
     }
+    let shell = split_singular_vertices(&shell).unwrap_or(shell);
     if shell.check_solid_boundary().is_ok() {
         Ok(Solid::new_unchecked(vec![shell]))
     } else {

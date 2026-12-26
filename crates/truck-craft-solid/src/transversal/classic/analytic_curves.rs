@@ -914,7 +914,7 @@ where
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
     let mut best: Option<(f64, Point3)> = None;
-    let gate_tolerance = 1.0e-3 * (1.0 + point.to_vec().magnitude());
+    let gate_tolerance = 1.0e-2 * (1.0 + point.to_vec().magnitude());
     let near_tolerance = 2.0e-2 * (1.0 + point.to_vec().magnitude());
     for (edge_index, edge) in face.edge_iter().enumerate() {
         if let Some((min, max)) = face_trim.edge_bounds.get(edge_index)
@@ -1048,7 +1048,7 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
-    let tolerance = TOLERANCE * 100.0;
+    let tolerance = TOLERANCE * 10.0;
     let fast_ok = point_parameter_fast(surface, trim.fast.as_ref(), point, None, tolerance)
         .is_some_and(|parameter| {
             surface.evaluate(parameter.x, parameter.y).distance(point) <= tolerance
@@ -1221,6 +1221,21 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
+    on_trim_boundary_with_scale(trim, surface, point, hint, 16.0)
+}
+
+fn on_trim_boundary_with_scale<S>(
+    trim: &FaceTrim,
+    surface: &S,
+    point: Point3,
+    hint: &mut Option<(f64, f64)>,
+    tolerance_scale: f64,
+) -> bool
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
     let margin = TOLERANCE.max(1.0e-7);
     if (0..3).any(|axis| {
         point[axis] < trim.bounds.min()[axis] - margin
@@ -1234,7 +1249,7 @@ where
         return false;
     };
     *hint = Some((parameter.x, parameter.y));
-    let tol = trim.param_tol * 16.0;
+    let tol = trim.param_tol * tolerance_scale;
     trim.loops
         .iter()
         .zip(trim.loop_bounds.iter())
@@ -1689,6 +1704,45 @@ where
             .copied()
             .find(|&sp| sp.distance(p) <= sp_exact_tol)
     };
+    let vertex_snap_tolerance = 24.0
+        * BOUNDARY_CHORD_TOLERANCE
+        * trim0
+            .bounds
+            .diameter()
+            .max(trim1.bounds.diameter())
+            .max(1.0e-6);
+    let on_other_surface = |surface: &S, trim: &FaceTrim, vertex: Point3| -> bool {
+        let Some(parameter) =
+            point_parameter_fast(surface, trim.fast.as_ref(), vertex, None, TOLERANCE * 10.0)
+        else {
+            return false;
+        };
+        surface.evaluate(parameter.x, parameter.y).distance(vertex) <= TOLERANCE * 4.0
+            && trim_violation(surface, trim, vertex) <= 4.0
+    };
+    let mut snap_vertices: Vec<Point3> = Vec::new();
+    let face0_vertices: Vec<Point3> = face0.vertex_iter().map(|vertex| vertex.point()).collect();
+    let face1_vertices: Vec<Point3> = face1.vertex_iter().map(|vertex| vertex.point()).collect();
+    for vertex in face0_vertices
+        .into_iter()
+        .filter(|vertex| on_other_surface(surface1, trim1, *vertex))
+        .chain(
+            face1_vertices
+                .into_iter()
+                .filter(|vertex| on_other_surface(surface0, trim0, *vertex)),
+        )
+    {
+        if !snap_vertices.iter().any(|q| q.distance(vertex) == 0.0) {
+            snap_vertices.push(vertex);
+        }
+    }
+    let snap_to_vertex = |point: Point3| -> Option<Point3> {
+        snap_vertices
+            .iter()
+            .copied()
+            .filter(|vertex| vertex.distance(point) <= vertex_snap_tolerance)
+            .min_by(|a, b| a.distance(point).total_cmp(&b.distance(point)))
+    };
     let mut curves = Vec::new();
     for raw_branch in branches {
         for branch in split_branch_at_singular_points(raw_branch, singular_points, sp_tol) {
@@ -1712,20 +1766,24 @@ where
                     if run[0].distance(*run.last().unwrap()) <= TOLERANCE {
                         continue;
                     }
-                    let front = near_singular(run[0]).unwrap_or_else(|| {
-                        refine_endpoint(run[0], face0, surface0, trim0, face1, surface1, trim1)
-                    });
-                    let back = near_singular(*run.last().unwrap()).unwrap_or_else(|| {
-                        refine_endpoint(
-                            *run.last().unwrap(),
-                            face0,
-                            surface0,
-                            trim0,
-                            face1,
-                            surface1,
-                            trim1,
-                        )
-                    });
+                    let front = near_singular(run[0])
+                        .or_else(|| snap_to_vertex(run[0]))
+                        .unwrap_or_else(|| {
+                            refine_endpoint(run[0], face0, surface0, trim0, face1, surface1, trim1)
+                        });
+                    let back = near_singular(*run.last().unwrap())
+                        .or_else(|| snap_to_vertex(*run.last().unwrap()))
+                        .unwrap_or_else(|| {
+                            refine_endpoint(
+                                *run.last().unwrap(),
+                                face0,
+                                surface0,
+                                trim0,
+                                face1,
+                                surface1,
+                                trim1,
+                            )
+                        });
                     if front.distance(back) <= TOLERANCE {
                         continue;
                     }
@@ -1735,16 +1793,17 @@ where
                 }
                 let all_on_boundary = |trim: &FaceTrim, surface: &S| {
                     let mut hint = None;
-                    run.iter()
-                        .all(|&point| on_trim_boundary_hinted(trim, surface, point, &mut hint))
-                        && run.windows(2).all(|pair| {
-                            on_trim_boundary_hinted(
-                                trim,
-                                surface,
-                                pair[0].midpoint(pair[1]),
-                                &mut hint,
-                            )
-                        })
+                    run.iter().all(|&point| {
+                        on_trim_boundary_with_scale(trim, surface, point, &mut hint, 0.25)
+                    }) && run.windows(2).all(|pair| {
+                        on_trim_boundary_with_scale(
+                            trim,
+                            surface,
+                            pair[0].midpoint(pair[1]),
+                            &mut hint,
+                            0.25,
+                        )
+                    })
                 };
                 let on_b0 = all_on_boundary(trim0, surface0);
                 let on_b1 = all_on_boundary(trim1, surface1);
@@ -2152,7 +2211,7 @@ where
         return None;
     }
     let singular_points: Vec<Point3> = result.singular_points.iter().map(|p| p.point).collect();
-    let branches = result
+    let branches: Vec<IntersectionBranch> = result
         .branches
         .into_iter()
         .map(|branch| IntersectionBranch {

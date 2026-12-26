@@ -99,29 +99,40 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let bounds0: Vec<Option<BoundingBox<Point3>>> = faces0.iter().map(|f| face_bounds(f)).collect();
     let bounds1: Vec<Option<BoundingBox<Point3>>> = faces1.iter().map(|f| face_bounds(f)).collect();
 
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
-    for i in 0..faces0.len() {
-        if matches!(canonical0[i], Some(CanonicalSurface::Plane(_))) {
-            continue;
-        }
-        for j in 0..faces1.len() {
-            if matches!(canonical1[j], Some(CanonicalSurface::Plane(_))) {
-                continue;
+    let max_diameter0 = bounds0
+        .iter()
+        .filter_map(|bounds| bounds.as_ref().map(|bounds| bounds.diameter()))
+        .fold(0.0_f64, f64::max);
+    let max_diameter1 = bounds1
+        .iter()
+        .filter_map(|bounds| bounds.as_ref().map(|bounds| bounds.diameter()))
+        .fold(0.0_f64, f64::max);
+    let broad_margin = (max_diameter0 + max_diameter1) * 1.0e-6 + marching_tol;
+    let broad0 = super::broad_phase::BroadPhase::from_bounds(&bounds0);
+    let broad1 = super::broad_phase::BroadPhase::from_bounds(&bounds1);
+    let mut pairs: Vec<(usize, usize)> = broad0
+        .overlapping_pairs(&broad1, broad_margin)
+        .into_iter()
+        .filter(|&(i, j)| {
+            if matches!(canonical0[i], Some(CanonicalSurface::Plane(_)))
+                || matches!(canonical1[j], Some(CanonicalSurface::Plane(_)))
+            {
+                return false;
             }
             if let (Some(b0), Some(b1)) = (&bounds0[i], &bounds1[j]) {
                 let margin = (b0.diameter() + b1.diameter()) * 1.0e-6 + marching_tol;
                 if !bounds_touch(b0, b1, margin) {
-                    continue;
+                    return false;
                 }
             }
             if let (Some(c0), Some(c1)) = (canonical0[i], canonical1[j])
                 && !are_coincident_canonical(c0, c1, coplanar_eps)
             {
-                continue;
+                return false;
             }
-            pairs.push((i, j));
-        }
-    }
+            true
+        })
+        .collect();
     if pairs.is_empty() {
         return Some(CurvedImprinted {
             shell0: None,
