@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = [
     "crates/truck-craft",
@@ -128,22 +128,22 @@ wgpu = "29"
 winit = "0.30"
 
 # Internal crates
-truck-craft-assembly = { version = "0.1.1", path = "crates/truck-craft-assembly" }
-truck-craft-core = { version = "0.1.1", path = "crates/truck-craft-core" }
-truck-craft-derive = { version = "0.1.1", path = "crates/truck-craft-derive" }
-truck-craft-fillet = { version = "0.1.1", path = "crates/truck-craft-fillet" }
-truck-craft-geometry = { version = "0.1.1", path = "crates/truck-craft-geometry" }
-truck-craft-healing = { version = "0.1.1", path = "crates/truck-craft-healing" }
+truck-craft-assembly = { version = "0.1.2", path = "crates/truck-craft-assembly" }
+truck-craft-core = { version = "0.1.2", path = "crates/truck-craft-core" }
+truck-craft-derive = { version = "0.1.2", path = "crates/truck-craft-derive" }
+truck-craft-fillet = { version = "0.1.2", path = "crates/truck-craft-fillet" }
+truck-craft-geometry = { version = "0.1.2", path = "crates/truck-craft-geometry" }
+truck-craft-healing = { version = "0.1.2", path = "crates/truck-craft-healing" }
 # `default-features = false` here so each consumer names the formats it wants;
 # a workspace-inherited dependency cannot have this overridden downstream.
-truck-craft-io = { version = "0.1.1", path = "crates/truck-craft-io", default-features = false }
-truck-craft-mesh = { version = "0.1.1", path = "crates/truck-craft-mesh" }
-truck-craft-meshing = { version = "0.1.1", path = "crates/truck-craft-meshing" }
-truck-craft-modeling = { version = "0.1.1", path = "crates/truck-craft-modeling" }
-truck-craft-gpu = { version = "0.1.1", path = "crates/truck-craft-gpu" }
-truck-craft-solid = { version = "0.1.1", path = "crates/truck-craft-solid" }
-truck-craft-topology = { version = "0.1.1", path = "crates/truck-craft-topology" }
-truck-craft-traits = { version = "0.1.1", path = "crates/truck-craft-traits" }
+truck-craft-io = { version = "0.1.2", path = "crates/truck-craft-io", default-features = false }
+truck-craft-mesh = { version = "0.1.2", path = "crates/truck-craft-mesh" }
+truck-craft-meshing = { version = "0.1.2", path = "crates/truck-craft-meshing" }
+truck-craft-modeling = { version = "0.1.2", path = "crates/truck-craft-modeling" }
+truck-craft-gpu = { version = "0.1.2", path = "crates/truck-craft-gpu" }
+truck-craft-solid = { version = "0.1.2", path = "crates/truck-craft-solid" }
+truck-craft-topology = { version = "0.1.2", path = "crates/truck-craft-topology" }
+truck-craft-traits = { version = "0.1.2", path = "crates/truck-craft-traits" }
 
 
 # Build scripts and proc-macro crates otherwise compile with full debug info,

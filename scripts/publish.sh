@@ -48,7 +48,7 @@ CRATES=(
     truck-craft
 )
 
-VERSION="${VERSION:-0.1.1}"
+VERSION="${VERSION:-0.1.2}"
 # Seconds to wait between publishes for crates.io index propagation.
 WAIT="${WAIT:-30}"
 # crates.io new-crate limit: 5 new crates in a burst, then 1 per 10 minutes.

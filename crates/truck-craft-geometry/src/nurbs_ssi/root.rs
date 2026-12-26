@@ -11,6 +11,7 @@ pub(crate) struct LocalRoot {
 }
 
 /// Solves a 4x4 linear system with partial pivoting.
+#[optimize(speed)]
 pub(crate) fn solve4(mut matrix: [[f64; 4]; 4], mut rhs: [f64; 4]) -> Option<[f64; 4]> {
     for column in 0..4 {
         let mut pivot = column;
@@ -130,6 +131,7 @@ fn free_variables(x: [f64; 4], gradient: [f64; 4], tolerance: f64) -> [bool; 4] 
 }
 
 /// Minimizes the squared distance between two local patches over the unit parameter box.
+#[optimize(speed)]
 pub(crate) fn locate_local_root(
     patch_a: &BezierPatch,
     patch_b: &BezierPatch,

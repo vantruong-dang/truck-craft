@@ -24,6 +24,8 @@
 
 pub(crate) use ahash::AHashSet as HashSet;
 
+#[cfg(target_arch = "wasm32")]
+use getrandom_wasm_js as _;
 use rustc_hash::FxHashMap as HashMap;
 use std::env;
 use truck_craft_geometry::prelude::*;

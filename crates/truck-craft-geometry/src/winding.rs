@@ -200,6 +200,7 @@ impl WindingMesh {
     /// Returns `NaN` for an empty mesh, a non-finite point, or a point that
     /// stays ambiguous in every direction (for example a point exactly on a
     /// face).
+    #[optimize(speed)]
     pub fn winding_number(&self, point: Point3) -> f64 {
         if self.triangles.is_empty()
             || self.has_invalid_index
@@ -218,6 +219,7 @@ impl WindingMesh {
 
     /// Evaluates the antipodal winding number for one ray direction, or
     /// returns `None` when that direction is ambiguous or ill-conditioned.
+    #[optimize(speed)]
     fn winding_along(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<f64> {
         let intersections = self.signed_intersections(origin, direction)?;
         let antipode = [-direction[0], -direction[1], -direction[2]];

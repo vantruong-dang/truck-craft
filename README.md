@@ -15,7 +15,7 @@ Open-source CAD has long been stuck in a painful trade-off. Legacy C++ kernels l
 
 `truck-craft` forks `ricosjp/truck` (via `virtualritz/monstertruck`) and rebuilds the hard geometry layers around **one uncompromising contract**: *return a watertight, bit-exact, geometrically verified B-Rep solid — or fail closed with a typed error.*
 
-## Four Breakthroughs in `v0.1.1`
+## Four Breakthroughs in `v0.1.2`
 
 1. **Single-Call Multi-Radius $G^1$ Vertex Blends (`r1 ≠ r2 ≠ r3`)** — Blend three distinct radii like `(3, 5, 8)` at a single corner in one call with rational Bézier degree-7 patches (`G1 ≤ 0.9974°`, max triangle aspect `≤ 54.1`), arbitrary convex trihedral corners (`60°` prisms), and **all 12 edges of a box simultaneously**.
 2. **Analytic & NURBS Solid Shelling (`1.3×–49×` faster)** — Hollow planar solids in **`1.4–4.5 ms`** (`23×–49×` faster than SolidCraft `0.68.0`), catch wall-thickness overflow cleanly (`14.9 mm` pass / `15.1 mm` `Err(WallTooThick)`), and **shell wavy NURBS surfaces** (`watertight 0/0/0`, `SI == 0`) where SolidCraft `0.68.0` refuses lofted/swept faces.
@@ -24,11 +24,11 @@ Open-source CAD has long been stuck in a painful trade-off. Legacy C++ kernels l
 
 ## Quick Start
 
-Requires Rust `1.100.1+`. Add `truck-craft` to your `Cargo.toml`:
+Requires Rust `1.101.0+`. Add `truck-craft` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-truck-craft = { version = "0.1.1", features = ["solid"] }
+truck-craft = { version = "0.1.2", features = ["solid"] }
 ```
 
 ```rust
@@ -51,9 +51,9 @@ assert_eq!(hollow.face_iter().count(), 11);
 
 ## How `truck-craft` Compares
 
-Bold cells highlight where `truck-craft v0.1.1` matches or leads peer open-source kernels; unbolded gaps are our exact roadmap for `v0.2.0+`.
+Bold cells highlight where `truck-craft v0.1.2` matches or leads peer open-source kernels; unbolded gaps are our exact roadmap for `v0.2.0+`.
 
-| Criterion | `truck-craft v0.1.1` | `monstertruck` / `truck` | SolidCraft `0.68.0` | OpenCASCADE `8.x` |
+| Criterion | `truck-craft v0.1.2` | `monstertruck` / `truck` | SolidCraft `0.68.0` | OpenCASCADE `8.x` |
 | --- | --- | --- | --- | --- |
 | **Stack & Safety** | **Pure Rust (`unsafe_code = "forbid"`)** | Pure Rust | **Pure Rust** (`truck`-derived + `solidcore`) | C++ |
 | **License & Embeddability** | **Apache-2.0**, **WASM `< 8 MiB` stack** | Apache-2.0, partial WASM | **MIT OR Apache-2.0**, browser + desktop | LGPL-2.1, heavy Emscripten |
@@ -97,7 +97,7 @@ External benchmark runners on `truck-craft 0.1.1` (crates.io): [`bmander/brep-be
 
 ## Build `v0.2.0` With Us
 
-`v0.1.1` is just the starting line. Roughly **65% of our 2025–2026 research roadmap** is still ahead — and every item below already has a reproducible failing test ready for your PR:
+`v0.1.2` is just the starting line. Roughly **65% of our 2025–2026 research roadmap** is still ahead — and every item below already has a reproducible failing test ready for your PR:
 
 - **`v0.1.x` — Public Benchmark Runners** (`good first issue`): submit official `truck-craft` runners to [`bmander/brep-bench`](https://github.com/bmander/brep-bench) and [`theironchef/cad-acid-tests`](https://github.com/theironchef/cad-acid-tests).
 - **`v0.2.0` — Overlap & Tangent NURBS SSI** (Yang & Jia, SIGGRAPH Asia 2025 / ACM TOG 2026): bilevel overlap extraction & small-loop tracing to close `abc-0000`, `i/viviani_common`, `i/ice_cream_cone`, and `k/acid_cylinders_union_cross_drill`.
@@ -112,7 +112,7 @@ External benchmark runners on `truck-craft 0.1.1` (crates.io): [`bmander/brep-be
 - **Geometry & Topology**: `truck-craft-geometry`, `truck-craft-topology`
 - **Modeling & Solid**: `truck-craft-modeling`, `truck-craft-mesh`, `truck-craft-meshing`, `truck-craft-solid`
 - **Post-CSG & I/O**: `truck-craft-fillet`, `truck-craft-healing`, `truck-craft-assembly`, `truck-craft-io`, `truck-craft-step`
-- **Facade & Targets**: `truck-craft`, `truck-craft-wasm`, `truck-craft-gpu`, `truck-craft-bench`
+- **Facade & Targets**: `truck-craft`, `truck-craft-wasm`, `truck-craft-bench`
 
 ```bash
 cargo fmt --all -- --check

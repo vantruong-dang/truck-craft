@@ -1,9 +1,9 @@
 [package]
 name = "truck-craft"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version.workspace = true
-description = "A Rust CAD kernel – B-rep modeling, NURBS, meshing, and GPU rendering."
+description = "A Rust CAD kernel â€“ B-rep modeling, NURBS, meshing, and GPU rendering."
 license.workspace = true
 repository.workspace = true
 readme = "README.md"

@@ -1,8 +1,27 @@
 # Changelog
 
-All notable changes to `truck-craft` are documented in this file. This is the
-first public release of the `truck-craft` crate family; all crates share the
-`0.1.1` version.
+All notable changes to `truck-craft` are documented in this file. All published
+crates share the current `0.1.2` version.
+
+## [0.1.2] - 2026-12-26
+
+### Changed
+
+- **Toolchain and packaging:** moved the workspace to Rust `1.101.0`, adopted
+  the `1.101` lints and `#[optimize]` hot/cold hints, and enabled
+  `trim-paths = "all"` for reproducible release artifacts.
+- **Booleans and SSI:** added conservative BVH broad-phase and hybrid
+  classification (on-demand winding classification, tangent-union closure,
+  deterministic unit-box scale normalization), stabilized pole tessellation and
+  parallel sheet refinement, and restored isolated tangency points in
+  torus–ellipsoid SSI.
+- **Shelling:** shared the fail-closed Boolean post-audit with `shell_solid`
+  (`deterministic_sum`, signed-volume positivity, double-cover/inverted-shell
+  winding checks) and reject degenerate 0D/1D offset contacts such as
+  `box-hole` at `ratio = 1.0` with `Err(WallTooThick)`.
+- **Verification:** Paper 1 chained-Boolean invariance now runs on real-scale
+  solids with normalized measurement, law pairs use B-Rep volume integration,
+  and 0D/1D contact intersections follow the `EmptyOutputShell` contract.
 
 ## [0.1.1] - 2026-12-22
 

@@ -535,6 +535,7 @@ where
     cdt_trimming_tessellation_with_mode(surface, polyboundary, tolerance, face_idx, false, false)
 }
 
+#[optimize(speed)]
 fn cdt_trimming_tessellation_with_mode<S>(
     surface: &S,
     polyboundary: &PolyBoundary,
@@ -565,6 +566,7 @@ where
     })
 }
 
+#[optimize(speed)]
 fn cdt_trimming_tessellation_incremental<S>(
     surface: &S,
     polyboundary: &PolyBoundary,

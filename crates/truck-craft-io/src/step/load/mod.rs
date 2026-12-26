@@ -995,6 +995,7 @@ impl Table {
     /// Returns the parser's error verbatim when the input is not a valid
     /// STEP exchange structure.
     #[inline(always)]
+    #[optimize(size)]
     pub fn from_step(step_str: &str) -> Result<Table, LoadError> {
         let exchange = step_p21::parser::parse(step_str)?;
         Ok(Table::from_data_section(&exchange.data[0]))
@@ -1034,6 +1035,7 @@ impl Table {
     ///
     /// UTF-8 input is unaffected -- it takes the first branch and is
     /// byte-identical to calling [`Table::from_step`] directly.
+    #[optimize(size)]
     pub fn from_step_bytes(bytes: &[u8]) -> Result<Table, LoadError> {
         match std::str::from_utf8(bytes) {
             Ok(text) => Self::from_step(text),

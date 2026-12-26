@@ -86,6 +86,7 @@ impl<S: SurfaceJet2 + ?Sized> SurfaceJet2 for &S {
     }
 }
 
+#[optimize(speed)]
 fn jet_from_surface<S>(surface: &S, u: f64, v: f64) -> Jet2
 where
     S: ParametricSurface3D<Point = Point3, Vector = Vector3>,
@@ -100,6 +101,7 @@ where
     }
 }
 
+#[optimize(speed)]
 fn checked_jet(
     surface: &impl ParametricSurface3D<Point = Point3, Vector = Vector3>,
     u: f64,
