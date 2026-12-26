@@ -208,15 +208,28 @@ where
     C: PolylineableCurve,
     S: MeshableSurface,
 {
-    nonpositive_tolerance!(tolerance);
-    let face_ids: Vec<_> = shell.face_iter().map(|face| face.id()).collect();
-    let meshed = triangulation_with(
+    triangulate_with_spans_with_options(
         shell,
         TessellationOptions {
             tolerance,
             ..Default::default()
         },
-    );
+    )
+}
+
+/// Tessellates a shell with explicit [`TessellationOptions`] and reports the
+/// bijective face-to-triangle and edge-to-polyline spans.
+pub fn triangulate_with_spans_with_options<C, S>(
+    shell: &Shell<Point3, C, S>,
+    options: TessellationOptions,
+) -> TriangulationWithSpans<S>
+where
+    C: PolylineableCurve,
+    S: MeshableSurface,
+{
+    nonpositive_tolerance!(options.tolerance);
+    let face_ids: Vec<_> = shell.face_iter().map(|face| face.id()).collect();
+    let meshed = triangulation_with(shell, options);
     let mut face_triangles = Vec::with_capacity(face_ids.len());
     let mut triangle_cursor = 0usize;
     for (face_id, face) in face_ids.into_iter().zip(meshed.face_iter()) {

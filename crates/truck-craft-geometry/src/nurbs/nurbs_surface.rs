@@ -819,8 +819,11 @@ impl ParametricSurface3D for NurbsSurface<Vector4> {
             )
         };
         let point = pt.to_point();
-        let n = rational_derivative(&[pt, ud]).cross(rational_derivative(&[pt, vd]));
-        if n.magnitude2() > TOLERANCE2 {
+        let du = rational_derivative(&[pt, ud]);
+        let dv = rational_derivative(&[pt, vd]);
+        let n = du.cross(dv);
+        let scale2 = du.magnitude2() * dv.magnitude2();
+        if n.magnitude2() > scale2 * 1.0e-12 && n.magnitude2() > f64::MIN_POSITIVE {
             return (point, n.normalize());
         }
         // Degenerate point (e.g. pole of a revolution surface).
@@ -843,8 +846,11 @@ impl ParametricSurface3D for NurbsSurface<Vector4> {
             let pt2 = self.0.evaluate(u2, v2);
             let ud2 = self.0.derivative_u(u2, v2);
             let vd2 = self.0.derivative_v(u2, v2);
-            let n2 = rational_derivative(&[pt2, ud2]).cross(rational_derivative(&[pt2, vd2]));
-            if n2.magnitude2() > TOLERANCE2 {
+            let du2 = rational_derivative(&[pt2, ud2]);
+            let dv2 = rational_derivative(&[pt2, vd2]);
+            let n2 = du2.cross(dv2);
+            let scale2 = du2.magnitude2() * dv2.magnitude2();
+            if n2.magnitude2() > scale2 * 1.0e-12 && n2.magnitude2() > f64::MIN_POSITIVE {
                 sum += n2.normalize();
                 count += 1;
             }
