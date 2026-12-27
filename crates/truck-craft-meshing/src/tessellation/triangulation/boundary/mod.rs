@@ -26,11 +26,18 @@ pub(super) struct SurfacePoint {
     #[deref]
     #[deref_mut]
     pub(super) uv: Point2,
+    /// Marks points added by the artificial periodic/singular closure rather
+    /// than projected from a face boundary wire.
+    pub(super) seam: bool,
 }
 
 impl From<(Point2, Point3)> for SurfacePoint {
     fn from((uv, point): (Point2, Point3)) -> Self {
-        Self { point, uv }
+        Self {
+            point,
+            uv,
+            seam: false,
+        }
     }
 }
 

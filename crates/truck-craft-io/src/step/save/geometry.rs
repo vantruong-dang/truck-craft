@@ -1339,6 +1339,87 @@ impl<C, T: One> StepSurface for Processor<RevolutionSurface<C>, T> {
     }
 }
 
+/// Length of a revolution generating curve written without promoting partial
+/// arcs to full STEP `CIRCLE` entities.
+fn revolution_curve_step_length(curve: &ModelingCurve) -> usize {
+    match curve {
+        ModelingCurve::Line(curve) => curve.step_length(),
+        ModelingCurve::BsplineCurve(curve) => curve.step_length(),
+        ModelingCurve::NurbsCurve(curve) => curve.step_length(),
+        ModelingCurve::ParameterCurve(curve) => {
+            parameter_curve_as_step_bspline(curve).step_length()
+        }
+        ModelingCurve::IntersectionCurve(curve) => curve.step_length(),
+    }
+}
+
+/// Writes a revolution generating curve with its exact parameter range.
+///
+/// A STEP `CIRCLE` denotes the complete periodic circle. Promoting a partial
+/// circular arc to a `CIRCLE` would silently extend the generating curve to a
+/// full turn, so a surface of revolution built from it would sweep a different
+/// (often complementary) sheet on reload. Only a genuinely closed circular
+/// generating curve may be promoted; every partial arc stays in exact
+/// rational B-spline form.
+fn fmt_revolution_curve(curve: &ModelingCurve, idx: usize, f: &mut Formatter<'_>) -> Result {
+    match curve {
+        ModelingCurve::Line(curve) => StepFormat::fmt(curve, idx, f),
+        ModelingCurve::BsplineCurve(curve) => StepFormat::fmt(curve, idx, f),
+        ModelingCurve::NurbsCurve(curve) => StepFormat::fmt(curve, idx, f),
+        ModelingCurve::ParameterCurve(curve) => {
+            let bspline = parameter_curve_as_step_bspline(curve);
+            StepFormat::fmt(&bspline, idx, f)
+        }
+        ModelingCurve::IntersectionCurve(curve) => StepFormat::fmt(curve, idx, f),
+    }
+}
+
+fn modeling_revolution_surface_fmt(
+    surface: &Processor<RevolutionSurface<ModelingCurve>, Matrix4>,
+    idx: usize,
+    f: &mut Formatter<'_>,
+) -> Result {
+    let transform = surface.transform();
+    let (k, a, _) = match transform.iwasawa_decomposition() {
+        Some(x) => x,
+        None => {
+            f.write_str("Transform is not regular")?;
+            return ERR;
+        }
+    };
+    if !a[0][0].near(&a[1][1]) || !a[1][1].near(&a[2][2]) {
+        f.write_str("Transform contains non-uniform scale.")?;
+        return ERR;
+    }
+    let entity = surface.entity();
+    let curve = entity.entity_curve().transformed(*transform);
+    let axis = k.transform_vector(entity.axis());
+    let origin = transform.transform_point(entity.origin());
+    let curve_idx = idx + 1;
+    let axis_idx = curve_idx + revolution_curve_step_length(&curve);
+    let location_idx = axis_idx + 1;
+    let direction_idx = location_idx + 1;
+    f.write_fmt(format_args!(
+        "#{idx} = SURFACE_OF_REVOLUTION('', #{curve_idx}, #{axis_idx});\n"
+    ))?;
+    fmt_revolution_curve(&curve, curve_idx, f)?;
+    f.write_fmt(format_args!(
+        "#{axis_idx} = AXIS1_PLACEMENT('', #{location_idx}, #{direction_idx});\n"
+    ))?;
+    StepFormat::fmt(&origin, location_idx, f)?;
+    StepFormat::fmt(&VectorAsDirection(axis), direction_idx, f)
+}
+
+fn modeling_revolution_surface_step_length(
+    surface: &Processor<RevolutionSurface<ModelingCurve>, Matrix4>,
+) -> usize {
+    let curve = surface
+        .entity()
+        .entity_curve()
+        .transformed(*surface.transform());
+    4 + revolution_curve_step_length(&curve)
+}
+
 /// Placement of a STEP `CYLINDRICAL_SURFACE`, expressed in world coordinates.
 struct CylindricalSurfaceData {
     location: Point3,
@@ -1526,7 +1607,7 @@ impl StepFormat for ModelingSurface {
                 } else if let Some(cone) = conical_surface_from_revolution(x) {
                     StepFormat::fmt(&cone, idx, f)
                 } else {
-                    StepFormat::fmt(x, idx, f)
+                    modeling_revolution_surface_fmt(x, idx, f)
                 }
             }
             ModelingSurface::TsplineSurface(t_mesh) => {
@@ -1551,7 +1632,7 @@ impl StepLength for ModelingSurface {
                 } else if conical_surface_from_revolution(x).is_some() {
                     ConicalSurfaceData::LENGTH
                 } else {
-                    x.step_length()
+                    modeling_revolution_surface_step_length(x)
                 }
             }
             ModelingSurface::TsplineSurface(t_mesh) => {

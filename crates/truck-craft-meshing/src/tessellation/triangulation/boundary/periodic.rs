@@ -518,7 +518,7 @@ fn singular_surface_point(
 }
 
 pub(super) fn close_open_periodic_curve_to_singular(
-    curve: Vec<SurfacePoint>,
+    mut curve: Vec<SurfacePoint>,
     surface: &impl PreMeshableSurface,
     axis: usize,
     tolerance: f64,
@@ -528,8 +528,16 @@ pub(super) fn close_open_periodic_curve_to_singular(
     let (p, q) = (*curve.first()?, *curve.last()?);
     let singular_p = singular_surface_point(surface, p, axis, singular_other);
     let singular_q = singular_surface_point(surface, q, axis, singular_other);
-    let vec0 = polyline_on_surface(surface, q, singular_q, tolerance, point_cache);
-    let vec1 = polyline_on_surface(surface, singular_q, singular_p, tolerance, point_cache);
-    let vec2 = polyline_on_surface(surface, singular_p, p, tolerance, point_cache);
+    let mut vec0 = polyline_on_surface(surface, q, singular_q, tolerance, point_cache);
+    let mut vec1 = polyline_on_surface(surface, singular_q, singular_p, tolerance, point_cache);
+    let mut vec2 = polyline_on_surface(surface, singular_p, p, tolerance, point_cache);
+    // The periodic seam generators and the collapsed singular line are
+    // artificial closure edges, not projections of a face wire. Mark them so
+    // the structured tessellator can keep grid vertices on the seam instead
+    // of collapsing the boundary strip onto a single generator.
+    curve.first_mut()?.seam = true;
+    vec0.iter_mut().for_each(|point| point.seam = true);
+    vec1.iter_mut().for_each(|point| point.seam = true);
+    vec2.iter_mut().for_each(|point| point.seam = true);
     Some(connect_edges([curve, vec0, vec1, vec2]))
 }

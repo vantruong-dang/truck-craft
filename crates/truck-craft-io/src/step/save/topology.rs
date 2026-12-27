@@ -153,10 +153,37 @@ where
             }
         }
     }
+    let (min, max) = vertices
+        .iter()
+        .filter_map(|vertex| vertex.step_point())
+        .fold(
+            (
+                Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+                Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            ),
+            |(mut min, mut max), point| {
+                let value = point.to_vec();
+                min.x = min.x.min(value.x);
+                min.y = min.y.min(value.y);
+                min.z = min.z.min(value.z);
+                max.x = max.x.max(value.x);
+                max.y = max.y.max(value.y);
+                max.z = max.z.max(value.z);
+                (min, max)
+            },
+        );
+    let diagonal = (max - min).magnitude();
+    let scale = if diagonal.is_finite() && diagonal > 0.0 {
+        diagonal
+    } else {
+        1.0
+    };
     // A curved face bounded only by circles shared with its neighbours has a
     // loop estimate that cancels exactly in exact arithmetic. Keep the sign
-    // only when cancellation did not swallow the volume.
-    if absolute > 0.0 && total.abs() <= 1.0e-9 * absolute {
+    // only when cancellation did not swallow the volume, and ignore estimates
+    // whose total magnitude is numerical noise relative to the shell scale
+    // (for example a curved cap whose vertices all lie on one boundary plane).
+    if absolute <= 1.0e-12 * scale.powi(3) || (absolute > 0.0 && total.abs() <= 1.0e-9 * absolute) {
         None
     } else {
         Some(total)

@@ -411,6 +411,26 @@ impl ToSameGeometry<Surface> for Torus {
 
 impl ToSameGeometry<Surface> for RevolutionSurface<Curve> {
     fn to_same_geometry(&self) -> Surface {
+        // Revolving a line perpendicular to the axis sweeps a plane. Keep it
+        // as an explicit plane so planar caps of revolved profiles are
+        // recognised as `Surface::Plane` by downstream callers.
+        if let Curve::Line(line) = self.entity_curve() {
+            let origin = self.origin();
+            let axis = self.axis().normalize();
+            let direction = line.1 - line.0;
+            let length = direction.magnitude();
+            if length > 0.0 && direction.dot(axis).abs() <= 1.0e-9 * length {
+                let offset = line.0 - origin;
+                let radial = offset - axis * offset.dot(axis);
+                let sign = direction.dot(radial).signum();
+                if sign != 0.0 {
+                    let normal = axis * sign;
+                    let v_axis = normal.cross(direction);
+                    let plane = Plane::new(line.0, line.1, line.0 + v_axis);
+                    return Surface::Plane(plane);
+                }
+            }
+        }
         Surface::RevolutionSurface(Processor::new(self.clone()))
     }
 }

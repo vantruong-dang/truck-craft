@@ -191,6 +191,7 @@ where
         && !full_meridian_collapse
         && (u_start_collapsed || u_end_collapsed || v_start_collapsed || v_end_collapsed);
     let dense_pole_band = repair_collapsed_pole
+        && tolerance < LEGACY_COARSE_TOLERANCE
         && udiv.len() >= 12
         && vdiv.len() >= 12
         && surface_extent.is_finite()
@@ -244,14 +245,48 @@ where
         boundary_loops.push(row);
     }
 
+    let boundary_eps = 1.0e-9;
+    let boundary_eps2 = boundary_eps * boundary_eps;
+    let seam_segments = if repair_collapsed_pole {
+        polyboundary
+            .loops
+            .iter()
+            .flat_map(|curve| {
+                (0..curve.len()).filter_map(move |index| {
+                    let a = curve[index];
+                    let b = curve[(index + 1) % curve.len()];
+                    (a.seam && b.seam && a.point.distance(b.point) > TOLERANCE)
+                        .then_some((a.uv, b.uv))
+                })
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let point_on_segment = |point: Point2, a: Point2, b: Point2| {
+        let segment = b - a;
+        let length2 = segment.dot(segment);
+        let distance2 = if length2 <= 1.0e-30 {
+            point.distance2(a)
+        } else {
+            let parameter = ((point - a).dot(segment) / length2).clamp(0.0, 1.0);
+            point.distance2(a + segment * parameter)
+        };
+        distance2 <= boundary_eps2
+    };
     let grid_index = |i: usize, j: usize| i * nv + j;
     let cell_index = |i: usize, j: usize| i * nv_cells + j;
     let mut inside = vec![false; nu * nv];
     let mut grid_ids = vec![usize::MAX; nu * nv];
+    let mut on_seam_grid = vec![false; nu * nv];
     for (i, &u) in udiv.iter().enumerate() {
         for (j, &v) in vdiv.iter().enumerate() {
             let uv = Point2::new(u, v);
-            let included = polyboundary.include(uv);
+            let on_seam = !seam_segments.is_empty()
+                && seam_segments
+                    .iter()
+                    .any(|&(a, b)| point_on_segment(uv, a, b));
+            let included = polyboundary.include(uv) || on_seam;
             if !included {
                 continue;
             }
@@ -267,6 +302,7 @@ where
             };
             inside[grid_index(i, j)] = true;
             grid_ids[grid_index(i, j)] = id;
+            on_seam_grid[grid_index(i, j)] = on_seam;
         }
     }
 
@@ -308,10 +344,14 @@ where
             segments
         })
         .collect::<Vec<_>>();
-    let boundary_eps = 1.0e-9;
-    let boundary_eps2 = boundary_eps * boundary_eps;
     let mut grid_on_boundary = vec![false; nu * nv];
     for &(a, b) in &boundary_segments {
+        if seam_segments
+            .iter()
+            .any(|&(sa, sb)| (sa == a && sb == b) || (sa == b && sb == a))
+        {
+            continue;
+        }
         let (min_x, max_x) = (a.x.min(b.x) - boundary_eps, a.x.max(b.x) + boundary_eps);
         let (min_y, max_y) = (a.y.min(b.y) - boundary_eps, a.y.max(b.y) + boundary_eps);
         let i0 = udiv.partition_point(|value| *value < min_x);
@@ -321,8 +361,6 @@ where
         if i0 >= i1 || j0 >= j1 {
             continue;
         }
-        let segment = b - a;
-        let length2 = segment.dot(segment);
         for (offset_i, &u) in udiv[i0..i1].iter().enumerate() {
             let i = i0 + offset_i;
             for (offset_j, &v) in vdiv[j0..j1].iter().enumerate() {
@@ -332,20 +370,14 @@ where
                     continue;
                 }
                 let point = Point2::new(u, v);
-                let distance2 = if length2 <= 1.0e-30 {
-                    point.distance2(a)
-                } else {
-                    let parameter = ((point - a).dot(segment) / length2).clamp(0.0, 1.0);
-                    point.distance2(a + segment * parameter)
-                };
-                if distance2 <= boundary_eps2 {
+                if point_on_segment(point, a, b) {
                     grid_on_boundary[index] = true;
                 }
             }
         }
     }
     for index in 0..nu * nv {
-        if grid_on_boundary[index] && inside[index] {
+        if grid_on_boundary[index] && inside[index] && !on_seam_grid[index] {
             inside[index] = false;
             grid_ids[index] = usize::MAX;
         }
@@ -442,14 +474,20 @@ where
                 .collect(),
         );
     }
-    let mut split_y = boundary_ids
+    let mut split_ids = boundary_ids.clone();
+    split_ids.extend((0..nu * nv).filter_map(|index| {
+        (on_seam_grid[index] && grid_ids[index] != usize::MAX).then_some(grid_ids[index])
+    }));
+    split_ids.sort_unstable();
+    split_ids.dedup();
+    let mut split_y = split_ids
         .iter()
-        .map(|&id| {
-            let local = global_to_local[id].expect("boundary vertex is in the band");
-            SplitVertex {
+        .filter_map(|&id| {
+            let local = global_to_local[id]?;
+            Some(SplitVertex {
                 handle: FixedVertexHandle::from_index(local),
                 point: uvs[id],
-            }
+            })
         })
         .collect::<Vec<_>>();
     let mut split_x = split_y.clone();
@@ -654,10 +692,16 @@ where
             ]
         })
         .collect::<Vec<[StandardVertex; 3]>>();
-    let tri_faces = if repair_collapsed_pole {
-        sanitize_surface_triangles(tri_faces, &positions, &normals)
+    let tri_faces = if tolerance < LEGACY_COARSE_TOLERANCE {
+        if repair_collapsed_pole {
+            sanitize_surface_triangles(tri_faces, &positions, &normals)
+        } else {
+            tri_faces
+        }
+    } else if repair_collapsed_pole {
+        drop_collinear_sliver_triangles(tri_faces, &positions)
     } else {
-        tri_faces
+        drop_near_coincident_triangles(tri_faces, &positions)
     };
     let mesh = PolygonMesh::debug_new(
         StandardAttributes {

@@ -47,16 +47,19 @@ fn acid_fillet_3edge_shell() {
         .max_by_key(|face| face.vertex_iter().count())
         .expect("top open face")
         .id();
-    // The top open face is tangent to the fillet cylinders along its trimmed
-    // edges. Offsetting those cylinders inward lowers their tangent line by
-    // the wall thickness, so the inner offset no longer meets the open face
-    // plane z = 100 and the inner vertex solve has no intersection. Keep
-    // refusing instead of emitting an open or self-intersecting shell.
-    let error =
-        shell_solid(&filleted, &[open], 2.0).expect_err("tangent fillet rim must stay fail-closed");
+    // The unified offset engine builds the inner fillet analytically, so the
+    // tangent rim no longer forces a fail-closed refusal.
+    let hollow = shell_solid(&filleted, &[open], 2.0).expect("tangent fillet rim must shell");
+    assert_eq!(
+        hollow.boundaries()[0].shell_condition(),
+        ShellCondition::Closed
+    );
+    assert!(hollow.is_geometric_consistent());
+    let original_volume = filleted.triangulation(0.01).to_polygon().volume();
+    let hollow_volume = hollow.triangulation(0.01).to_polygon().volume();
     assert!(
-        matches!(error, truck_craft_solid::ShellError::WallTooThick),
-        "{error}"
+        hollow_volume > 0.0 && hollow_volume < original_volume,
+        "fillet shell volume {hollow_volume} must stay inside {original_volume}"
     );
     assert_eq!(
         filleted.boundaries()[0].shell_condition(),

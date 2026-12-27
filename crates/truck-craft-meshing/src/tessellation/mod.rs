@@ -644,8 +644,7 @@ pub fn triangulation_with<C: PolylineableCurve, S: MeshableSurface>(
 ) -> Shell<Point3, PolylineCurve, Option<PolygonMesh>> {
     nonpositive_tolerance!(options.tolerance);
     let sp = triangulation::search_parameter_sp::<S>(options.search_trials);
-    let repair_collapsed_poles =
-        options.repair_collapsed_poles && options.tolerance < LEGACY_COARSE_TOLERANCE;
+    let repair_collapsed_poles = options.repair_collapsed_poles;
     #[cfg(not(target_arch = "wasm32"))]
     let res = triangulation::shell_tessellation(
         shell,
@@ -672,8 +671,7 @@ pub fn robust_triangulation_with<C: PolylineableCurve, S: RobustMeshableSurface>
 ) -> Shell<Point3, PolylineCurve, Option<PolygonMesh>> {
     nonpositive_tolerance!(options.tolerance);
     let sp = triangulation::search_nearest_parameter_sp::<S>(options.search_trials);
-    let repair_collapsed_poles =
-        options.repair_collapsed_poles && options.tolerance < LEGACY_COARSE_TOLERANCE;
+    let repair_collapsed_poles = options.repair_collapsed_poles;
     #[cfg(not(target_arch = "wasm32"))]
     let res = triangulation::shell_tessellation(
         shell,

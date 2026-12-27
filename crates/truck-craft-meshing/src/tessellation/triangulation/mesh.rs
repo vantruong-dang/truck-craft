@@ -1635,6 +1635,7 @@ fn triangulation_into_polymesh<'a>(
         .into_iter()
         .map(|tri| array![i => vmap[tri[i].fix().index()]; 3])
         .collect();
+    let tri_faces = drop_near_coincident_triangles(tri_faces, &positions);
     PolygonMesh::debug_new(
         StandardAttributes {
             positions,
@@ -1645,6 +1646,70 @@ fn triangulation_into_polymesh<'a>(
     )
 }
 
+/// Drops zero-area triangles whose three vertices are distinct and collinear.
+///
+/// Collapsed-pole cells with two coincident corners are kept because their
+/// repeated vertex carries no oriented area; only the distinct-vertex sliver
+/// strip that a periodic seam can leave along a generator (a sharp cone apex)
+/// is removed, and triangle winding is left untouched.
+pub(super) fn drop_collinear_sliver_triangles(
+    triangles: Vec<[StandardVertex; 3]>,
+    positions: &[Point3],
+) -> Vec<[StandardVertex; 3]> {
+    triangles
+        .into_iter()
+        .filter(|triangle| {
+            let p0 = positions[triangle[0].pos];
+            let p1 = positions[triangle[1].pos];
+            let p2 = positions[triangle[2].pos];
+            let edge01 = (p1 - p0).magnitude2();
+            let edge12 = (p2 - p1).magnitude2();
+            let edge20 = (p0 - p2).magnitude2();
+            let longest_edge2 = edge01.max(edge12).max(edge20);
+            let shortest_edge2 = edge01.min(edge12).min(edge20);
+            if shortest_edge2 == 0.0 {
+                return true;
+            }
+            if shortest_edge2 <= longest_edge2 * 1.0e-18 {
+                return false;
+            }
+            let magnitude = (p1 - p0).cross(p2 - p0).magnitude();
+            magnitude.is_finite()
+                && longest_edge2.is_finite()
+                && longest_edge2 > 0.0
+                && magnitude > 1.0e-24
+                && magnitude > longest_edge2 * 1.0e-12
+        })
+        .collect()
+}
+
+/// Drops triangles with two numerically distinct but coincident vertices.
+///
+/// Exact coincident-vertex pole cells are preserved; only cells whose two
+/// vertices differ by floating-point noise are removed so they cannot feed a
+/// meaningless normal to winding probes.
+pub(super) fn drop_near_coincident_triangles(
+    triangles: Vec<[StandardVertex; 3]>,
+    positions: &[Point3],
+) -> Vec<[StandardVertex; 3]> {
+    triangles
+        .into_iter()
+        .filter(|triangle| {
+            let p0 = positions[triangle[0].pos];
+            let p1 = positions[triangle[1].pos];
+            let p2 = positions[triangle[2].pos];
+            let edge01 = (p1 - p0).magnitude2();
+            let edge12 = (p2 - p1).magnitude2();
+            let edge20 = (p0 - p2).magnitude2();
+            let longest_edge2 = edge01.max(edge12).max(edge20);
+            let shortest_edge2 = edge01.min(edge12).min(edge20);
+            !(shortest_edge2 > 0.0
+                && longest_edge2.is_finite()
+                && longest_edge2 > 0.0
+                && shortest_edge2 <= longest_edge2 * 1.0e-18)
+        })
+        .collect()
+}
 /// Drops triangles whose 3D image collapses to zero area (collapsed carrier
 /// boundaries such as revolve poles) and restores winding of any child folded
 /// against the carrier normal.

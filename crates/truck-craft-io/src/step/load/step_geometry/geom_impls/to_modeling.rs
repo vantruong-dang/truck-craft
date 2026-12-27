@@ -326,18 +326,46 @@ impl TryFrom<&Surface> for ModelingSurface {
             // so one or-pattern binds them. `map_ref` carries the `Matrix4` and
             // the processor's orientation across untouched; only the profile is
             // lifted into the modeling curve enum.
-            Surface::ElementarySurface(
-                ElementarySurface::CylindricalSurface(surface)
-                | ElementarySurface::ConicalSurface(surface),
-            ) => Ok(ModelingSurface::RevolutionSurface(surface.map_ref(
-                |revolution| {
+            Surface::ElementarySurface(ElementarySurface::CylindricalSurface(surface)) => Ok(
+                ModelingSurface::RevolutionSurface(surface.map_ref(|revolution| {
                     RevolutionSurface::by_revolution(
                         ModelingCurve::Line(*revolution.entity_curve()),
                         revolution.origin(),
                         revolution.axis(),
                     )
-                },
-            ))),
+                })),
+            ),
+            Surface::ElementarySurface(ElementarySurface::ConicalSurface(surface)) => {
+                // A STEP conical surface is unbounded along its generator while
+                // its `Line` profile only spans parameter `[0, 1]`. Lift the
+                // line to an exact degree-1 B-spline over the axial extent the
+                // cone can occupy, keeping the parameterization `p + t d`.
+                let line = *surface.entity().entity_curve();
+                let direction = line.1 - line.0;
+                let start = if direction.x < 0.0 {
+                    0.0
+                } else {
+                    -1.0e4 * line.0.x.abs().max(1.0)
+                };
+                let end = if direction.x < 0.0 {
+                    -line.0.x / direction.x
+                } else {
+                    1.0e4 * line.0.x.abs().max(1.0)
+                };
+                let profile = BsplineCurve::new(
+                    KnotVector::from(vec![start, start, end, end]),
+                    vec![line.0 + direction * start, line.0 + direction * end],
+                );
+                Ok(ModelingSurface::RevolutionSurface(surface.map_ref(
+                    |revolution| {
+                        RevolutionSurface::by_revolution(
+                            ModelingCurve::BsplineCurve(profile),
+                            revolution.origin(),
+                            revolution.axis(),
+                        )
+                    },
+                )))
+            }
             Surface::SweepSurface(SweepSurface::RevolutionSurface(surface)) => {
                 let curve = ModelingCurve::try_from(surface.entity().entity_curve())?;
                 let mapped = surface.map_ref(|revolution| {
