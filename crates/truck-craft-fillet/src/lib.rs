@@ -25,6 +25,10 @@
 pub(crate) use rustc_hash::FxHashSet as HashSet;
 
 #[allow(private_interfaces)]
+mod chamfer;
+#[allow(private_interfaces)]
+mod edge_consumption;
+#[allow(private_interfaces)]
 mod edge_select;
 #[allow(private_interfaces)]
 mod ops;
@@ -36,14 +40,25 @@ mod geometry;
 mod params;
 mod topology;
 mod types;
+#[allow(private_interfaces)]
 mod vertex_blend;
 
 #[cfg(test)]
 mod tests;
 
+pub use chamfer::{ChamferSpec, chamfer_edges, chamfer_edges_shell, chamfer_shell};
 pub use convert::{FilletIntersectionCurve, FilletableCurve, FilletableSurface};
+pub use edge_consumption::{
+    ConsumptionStatus, classify_consumption, collapse_degenerate_edges,
+    fillet_with_edge_consumption,
+};
 pub use edge_select::{fillet_edges, fillet_edges_generic};
 pub use error::FilletError;
 pub use ops::{fillet, fillet_along_wire, fillet_with_side};
 pub use params::{FilletOptions, FilletProfile, RadiusSpec};
 pub use types::ParameterCurveLinear;
+pub use vertex_blend::mixed::{
+    EdgeConvexity, classify_edge_convexity, classify_shell_edge_convexity,
+    fillet_mixed_convex_concave_corner,
+};
+pub use vertex_blend::valence_n::fillet_valence_n_vertex;

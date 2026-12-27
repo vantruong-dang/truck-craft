@@ -57,6 +57,9 @@
 //!   a radius larger than the edge, a setback collision between two junctions,
 //!   or non-convex orientation) returns an error before the shell is touched.
 
+pub(crate) mod mixed;
+pub(crate) mod valence_n;
+
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
