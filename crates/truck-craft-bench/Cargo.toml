@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 truck-craft-io = { workspace = true, features = ["step"] }
+truck-craft-fillet = { workspace = true }
 truck-craft-geometry = { workspace = true }
 truck-craft-healing = { workspace = true }
 truck-craft-meshing = { workspace = true }

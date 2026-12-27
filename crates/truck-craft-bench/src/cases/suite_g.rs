@@ -381,15 +381,22 @@ pub(crate) fn write_step(name: &str, solid: &Solid) -> Result<PathBuf, String> {
 fn write_step_inner(name: &str, solid: &Solid) -> Result<PathBuf, String> {
     use truck_craft_io::step::save::{CompleteStepDisplay, StepHeaderDescriptor, StepModel};
     let compressed = solid.compress();
-    let step = CompleteStepDisplay::new(
-        StepModel::from(&compressed),
-        StepHeaderDescriptor {
-            organization_system: "truck-craft-bench".to_owned(),
-            ..Default::default()
-        },
-    )
-    .to_string();
+    let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        CompleteStepDisplay::new(
+            StepModel::from(&compressed),
+            StepHeaderDescriptor {
+                organization_system: "truck-craft-bench".to_owned(),
+                ..Default::default()
+            },
+        )
+        .to_string()
+    }))
+    .map_err(|_| format!("could not write {name}: STEP display serialization failed"))?;
     let out = Path::new("target").join(format!("roundtrip_{name}.step"));
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
     std::fs::write(&out, &step)
         .map_err(|error| format!("could not write {}: {error}", out.display()))?;
     Ok(out)

@@ -547,11 +547,17 @@ pub fn stage2_tags(case_id: &str) -> Vec<Stage2Axis> {
         if name.starts_with("direct_")
             || name.starts_with("sweep_")
             || name.starts_with("loft_")
+            || name.starts_with("fill_")
+            || name.starts_with("draft_")
             || name.contains("sweep")
             || name.contains("loft")
             || name.contains("thicken")
+            || name.contains("parallel_bit_exact")
         {
             add_stage2_tag(&mut tags, Stage2Axis::DirectEditSweepLoft);
+        }
+        if name.contains("parallel_bit_exact") {
+            add_stage2_tag(&mut tags, Stage2Axis::GeneralFilletChamfer);
         }
     }
     if case_id.starts_with("matrix/shell_") || case_id.starts_with("h/shell") {

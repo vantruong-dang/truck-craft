@@ -1808,14 +1808,18 @@ pub fn measure_brep_solid(solid: &Solid) -> Option<MeasuredProperties> {
             if !(area_magnitude.is_finite() && perimeter.is_finite() && scale.is_finite()) {
                 return None;
             }
-            if area_magnitude <= 1.0e-12 * perimeter.max(1.0e-12).powi(2) {
+            let loop_area_zero = area_magnitude <= 1.0e-12 * perimeter.max(1.0e-12).powi(2);
+            if loop_area_zero && matches!(surface, Surface::Plane(_)) {
                 zero_face_contribution()
             } else {
-                let normal = newell.normalize();
                 let origin = loops.iter().flatten().next().copied()?;
-                if face_surface_is_planar(&surface, origin, normal, scale)
-                    && loops_are_planar(&loops, normal, scale)
-                {
+                let planar = !loop_area_zero && {
+                    let normal = newell.normalize();
+                    face_surface_is_planar(&surface, origin, normal, scale)
+                        && loops_are_planar(&loops, normal, scale)
+                };
+                if planar {
+                    let normal = newell.normalize();
                     planar_contribution(face, origin, normal, reference)
                 } else {
                     let wires = face_uv_wires(face, &surface, scale)?;
