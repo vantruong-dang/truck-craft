@@ -242,7 +242,7 @@ fn surface_seam_edge<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 Some(((uv_from.x + uv_to.x) * 0.5, (uv_from.y + uv_to.y) * 0.5)),
                 32,
             )
-            .is_some_and(|(u, v)| surface.evaluate(u, v).distance(mid) <= TOLERANCE * 10.0)
+            .is_some_and(|(u, v)| surface.evaluate(u, v).distance(mid) <= 1.0e-4)
             && let Some(edge) = seam_edge::<C, S>(from, to, surface)
         {
             return Some(edge);
@@ -385,7 +385,7 @@ fn insert_ring_split_vertices<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 continue;
             }
             let tail = rest.cut(t);
-            let v = Vertex::new(pt);
+            let v = Vertex::new(rest.back());
             let piece = Edge::try_new(&from, &v, rest).ok()?;
             pieces.push(piece);
             from = v;
@@ -514,19 +514,34 @@ fn split_periodic_tube_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let find_best_seams = |loops: &[Vec<Edge<Point3, C>>],
                            uvs: &[Vec<Point2>]|
      -> Option<(TubeSeamPair, TubeSeamPair)> {
+        let seam_grazes_ring_vertex = |p_seam: f64, o_lo: f64, o_hi: f64| -> bool {
+            let pad = period * 0.015;
+            uvs.iter().any(|ring| {
+                ring.iter().any(|&uv| {
+                    let o = other_coord(uv);
+                    o > o_lo + tol
+                        && o < o_hi - tol
+                        && wrap_period(periodic_coord(uv) - p_seam, period).abs() <= pad
+                })
+            })
+        };
         let candidates: Vec<(usize, usize, f64)> = (0..loops[0].len())
             .flat_map(|i| {
                 (0..loops[1].len()).filter_map(move |j| {
                     let a = uvs[0][i];
                     let b = uvs[1][j];
-                    let other_delta = (other_coord(a) - other_coord(b)).abs();
+                    let oa = other_coord(a);
+                    let ob = other_coord(b);
+                    let other_delta = (oa - ob).abs();
                     if other_delta <= tol {
                         return None;
                     }
                     let delta = wrap_period(periodic_coord(a) - periodic_coord(b), period).abs();
                     let mid_p = periodic_coord(a)
                         + 0.5 * wrap_period(periodic_coord(b) - periodic_coord(a), period);
-                    if seam_hits_hole(mid_p) {
+                    if seam_hits_hole(mid_p)
+                        || seam_grazes_ring_vertex(mid_p, oa.min(ob), oa.max(ob))
+                    {
                         return None;
                     }
                     Some((i, j, delta))
@@ -586,23 +601,47 @@ fn split_periodic_tube_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let best_seams = match aligned_seams(&loops, &uvs) {
         Some(seams) => seams,
         None => {
-            // Pick two clean seam angles (either aligned with ring0's existing
+            // Pick two clean seam angles (either avoiding any notched/repeated-u
             // vertices when there are no holes, or in the largest free gap
             // outside all holes) and split both rings at those exact angles so
             // the meridian seams have zero periodic twist (exact straight lines
             // on cylinders and cones).
             let angles = if hole_spans.is_empty() && loops[0].len() >= 2 {
-                // Prefer angles from the ring with more vertices (e.g. an
-                // already-split shared ring) so shared boundaries are never
-                // re-split at different angles.
-                let ref_uvs = if loops[1].len() > loops[0].len() {
-                    &uvs[1]
+                let mut notch_spans: Vec<(f64, f64, f64)> = Vec::new();
+                for ring_uvs in &uvs {
+                    if ring_uvs.len() > 2 {
+                        for i in 0..ring_uvs.len() {
+                            let pi = periodic_coord(ring_uvs[i]).rem_euclid(period);
+                            let oi = other_coord(ring_uvs[i]);
+                            for uv_j in ring_uvs.iter().skip(i + 1) {
+                                let pj = periodic_coord(*uv_j).rem_euclid(period);
+                                let oj = other_coord(*uv_j);
+                                if wrap_period(pi - pj, period).abs() <= period * 0.02
+                                    && (oi - oj).abs() > tol
+                                {
+                                    let lo = pi - period * 0.03;
+                                    let hi = pi + period * 0.03;
+                                    notch_spans.push((lo, hi, pi));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !notch_spans.is_empty() {
+                    free_periodic_seam_angles(&notch_spans, period)
                 } else {
-                    &uvs[0]
-                };
-                let p0 = periodic_coord(ref_uvs[0]).rem_euclid(period);
-                let p1 = (p0 + 0.5 * period).rem_euclid(period);
-                Some((p0, p1))
+                    // Prefer angles from the ring with more vertices (e.g. an
+                    // already-split shared ring) so shared boundaries are never
+                    // re-split at different angles.
+                    let ref_uvs = if loops[1].len() > loops[0].len() {
+                        &uvs[1]
+                    } else {
+                        &uvs[0]
+                    };
+                    let p0 = periodic_coord(ref_uvs[0]).rem_euclid(period);
+                    let p1 = (p0 + 0.5 * period).rem_euclid(period);
+                    Some((p0, p1))
+                }
             } else {
                 free_periodic_seam_angles(&hole_spans, period)
             };
@@ -1147,12 +1186,630 @@ fn region_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     face
 }
 
+/// Unwraps a closed edge cycle into continuous 2D `(u, v)` samples on a
+/// periodic surface, returning both the sampled polygon and each vertex's
+/// unwrapped `(u, v)` coordinate.
+fn unwrap_periodic_cycle<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    edges: &[Edge<Point3, C>],
+    surface: &S,
+    periodic_u: bool,
+    period: f64,
+    reference_p: Option<f64>,
+) -> Option<(Vec<Point2>, Vec<Point2>)> {
+    let periodic_coord = |uv: Point2| if periodic_u { uv.x } else { uv.y };
+    let set_periodic = |mut uv: Point2, value: f64| {
+        if periodic_u {
+            uv.x = value;
+        } else {
+            uv.y = value;
+        }
+        uv
+    };
+    let mut poly: Vec<Point2> = Vec::with_capacity(edges.len() * 8);
+    let mut vertex_uvs: Vec<Point2> = Vec::with_capacity(edges.len());
+    let mut prev_p: Option<f64> = None;
+    for edge in edges {
+        let curve = edge.oriented_curve();
+        let (t0, t1) = curve.range_tuple();
+        for step in 0..8 {
+            let t = t0 + (t1 - t0) * (step as f64 / 8.0);
+            let raw = point_uv(surface, curve.subs(t))?;
+            let p = match prev_p {
+                Some(prev) => prev + wrap_period(periodic_coord(raw) - prev, period),
+                None => periodic_coord(raw),
+            };
+            prev_p = Some(p);
+            let uv = set_periodic(raw, p);
+            if step == 0 {
+                vertex_uvs.push(uv);
+            }
+            poly.push(uv);
+        }
+    }
+    if let Some(ref_p) = reference_p
+        && !poly.is_empty()
+    {
+        let mean_p = poly.iter().map(|&uv| periodic_coord(uv)).sum::<f64>() / poly.len() as f64;
+        let shift = ((ref_p - mean_p) / period).round() * period;
+        if shift != 0.0 {
+            for uv in &mut poly {
+                *uv = set_periodic(*uv, periodic_coord(*uv) + shift);
+            }
+            for uv in &mut vertex_uvs {
+                *uv = set_periodic(*uv, periodic_coord(*uv) + shift);
+            }
+        }
+    }
+    Some((poly, vertex_uvs))
+}
+
+fn polygon_signed_area_2d(poly: &[Point2]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    (0..n)
+        .map(|i| cross2(poly[i].to_vec(), poly[(i + 1) % n].to_vec()))
+        .sum::<f64>()
+        * 0.5
+}
+
+struct MeridianCycleHit {
+    edge_index: usize,
+    split: Option<(f64, Point3)>,
+    uv: Point2,
+}
+
+/// Finds and inserts (or reuses) a vertex on `outer` directly along the
+/// meridian `periodic == target_p` above (`want_above == true`) or below
+/// (`want_above == false`) `ref_other`.
+#[allow(clippy::too_many_arguments)]
+fn find_or_split_meridian_on_cycle<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    outer: &[Edge<Point3, C>],
+    outer_vertex_uvs: &[Point2],
+    surface: &S,
+    periodic_u: bool,
+    period: f64,
+    target_p: f64,
+    ref_other: f64,
+    want_above: bool,
+) -> Option<MeridianCycleHit> {
+    let periodic_coord = |uv: Point2| if periodic_u { uv.x } else { uv.y };
+    let other_coord = |uv: Point2| if periodic_u { uv.y } else { uv.x };
+    let make_uv = |p: f64, o: f64| {
+        if periodic_u {
+            Point2::new(p, o)
+        } else {
+            Point2::new(o, p)
+        }
+    };
+    let mut best: Option<(f64, MeridianCycleHit)> = None;
+    for (ei, edge) in outer.iter().enumerate() {
+        let uv_start = outer_vertex_uvs[ei];
+        let uv_end_raw = outer_vertex_uvs[(ei + 1) % outer.len()];
+        let p0 = periodic_coord(uv_start);
+        let p1 = p0 + wrap_period(periodic_coord(uv_end_raw) - p0, period);
+        let o0 = other_coord(uv_start);
+        let o1 = other_coord(uv_end_raw);
+        let lo = p0.min(p1);
+        let hi = p0.max(p1);
+        let shifted_p = 0.5 * (lo + hi) + wrap_period(target_p - 0.5 * (lo + hi), period);
+        if shifted_p < lo - 1.0e-5 || shifted_p > hi + 1.0e-5 {
+            continue;
+        }
+        let span = p1 - p0;
+        if span.abs() <= 1.0e-6 {
+            continue;
+        }
+        let frac = ((shifted_p - p0) / span).clamp(0.0, 1.0);
+        let est_other = o0 + (o1 - o0) * frac;
+        let gap = if want_above {
+            est_other - ref_other
+        } else {
+            ref_other - est_other
+        };
+        if gap <= 1.0e-6 {
+            continue;
+        }
+        let target_uv = make_uv(shifted_p, est_other);
+        let target_pt = surface.evaluate(target_uv.x, target_uv.y);
+        // Reuse existing vertex if the meridian hits an endpoint.
+        if target_pt.distance(edge.front().point()) <= TOLERANCE * 100.0 {
+            if best.as_ref().is_none_or(|b| gap < b.0) {
+                best = Some((
+                    gap,
+                    MeridianCycleHit {
+                        edge_index: ei,
+                        split: None,
+                        uv: uv_start,
+                    },
+                ));
+            }
+            continue;
+        }
+        if target_pt.distance(edge.back().point()) <= TOLERANCE * 100.0 {
+            let next_i = (ei + 1) % outer.len();
+            if best.as_ref().is_none_or(|b| gap < b.0) {
+                best = Some((
+                    gap,
+                    MeridianCycleHit {
+                        edge_index: next_i,
+                        split: None,
+                        uv: outer_vertex_uvs[next_i],
+                    },
+                ));
+            }
+            continue;
+        }
+        let abs_curve = edge.curve();
+        let (ct0, ct1) = abs_curve.range_tuple();
+        let hint = if edge.orientation() {
+            ct0 + (ct1 - ct0) * frac
+        } else {
+            ct1 - (ct1 - ct0) * frac
+        };
+        let t = abs_curve
+            .search_nearest_parameter(target_pt, Some(hint), 100)
+            .or_else(|| abs_curve.search_nearest_parameter(target_pt, None, 100))?;
+        if t <= ct0 + TOLERANCE || t >= ct1 - TOLERANCE {
+            continue;
+        }
+        let on_curve = abs_curve.subs(t);
+        let actual_uv = point_uv(surface, on_curve)?;
+        if wrap_period(periodic_coord(actual_uv) - target_p, period).abs() > period * 0.01 {
+            continue;
+        }
+        let actual_other = other_coord(actual_uv);
+        let actual_gap = if want_above {
+            actual_other - ref_other
+        } else {
+            ref_other - actual_other
+        };
+        if actual_gap <= 1.0e-6 {
+            continue;
+        }
+        let actual_unwrapped = make_uv(shifted_p, actual_other);
+        if best.as_ref().is_none_or(|b| actual_gap < b.0) {
+            best = Some((
+                actual_gap,
+                MeridianCycleHit {
+                    edge_index: ei,
+                    split: Some((t, on_curve)),
+                    uv: actual_unwrapped,
+                },
+            ));
+        }
+    }
+    best.map(|(_, hit)| hit)
+}
+
+/// Recursively splits a non-wrapping periodic curved disk region with inner
+/// contractible holes along exact vertical meridian seams into zero-hole disk
+/// regions.
+fn split_curved_disk_region<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    region: Region<C>,
+    surface: &S,
+    periodic_u: bool,
+    period: f64,
+    edge_splits: &mut HashMap<EdgeId<C>, Vec<Edge<Point3, C>>>,
+) -> Option<Vec<Region<C>>> {
+    if region.holes.is_empty() {
+        return valid_cycle(&region.outer).then_some(vec![region]);
+    }
+    if !valid_cycle(&region.outer) || region.holes.iter().any(|h| !valid_cycle(h)) {
+        return None;
+    }
+    let periodic_coord = |uv: Point2| if periodic_u { uv.x } else { uv.y };
+    let other_coord = |uv: Point2| if periodic_u { uv.y } else { uv.x };
+    let (outer_poly, outer_vuvs) =
+        unwrap_periodic_cycle(&region.outer, surface, periodic_u, period, None)?;
+    let outer_p_center = outer_poly.iter().map(|&uv| periodic_coord(uv)).sum::<f64>()
+        / outer_poly.len().max(1) as f64;
+    let hole_unwrapped: Vec<(Vec<Point2>, Vec<Point2>)> = region
+        .holes
+        .iter()
+        .map(|h| unwrap_periodic_cycle(h, surface, periodic_u, period, Some(outer_p_center)))
+        .collect::<Option<Vec<_>>>()?;
+
+    for hole_idx in 0..region.holes.len() {
+        let mut hole = region.holes[hole_idx].clone();
+        let mut local_splits: HashMap<EdgeId<C>, Vec<Edge<Point3, C>>> = HashMap::default();
+        if hole.len() == 1 {
+            let edge = &hole[0];
+            let mut curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
+            let mid_t = 0.5 * (t0 + t1);
+            let tail = curve.cut(mid_t);
+            let mid_v = Vertex::new(curve.back());
+            let e0 = Edge::try_new(edge.absolute_front(), &mid_v, curve).ok()?;
+            let e1 = Edge::try_new(&mid_v, edge.absolute_back(), tail).ok()?;
+            let pieces = vec![e0, e1];
+            local_splits.insert(edge.id(), pieces.clone());
+            hole = if edge.orientation() {
+                pieces
+            } else {
+                pieces.into_iter().rev().map(|e| e.inverse()).collect()
+            };
+        }
+        let (_, hole_vuvs) =
+            unwrap_periodic_cycle(&hole, surface, periodic_u, period, Some(outer_p_center))?;
+        let (h_lo, _) = hole_vuvs
+            .iter()
+            .enumerate()
+            .min_by(|a, b| other_coord(*a.1).total_cmp(&other_coord(*b.1)))?;
+        let (h_hi, _) = hole_vuvs
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| idx != h_lo)
+            .max_by(|a, b| other_coord(*a.1).total_cmp(&other_coord(*b.1)))?;
+        let uv_h_lo = hole_vuvs[h_lo];
+        let uv_h_hi = hole_vuvs[h_hi];
+        let Some(MeridianCycleHit {
+            edge_index: lo_ei,
+            split: lo_split,
+            uv: uv_o_lo,
+        }) = find_or_split_meridian_on_cycle(
+            &region.outer,
+            &outer_vuvs,
+            surface,
+            periodic_u,
+            period,
+            periodic_coord(uv_h_lo),
+            other_coord(uv_h_lo),
+            false,
+        )
+        else {
+            continue;
+        };
+        let Some(MeridianCycleHit {
+            edge_index: hi_ei,
+            split: hi_split,
+            uv: uv_o_hi,
+        }) = find_or_split_meridian_on_cycle(
+            &region.outer,
+            &outer_vuvs,
+            surface,
+            periodic_u,
+            period,
+            periodic_coord(uv_h_hi),
+            other_coord(uv_h_hi),
+            true,
+        )
+        else {
+            continue;
+        };
+        // Reject this hole if either vertical meridian seam intersects any
+        // other hole polygon in unwrapped UV space.
+        let seam_hits_other_hole = |a: Point2, b: Point2| -> bool {
+            hole_unwrapped.iter().enumerate().any(|(idx, (poly, _))| {
+                if idx == hole_idx || poly.len() < 3 {
+                    return false;
+                }
+                let hits_edge = (0..poly.len())
+                    .any(|k| segments_cross(a, b, poly[k], poly[(k + 1) % poly.len()]));
+                let hits_interior = [0.25, 0.5, 0.75]
+                    .into_iter()
+                    .any(|t| point_in_polygon(poly, a + (b - a) * t));
+                hits_edge || hits_interior
+            })
+        };
+        if seam_hits_other_hole(uv_o_lo, uv_h_lo) || seam_hits_other_hole(uv_h_hi, uv_o_hi) {
+            continue;
+        }
+        // Apply any edge splits needed on `outer` (at most two edges).
+        let mut pending_by_edge: HashMap<usize, Vec<(f64, Point3)>> = HashMap::default();
+        if let Some(split) = lo_split {
+            pending_by_edge.entry(lo_ei).or_default().push(split);
+        }
+        if let Some(split) = hi_split {
+            pending_by_edge.entry(hi_ei).or_default().push(split);
+        }
+        let mut new_outer: Vec<Edge<Point3, C>> = Vec::with_capacity(region.outer.len() + 2);
+        let mut split_ok = true;
+        for (ei, edge) in region.outer.iter().enumerate() {
+            let Some(mut cuts) = pending_by_edge.remove(&ei) else {
+                new_outer.push(edge.clone());
+                continue;
+            };
+            cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut rest = edge.curve();
+            let mut from = edge.absolute_front().clone();
+            let mut pieces: Vec<Edge<Point3, C>> = Vec::with_capacity(cuts.len() + 1);
+            for (_, pt) in cuts {
+                let Some(t) = rest.search_nearest_parameter(pt, None, 100) else {
+                    split_ok = false;
+                    break;
+                };
+                let (rt0, rt1) = rest.range_tuple();
+                if t <= rt0 || t >= rt1 {
+                    continue;
+                }
+                let tail = rest.cut(t);
+                let v = Vertex::new(rest.back());
+                let head = std::mem::replace(&mut rest, tail);
+                let Ok(piece) = Edge::try_new(&from, &v, head) else {
+                    split_ok = false;
+                    break;
+                };
+                pieces.push(piece);
+                from = v;
+            }
+            if !split_ok {
+                break;
+            }
+            let Ok(last) = Edge::try_new(&from, edge.absolute_back(), rest) else {
+                split_ok = false;
+                break;
+            };
+            pieces.push(last);
+            if pieces.len() >= 2 {
+                local_splits.insert(edge.id(), pieces.clone());
+                if edge.orientation() {
+                    new_outer.extend(pieces);
+                } else {
+                    new_outer.extend(pieces.into_iter().rev().map(|e| e.inverse()));
+                }
+            } else {
+                new_outer.push(edge.clone());
+            }
+        }
+        if !split_ok || !valid_cycle(&new_outer) {
+            continue;
+        }
+        let p_o_lo = surface.evaluate(uv_o_lo.x, uv_o_lo.y);
+        let p_o_hi = surface.evaluate(uv_o_hi.x, uv_o_hi.y);
+        let Some((o_lo, _)) = new_outer.iter().enumerate().min_by(|a, b| {
+            a.1.front()
+                .point()
+                .distance(p_o_lo)
+                .total_cmp(&b.1.front().point().distance(p_o_lo))
+        }) else {
+            continue;
+        };
+        let Some((o_hi, _)) = new_outer
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| idx != o_lo)
+            .min_by(|a, b| {
+                a.1.front()
+                    .point()
+                    .distance(p_o_hi)
+                    .total_cmp(&b.1.front().point().distance(p_o_hi))
+            })
+        else {
+            continue;
+        };
+        let Some(seam_lo) = surface_seam_edge::<C, S>(
+            surface,
+            new_outer[o_lo].front(),
+            hole[h_lo].front(),
+            uv_o_lo,
+            uv_h_lo,
+            Some((periodic_u, period)),
+        ) else {
+            continue;
+        };
+        let Some(seam_hi) = surface_seam_edge::<C, S>(
+            surface,
+            hole[h_hi].front(),
+            new_outer[o_hi].front(),
+            uv_h_hi,
+            uv_o_hi,
+            Some((periodic_u, period)),
+        ) else {
+            continue;
+        };
+        let cycle_a: Vec<Edge<Point3, C>> = arc(&new_outer, o_hi, o_lo)
+            .into_iter()
+            .chain(std::iter::once(seam_lo.clone()))
+            .chain(arc(&hole, h_lo, h_hi))
+            .chain(std::iter::once(seam_hi.clone()))
+            .collect();
+        let cycle_b: Vec<Edge<Point3, C>> = arc(&new_outer, o_lo, o_hi)
+            .into_iter()
+            .chain(std::iter::once(seam_hi.inverse()))
+            .chain(arc(&hole, h_hi, h_lo))
+            .chain(std::iter::once(seam_lo.inverse()))
+            .collect();
+        if !valid_cycle(&cycle_a) || !valid_cycle(&cycle_b) {
+            continue;
+        }
+        let Some((poly_a, _)) =
+            unwrap_periodic_cycle(&cycle_a, surface, periodic_u, period, Some(outer_p_center))
+        else {
+            continue;
+        };
+        let Some((poly_b, _)) =
+            unwrap_periodic_cycle(&cycle_b, surface, periodic_u, period, Some(outer_p_center))
+        else {
+            continue;
+        };
+        if polygon_signed_area_2d(&poly_a) <= 1.0e-12 || polygon_signed_area_2d(&poly_b) <= 1.0e-12
+        {
+            continue;
+        }
+        let mut reg_a = Region {
+            outer: cycle_a,
+            holes: Vec::new(),
+        };
+        let mut reg_b = Region {
+            outer: cycle_b,
+            holes: Vec::new(),
+        };
+        let mut assigned_all = true;
+        for (idx, other_hole) in region.holes.iter().enumerate() {
+            if idx == hole_idx {
+                continue;
+            }
+            let (poly, _) = &hole_unwrapped[idx];
+            if poly.is_empty() {
+                assigned_all = false;
+                break;
+            }
+            let centroid = poly
+                .iter()
+                .fold(Vector2::new(0.0, 0.0), |sum, p| sum + p.to_vec())
+                / poly.len() as f64;
+            let pt = Point2::new(centroid.x, centroid.y);
+            if point_in_polygon(&poly_a, pt) {
+                reg_a.holes.push(other_hole.clone());
+            } else if point_in_polygon(&poly_b, pt) {
+                reg_b.holes.push(other_hole.clone());
+            } else {
+                assigned_all = false;
+                break;
+            }
+        }
+        if !assigned_all {
+            continue;
+        }
+        let mut child_splits = local_splits;
+        let Some(mut out_regions) =
+            split_curved_disk_region(reg_a, surface, periodic_u, period, &mut child_splits)
+        else {
+            continue;
+        };
+        let Some(out_b) =
+            split_curved_disk_region(reg_b, surface, periodic_u, period, &mut child_splits)
+        else {
+            continue;
+        };
+        out_regions.extend(out_b);
+        edge_splits.extend(child_splits);
+        return Some(out_regions);
+    }
+    None
+}
+
+/// Splits a periodic curved disk face (one non-wrapping outer wire plus one or
+/// more contractible inner hole wires) into zero-hole single-wire disk faces.
+fn split_curved_disk_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    face: &Face<Point3, C, S>,
+    wires: &[Wire<Point3, C>],
+    surface: &S,
+    edge_splits: &mut HashMap<EdgeId<C>, Vec<Edge<Point3, C>>>,
+) -> Option<Vec<Face<Point3, C, S>>> {
+    if wires.len() < 2 {
+        return None;
+    }
+    let (periodic_u, period) = surface
+        .period_u()
+        .map(|period| (true, period))
+        .or_else(|| surface.period_v().map(|period| (false, period)))?;
+    if period <= 0.0 || !period.is_finite() {
+        return None;
+    }
+    for wire in wires {
+        if loop_wraps_period::<C, S>(wire, surface, periodic_u, period)? {
+            return None;
+        }
+    }
+    let cycles: Vec<Vec<Edge<Point3, C>>> =
+        wires.iter().map(|w| w.iter().cloned().collect()).collect();
+    if cycles.iter().any(|c| !valid_cycle(c)) {
+        return None;
+    }
+    let mut outer_idx = 0;
+    let mut outer_area = 0.0_f64;
+    for (idx, cycle) in cycles.iter().enumerate() {
+        let (poly, _) = unwrap_periodic_cycle(cycle, surface, periodic_u, period, None)?;
+        let area = polygon_signed_area_2d(&poly);
+        if area.abs() > outer_area.abs() {
+            outer_area = area;
+            outer_idx = idx;
+        }
+    }
+    if outer_area <= 0.0 {
+        return None;
+    }
+    let outer = cycles[outer_idx].clone();
+    let holes: Vec<Vec<Edge<Point3, C>>> = cycles
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx != outer_idx)
+        .map(|(_, c)| c)
+        .collect();
+    let regions = split_curved_disk_region(
+        Region { outer, holes },
+        surface,
+        periodic_u,
+        period,
+        edge_splits,
+    )?;
+    let surf = face.surface();
+    Some(
+        regions
+            .into_iter()
+            .map(|r| region_face(r, surf.clone(), face.orientation()))
+            .collect(),
+    )
+}
+
+/// Returns whether `face` is a periodic curved face with either contractible
+/// inner holes or a notched 2-ring tube (where one ring has vertices sharing a
+/// periodic coordinate at distinct axial levels).
+fn needs_periodic_face_split<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    face: &Face<Point3, C, S>,
+) -> bool {
+    let wires = face.absolute_boundaries();
+    if wires.len() < 2 {
+        return false;
+    }
+    let surface = face.surface();
+    let Some((periodic_u, period)) = surface
+        .period_u()
+        .map(|period| (true, period))
+        .or_else(|| surface.period_v().map(|period| (false, period)))
+    else {
+        return false;
+    };
+    if period <= 0.0 || !period.is_finite() {
+        return false;
+    }
+    let mut wraps = 0usize;
+    let mut non_wraps = 0usize;
+    for wire in wires {
+        match loop_wraps_period::<C, S>(wire, &surface, periodic_u, period) {
+            Some(true) => wraps += 1,
+            Some(false) => non_wraps += 1,
+            None => return false,
+        }
+    }
+    if non_wraps >= 2 && wraps == 0 {
+        return true;
+    }
+    if wraps == 2 && non_wraps == 0 {
+        // Detect a notched periodic ring where two vertices on the same ring
+        // share a periodic coordinate at different axial levels.
+        let periodic_coord = |uv: Point2| if periodic_u { uv.x } else { uv.y };
+        let other_coord = |uv: Point2| if periodic_u { uv.y } else { uv.x };
+        return wires.iter().any(|wire| {
+            if wire.len() <= 2 {
+                return false;
+            }
+            let uvs: Vec<Point2> = wire
+                .edge_iter()
+                .filter_map(|e| point_uv(&surface, e.front().point()))
+                .collect();
+            uvs.iter().enumerate().any(|(i, &a)| {
+                uvs.iter().skip(i + 1).any(|&b| {
+                    wrap_period(periodic_coord(a) - periodic_coord(b), period).abs()
+                        <= period * 0.01
+                        && (other_coord(a) - other_coord(b)).abs() > TOLERANCE * 100.0
+                })
+            })
+        });
+    }
+    false
+}
+
 /// Splits faces with inner boundary wires into disk-like faces.
 ///
-/// Planar faces are divided in an in-plane frame; periodic tube faces are split
-/// along two surface-parameter seams. The split keeps the exact boundary curves
-/// and shared edge identities so topology verification sees ordinary disk cells
-/// without geometric drift.
+/// Planar faces are divided in an in-plane frame; periodic tube faces and
+/// periodic curved disk faces with holes are split along exact surface-parameter
+/// meridian seams. The split keeps the exact boundary curves and shared edge
+/// identities so topology verification and meshing see ordinary zero-hole disk
+/// cells without geometric drift.
 pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell: Shell<Point3, C, S>,
 ) -> ClassicResult<Shell<Point3, C, S>> {
@@ -1164,9 +1821,11 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let edge_ids: HashSet<_> = shell.edge_iter().map(|edge| edge.id()).collect();
     let faces = shell.face_iter().count();
     let euler = vertices.len() as i128 - edge_ids.len() as i128 + faces as i128;
+    let euler_needs_split = !(euler <= 2 && euler.rem_euclid(2) == 0);
+    let periodic_needs_split = shell.face_iter().any(needs_periodic_face_split);
     // A closed oriented shell has even `V - E + F <= 2`; a larger count means
     // planar faces with holes still need to be split into disk-like cells.
-    if euler <= 2 && euler.rem_euclid(2) == 0 {
+    if !euler_needs_split && !periodic_needs_split {
         return Ok(shell);
     }
     let mut out = Shell::with_capacity(shell.len());
@@ -1222,12 +1881,22 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         });
         let Some(plane) = plane else {
             let surface = face.surface();
-            match split_periodic_tube_face(&face, &wires, &surface, tol, &mut edge_splits) {
+            match split_periodic_tube_face(&face, &wires, &surface, tol, &mut edge_splits)
+                .or_else(|| split_curved_disk_with_holes(&face, &wires, &surface, &mut edge_splits))
+            {
                 Some(faces) => out.extend(faces),
                 None => out.push(face),
             }
             continue;
         };
+        if !euler_needs_split {
+            let mut synced_face = Face::new_unchecked(wires, face.surface());
+            if !face.orientation() {
+                synced_face.invert();
+            }
+            out.push(synced_face);
+            continue;
+        }
         let surface = face.surface();
         let frame = Frame2::from_normal(plane.origin(), plane.normal());
         let cycles: Vec<Vec<Edge<Point3, C>>> = wires

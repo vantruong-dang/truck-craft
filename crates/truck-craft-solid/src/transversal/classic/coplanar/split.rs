@@ -54,6 +54,52 @@ pub(super) fn note_split<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }
 }
 
+fn refine_curve_crossing<C>(
+    curve_a: &C,
+    curve_b: &C,
+    frame: &Frame,
+    mut u: f64,
+    mut v: f64,
+    tol: f64,
+) -> Option<Point3>
+where
+    C: BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3, Vector = Vector3>,
+{
+    let (ua0, ua1) = curve_a.range_tuple();
+    let (ub0, ub1) = curve_b.range_tuple();
+    let (ua_lo, ua_hi) = if ua0 <= ua1 { (ua0, ua1) } else { (ua1, ua0) };
+    let (ub_lo, ub_hi) = if ub0 <= ub1 { (ub0, ub1) } else { (ub1, ub0) };
+    u = u.clamp(ua_lo, ua_hi);
+    v = v.clamp(ub_lo, ub_hi);
+    for _ in 0..16 {
+        let pa = frame.flat(curve_a.evaluate(u));
+        let pb = frame.flat(curve_b.evaluate(v));
+        let diff = pb - pa;
+        if diff.magnitude2() <= 1.0e-28 {
+            break;
+        }
+        let da = frame.flat_vec(curve_a.derivative(u));
+        let db = frame.flat_vec(curve_b.derivative(v));
+        let det = db.x * da.y - da.x * db.y;
+        if det.abs() <= 1.0e-18 * da.magnitude() * db.magnitude() {
+            break;
+        }
+        let du = (db.x * diff.y - diff.x * db.y) / det;
+        let dv = (da.x * diff.y - diff.x * da.y) / det;
+        let next_u = (u + du).clamp(ua_lo, ua_hi);
+        let next_v = (v + dv).clamp(ub_lo, ub_hi);
+        let step = (next_u - u).abs().max((next_v - v).abs());
+        u = next_u;
+        v = next_v;
+        if step <= 1.0e-14 {
+            break;
+        }
+    }
+    let pa = curve_a.evaluate(u);
+    let pb = curve_b.evaluate(v);
+    (pa.distance(pb) <= tol.max(1.0e-9)).then(|| pa.midpoint(pb))
+}
+
 pub(super) fn split_points<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     edges0: &[Edge<Point3, C>],
     edges1: &[Edge<Point3, C>],
@@ -85,14 +131,22 @@ pub(super) fn split_points<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         };
         let a = own(&faces0[i], edges0);
         let b = own(&faces1[j], edges1);
-        for (ia, _, fa) in &a {
-            for (ib, _, fb) in &b {
-                for sa in fa.windows(2) {
-                    for sb in fb.windows(2) {
-                        if let Some((s, _)) = crossing(sa[0], sa[1], sb[0], sb[1]) {
-                            let at = frame.lift(sa[0] + (sa[1] - sa[0]) * s);
-                            note_split(&mut splits0, *ia, &edges0[*ia], at, tol);
-                            note_split(&mut splits1, *ib, &edges1[*ib], at, tol);
+        for (ia, pa, fa) in &a {
+            let curve_a = edges0[*ia].curve();
+            for (ib, pb, fb) in &b {
+                let curve_b = edges1[*ib].curve();
+                for (ka, sa) in fa.windows(2).enumerate() {
+                    for (kb, sb) in fb.windows(2).enumerate() {
+                        if let Some((s, t)) = crossing(sa[0], sa[1], sb[0], sb[1]) {
+                            let u_guess = pa[ka].0 + (pa[ka + 1].0 - pa[ka].0) * s;
+                            let v_guess = pb[kb].0 + (pb[kb + 1].0 - pb[kb].0) * t;
+                            let at = refine_curve_crossing(
+                                &curve_a, &curve_b, &frame, u_guess, v_guess, tol,
+                            )
+                            .unwrap_or_else(|| frame.lift(sa[0] + (sa[1] - sa[0]) * s));
+                            let split_tol = tol.max(1.0e-9);
+                            note_split(&mut splits0, *ia, &edges0[*ia], at, split_tol);
+                            note_split(&mut splits1, *ib, &edges1[*ib], at, split_tol);
                         }
                     }
                 }

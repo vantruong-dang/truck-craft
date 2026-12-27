@@ -374,8 +374,36 @@ where
     )
 }
 
-fn solid_bounds<C, S>(solid: &Solid<Point3, C, S>) -> BoundingBox<Point3> {
-    solid.vertex_iter().map(|vertex| vertex.point()).collect()
+/// Bounds of the solid's vertices plus the exact extent of every closed
+/// analytic face without boundary wires (such faces own no vertices).
+fn solid_bounds<C, S: TryIntoAnalyticSurfaceKind + Clone>(
+    solid: &Solid<Point3, C, S>,
+) -> BoundingBox<Point3> {
+    let closed_faces = solid
+        .face_iter()
+        .filter(|face| face.boundaries().is_empty())
+        .filter_map(
+            |face| match face.surface().try_into_analytic_surface_kind() {
+                Some(AnalyticSurfaceKind::Spherical(sphere)) => {
+                    Some((sphere.center(), sphere.radius()))
+                }
+                Some(AnalyticSurfaceKind::SphericalRevolution(sphere)) => {
+                    Some((sphere.center, sphere.radius))
+                }
+                Some(AnalyticSurfaceKind::Toroidal(torus)) => {
+                    Some((torus.center, torus.major_radius + torus.minor_radius))
+                }
+                _ => None,
+            },
+        )
+        .flat_map(|(center, radius)| {
+            [-1.0, 1.0].map(|sign| center + Vector3::new(sign, sign, sign) * radius)
+        });
+    solid
+        .vertex_iter()
+        .map(|vertex| vertex.point())
+        .chain(closed_faces)
+        .collect()
 }
 
 fn half_space_contains_bounds(
@@ -527,6 +555,11 @@ where
     axis_aligned_cuboid(clip_bounds)
 }
 
+/// Kept slabs thinner than this multiple of the tolerance use a local tolerance.
+const MICRO_SLAB_TOLERANCE_RATIO: f64 = 1.0;
+/// Lower bound of the local micro-slab tolerance.
+const MICRO_SLAB_MIN_TOLERANCE: f64 = 2.0e-5;
+
 /// Clips `solid` against a canonical clip-space half-space.
 ///
 /// `world_to_clip` maps input coordinates into clip space, where the cutting
@@ -568,6 +601,20 @@ where
     if half_space_contains_bounds(bounds, keep_positive_z, tol) {
         return Ok(solid.clone());
     }
+    // A kept slab thinner than the caller tolerance (micro cap) needs a local
+    // tolerance proportional to the slab thickness, or the cut circle collapses.
+    let kept_thickness = if keep_positive_z {
+        bounds.max().z
+    } else {
+        -bounds.min().z
+    };
+    let tol = if kept_thickness > 0.0 && kept_thickness < MICRO_SLAB_TOLERANCE_RATIO * tol {
+        (kept_thickness * 0.4)
+            .max(MICRO_SLAB_MIN_TOLERANCE)
+            .min(tol)
+    } else {
+        tol
+    };
     let clip_cuboid = finite_half_space_cuboid(bounds, keep_positive_z, tol)?;
     let clipped = and_with_orientation_hints(
         &clip_solid,
@@ -805,7 +852,49 @@ enum BooleanKind {
     Difference,
 }
 
+/// Smallest tolerance the micro-feature retry ladder descends to.
+const MICRO_FEATURE_TOLERANCE_FLOOR: f64 = 1.0e-5;
+
+/// Runs the scale-invariant Boolean and, when the first attempt is rejected by
+/// output validation, retries with progressively tighter tolerances so that
+/// micro-penetrations and micro-caps below `tol` are resolved instead of being
+/// merged by tolerance. Every retry result is still fully validated.
 fn boolean_scale_invariant<C, S>(
+    kind: BooleanKind,
+    solid0: &Solid<Point3, C, S>,
+    solid1: &Solid<Point3, C, S>,
+    tol: f64,
+) -> ShapeOpsResult<Solid<Point3, C, S>>
+where
+    C: CuttableTrimAwareShapeOpsCurve<S> + Transformed<Matrix4>,
+    S: ShapeOpsSurface + Transformed<Matrix4>,
+    Plane: IncludeCurve<C> + ToSameGeometry<S>,
+    Line<Point3>: ToSameGeometry<C>,
+    <C as ExactParameterBoundary2D<S>>::BoundaryCurve: BoundedCurve
+        + BoundaryCurveFromSamples<S>
+        + Cut
+        + Clone
+        + Invertible
+        + ExactTrimBoundary2D
+        + Parallelizable,
+{
+    let first = boolean_scale_invariant_once(kind, solid0, solid1, tol);
+    match first {
+        Err(ShapeOpsError::InvalidOutputShell { .. } | ShapeOpsError::EmptyOutputShell { .. })
+            if tol > MICRO_FEATURE_TOLERANCE_FLOOR =>
+        {
+            let retry = (tol * 1.0e-2).max(MICRO_FEATURE_TOLERANCE_FLOOR);
+            if retry < tol {
+                boolean_scale_invariant_once(kind, solid0, solid1, retry).or(first)
+            } else {
+                first
+            }
+        }
+        other => other,
+    }
+}
+
+fn boolean_scale_invariant_once<C, S>(
     kind: BooleanKind,
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,

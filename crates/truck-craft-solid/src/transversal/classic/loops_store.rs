@@ -10,6 +10,7 @@
 use super::analytic_curves::ClippedCurve;
 use super::intersection_curve;
 use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::FxHashSet as HashSet;
 use truck_craft_core::cgmath64::*;
 use truck_craft_geometry::analytic_ssi::CanonicalSurface;
 use truck_craft_geometry::prelude::*;
@@ -196,7 +197,11 @@ impl ParameterKind {
 }
 
 impl<C: Clone> Loops<Point3, C> {
-    fn search_parameter_bounded(&self, pt: Point3) -> Option<(usize, usize, ParameterKind)>
+    fn search_parameter_bounded(
+        &self,
+        pt: Point3,
+        skip_edges: &HashSet<EdgeId<C>>,
+    ) -> Option<(usize, usize, ParameterKind)>
     where
         C: BoundedCurve<Point = Point3>
             + TryIntoHomogeneousBsplineCurve
@@ -210,6 +215,7 @@ impl<C: Clone> Loops<Point3, C> {
                     .enumerate()
                     .map(move |(edge_index, edge)| (wire_index, edge_index, edge))
             })
+            .filter(|(_, _, edge)| !skip_edges.contains(&edge.id()))
             .find_map(|(wire_index, edge_index, edge)| {
                 edge.with_curve(|curve| {
                     if let Some(homogeneous) = curve.try_into_homogeneous_bspline_curve() {
@@ -239,15 +245,210 @@ impl<C: Clone> Loops<Point3, C> {
                             }
                         }
                     }
-                    let t = curve.search_parameter(pt, None, 1).or_else(|| {
-                        let t = curve.search_nearest_parameter(pt, None, 20)?;
-                        curve.subs(t).near(&pt).then_some(t)
-                    })?;
+                    let t = curve
+                        .search_parameter(pt, None, 1)
+                        .or_else(|| {
+                            let t = curve.search_nearest_parameter(pt, None, 20)?;
+                            curve.subs(t).near(&pt).then_some(t)
+                        })
+                        .or_else(|| {
+                            let (t0, t1) = curve.range_tuple();
+                            let (t_lo, t_hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+                            let (best_d, best_t) = (0..=16)
+                                .map(|i| {
+                                    let t = t_lo + (t_hi - t_lo) * (i as f64 / 16.0);
+                                    (curve.subs(t).distance(pt), t)
+                                })
+                                .min_by(|a, b| a.0.total_cmp(&b.0))?;
+                            if let Some(t) = curve.search_nearest_parameter(pt, Some(best_t), 50)
+                                && curve.subs(t).near(&pt)
+                            {
+                                return Some(t);
+                            }
+                            let step = (t_hi - t_lo) / 16.0;
+                            let mut a = (best_t - step).max(t_lo);
+                            let mut b = (best_t + step).min(t_hi);
+                            if best_d > (curve.subs(a).distance(curve.subs(b)) + TOLERANCE * 10.0)
+                                && best_d > TOLERANCE * 100.0
+                            {
+                                return None;
+                            }
+                            // Golden-section fallback for curves whose analytic
+                            // `search_nearest_parameter` returns `None`.
+                            const PHI: f64 = 0.618_033_988_749_894_9;
+                            let mut c = b - PHI * (b - a);
+                            let mut d = a + PHI * (b - a);
+                            let mut fc = curve.subs(c).distance2(pt);
+                            let mut fd = curve.subs(d).distance2(pt);
+                            for _ in 0..50 {
+                                if fc < fd {
+                                    b = d;
+                                    d = c;
+                                    fd = fc;
+                                    c = b - PHI * (b - a);
+                                    fc = curve.subs(c).distance2(pt);
+                                } else {
+                                    a = c;
+                                    c = d;
+                                    fc = fd;
+                                    d = a + PHI * (b - a);
+                                    fd = curve.subs(d).distance2(pt);
+                                }
+                            }
+                            let t = 0.5 * (a + b);
+                            curve.subs(t).near(&pt).then_some(t)
+                        })?;
                     let kind = ParameterKind::try_new(t, curve.range_tuple())?;
                     Some((wire_index, edge_index, kind))
                 })
             })
     }
+    fn add_edge_on_surface<S>(
+        &mut self,
+        edge0: Edge<Point3, C>,
+        status: ShapesOpStatus,
+        allow_free_back: bool,
+        surface: &S,
+    ) -> [Option<(usize, usize)>; 2]
+    where
+        C: Clone + BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3, Vector = Vector3>,
+        S: ParametricSurface3D<Point = Point3>
+            + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+    {
+        let candidates: Vec<(usize, usize, usize)> = self
+            .iter()
+            .enumerate()
+            .filter_map(|(i, wire)| {
+                let a = wire
+                    .iter()
+                    .enumerate()
+                    .find_map(|(j, edge)| (edge.front() == edge0.back()).then_some(j));
+                let b = wire
+                    .iter()
+                    .enumerate()
+                    .find_map(|(j, edge)| (edge.front() == edge0.front()).then_some(j));
+                a.zip(b).map(|(a, b)| (i, a, b))
+            })
+            .collect();
+        let chosen_same_wire = if candidates.len() > 1 {
+            pick_containing_wire(self, &candidates, &edge0, surface)
+                .or_else(|| candidates.first().copied())
+        } else {
+            candidates.first().copied()
+        };
+        self.add_edge_with_same_wire(edge0, status, allow_free_back, chosen_same_wire)
+    }
+}
+
+/// Disambiguates which candidate wire (when multiple wires on one face share
+/// both endpoints of `edge0`) actually contains the interior of `edge0` in the
+/// face's parameter domain.
+fn pick_containing_wire<C, S>(
+    loops: &Loops<Point3, C>,
+    candidates: &[(usize, usize, usize)],
+    edge0: &Edge<Point3, C>,
+    surface: &S,
+) -> Option<(usize, usize, usize)>
+where
+    C: Clone + BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3, Vector = Vector3>,
+    S: ParametricSurface3D<Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let mid_world = edge0.with_curve(|curve| {
+        let (t0, t1) = curve.range_tuple();
+        curve.evaluate(0.5 * (t0 + t1))
+    });
+    let mid_uv: Point2 = surface
+        .search_nearest_parameter(mid_world, None, 100)?
+        .into();
+    let period_u = surface.period_u();
+    let period_v = surface.period_v();
+    let shift_near = |mut p: Point2, reference: Point2| -> Point2 {
+        if let Some(period) = period_u
+            && period > 1.0e-12
+        {
+            p.x += ((reference.x - p.x) / period).round() * period;
+        }
+        if let Some(period) = period_v
+            && period > 1.0e-12
+        {
+            p.y += ((reference.y - p.y) / period).round() * period;
+        }
+        p
+    };
+    let wire_polygon = |wire: &Wire<Point3, C>| -> Option<Vec<Point2>> {
+        let mut pts: Vec<Point2> = Vec::new();
+        let mut prev: Option<Point2> = None;
+        for edge in wire.edge_iter() {
+            let (t0, t1) = edge.with_curve(|c| c.range_tuple());
+            let (start, end) = if edge.orientation() {
+                (t0, t1)
+            } else {
+                (t1, t0)
+            };
+            let first_step = usize::from(!pts.is_empty());
+            for step in first_step..=8 {
+                let t = start + (end - start) * (step as f64 / 8.0);
+                let world = edge.with_curve(|c| c.evaluate(t));
+                let hint = prev.map(|p| (p.x, p.y));
+                let raw: Point2 = surface.search_nearest_parameter(world, hint, 100)?.into();
+                let uv = prev.map_or(raw, |r| shift_near(raw, r));
+                prev = Some(uv);
+                pts.push(uv);
+            }
+        }
+        (pts.len() >= 3).then_some(pts)
+    };
+    let point_in_poly = |poly: &[Point2], query: Point2| -> bool {
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for &p in poly {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+        }
+        let center = Point2::new(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
+        let p = shift_near(query, center);
+        let mut odd = false;
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            if (a.y > p.y) != (b.y > p.y) {
+                let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+                if x > p.x {
+                    odd = !odd;
+                }
+            }
+        }
+        odd
+    };
+    let mut best: Option<(f64, (usize, usize, usize))> = None;
+    for &candidate in candidates {
+        let Some(poly) = wire_polygon(&loops[candidate.0]) else {
+            continue;
+        };
+        if point_in_poly(&poly, mid_uv) {
+            let area: f64 = (0..poly.len())
+                .map(|i| {
+                    let a = poly[i];
+                    let b = poly[(i + 1) % poly.len()];
+                    a.x * b.y - a.y * b.x
+                })
+                .sum::<f64>()
+                .abs()
+                * 0.5;
+            if best.is_none_or(|(best_area, _)| area < best_area) {
+                best = Some((area, candidate));
+            }
+        }
+    }
+    best.map(|(_, candidate)| candidate)
 }
 
 impl<P: Copy, C: Clone> Loops<P, C> {
@@ -361,17 +562,6 @@ impl<P: Copy, C: Clone> Loops<P, C> {
         status: ShapesOpStatus,
         allow_free_back: bool,
     ) -> [Option<(usize, usize)>; 2] {
-        let find = |target: &Vertex<P>| {
-            self.iter().enumerate().find_map(|(i, wire)| {
-                wire.iter().enumerate().find_map(|(j, edge)| {
-                    if edge.front() == target {
-                        Some((i, j))
-                    } else {
-                        None
-                    }
-                })
-            })
-        };
         // When a vertex is shared by several wires after an earlier split,
         // prefer the one wire that already contains both endpoints. This
         // splits that region instead of stitching unrelated loops together
@@ -387,6 +577,27 @@ impl<P: Copy, C: Clone> Loops<P, C> {
                 .find_map(|(j, edge)| (edge.front() == edge0.front()).then_some(j));
             a.zip(b).map(|(a, b)| (i, a, b))
         });
+        self.add_edge_with_same_wire(edge0, status, allow_free_back, same_wire)
+    }
+
+    fn add_edge_with_same_wire(
+        &mut self,
+        edge0: Edge<P, C>,
+        status: ShapesOpStatus,
+        allow_free_back: bool,
+        same_wire: Option<(usize, usize, usize)>,
+    ) -> [Option<(usize, usize)>; 2] {
+        let find = |target: &Vertex<P>| {
+            self.iter().enumerate().find_map(|(i, wire)| {
+                wire.iter().enumerate().find_map(|(j, edge)| {
+                    if edge.front() == target {
+                        Some((i, j))
+                    } else {
+                        None
+                    }
+                })
+            })
+        };
         let (a, b) = match same_wire {
             Some((i, a, b)) => (Some((i, a)), Some((i, b))),
             None => (find(edge0.back()), find(edge0.front())),
@@ -507,6 +718,7 @@ impl<C: Clone> LoopsStore<Point3, C> {
         loops_index: usize,
         v: &Vertex<Point3>,
         another_surface: &S,
+        skip_edges: &HashSet<EdgeId<C>>,
     ) -> Option<Vertex<Point3>>
     where
         C: Clone
@@ -519,7 +731,7 @@ impl<C: Clone> LoopsStore<Point3, C> {
         S: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
     {
         let (wire_index, edge_index, kind) =
-            self[loops_index].search_parameter_bounded(v.point())?;
+            self[loops_index].search_parameter_bounded(v.point(), skip_edges)?;
         self.add_geom_vertex(
             (loops_index, wire_index, edge_index),
             v,
@@ -701,6 +913,7 @@ where
             })
             .unwrap_or(t_lo),
     };
+    let fd_step = ((t_hi - t_lo) * 1.0e-7).max(1.0e-9);
     let mut param_hint = surface_hint;
     for _ in 0..trials {
         let q = curve.evaluate(t);
@@ -715,12 +928,30 @@ where
         {
             return Some((q, t, parameter));
         }
-        let tangent = curve.derivative(t);
+        let raw_tangent = curve.derivative(t);
+        let tangent = if raw_tangent.x.is_finite()
+            && raw_tangent.y.is_finite()
+            && raw_tangent.z.is_finite()
+            && raw_tangent.magnitude2() > 0.0
+        {
+            raw_tangent
+        } else {
+            let ta = (t - fd_step).max(t_lo);
+            let tb = (t + fd_step).min(t_hi);
+            if tb - ta <= 1.0e-15 {
+                break;
+            }
+            (curve.evaluate(tb) - curve.evaluate(ta)) / (tb - ta)
+        };
         let denominator = tangent.dot(normal);
-        if denominator.abs() <= 1.0e-14 {
+        if !denominator.is_finite() || denominator.abs() <= 1.0e-14 {
             break;
         }
-        let next = (t + error / denominator).clamp(t_lo, t_hi);
+        let delta = error / denominator;
+        if !delta.is_finite() {
+            break;
+        }
+        let next = (t + delta).clamp(t_lo, t_hi);
         if (next - t).abs() <= 1.0e-13 {
             t = next;
             break;
@@ -869,7 +1100,7 @@ fn sync_boundary_splits<C, S>(
                 continue;
             }
             let tail = rest.cut(t);
-            let vertex = Vertex::new(point);
+            let vertex = Vertex::new(rest.back());
             let Ok(piece) = Edge::try_new(&from, &vertex, rest.clone()) else {
                 continue;
             };
@@ -1340,7 +1571,7 @@ where
 pub(super) struct LoopsStoreRequest<'a, S> {
     pub(super) flat: Option<f64>,
     pub(super) boundary_tol: f64,
-    pub(super) skip_pairs: &'a rustc_hash::FxHashSet<(FaceId<S>, FaceId<S>)>,
+    pub(super) skip_pairs: &'a HashSet<(FaceId<S>, FaceId<S>)>,
     pub(super) synchronize_boundary_splits: bool,
 }
 
@@ -1492,24 +1723,26 @@ where
     // the exact `nurbs_ssi` backend when both carriers convert to homogeneous
     // patches.
     let flat_imprint = flat.is_some();
+    let has_curved_faces = !all_planar_shells(geom_shell0, geom_shell1);
     let plane_plane_pair = |&(i, j): &(usize, usize)| {
         matches!(canonical0[i], Some(CanonicalSurface::Plane(_)))
             && matches!(canonical1[j], Some(CanonicalSurface::Plane(_)))
     };
+    let analytic_plane_plane = flat_imprint || has_curved_faces;
     let exact_pair = |pair: &(usize, usize)| {
-        if plane_plane_pair(pair) && !flat_imprint {
+        if plane_plane_pair(pair) && !analytic_plane_plane {
             return false;
         }
         let (i, j) = *pair;
         (canonical0[i].is_some() && canonical1[j].is_some())
             || (nurbs_capable0[i] && nurbs_capable1[j])
     };
-    let needed0: std::collections::HashSet<usize> = pairs
+    let needed0: HashSet<usize> = pairs
         .iter()
         .filter(|pair| exact_pair(pair))
         .map(|&(i, _)| i)
         .collect();
-    let needed1: std::collections::HashSet<usize> = pairs
+    let needed1: HashSet<usize> = pairs
         .iter()
         .filter(|pair| exact_pair(pair))
         .map(|&(_, j)| j)
@@ -1544,7 +1777,8 @@ where
     let curves_of = |scratch: &mut SsiScratch, &(face_index0, face_index1): &(usize, usize)| {
         let surface0 = geom_shell0[face_index0].surface();
         let surface1 = geom_shell1[face_index1].surface();
-        let analytic_disabled = !flat_imprint && plane_plane_pair(&(face_index0, face_index1));
+        let analytic_disabled =
+            !analytic_plane_plane && plane_plane_pair(&(face_index0, face_index1));
         let analytic = if analytic_disabled {
             None
         } else {
@@ -1736,6 +1970,7 @@ where
     let mut needs_sew = false;
     let mut seen_curves0: HashMap<usize, Vec<PolylineCurve>> = HashMap::default();
     let mut seen_curves1: HashMap<usize, Vec<PolylineCurve>> = HashMap::default();
+    let mut intersection_edges: HashSet<EdgeId<C>> = HashSet::default();
     let dedup_tolerance = TOLERANCE * 10.0;
     let mut all_singular: Vec<Point3> = Vec::new();
     for (_, _, sp_list) in &found {
@@ -1842,18 +2077,12 @@ where
             let mut attached0 = false;
             let mut attached1 = false;
             let pv = if is_analytic {
-                let on_boundary = |trim: Option<&super::analytic_curves::FaceTrim>,
-                                   surface: &S,
-                                   point: Point3| {
-                    trim.is_some_and(|trim| {
-                        super::analytic_curves::on_trim_boundary(trim, surface, point)
-                    })
-                };
-                let found0 = if on_boundary(trims0[face_index0].as_ref(), &surface0, gv0.point()) {
-                    geom_loops_store0.locate_geom_boundary_vertex(face_index0, &gv0, &surface1)
-                } else {
-                    None
-                };
+                let found0 = geom_loops_store0.locate_geom_boundary_vertex(
+                    face_index0,
+                    &gv0,
+                    &surface1,
+                    &intersection_edges,
+                );
                 apply_boundary_vertex(
                     &mut geom_loops_store0,
                     &mut geom_loops_store1,
@@ -1864,11 +2093,12 @@ where
                 if attached0 {
                     dirty0 = true;
                 }
-                let found1 = if on_boundary(trims0[face_index0].as_ref(), &surface0, gv1.point()) {
-                    geom_loops_store0.locate_geom_boundary_vertex(face_index0, &gv1, &surface1)
-                } else {
-                    None
-                };
+                let found1 = geom_loops_store0.locate_geom_boundary_vertex(
+                    face_index0,
+                    &gv1,
+                    &surface1,
+                    &intersection_edges,
+                );
                 apply_boundary_vertex(
                     &mut geom_loops_store0,
                     &mut geom_loops_store1,
@@ -1879,11 +2109,12 @@ where
                 if attached1 {
                     dirty0 = true;
                 }
-                let found2 = if on_boundary(trims1[face_index1].as_ref(), &surface1, gv0.point()) {
-                    geom_loops_store1.locate_geom_boundary_vertex(face_index1, &gv0, &surface0)
-                } else {
-                    None
-                };
+                let found2 = geom_loops_store1.locate_geom_boundary_vertex(
+                    face_index1,
+                    &gv0,
+                    &surface0,
+                    &intersection_edges,
+                );
                 apply_boundary_vertex(
                     &mut geom_loops_store0,
                     &mut geom_loops_store1,
@@ -1894,11 +2125,12 @@ where
                 if attached0 {
                     dirty1 = true;
                 }
-                let found3 = if on_boundary(trims1[face_index1].as_ref(), &surface1, gv1.point()) {
-                    geom_loops_store1.locate_geom_boundary_vertex(face_index1, &gv1, &surface0)
-                } else {
-                    None
-                };
+                let found3 = geom_loops_store1.locate_geom_boundary_vertex(
+                    face_index1,
+                    &gv1,
+                    &surface0,
+                    &intersection_edges,
+                );
                 apply_boundary_vertex(
                     &mut geom_loops_store0,
                     &mut geom_loops_store1,
@@ -2056,6 +2288,7 @@ where
             let Ok(gedge) = Edge::try_new(&gv0, &gv1, geom_curve) else {
                 continue;
             };
+            intersection_edges.insert(gedge.id());
             if is_analytic {
                 let front_singular = singular_vertices
                     .iter()
@@ -2065,17 +2298,19 @@ where
                     .any(|v| v.point().distance(raw_back) <= singular_weld_tol);
                 let singular_front = front_singular && !back_singular;
                 if add_to_face0 {
-                    let _ = geom_loops_store0[face_index0].add_edge_inner(
+                    geom_loops_store0[face_index0].add_edge_on_surface(
                         gedge.clone(),
                         status0,
                         singular_front,
+                        &surface0,
                     );
                 }
                 if add_to_face1 {
-                    let _ = geom_loops_store1[face_index1].add_edge_inner(
+                    geom_loops_store1[face_index1].add_edge_on_surface(
                         gedge,
                         status1,
                         singular_front,
+                        &surface1,
                     );
                 }
             } else {
