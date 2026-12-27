@@ -27,6 +27,7 @@ use super::{
     quarter_arc_control_points, rational_arc_curve, rebuild_face, solve_linear3, spoke_curve_cps,
     validate_arc_radials,
 };
+use crate::convert::{FilletableCurve, FilletableSurface, convert_shell_in, convert_shell_out};
 use crate::error::FilletError;
 use crate::types::{Edge, EdgeId, Face, Shell, Vertex, VertexId};
 
@@ -35,12 +36,33 @@ type Result<T> = std::result::Result<T, FilletError>;
 const SETBACK_MARGIN: f64 = 1.15;
 
 /// Applies a G1-continuous setback N-sided vertex blend at a vertex of valence
+/// `N >= 4` (e.g. a 4-edge pyramid apex) on a generic [`truck_craft_topology::Shell`].
+pub fn fillet_valence_n_vertex<C, S>(
+    shell: &mut truck_craft_topology::Shell<Point3, C, S>,
+    edges: &[truck_craft_topology::Edge<Point3, C>],
+    radius: f64,
+) -> Result<()>
+where
+    C: FilletableCurve,
+    S: FilletableSurface,
+{
+    let (mut internal_shell, internal_edge_ids, originals) = convert_shell_in(shell, edges)?;
+    fillet_valence_n_vertex_internal(&mut internal_shell, &internal_edge_ids, radius)?;
+    *shell = convert_shell_out(&internal_shell, &originals)?;
+    Ok(())
+}
+
+/// Applies a G1-continuous setback N-sided vertex blend at a vertex of valence
 /// `N >= 4` (e.g. a 4-edge pyramid apex).
 ///
 /// All `edge_ids` must be straight edges sharing a single vertex and lying on
 /// `N` planar faces. Fails closed if the geometry is singular, any edge is too
 /// short for the setback, or the resulting shell is not closed.
-pub fn fillet_valence_n_vertex(shell: &mut Shell, edge_ids: &[EdgeId], radius: f64) -> Result<()> {
+pub(crate) fn fillet_valence_n_vertex_internal(
+    shell: &mut Shell,
+    edge_ids: &[EdgeId],
+    radius: f64,
+) -> Result<()> {
     let n = edge_ids.len();
     if n < 4 {
         return Err(FilletError::VertexBlendUnsupported);
@@ -298,20 +320,119 @@ pub fn fillet_valence_n_vertex(shell: &mut Shell, edge_ids: &[EdgeId], radius: f
     // Build N cylinder strips along the N incident edges.
     let mut cylinder_faces: Vec<Face> = Vec::with_capacity(n);
     let mut rail_map: FxHashMap<(usize, EdgeId), Edge> = FxHashMap::default();
+    let mut neighbor_trims: Vec<(EdgeId, Vec<(VertexId, Vertex)>)> = Vec::new();
+    let mut record_trim = |edge_id: EdgeId, old_vid: VertexId, new_v: Vertex| {
+        if let Some((_, list)) = neighbor_trims.iter_mut().find(|(id, _)| *id == edge_id) {
+            if !list.iter().any(|(vid, _)| *vid == old_vid) {
+                list.push((old_vid, new_v));
+            }
+        } else {
+            neighbor_trims.push((edge_id, vec![(old_vid, new_v)]));
+        }
+    };
+
     for i in 0..n {
         let prev = (i + n - 1) % n;
-        let axis_delta = infos[i].dir * (infos[i].len - station);
-        let surf = cylinder_surface(&arc_cps[i], axis_delta);
-        let c_end = arc_centers[i] + axis_delta;
-        let end_arc = make_curve_edge(
-            &end_prev[i],
-            &end_next[i],
-            rational_arc_curve(c_end, radius, normals[prev], normals[i]),
-            "valence-N end arc",
-        )?;
-        let rail_p = make_line_edge(&start_prev[i], &end_prev[i], "valence-N rail prev")?;
-        let rail_n = make_line_edge(&start_next[i], &end_next[i], "valence-N rail next")?;
-        let center_mid = arc_centers[i] + axis_delta * 0.5;
+        let far_vid = infos[i].far.id();
+        let far_pt = infos[i].far.point();
+        let base_fi = vertex_faces.get(&far_vid).and_then(|far_faces| {
+            far_faces
+                .iter()
+                .copied()
+                .find(|&f| f != sector_faces[prev] && f != sector_faces[i])
+        });
+
+        let (surf, end_arc, end_p, end_n, center_mid) = if let Some(bfi) = base_fi {
+            let base_normal = planar_outward_normal(&shell[bfi], far_pt)?;
+            let denom = infos[i].dir.dot(base_normal);
+            if denom.abs() > 1.0e-9 {
+                let mut end_arc_cps: Vec<Vector4> = Vec::with_capacity(arc_cps[i].len());
+                let mut u_sum = 0.0;
+                for hp in &arc_cps[i] {
+                    let x_k = Point3::new(hp.x / hp.w, hp.y / hp.w, hp.z / hp.w);
+                    let u_k = (far_pt - x_k).dot(base_normal) / denom;
+                    if !u_k.is_finite() || u_k <= TOLERANCE {
+                        return Err(FilletError::DegenerateEdge);
+                    }
+                    let y_k = x_k + infos[i].dir * u_k;
+                    end_arc_cps.push(Vector4::new(y_k.x * hp.w, y_k.y * hp.w, y_k.z * hp.w, hp.w));
+                    u_sum += u_k;
+                }
+                let p0 = Point3::new(
+                    end_arc_cps[0].x / end_arc_cps[0].w,
+                    end_arc_cps[0].y / end_arc_cps[0].w,
+                    end_arc_cps[0].z / end_arc_cps[0].w,
+                );
+                let p2 = Point3::new(
+                    end_arc_cps[2].x / end_arc_cps[2].w,
+                    end_arc_cps[2].y / end_arc_cps[2].w,
+                    end_arc_cps[2].z / end_arc_cps[2].w,
+                );
+                let ep = pool.vertex(p0);
+                let en = pool.vertex(p2);
+                let end_curve = NurbsCurve::new(BsplineCurve::new(
+                    KnotVector::bezier_knot(2),
+                    end_arc_cps.clone(),
+                ));
+                let ea = make_curve_edge(&ep, &en, end_curve, "valence-N end arc")?;
+                let control_net = vec![
+                    vec![arc_cps[i][0], end_arc_cps[0]],
+                    vec![arc_cps[i][1], end_arc_cps[1]],
+                    vec![arc_cps[i][2], end_arc_cps[2]],
+                ];
+                let trimmed_surf = NurbsSurface::new(BsplineSurface::new(
+                    (KnotVector::bezier_knot(2), KnotVector::bezier_knot(1)),
+                    control_net,
+                ));
+                let u_avg = u_sum / arc_cps[i].len() as f64;
+                gap_edges_by_face.entry(bfi).or_default().push(ea.clone());
+                (
+                    trimmed_surf,
+                    ea,
+                    ep,
+                    en,
+                    arc_centers[i] + infos[i].dir * (u_avg * 0.5),
+                )
+            } else {
+                let axis_delta = infos[i].dir * (infos[i].len - station);
+                let s = cylinder_surface(&arc_cps[i], axis_delta);
+                let c_end = arc_centers[i] + axis_delta;
+                let ea = make_curve_edge(
+                    &end_prev[i],
+                    &end_next[i],
+                    rational_arc_curve(c_end, radius, normals[prev], normals[i]),
+                    "valence-N end arc",
+                )?;
+                gap_edges_by_face.entry(bfi).or_default().push(ea.clone());
+                (
+                    s,
+                    ea,
+                    end_prev[i].clone(),
+                    end_next[i].clone(),
+                    arc_centers[i] + axis_delta * 0.5,
+                )
+            }
+        } else {
+            let axis_delta = infos[i].dir * (infos[i].len - station);
+            let s = cylinder_surface(&arc_cps[i], axis_delta);
+            let c_end = arc_centers[i] + axis_delta;
+            let ea = make_curve_edge(
+                &end_prev[i],
+                &end_next[i],
+                rational_arc_curve(c_end, radius, normals[prev], normals[i]),
+                "valence-N end arc",
+            )?;
+            (
+                s,
+                ea,
+                end_prev[i].clone(),
+                end_next[i].clone(),
+                arc_centers[i] + axis_delta * 0.5,
+            )
+        };
+
+        let rail_p = make_line_edge(&start_prev[i], &end_p, "valence-N rail prev")?;
+        let rail_n = make_line_edge(&start_next[i], &end_n, "valence-N rail next")?;
         let cyl = make_oriented_face(
             vec![
                 arc_edges[i].clone(),
@@ -327,18 +448,69 @@ pub fn fillet_valence_n_vertex(shell: &mut Shell, edge_ids: &[EdgeId], radius: f
         rail_map.insert((sector_faces[prev], infos[i].edge.id()), rail_p);
         rail_map.insert((sector_faces[i], infos[i].edge.id()), rail_n);
 
-        // Register far-face gap if there is an adjacent base face at far vertex.
-        if let Some(far_faces) = vertex_faces.get(&infos[i].far.id())
-            && let Some(&base_fi) = far_faces
-                .iter()
-                .find(|&&f| f != sector_faces[prev] && f != sector_faces[i])
-        {
-            gap_edges_by_face.entry(base_fi).or_default().push(end_arc);
+        // Shorten adjacent edges touching `far_vid` on the two sector faces.
+        for edge in shell[sector_faces[prev]].edge_iter() {
+            if edge.id() != infos[i].edge.id()
+                && (edge.front().id() == far_vid || edge.back().id() == far_vid)
+            {
+                record_trim(edge.id(), far_vid, end_p.clone());
+            }
+        }
+        for edge in shell[sector_faces[i]].edge_iter() {
+            if edge.id() != infos[i].edge.id()
+                && (edge.front().id() == far_vid || edge.back().id() == far_vid)
+            {
+                record_trim(edge.id(), far_vid, end_n.clone());
+            }
         }
     }
 
+    // Build shortened neighbor edge replacements in deterministic order.
+    let mut trim_order: Vec<EdgeId> = neighbor_trims.iter().map(|(id, _)| *id).collect();
+    trim_order.sort_by_key(|edge_id| {
+        let Some(edge) = shell.edge_iter().find(|e| e.id() == *edge_id) else {
+            return [0u64; 6];
+        };
+        let (front, back) = edge.ends();
+        let pk = |p: Point3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        let (ka, kb) = (pk(front.point()), pk(back.point()));
+        let (first, second) = if ka <= kb { (ka, kb) } else { (kb, ka) };
+        [
+            first[0], first[1], first[2], second[0], second[1], second[2],
+        ]
+    });
+    let mut neighbor_replacements: FxHashMap<EdgeId, (VertexId, VertexId, Edge)> =
+        FxHashMap::default();
+    for old_edge_id in trim_order {
+        let old_edge = shell
+            .edge_iter()
+            .find(|e| e.id() == old_edge_id)
+            .ok_or(FilletError::EdgeNotFound)?;
+        let trims = neighbor_trims
+            .iter()
+            .find(|(id, _)| *id == old_edge_id)
+            .map(|(_, list)| list)
+            .ok_or(FilletError::EdgeNotFound)?;
+        let old_front = old_edge.absolute_front().clone();
+        let old_back = old_edge.absolute_back().clone();
+        let new_front = trims
+            .iter()
+            .find(|(vid, _)| *vid == old_front.id())
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| old_front.clone());
+        let new_back = trims
+            .iter()
+            .find(|(vid, _)| *vid == old_back.id())
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| old_back.clone());
+        if new_front.point().distance(new_back.point()) <= TOLERANCE {
+            return Err(FilletError::DegenerateEdge);
+        }
+        let new_edge = make_line_edge(&new_front, &new_back, "valence-N shortened neighbor edge")?;
+        neighbor_replacements.insert(old_edge_id, (old_front.id(), old_back.id(), new_edge));
+    }
+
     // Build N G1-matched rational Bezier patches forming the N-sided apex fan.
-    let interior_pt = apex_pt - apex_normal * (station * 0.5);
     let mut patch_faces: Vec<Face> = Vec::with_capacity(n);
     for i in 0..n {
         let next = (i + 1) % n;
@@ -365,31 +537,38 @@ pub fn fillet_valence_n_vertex(shell: &mut Shell, edge_ids: &[EdgeId], radius: f
         patch_faces.push(make_oriented_face(
             loop_edges,
             surf,
-            |p| p - interior_pt,
+            |_| apex_normal,
             "valence-N apex patch",
         )?);
     }
 
-    // Rebuild the N sector faces using the new rails and connectors.
+    // Rebuild all faces using the new rails, shortened neighbor edges, connectors, and end arcs.
     let mut result = shell.clone();
     for (face_idx, old_face) in shell.iter().enumerate() {
-        if !sector_faces.contains(&face_idx) {
-            continue;
-        }
         let gaps = gap_edges_by_face
             .get(&face_idx)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let rebuilt = rebuild_face(old_face, gaps, |old| {
             if let Some(rail) = rail_map.get(&(face_idx, old.id())) {
-                Ok(if old.front().id() == apex_vid {
+                return Ok(if old.front().id() == apex_vid {
                     rail.clone()
                 } else {
                     rail.inverse()
-                })
-            } else {
-                Ok(old.clone())
+                });
             }
+            if let Some((orig_front_id, orig_back_id, new_edge)) =
+                neighbor_replacements.get(&old.id())
+            {
+                return Ok(if old.front().id() == *orig_front_id {
+                    new_edge.clone()
+                } else if old.front().id() == *orig_back_id {
+                    new_edge.inverse()
+                } else {
+                    new_edge.clone()
+                });
+            }
+            Ok(old.clone())
         })?;
         result[face_idx] = rebuilt;
     }

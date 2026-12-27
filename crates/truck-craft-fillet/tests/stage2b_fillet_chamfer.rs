@@ -6,6 +6,7 @@ use itertools::Itertools;
 use truck_craft_fillet::{
     ChamferSpec, ConsumptionStatus, EdgeConvexity, FilletError, FilletIntersectionCurve,
     ParameterCurveLinear, chamfer_edges, classify_consumption, classify_edge_convexity,
+    fillet_valence_n_vertex,
 };
 use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
@@ -321,6 +322,100 @@ fn fillet_edge_consumption_classification_checks() {
         ConsumptionStatus::Consumed
     );
     assert_eq!(classify_consumption(6.0, 5.0), ConsumptionStatus::Overflow);
+}
+
+#[test]
+fn fillet_pyramid_apex_4edge_vertex() {
+    let p = [
+        Point3::new(-5.0, -5.0, 0.0),
+        Point3::new(5.0, -5.0, 0.0),
+        Point3::new(5.0, 5.0, 0.0),
+        Point3::new(-5.0, 5.0, 0.0),
+        Point3::new(0.0, 0.0, 10.0),
+    ];
+    let v = Vertex::from_points(p);
+    let line = |i: usize, j: usize| {
+        let bsp = BsplineCurve::new(KnotVector::bezier_knot(1), vec![p[i], p[j]]);
+        Edge::new(&v[i], &v[j], TestCurve::Nurbs(NurbsCurve::from(bsp)))
+    };
+    let edges = [
+        line(0, 1),
+        line(1, 2),
+        line(2, 3),
+        line(3, 0),
+        line(0, 4),
+        line(1, 4),
+        line(2, 4),
+        line(3, 4),
+    ];
+    let find_edge = |a: usize, b: usize| {
+        edges
+            .iter()
+            .find_map(|edge| {
+                if edge.front() == &v[a] && edge.back() == &v[b] {
+                    Some(edge.clone())
+                } else if edge.back() == &v[a] && edge.front() == &v[b] {
+                    Some(edge.inverse())
+                } else {
+                    None
+                }
+            })
+            .expect("pyramid edge exists")
+    };
+    let quad_face = |i: usize, j: usize, k: usize, l: usize| {
+        let kv = KnotVector::bezier_knot(1);
+        let bsp = BsplineSurface::new((kv.clone(), kv), vec![vec![p[i], p[l]], vec![p[j], p[k]]]);
+        let wire: Wire = [i, j, k, l]
+            .into_iter()
+            .circular_tuple_windows()
+            .map(|(a, b)| find_edge(a, b))
+            .collect();
+        Face::new(vec![wire], NurbsSurface::from(bsp))
+    };
+    let tri_face = |i: usize, j: usize, k: usize| {
+        let kv = KnotVector::bezier_knot(1);
+        let fourth = p[j] + (p[k] - p[i]);
+        let bsp = BsplineSurface::new((kv.clone(), kv), vec![vec![p[i], p[k]], vec![p[j], fourth]]);
+        let wire: Wire = [i, j, k]
+            .into_iter()
+            .circular_tuple_windows()
+            .map(|(a, b)| find_edge(a, b))
+            .collect();
+        Face::new(vec![wire], NurbsSurface::from(bsp))
+    };
+
+    // Outward-oriented square pyramid: base normal -Z, side normals outward.
+    let mut shell: Shell = [
+        quad_face(0, 3, 2, 1),
+        tri_face(0, 1, 4),
+        tri_face(1, 2, 4),
+        tri_face(2, 3, 4),
+        tri_face(3, 0, 4),
+    ]
+    .into();
+    assert_eq!(shell.shell_condition(), ShellCondition::Closed);
+
+    let apex_edges = [
+        edges[4].clone(),
+        edges[5].clone(),
+        edges[6].clone(),
+        edges[7].clone(),
+    ];
+    fillet_valence_n_vertex(&mut shell, &apex_edges, 0.8).expect("4-edge pyramid apex blend");
+    assert_eq!(shell.shell_condition(), ShellCondition::Closed);
+    assert!(
+        shell.len() >= 13,
+        "expected >= 13 faces, got {}",
+        shell.len()
+    );
+
+    let poly = shell.robust_triangulation(0.05).to_polygon();
+    let vol = poly.volume();
+    let orig_vol = 10.0 * 10.0 * 10.0 / 3.0;
+    assert!(
+        vol > 0.0 && vol < orig_vol,
+        "expected 0 < vol < {orig_vol}, got {vol}"
+    );
 }
 
 #[test]

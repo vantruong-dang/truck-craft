@@ -146,6 +146,12 @@ pub use truck_craft_mesh as mesh;
 #[cfg(feature = "modeling")]
 pub use truck_craft_modeling as modeling;
 
+#[cfg(feature = "modeling")]
+pub use truck_craft_modeling::{
+    CornerMode, LoftOptions, LoftSection, SweepOptions, fill_boundary_wire, loft_sections,
+    sweep_profile_along_path, sweep_solid_linear,
+};
+
 #[cfg(feature = "meshing")]
 pub use truck_craft_meshing as meshing;
 
@@ -160,10 +166,18 @@ pub use truck_craft_meshing as meshing;
 pub use truck_craft_solid as solid;
 
 #[cfg(feature = "solid")]
-pub use truck_craft_solid::{ShellError, shell_solid};
+pub use truck_craft_solid::{
+    ShellError, delete_faces, draft_faces, move_faces, push_pull_face, shell_solid,
+};
 
 #[cfg(feature = "solid")]
 pub use truck_craft_fillet as fillet;
+
+#[cfg(feature = "solid")]
+pub use truck_craft_fillet::{
+    ChamferSpec, EdgeConvexity, chamfer_edges, chamfer_edges_shell, chamfer_shell,
+    fillet_mixed_convex_concave_corner, fillet_valence_n_vertex, fillet_with_edge_consumption,
+};
 
 #[cfg(feature = "solid")]
 pub use truck_craft_healing as healing;
