@@ -329,8 +329,11 @@ impl SearchParameter<SurfaceParameter> for Torus {
         let v = nearest_periodic_angle(v, hint.map(|hint| hint.1));
         // Still the SAME acceptance test on the SAME surface: `subs` is
         // `2 * PI`-periodic, so a re-spelled parameter evaluates to the very
-        // same point and this check is unweakened by the re-spelling.
-        match self.subs(u, v).near(&point) {
+        // same point. Scale the acceptance radius with torus size so points
+        // produced by analytic/NURBS intersection within relative tolerance
+        // are not rejected by a fixed `1e-6` cutoff.
+        let tol = TOLERANCE * (1.0 + self.large_radius() + self.small_radius());
+        match self.subs(u, v).distance(point) <= tol {
             true => Some((u, v)),
             false => None,
         }

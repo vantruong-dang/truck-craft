@@ -410,6 +410,71 @@ fn fillet_pyramid_apex_4edge_vertex() {
     );
 
     let poly = shell.robust_triangulation(0.05).to_polygon();
+    let (open, non_manifold, inverted) = {
+        use std::collections::BTreeMap;
+        let pos = poly.positions();
+        let quant = |p: Point3| {
+            [
+                (p.x * 1.0e5).round() as i64,
+                (p.y * 1.0e5).round() as i64,
+                (p.z * 1.0e5).round() as i64,
+            ]
+        };
+        let mut counts: BTreeMap<([i64; 3], [i64; 3]), (usize, usize)> = BTreeMap::new();
+        for tri in poly.faces().triangle_iter() {
+            let ks = [
+                quant(pos[tri[0].pos]),
+                quant(pos[tri[1].pos]),
+                quant(pos[tri[2].pos]),
+            ];
+            for e in 0..3 {
+                let a = ks[e];
+                let b = ks[(e + 1) % 3];
+                if a == b {
+                    continue;
+                }
+                let (lo, hi, fwd) = if a < b { (a, b, true) } else { (b, a, false) };
+                let entry = counts.entry((lo, hi)).or_insert((0, 0));
+                if fwd {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
+            }
+        }
+        let mut open = 0usize;
+        let mut nm = 0usize;
+        let mut inv = 0usize;
+        let mut shown = 0usize;
+        for (&(a, b), &(f, bk)) in &counts {
+            let tot = f + bk;
+            if tot == 1 {
+                open += 1;
+                if shown < 8 {
+                    eprintln!(
+                        "OPEN edge: ({:.4},{:.4},{:.4}) -> ({:.4},{:.4},{:.4})",
+                        a[0] as f64 / 1e5,
+                        a[1] as f64 / 1e5,
+                        a[2] as f64 / 1e5,
+                        b[0] as f64 / 1e5,
+                        b[1] as f64 / 1e5,
+                        b[2] as f64 / 1e5
+                    );
+                    shown += 1;
+                }
+            } else if tot > 2 {
+                nm += 1;
+            } else if f != 1 || bk != 1 {
+                inv += 1;
+            }
+        }
+        (open, nm, inv)
+    };
+    assert_eq!(
+        (open, non_manifold, inverted),
+        (0, 0, 0),
+        "pyramid apex mesh must be watertight"
+    );
     let vol = poly.volume();
     let orig_vol = 10.0 * 10.0 * 10.0 / 3.0;
     assert!(

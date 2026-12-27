@@ -99,6 +99,25 @@ pub(crate) fn signed_volume_from_triangulated(
     )
 }
 
+/// Sums the tessellated shell triangle surface areas deterministically.
+pub(crate) fn surface_area_from_triangulated(
+    triangulated: &Solid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+) -> f64 {
+    deterministic_sum(triangulated.boundaries().iter().map(|shell| {
+        let poly = shell.to_polygon();
+        let positions = poly.positions();
+        poly.faces()
+            .triangle_iter()
+            .map(|tri| {
+                let a = positions[tri[0].pos];
+                let b = positions[tri[1].pos];
+                let c = positions[tri[2].pos];
+                0.5 * (b - a).cross(c - a).magnitude()
+            })
+            .sum::<f64>()
+    }))
+}
+
 /// Checks the Antipodal GWN field for overlapping or inverted shells.
 pub(crate) fn winding_field_defect_from_triangulated(
     triangulated: &Solid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,

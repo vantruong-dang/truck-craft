@@ -696,7 +696,7 @@ fn swept_box_slid_any_way_and_oblique_drum() {
             let tag = match face.oriented_surface() {
                 Surface::Plane(_) => "Plane",
                 Surface::RevolutionSurface(_) => "Rev",
-                Surface::BsplineSurface(_) => "Bspline",
+                Surface::NurbsSurface(_) => "Nurbs",
                 _ => "Other",
             };
             eprintln!(

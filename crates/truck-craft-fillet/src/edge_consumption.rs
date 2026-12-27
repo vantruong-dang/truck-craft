@@ -13,6 +13,7 @@ use truck_craft_geometry::prelude::*;
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_traits::{BoundedCurve, ParametricCurve};
 
+use crate::convert::{FilletableCurve, FilletableSurface, convert_shell_in, convert_shell_out};
 use crate::error::FilletError;
 use crate::params::FilletOptions;
 use crate::types::{Curve, Edge, EdgeId, Face, Shell, Vertex, VertexId, Wire, consistent_edge};
@@ -48,13 +49,35 @@ pub fn classify_consumption(setback: f64, edge_len: f64) -> ConsumptionStatus {
     }
 }
 
-/// Fillets an edge while handling adjacent-edge consumption (full-face rounding
-/// and rim-to-dome filleting).
+/// Fillets an edge on a generic [`truck_craft_topology::Shell`] while handling
+/// adjacent-edge consumption (full-face rounding and rim-to-dome filleting).
 ///
 /// Falls back to standard [`crate::fillet_edges`] when no adjacent edge is
 /// consumed. Only returns [`FilletError::DegenerateEdge`] when the requested
 /// radius strictly exceeds valid geometry.
-pub fn fillet_with_edge_consumption(
+pub fn fillet_with_edge_consumption<C, S>(
+    shell: &mut truck_craft_topology::Shell<Point3, C, S>,
+    edge: &truck_craft_topology::Edge<Point3, C>,
+    radius: f64,
+    options: Option<&FilletOptions>,
+) -> Result<()>
+where
+    C: FilletableCurve,
+    S: FilletableSurface,
+{
+    let (mut internal_shell, internal_edge_ids, originals) =
+        convert_shell_in(shell, std::slice::from_ref(edge))?;
+    let edge_id = internal_edge_ids
+        .first()
+        .copied()
+        .ok_or(FilletError::EdgeNotFound)?;
+    fillet_with_edge_consumption_internal(&mut internal_shell, edge_id, radius, options)?;
+    *shell = convert_shell_out(&internal_shell, &originals)?;
+    Ok(())
+}
+
+/// Fillets an edge on an internal `shell` while handling adjacent-edge consumption.
+pub(crate) fn fillet_with_edge_consumption_internal(
     shell: &mut Shell,
     edge_id: EdgeId,
     radius: f64,

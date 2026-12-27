@@ -14,7 +14,10 @@ use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::{Curve as ModelCurve, Surface as ModelSurface};
 use truck_craft_topology::{shell::ShellCondition, *};
 
-use crate::post_audit::{signed_volume_from_triangulated, winding_field_defect_from_triangulated};
+use crate::post_audit::{
+    signed_volume_from_triangulated, surface_area_from_triangulated,
+    winding_field_defect_from_triangulated,
+};
 use crate::{ShellError, shelling};
 use truck_craft_modeling::builder;
 
@@ -1493,7 +1496,7 @@ pub fn thicken_surface<P: ThickenInput + ?Sized>(
         let outer_shell = MShell::from(vec![high_face]);
         let inner_shell = MShell::from(vec![low_face]);
         let solid = MSolid::new_unchecked(vec![outer_shell, inner_shell]);
-        validate_output_solid(&solid, scale)?;
+        validate_output_solid(&solid, scale, None)?;
         return Ok(solid);
     }
     let mut faces_out = vec![high_face, low_face];
@@ -1509,11 +1512,54 @@ pub fn thicken_surface<P: ThickenInput + ?Sized>(
         return Err(OffsetError::InvalidOutput("thickened shell is not closed"));
     }
     let solid = MSolid::new_unchecked(vec![shell]);
-    validate_output_solid(&solid, scale)?;
+    validate_output_solid(&solid, scale, None)?;
     Ok(solid)
 }
 
-fn validate_output_solid(solid: &MSolid, scale: f64) -> OffsetResult<()> {
+fn check_opposing_closed_planes(
+    faces: &[MFace],
+    open_set: &HashMap<FaceId<ModelSurface>, ()>,
+    inward_distance: f64,
+    scale: f64,
+) -> ShellResult<()> {
+    let tol = (scale * 1.0e-6).max(TOLERANCE);
+    let planes: Vec<(Point3, Vector3)> = faces
+        .iter()
+        .filter(|face| !open_set.contains_key(&face.id()))
+        .filter_map(|face| match face.oriented_surface() {
+            ModelSurface::Plane(plane) => {
+                let n = plane.normal().normalize();
+                if n.magnitude().is_finite() && n.magnitude() > 0.5 {
+                    let p = face
+                        .vertex_iter()
+                        .next()
+                        .map(|v| v.point())
+                        .unwrap_or_else(|| plane.origin());
+                    Some((p, n))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    for i in 0..planes.len() {
+        for j in (i + 1)..planes.len() {
+            let (pi, ni) = planes[i];
+            let (pj, nj) = planes[j];
+            if ni.dot(nj) >= -0.9999 {
+                continue;
+            }
+            let gap = (pj - pi).dot(nj);
+            if gap > tol && 2.0 * inward_distance >= gap - tol {
+                return Err(ShellError::WallTooThick);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_output_solid(solid: &MSolid, scale: f64, max_volume: Option<f64>) -> OffsetResult<()> {
     if solid.boundaries().is_empty() {
         return Err(OffsetError::InvalidOutput("no boundary shells"));
     }
@@ -1528,8 +1574,21 @@ fn validate_output_solid(solid: &MSolid, scale: f64) -> OffsetResult<()> {
         ..Default::default()
     });
     let volume = signed_volume_from_triangulated(&triangulated);
-    if !volume.is_finite() || volume <= 0.0 {
+    if !volume.is_finite() || volume <= TOLERANCE {
         return Err(OffsetError::InvalidOutput("non-positive volume"));
+    }
+    if let Some(orig) = max_volume
+        && volume >= orig
+    {
+        return Err(OffsetError::InvalidOutput(
+            "shelled volume exceeds input volume",
+        ));
+    }
+    let area = surface_area_from_triangulated(&triangulated);
+    if !area.is_finite() || area <= TOLERANCE {
+        return Err(OffsetError::InvalidOutput(
+            "non-finite or degenerate surface area",
+        ));
     }
     let out_bounds: BoundingBox<Point3> =
         solid.vertex_iter().map(|vertex| vertex.point()).collect();
@@ -1616,7 +1675,7 @@ pub fn offset_solid(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
         return Err(OffsetError::InvalidOutput("offset shell is not closed"));
     }
     let result = MSolid::new_unchecked(vec![new_shell]);
-    validate_output_solid(&result, scale)?;
+    validate_output_solid(&result, scale, None)?;
     Ok(result)
 }
 
@@ -1635,7 +1694,7 @@ fn collapse_vanished_offset_solid(
     }
     let result = MSolid::try_new(vec![shell])
         .map_err(|_| OffsetError::InvalidOutput("collapsed solid is invalid"))?;
-    validate_output_solid(&result, scale)?;
+    validate_output_solid(&result, scale, None)?;
     Ok(result)
 }
 
@@ -1946,7 +2005,7 @@ fn shell_solid_with_vanished(
     }
     let result = MSolid::try_new(vec![new_shell])
         .map_err(|_| ShellError::InvalidOutput("collapsed solid is invalid"))?;
-    validate_output_solid(&result, scale).map_err(|error| match error {
+    validate_output_solid(&result, scale, None).map_err(|error| match error {
         OffsetError::InvalidOutput(reason) => ShellError::InvalidOutput(reason),
         _ => ShellError::WallTooThick,
     })?;
@@ -2224,6 +2283,29 @@ fn shell_solid_offset(
         OffsetSide::Centered => (0.5 * thickness, -0.5 * thickness),
     };
     let scale = solid_scale(shell);
+    if matches!(side, OffsetSide::Inward | OffsetSide::Centered) {
+        let effective_inward = match side {
+            OffsetSide::Inward => thickness,
+            OffsetSide::Centered => 0.5 * thickness,
+            OffsetSide::Outward => 0.0,
+        };
+        check_opposing_closed_planes(&faces, &open_set, effective_inward, scale)?;
+    }
+    let original_volume = if matches!(side, OffsetSide::Inward) {
+        let tri = solid.triangulation_with_options(TessellationOptions {
+            tolerance: (scale * 1.0e-3).clamp(1.0e-5, 1.0e-2),
+            repair_collapsed_poles: false,
+            ..Default::default()
+        });
+        let vol = signed_volume_from_triangulated(&tri);
+        if vol.is_finite() && vol > TOLERANCE {
+            Some(vol)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let (outer_layer, outer_targets, outer_vanished) =
         build_shell_layer(&faces, &open_set, s_outer, scale)?;
     if outer_vanished.iter().any(|flag| *flag) {
@@ -2289,7 +2371,7 @@ fn shell_solid_offset(
     }
     let result = MSolid::try_new(vec![new_shell])
         .map_err(|_| ShellError::InvalidOutput("resulting solid is invalid"))?;
-    validate_output_solid(&result, scale).map_err(|error| match error {
+    validate_output_solid(&result, scale, original_volume).map_err(|error| match error {
         OffsetError::InvalidOutput(reason) => ShellError::InvalidOutput(reason),
         _ => ShellError::WallTooThick,
     })?;

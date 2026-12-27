@@ -1595,6 +1595,70 @@ fn cylindrical_surface_from_revolution(
     })
 }
 
+fn is_uniform_sphere_transform(transform: &Matrix4) -> bool {
+    let r0 = transform[0].truncate().magnitude();
+    let r1 = transform[1].truncate().magnitude();
+    let r2 = transform[2].truncate().magnitude();
+    r0.is_finite() && r0 > 0.0 && r0.near(&r1) && r0.near(&r2)
+}
+
+/// Converts a transformed sphere (including non-uniformly scaled ellipsoids) to
+/// an exact biquadratic rational [`NurbsSurface<Vector4>`] for STEP export.
+fn ellipsoid_to_nurbs(surface: &Processor<Sphere, Matrix4>) -> NurbsSurface<Vector4> {
+    let sphere = *surface.entity();
+    let center = sphere.center();
+    let radius = sphere.radius();
+    let transform = *surface.transform();
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+
+    // North-to-south latitude semicircle in (r, z) so `dS/du x dS/dv` points outward.
+    let lat: [(f64, f64, f64); 5] = [
+        (0.0, 1.0, 1.0),
+        (1.0, 1.0, w),
+        (1.0, 0.0, 1.0),
+        (1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+    ];
+    // Full CCW longitude circle in (x, y).
+    let lon: [(f64, f64, f64); 9] = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ];
+    let control_points: Vec<Vec<Vector4>> = lat
+        .iter()
+        .map(|&(r, z, wu)| {
+            lon.iter()
+                .map(|&(cx, cy, wv)| {
+                    let local = Point3::new(
+                        center.x + radius * r * cx,
+                        center.y + radius * r * cy,
+                        center.z + radius * z,
+                    );
+                    let world = transform.transform_point(local);
+                    let weight = wu * wv;
+                    Vector4::new(world.x * weight, world.y * weight, world.z * weight, weight)
+                })
+                .collect()
+        })
+        .collect();
+    let knot_u = KnotVector::from(vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
+    let knot_v = KnotVector::from(vec![
+        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+    ]);
+    let mut nurbs = NurbsSurface::new(BsplineSurface::new((knot_u, knot_v), control_points));
+    if transform.determinant() < 0.0 {
+        nurbs.invert();
+    }
+    nurbs
+}
+
 impl StepFormat for ModelingSurface {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
         match self {
@@ -1614,7 +1678,14 @@ impl StepFormat for ModelingSurface {
                 let bsp = t_mesh.to_bspline_surface(4);
                 StepFormat::fmt(&bsp, idx, f)
             }
-            ModelingSurface::SphericalSurface(x) => StepFormat::fmt(x, idx, f),
+            ModelingSurface::SphericalSurface(x) => {
+                if is_uniform_sphere_transform(x.transform()) {
+                    StepFormat::fmt(x, idx, f)
+                } else {
+                    let nurbs = ellipsoid_to_nurbs(x);
+                    StepFormat::fmt(&nurbs, idx, f)
+                }
+            }
             ModelingSurface::ToroidalSurface(x) => StepFormat::fmt(x, idx, f),
         }
     }
@@ -1639,8 +1710,12 @@ impl StepLength for ModelingSurface {
                 let bsp = t_mesh.to_bspline_surface(4);
                 bsp.step_length()
             }
-            ModelingSurface::SphericalSurface(_) => {
-                <Processor<Sphere, Matrix4> as ConstStepLength>::LENGTH
+            ModelingSurface::SphericalSurface(x) => {
+                if is_uniform_sphere_transform(x.transform()) {
+                    <Processor<Sphere, Matrix4> as ConstStepLength>::LENGTH
+                } else {
+                    ellipsoid_to_nurbs(x).step_length()
+                }
             }
             ModelingSurface::ToroidalSurface(_) => {
                 <Processor<Torus, Matrix4> as ConstStepLength>::LENGTH

@@ -17,6 +17,7 @@ use super::{
     make_line_edge, make_oriented_face, planar_outward_normal, quarter_arc_control_points,
     rational_arc_curve, solve_linear3,
 };
+use crate::convert::{FilletableCurve, FilletableSurface, convert_shell_in, convert_shell_out};
 use crate::error::FilletError;
 use crate::types::{Edge, EdgeId, Face, Shell, Vertex, VertexId, Wire};
 
@@ -53,8 +54,29 @@ pub fn classify_edge_convexity(
     }
 }
 
-/// Returns the convexity of a manifold edge in `shell`.
-pub fn classify_shell_edge_convexity(shell: &Shell, edge_id: EdgeId) -> Result<EdgeConvexity> {
+/// Returns the convexity of a manifold edge in a generic [`truck_craft_topology::Shell`].
+pub fn classify_shell_edge_convexity<C, S>(
+    shell: &truck_craft_topology::Shell<Point3, C, S>,
+    edge: &truck_craft_topology::Edge<Point3, C>,
+) -> Result<EdgeConvexity>
+where
+    C: FilletableCurve,
+    S: FilletableSurface,
+{
+    let (internal_shell, internal_edge_ids, _) =
+        convert_shell_in(shell, std::slice::from_ref(edge))?;
+    let edge_id = internal_edge_ids
+        .first()
+        .copied()
+        .ok_or(FilletError::EdgeNotFound)?;
+    classify_shell_edge_convexity_internal(&internal_shell, edge_id)
+}
+
+/// Returns the convexity of a manifold edge in an internal `shell`.
+pub(crate) fn classify_shell_edge_convexity_internal(
+    shell: &Shell,
+    edge_id: EdgeId,
+) -> Result<EdgeConvexity> {
     let face_map = build_face_map(shell);
     let faces = face_map.get(&edge_id).ok_or(FilletError::EdgeNotFound)?;
     if faces.len() != 2 {
@@ -92,11 +114,28 @@ fn edge_dir_fix(d: Vector3) -> Vector3 {
 }
 
 /// Fillets a mixed convex-concave degree-three corner where three selected
-/// edges meet at a single vertex on three planar faces.
+/// edges meet at a single vertex on three planar faces of a generic
+/// [`truck_craft_topology::Shell`].
 ///
 /// The offset sign for each face is determined directly from its incident edge
 /// convexity (`-r` for convex faces, `+r` for concave faces).
-pub fn fillet_mixed_convex_concave_corner(
+pub fn fillet_mixed_convex_concave_corner<C, S>(
+    shell: &mut truck_craft_topology::Shell<Point3, C, S>,
+    edges: &[truck_craft_topology::Edge<Point3, C>],
+    radius: f64,
+) -> Result<()>
+where
+    C: FilletableCurve,
+    S: FilletableSurface,
+{
+    let (mut internal_shell, internal_edge_ids, originals) = convert_shell_in(shell, edges)?;
+    fillet_mixed_convex_concave_corner_internal(&mut internal_shell, &internal_edge_ids, radius)?;
+    *shell = convert_shell_out(&internal_shell, &originals)?;
+    Ok(())
+}
+
+/// Fillets a mixed convex-concave degree-three corner on an internal `shell`.
+pub(crate) fn fillet_mixed_convex_concave_corner_internal(
     shell: &mut Shell,
     edge_ids: &[EdgeId],
     radius: f64,
@@ -186,7 +225,7 @@ pub fn fillet_mixed_convex_concave_corner(
             .copied()
             .find(|fi| !inc.contains(fi))
             .ok_or(FilletError::VertexBlendUnsupported)?;
-        convexities[i] = classify_shell_edge_convexity(shell, edges[i].id())?;
+        convexities[i] = classify_shell_edge_convexity_internal(shell, edges[i].id())?;
     }
 
     let mut normals = [Vector3::zero(); 3];

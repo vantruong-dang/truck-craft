@@ -49,7 +49,8 @@ use truck_craft_modeling::{Curve as ModelCurve, Surface as ModelSurface};
 use truck_craft_topology::{shell::ShellCondition, *};
 
 use crate::post_audit::{
-    WindingFieldDefect, signed_volume_from_triangulated, winding_field_defect_from_triangulated,
+    WindingFieldDefect, signed_volume_from_triangulated, surface_area_from_triangulated,
+    winding_field_defect_from_triangulated,
 };
 use crate::shelling_rim::{
     SplitMap, build_planar_rim_faces, build_split_chains, detect_rim_crossing, expand_wire,
@@ -672,7 +673,11 @@ where
     });
     let result_volume = signed_volume_from_triangulated(&triangulated);
     if !result_volume.is_finite() {
-        return Err(ShellError::InvalidOutput("non-finite signed volume"));
+        return Err(ShellError::WallTooThick);
+    }
+    let result_area = surface_area_from_triangulated(&triangulated);
+    if !result_area.is_finite() || result_area <= TOLERANCE {
+        return Err(ShellError::WallTooThick);
     }
     if !(result_volume > 0.0 && result_volume < original_volume) {
         return Err(ShellError::WallTooThick);

@@ -198,7 +198,29 @@ pub(crate) fn fillet_valence_n_vertex_internal(
         q_offsets.push(q);
     }
 
-    let station = (max_q_mag * SETBACK_MARGIN).max(radius * SETBACK_MARGIN);
+    let mut station = (max_q_mag * SETBACK_MARGIN).max(radius * SETBACK_MARGIN);
+    // Ensure adjacent rolling-ball contact rails on every sector face stay strictly
+    // separated (no bow-tie crossover on steep pyramids where `station * dir` must
+    // overcome the opposing `q` offset component).
+    let min_connector_gap = 0.25 * radius;
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let sep_dir = infos[next].dir - infos[i].dir;
+        let in_plane = sep_dir - normals[i] * sep_dir.dot(normals[i]);
+        let in_plane_len = in_plane.magnitude();
+        if in_plane_len <= 1.0e-9 {
+            continue;
+        }
+        let u = in_plane / in_plane_len;
+        let d_diff = sep_dir.dot(u);
+        let q_diff = (q_offsets[next] - q_offsets[i]).dot(u);
+        if d_diff > 1.0e-9 {
+            let s_req = (min_connector_gap - q_diff) / d_diff;
+            if s_req.is_finite() {
+                station = station.max(s_req);
+            }
+        }
+    }
     if station >= min_len - TOLERANCE {
         return Err(FilletError::DegenerateEdge);
     }

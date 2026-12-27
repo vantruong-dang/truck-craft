@@ -6,8 +6,9 @@ pub mod silhouette;
 
 use crate::sweep_path::ModelingError;
 use crate::{
-    BoundedCurve, Curve, Edge, Face, InnerSpace, KnotVector, NurbsSurface, ParametricCurve, Point3,
-    Processor, Rad, RevolutionSurface, Shell, Solid, Surface, Transform, Vector3, Vector4, Vertex,
+    BoundedCurve, Curve, Edge, Face, InnerSpace, Invertible, KnotVector, NurbsSurface,
+    ParametricCurve, ParametricSurface, ParametricSurface3D, Point3, Processor, Rad,
+    RevolutionSurface, SearchParameter, Shell, Solid, Surface, Transform, Vector3, Vector4, Vertex,
     Wire, builder,
 };
 use silhouette::{FaceFacing, cylinder_silhouette, ortho_basis, plane_facing};
@@ -469,6 +470,7 @@ fn swept_ruled_face(
     e1: &Edge,
     e_left: &Edge,
     displacement: Vector3,
+    outward_hint: Vector3,
 ) -> Result<Face, ModelingError> {
     let c0 = e0.oriented_curve();
     let (t0, t1) = c0.range_tuple();
@@ -510,7 +512,14 @@ fn swept_ruled_face(
     let vk = KnotVector::from(vec![0.0, 0.0, 1.0, 1.0]);
     let bs = crate::BsplineSurface::try_new((uk, vk), grid)
         .map_err(|e| ModelingError::InvalidTopology(e.to_string()))?;
-    let surf = NurbsSurface::new(bs);
+    let mut surf = NurbsSurface::new(bs);
+    let (u_mid, v_mid) = (0.5, 0.5);
+    let n = surf
+        .derivative_u(u_mid, v_mid)
+        .cross(surf.derivative_v(u_mid, v_mid));
+    if n.dot(outward_hint) < 0.0 {
+        surf.invert();
+    }
     let wire = Wire::from(vec![
         e0.clone(),
         e_right.clone(),
@@ -528,13 +537,29 @@ fn half_cylinder_face(
     e_left: &Edge,
     center: Point3,
     axis: Vector3,
+    outward_hint: Vector3,
 ) -> Result<Face, ModelingError> {
     let gen_line = Curve::Line(truck_craft_geometry::prelude::Line(
         e_left.front().point(),
         e_left.back().point(),
     ));
     let rev = RevolutionSurface::by_revolution(gen_line, center, axis);
-    let surf = Surface::RevolutionSurface(Processor::new(rev));
+    let mut surf = Surface::RevolutionSurface(Processor::new(rev));
+    // Reversing the generator line flips the revolution surface normal while
+    // keeping the wrapper orientation positive for downstream parameter queries.
+    let c_bot = e_bot.oriented_curve();
+    let (t0, t1) = c_bot.range_tuple();
+    let p_mid = c_bot.evaluate(0.5 * (t0 + t1));
+    if let Some((u, v)) = surf.search_parameter(p_mid, None, 100)
+        && surf.normal(u, v).dot(outward_hint) < 0.0
+    {
+        let rev_line = Curve::Line(truck_craft_geometry::prelude::Line(
+            e_left.back().point(),
+            e_left.front().point(),
+        ));
+        let rev_flipped = RevolutionSurface::by_revolution(rev_line, center, axis);
+        surf = Surface::RevolutionSurface(Processor::new(rev_flipped));
+    }
     let wire = Wire::from(vec![
         e_bot.clone(),
         e_right.clone(),
@@ -652,6 +677,7 @@ fn sweep_cylinder_linear(
         &eb_b_0,
         base0,
         axis,
+        r_bwd,
     )?);
 
     // 4. Forward half-cylinder at `t=1`:
@@ -663,6 +689,7 @@ fn sweep_cylinder_linear(
         &eb_a_1,
         base1,
         axis,
+        r_fwd,
     )?);
 
     // 5. Two exact planar silhouette envelope quads.
@@ -704,6 +731,7 @@ fn sweep_cylinder_linear(
             &b1_fwd.inverse(),
             &sw_ba,
             displacement,
+            r_fwd,
         )?);
         out_shell.push(swept_ruled_face(
             &t0_bwd.inverse(),
@@ -711,6 +739,7 @@ fn sweep_cylinder_linear(
             &t1_bwd.inverse(),
             &sw_tb,
             displacement,
+            r_bwd,
         )?);
     }
 

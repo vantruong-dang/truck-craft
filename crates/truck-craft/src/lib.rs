@@ -176,7 +176,8 @@ pub use truck_craft_fillet as fillet;
 #[cfg(feature = "solid")]
 pub use truck_craft_fillet::{
     ChamferSpec, EdgeConvexity, chamfer_edges, chamfer_edges_shell, chamfer_shell,
-    fillet_mixed_convex_concave_corner, fillet_valence_n_vertex, fillet_with_edge_consumption,
+    classify_shell_edge_convexity, fillet_mixed_convex_concave_corner, fillet_valence_n_vertex,
+    fillet_with_edge_consumption,
 };
 
 #[cfg(feature = "solid")]
