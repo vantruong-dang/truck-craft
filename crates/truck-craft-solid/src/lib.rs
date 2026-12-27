@@ -50,7 +50,8 @@ pub use transversal::{
 mod offset;
 pub use offset::{
     OffsetError, OffsetSide, OffsetSurface, ShellSide, ThickenInput, offset_analytic_surface,
-    offset_solid, offset_surface, shell_solid_side, shell_solid_with_side, thicken_surface,
+    offset_solid, offset_surface, shell_solid_closed_void, shell_solid_side, shell_solid_with_side,
+    thicken_surface,
 };
 mod section;
 pub use section::section_solid_by_plane;
