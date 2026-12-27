@@ -1,6 +1,8 @@
 //! Merging the coincident vertices and edges two boolean operands leave behind.
 
 use super::super::super::integrate::{ShapeOpsCurve, ShapeOpsSurface};
+use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
 use truck_craft_geometry::prelude::*;
 use truck_craft_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFace};
 use truck_craft_topology::*;
@@ -10,45 +12,83 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     tol: f64,
 ) -> Option<Shell<Point3, C, S>> {
     let compressed = shell.compress();
-    let mut vertices: Vec<Point3> = Vec::new();
+    let cell_size = tol.max(1.0e-12);
+    let inv_cell = 1.0 / cell_size;
+    let cell_of = |p: Point3| -> (i64, i64, i64) {
+        (
+            (p.x * inv_cell).floor() as i64,
+            (p.y * inv_cell).floor() as i64,
+            (p.z * inv_cell).floor() as i64,
+        )
+    };
+    let mut vertices: Vec<Point3> = Vec::with_capacity(compressed.vertices.len());
+    let mut vertex_grid: HashMap<(i64, i64, i64), SmallVec<[usize; 4]>> = HashMap::default();
     let vertex_map: Vec<usize> = compressed
         .vertices
         .iter()
-        .map(|p| {
-            vertices
-                .iter()
-                .position(|q| q.distance(*p) < tol)
-                .unwrap_or_else(|| {
-                    vertices.push(*p);
-                    vertices.len() - 1
-                })
+        .map(|&p| {
+            let (cx, cy, cz) = cell_of(p);
+            let mut best: Option<usize> = None;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = vertex_grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                            for &idx in bucket {
+                                if vertices[idx].distance(p) < tol
+                                    && best.is_none_or(|known| idx < known)
+                                {
+                                    best = Some(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            match best {
+                Some(idx) => idx,
+                None => {
+                    let idx = vertices.len();
+                    vertices.push(p);
+                    vertex_grid.entry((cx, cy, cz)).or_default().push(idx);
+                    idx
+                }
+            }
         })
         .collect();
     let middle = |curve: &C| {
         let (t0, t1) = curve.range_tuple();
-        curve.subs((t0 + t1) / 2.0)
+        curve.subs((t0 + t1) * 0.5)
     };
-    let mut edges: Vec<CompressedEdge<C>> = Vec::new();
+    let mid_tol = tol * 10.0;
+    let mut edges: Vec<CompressedEdge<C>> = Vec::with_capacity(compressed.edges.len());
+    let mut edge_mids: Vec<Point3> = Vec::with_capacity(compressed.edges.len());
+    let mut edge_buckets: HashMap<(usize, usize), SmallVec<[usize; 4]>> = HashMap::default();
     let edge_map: Vec<(usize, bool)> = compressed
         .edges
         .iter()
         .map(|edge| {
             let (a, b) = (vertex_map[edge.vertices.0], vertex_map[edge.vertices.1]);
+            let key = if a <= b { (a, b) } else { (b, a) };
             let m = middle(&edge.curve);
-            edges
-                .iter()
-                .position(|known| {
-                    (known.vertices == (a, b) || known.vertices == (b, a))
-                        && middle(&known.curve).distance(m) < tol * 10.0
-                })
-                .map(|k| (k, edges[k].vertices == (a, b)))
-                .unwrap_or_else(|| {
+            let found = edge_buckets.get(&key).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .copied()
+                    .find(|&k| edge_mids[k].distance(m) < mid_tol)
+            });
+            match found {
+                Some(k) => (k, edges[k].vertices == (a, b)),
+                None => {
+                    let idx = edges.len();
                     edges.push(CompressedEdge {
                         vertices: (a, b),
                         curve: edge.curve.clone(),
                     });
-                    (edges.len() - 1, true)
-                })
+                    edge_mids.push(m);
+                    edge_buckets.entry(key).or_default().push(idx);
+                    (idx, true)
+                }
+            }
         })
         .collect();
     let faces: Vec<CompressedFace<S>> = compressed
@@ -109,5 +149,168 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             Some(new_face)
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(Shell::from(face_objects))
+    let sewn = Shell::from(face_objects);
+    if sewn.shell_condition() == shell::ShellCondition::Closed {
+        return Some(sewn);
+    }
+    split_open_tjunctions(&sewn, tol).or(Some(sewn))
+}
+
+/// Repairs collinear T-junctions left on open boundary edges after coplanar
+/// imprinting by splitting any open edge that passes through another open
+/// boundary vertex, then re-welding the resulting shell.
+fn split_open_tjunctions<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    shell: &Shell<Point3, C, S>,
+    tol: f64,
+) -> Option<Shell<Point3, C, S>> {
+    let mut edge_counts: HashMap<EdgeId<C>, usize> = HashMap::default();
+    let mut all_edges: HashMap<EdgeId<C>, Edge<Point3, C>> = HashMap::default();
+    for face in shell.face_iter() {
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                *edge_counts.entry(edge.id()).or_default() += 1;
+                all_edges
+                    .entry(edge.id())
+                    .or_insert_with(|| edge.absolute_clone());
+            }
+        }
+    }
+    let open_edges: Vec<Edge<Point3, C>> = edge_counts
+        .into_iter()
+        .filter_map(|(id, count)| (count == 1).then(|| all_edges.get(&id).cloned()).flatten())
+        .collect();
+    if open_edges.is_empty() {
+        return None;
+    }
+    let mut open_vertices: Vec<Vertex<Point3>> = Vec::new();
+    for edge in &open_edges {
+        for v in [edge.absolute_front(), edge.absolute_back()] {
+            if !open_vertices.iter().any(|u| u.id() == v.id()) {
+                open_vertices.push(v.clone());
+            }
+        }
+    }
+    let split_tol = (tol * 10.0).max(TOLERANCE);
+    let mut replacements: HashMap<EdgeId<C>, Vec<Edge<Point3, C>>> = HashMap::default();
+    for edge in &open_edges {
+        let p0 = edge.absolute_front().point();
+        let p1 = edge.absolute_back().point();
+        let chord = p1 - p0;
+        let len2 = chord.magnitude2();
+        if len2 <= split_tol * split_tol {
+            continue;
+        }
+        let curve = edge.curve();
+        let (t0, t1) = curve.range_tuple();
+        let mut hits: Vec<(f64, Vertex<Point3>)> = Vec::new();
+        for v in &open_vertices {
+            if v.id() == edge.absolute_front().id() || v.id() == edge.absolute_back().id() {
+                continue;
+            }
+            let pt = v.point();
+            if pt.distance(p0) <= split_tol || pt.distance(p1) <= split_tol {
+                continue;
+            }
+            let frac = (pt - p0).dot(chord) / len2;
+            if frac <= 0.0 || frac >= 1.0 {
+                continue;
+            }
+            if (p0 + chord * frac).distance(pt) > split_tol * 4.0 {
+                continue;
+            }
+            let t_lin = t0 + (t1 - t0) * frac;
+            let found_t = if curve.subs(t_lin).distance(pt) <= split_tol {
+                Some(t_lin)
+            } else {
+                curve
+                    .search_nearest_parameter(pt, Some(t_lin), 100)
+                    .filter(|&t| t > t0 && t < t1 && curve.subs(t).distance(pt) <= split_tol)
+            };
+            if let Some(t) = found_t
+                && t > t0
+                && t < t1
+                && !hits
+                    .iter()
+                    .any(|(_, u)| u.point().distance(pt) <= split_tol)
+            {
+                hits.push((t, v.clone()));
+            }
+        }
+        if hits.is_empty() {
+            continue;
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut rest = curve;
+        let mut from = edge.absolute_front().clone();
+        let mut pieces: Vec<Edge<Point3, C>> = Vec::with_capacity(hits.len() + 1);
+        for (_, v) in hits {
+            let (rt0, rt1) = rest.range_tuple();
+            let seg = edge.absolute_back().point() - from.point();
+            let seg_len2 = seg.magnitude2();
+            let t_guess = if seg_len2 > split_tol * split_tol {
+                rt0 + (rt1 - rt0) * ((v.point() - from.point()).dot(seg) / seg_len2).clamp(0.0, 1.0)
+            } else {
+                0.5 * (rt0 + rt1)
+            };
+            let t = if rest.subs(t_guess).distance(v.point()) <= split_tol {
+                t_guess
+            } else {
+                let Some(found) = rest.search_nearest_parameter(v.point(), Some(t_guess), 100)
+                else {
+                    continue;
+                };
+                found
+            };
+            if t <= rt0 || t >= rt1 {
+                continue;
+            }
+            let tail = rest.cut(t);
+            rest.snap_endpoints(from.point(), v.point());
+            if let Ok(piece) = Edge::try_new(&from, &v, rest) {
+                pieces.push(piece);
+                from = v;
+                rest = tail;
+            } else {
+                rest = tail;
+            }
+        }
+        rest.snap_endpoints(from.point(), edge.absolute_back().point());
+        if let Ok(last) = Edge::try_new(&from, edge.absolute_back(), rest) {
+            pieces.push(last);
+        }
+        if pieces.len() >= 2 {
+            replacements.insert(edge.id(), pieces);
+        }
+    }
+    if replacements.is_empty() {
+        return None;
+    }
+    let mut rebuilt = Shell::with_capacity(shell.len());
+    for face in shell.face_iter() {
+        let wires: Vec<Wire<Point3, C>> = face
+            .absolute_boundaries()
+            .iter()
+            .map(|wire| {
+                let mut edges: Vec<Edge<Point3, C>> = Vec::with_capacity(wire.len());
+                for edge in wire.iter() {
+                    if let Some(pieces) = replacements.get(&edge.id()) {
+                        if edge.orientation() {
+                            edges.extend(pieces.iter().cloned());
+                        } else {
+                            edges.extend(pieces.iter().rev().map(|e| e.inverse()));
+                        }
+                    } else {
+                        edges.push(edge.clone());
+                    }
+                }
+                Wire::from(edges)
+            })
+            .collect();
+        let mut new_face = Face::new_unchecked(wires, face.surface());
+        if !face.orientation() {
+            new_face.invert();
+        }
+        rebuilt.push(new_face);
+    }
+    sew(&rebuilt, tol)
 }

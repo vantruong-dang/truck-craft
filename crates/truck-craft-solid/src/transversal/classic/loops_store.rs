@@ -1157,7 +1157,55 @@ where
             }
             Some(bounds)
         }
-        _ => {
+        other => {
+            if let Some(CanonicalSurface::Cylinder(cyl)) =
+                CanonicalSurface::from_analytic_kind(other)
+                && face.edge_iter().next().is_some()
+            {
+                let origin = cyl.origin();
+                let axis = cyl.axis().normalize();
+                let radius = cyl.radius();
+                let mut h_min = f64::INFINITY;
+                let mut h_max = f64::NEG_INFINITY;
+                for edge in face.edge_iter() {
+                    edge.with_curve(|curve| {
+                        let (t0, t1) = curve.range_tuple();
+                        let (_, points) = curve.parameter_division((t0, t1), tol.max(TOLERANCE));
+                        if points.is_empty() {
+                            for pt in [curve.evaluate(t0), curve.evaluate(t1)] {
+                                let h = (pt - origin).dot(axis);
+                                h_min = h_min.min(h);
+                                h_max = h_max.max(h);
+                            }
+                        } else {
+                            for pt in points {
+                                let h = (pt - origin).dot(axis);
+                                h_min = h_min.min(h);
+                                h_max = h_max.max(h);
+                            }
+                        }
+                    });
+                }
+                if h_min.is_finite() && h_max.is_finite() {
+                    let p0 = origin + axis * h_min;
+                    let p1 = origin + axis * h_max;
+                    let margin = 1.0e-7 * (1.0 + radius + (h_max - h_min).abs());
+                    let rx = radius * (1.0 - axis.x * axis.x).max(0.0).sqrt() + margin;
+                    let ry = radius * (1.0 - axis.y * axis.y).max(0.0).sqrt() + margin;
+                    let rz = radius * (1.0 - axis.z * axis.z).max(0.0).sqrt() + margin;
+                    let min = Point3::new(
+                        p0.x.min(p1.x) - rx,
+                        p0.y.min(p1.y) - ry,
+                        p0.z.min(p1.z) - rz,
+                    );
+                    let max = Point3::new(
+                        p0.x.max(p1.x) + rx,
+                        p0.y.max(p1.y) + ry,
+                        p0.z.max(p1.z) + rz,
+                    );
+                    return Some(BoundingBox::from_iter([min, max]));
+                }
+            }
             let homogeneous = surface.try_into_homogeneous_bspline_surface()?;
             let mut samples = BoundingBox::<Point3>::new();
             for row in homogeneous.control_points() {
@@ -1267,6 +1315,26 @@ where
         }
     }
     true
+}
+
+/// Returns whether both shells consist purely of planar faces so coplanar
+/// imprinted booleans can resolve all intersections analytically without
+/// tessellating either shell upfront.
+pub(super) fn all_planar_shells<C, S>(
+    shell0: &Shell<Point3, C, S>,
+    shell1: &Shell<Point3, C, S>,
+) -> bool
+where
+    S: TryIntoAnalyticSurfaceKind,
+{
+    shell0.face_iter().chain(shell1.face_iter()).all(|face| {
+        face.with_surface(|surface| {
+            matches!(
+                surface.try_into_analytic_surface_kind(),
+                Some(AnalyticSurfaceKind::Plane(_))
+            )
+        })
+    })
 }
 
 pub(super) struct LoopsStoreRequest<'a, S> {
@@ -1549,8 +1617,6 @@ where
         };
         let curves = match flat {
             Some(tol) => {
-                let poly0 = poly_shell0?;
-                let poly1 = poly_shell1?;
                 let geom_tol = (tol * 1.0e5).min(boundary_tol * 1.0e-3).max(tol * 10.0);
                 let edge_bounds = |face: &Face<Point3, C, S>| -> Vec<(BoundingBox<Point3>, _)> {
                     face.edge_iter()
@@ -1594,15 +1660,17 @@ where
                     .filter(|clipped| {
                         let polyline = &clipped.polyline;
                         let icurve = &clipped.curve;
-                        let poly_on_boundary = polyline.windows(2).all(|pair| {
-                            (0..=4).all(|k| {
-                                let p = pair[0] + (pair[1] - pair[0]) * (k as f64 / 4.0);
-                                along_boundary(&poly0[face_index0], p, tol * 10.0)
-                                    && along_boundary(&poly1[face_index1], p, tol * 10.0)
-                            })
-                        });
-                        if poly_on_boundary {
-                            return false;
+                        if let (Some(poly0), Some(poly1)) = (poly_shell0, poly_shell1) {
+                            let poly_on_boundary = polyline.windows(2).all(|pair| {
+                                (0..=4).all(|k| {
+                                    let p = pair[0] + (pair[1] - pair[0]) * (k as f64 / 4.0);
+                                    along_boundary(&poly0[face_index0], p, tol * 10.0)
+                                        && along_boundary(&poly1[face_index1], p, tol * 10.0)
+                                })
+                            });
+                            if poly_on_boundary {
+                                return false;
+                            }
                         }
                         let (t0, t1) = icurve.range_tuple();
                         let exact_on_boundary = probe_order.iter().all(|&k| {
@@ -1950,6 +2018,35 @@ where
                 }
                 Some((pv0, pv1))
             };
+            // Weld endpoints that meet an existing intersection vertex on either
+            // face (for example when a face was previously split by a seam edge
+            // and two adjacent halves contribute consecutive arcs of one closed
+            // loop on the other operand).
+            let find_existing_vertex =
+                |loops: &Loops<Point3, C>, target: &Vertex<Point3>| -> Option<Vertex<Point3>> {
+                    let pt = target.point();
+                    let weld_tol = (boundary_tol * 1.0e-3).max(TOLERANCE * 10.0);
+                    loops.iter().find_map(|wire| {
+                        wire.iter().find_map(|edge| {
+                            let v = edge.front();
+                            (v.id() != target.id() && v.point().distance(pt) <= weld_tol)
+                                .then(|| v.clone())
+                        })
+                    })
+                };
+            for (gv, attached) in [(&mut gv0, &mut attached0), (&mut gv1, &mut attached1)] {
+                let existing = find_existing_vertex(&geom_loops_store0[face_index0], gv)
+                    .or_else(|| find_existing_vertex(&geom_loops_store1[face_index1], gv));
+                if let Some(found) = existing {
+                    apply_boundary_vertex(
+                        &mut geom_loops_store0,
+                        &mut geom_loops_store1,
+                        gv,
+                        attached,
+                        Some(found),
+                    );
+                }
+            }
             {
                 let leader = intersection_curve.leader_mut();
                 *leader.first_mut().unwrap() = gv0.point();

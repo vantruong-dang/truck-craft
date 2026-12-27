@@ -289,31 +289,52 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let planes1: Vec<Option<PlaneOf>> = shell1.face_iter().map(plane_of).collect();
     let faces0: Vec<Face<Point3, C, S>> = shell0.face_iter().cloned().collect();
     let faces1: Vec<Face<Point3, C, S>> = shell1.face_iter().cloned().collect();
-    let face_bounds = |faces: &[Face<Point3, C, S>], planes: &[Option<PlaneOf>]| {
+    let shell_bounds = |faces: &[Face<Point3, C, S>]| -> BoundingBox<Point3> {
         faces
             .iter()
-            .zip(planes.iter())
-            .map(|(face, plane)| {
-                let plane = (*plane)?;
-                let frame = Frame::new(plane);
-                let mut bounds = BoundingBox::<Point3>::new();
-                for polygon in outline(face, &frame, tol) {
-                    for point in polygon {
-                        bounds.push(frame.lift(point));
-                    }
-                }
-                (!bounds.is_empty()).then_some(bounds)
-            })
-            .collect::<Vec<_>>()
+            .flat_map(|face| face.vertex_iter())
+            .map(|vertex| vertex.point())
+            .collect()
     };
-    let bounds0 = face_bounds(&faces0, &planes0);
-    let bounds1 = face_bounds(&faces1, &planes1);
-    let max_diameter = bounds0
-        .iter()
-        .chain(bounds1.iter())
-        .filter_map(|bounds| bounds.as_ref().map(|bounds| bounds.diameter()))
-        .fold(0.0_f64, f64::max);
+    let overall0 = shell_bounds(&faces0);
+    let overall1 = shell_bounds(&faces1);
+    let max_diameter = overall0.diameter().max(overall1.diameter()).max(1.0);
     let broad_margin = 1.0e-3 * max_diameter + tol;
+    let plane_overlaps_box = |plane: PlaneOf, other: &BoundingBox<Point3>, margin: f64| -> bool {
+        if other.is_empty() {
+            return false;
+        }
+        let pad = plane.min.distance(plane.max) * 0.5 + margin;
+        plane.min.x - pad <= other.max().x
+            && other.min().x <= plane.max.x + pad
+            && plane.min.y - pad <= other.max().y
+            && other.min().y <= plane.max.y + pad
+            && plane.min.z - pad <= other.max().z
+            && other.min().z <= plane.max.z + pad
+    };
+    let face_bounds =
+        |faces: &[Face<Point3, C, S>], planes: &[Option<PlaneOf>], other: &BoundingBox<Point3>| {
+            faces
+                .iter()
+                .zip(planes.iter())
+                .map(|(face, plane)| {
+                    let plane = (*plane)?;
+                    if !plane_overlaps_box(plane, other, broad_margin) {
+                        return Some(BoundingBox::from_iter([plane.min, plane.max]));
+                    }
+                    let frame = Frame::new(plane);
+                    let mut bounds = BoundingBox::<Point3>::new();
+                    for polygon in outline(face, &frame, tol) {
+                        for point in polygon {
+                            bounds.push(frame.lift(point));
+                        }
+                    }
+                    (!bounds.is_empty()).then_some(bounds)
+                })
+                .collect::<Vec<_>>()
+        };
+    let bounds0 = face_bounds(&faces0, &planes0, &overall1);
+    let bounds1 = face_bounds(&faces1, &planes1, &overall0);
     let broad0 = super::broad_phase::BroadPhase::from_bounds(&bounds0);
     let broad1 = super::broad_phase::BroadPhase::from_bounds(&bounds1);
     let pairs: Vec<(usize, usize)> = broad0
@@ -432,6 +453,32 @@ fn split_planar_by_other_edges<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                        other_edges: &[Edge<Point3, C>],
                        skip: &HashSet<FaceId<S>>|
      -> Option<ShellChange<C, S>> {
+        let edge_probes: Vec<([Point3; 3], Point3, Point3)> = other_edges
+            .iter()
+            .map(|edge| {
+                let curve = edge.curve();
+                let (t0, t1) = curve.range_tuple();
+                let p0 = curve.evaluate(t0);
+                let p1 = curve.evaluate(t1);
+                let pm = curve.evaluate((t0 + t1) * 0.5);
+                let min = Point3::new(
+                    p0.x.min(p1.x).min(pm.x),
+                    p0.y.min(p1.y).min(pm.y),
+                    p0.z.min(p1.z).min(pm.z),
+                );
+                let max = Point3::new(
+                    p0.x.max(p1.x).max(pm.x),
+                    p0.y.max(p1.y).max(pm.y),
+                    p0.z.max(p1.z).max(pm.z),
+                );
+                ([p0, p1, pm], min, max)
+            })
+            .collect();
+        let mut other_box = BoundingBox::<Point3>::new();
+        for &(_, min, max) in &edge_probes {
+            other_box.push(min);
+            other_box.push(max);
+        }
         let mut out = Shell::new();
         let mut changed = false;
         for face in shell.face_iter() {
@@ -443,23 +490,47 @@ fn split_planar_by_other_edges<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 out.push(face.clone());
                 continue;
             };
-            let frame = Frame::new(plane);
-            let own_outline = outline(face, &frame, tol);
-            let mut cutters = Vec::new();
-            for edge in other_edges {
-                let curve = edge.curve();
-                let (t0, t1) = curve.range_tuple();
-                let probes = [
-                    curve.evaluate(t0),
-                    curve.evaluate(t1),
-                    curve.evaluate((t0 + t1) * 0.5),
-                ];
+            let face_pad = plane.min.distance(plane.max) * 0.5 + tol * 4.0;
+            if other_box.is_empty()
+                || plane.max.x + face_pad < other_box.min().x
+                || other_box.max().x + face_pad < plane.min.x
+                || plane.max.y + face_pad < other_box.min().y
+                || other_box.max().y + face_pad < plane.min.y
+                || plane.max.z + face_pad < other_box.min().z
+                || other_box.max().z + face_pad < plane.min.z
+            {
+                out.push(face.clone());
+                continue;
+            }
+            let mut candidate_edges: Vec<&Edge<Point3, C>> = Vec::new();
+            for (edge, &(probes, emin, emax)) in other_edges.iter().zip(edge_probes.iter()) {
                 if probes
                     .iter()
                     .any(|p| ((*p - plane.origin).dot(plane.normal)).abs() > tol)
                 {
                     continue;
                 }
+                let epad = emin.distance(emax) * 0.5 + tol * 4.0;
+                if emax.x + epad < plane.min.x - face_pad
+                    || plane.max.x + face_pad < emin.x - epad
+                    || emax.y + epad < plane.min.y - face_pad
+                    || plane.max.y + face_pad < emin.y - epad
+                    || emax.z + epad < plane.min.z - face_pad
+                    || plane.max.z + face_pad < emin.z - epad
+                {
+                    continue;
+                }
+                candidate_edges.push(edge);
+            }
+            if candidate_edges.is_empty() {
+                out.push(face.clone());
+                continue;
+            }
+            let frame = Frame::new(plane);
+            let own_outline = outline(face, &frame, tol);
+            let mut cutters = Vec::new();
+            for edge in candidate_edges {
+                let curve = edge.curve();
                 let points: Vec<Point3> =
                     samples(&curve, tol).into_iter().map(|(_, p)| p).collect();
                 if points.len() < 2 {

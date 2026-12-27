@@ -75,7 +75,8 @@ where
             BoundaryPolyline::Projected(poly) => {
                 let mut p = *vec.last().unwrap();
                 let closure = |q: &Point3| -> Option<Point2> {
-                    p = surface.search_parameter(*q, Some(p.into()), 100)?.into();
+                    let raw: Point2 = surface.search_parameter(*q, Some(p.into()), 100)?.into();
+                    p = shift_parameter_near(raw, p, period_u, period_v);
                     Some(p)
                 };
                 let add: Option<Vec<Point2>> = match edge.orientation() {
@@ -579,6 +580,8 @@ struct WireChunk<'a, C> {
     wire: &'a BoundaryWire<Point3, C>,
 }
 
+type RawLoopChunk<'a, C> = (PolylineCurve<Point2>, &'a BoundaryWire<Point3, C>, i32, i32);
+
 type FaceWithShapesOpStatus<C, S> = (Face<Point3, C, S>, ShapesOpStatus);
 fn divide_one_face<C, S>(
     face: &Face<Point3, C, S>,
@@ -620,18 +623,42 @@ where
     if is_complement_face {
         return divide_closed_face(face, loops, tol);
     }
+    let mut raw_chunks: Vec<RawLoopChunk<'_, C>> = Vec::with_capacity(loops.len());
     loops.iter().try_for_each(|wire| {
-        let poly = create_parameter_boundary(surface_ref, wire, &mut map, tol)?;
+        let poly = if periodic {
+            closed_loop_parameters(surface_ref, wire, period_u, period_v)
+                .or_else(|| create_parameter_boundary(surface_ref, wire, &mut map, tol))?
+        } else {
+            create_parameter_boundary(surface_ref, wire, &mut map, tol)?
+        };
+        let (wu, wv) = if periodic {
+            parameter_winding(&poly, period_u, period_v)
+        } else {
+            (0, 0)
+        };
+        raw_chunks.push((poly, wire, wu, wv));
+        Some(())
+    })?;
+    if periodic && raw_chunks.iter().any(|(_, _, wu, wv)| *wu != 0 || *wv != 0) {
+        return divide_periodic_band_face(
+            face,
+            raw_chunks,
+            period_u,
+            period_v,
+            tol,
+            area_tolerance,
+        );
+    }
+    for (poly, wire, _, _) in raw_chunks {
         let area = poly.area();
         if negligible(area, poly.front()) {
-            return Some(());
+            continue;
         }
         match area > 0.0 {
             true => pre_faces.push(vec![WireChunk { poly, wire }]),
             false => negative_wires.push(WireChunk { poly, wire }),
         }
-        Some(())
-    })?;
+    }
     let (period_u, period_v) = (surface_ref.period_u(), surface_ref.period_v());
     negative_wires.into_iter().try_for_each(|chunk| {
         let pt = beside(&chunk.poly);
@@ -695,6 +722,172 @@ where
         })
         .collect::<Option<Vec<_>>>()?;
     Some(vec)
+}
+
+/// Divides a periodic face (such as a cylinder or cone band) that has at least
+/// one winding boundary loop, optionally together with contractible hole/cap
+/// loops cut into the band interior.
+fn divide_periodic_band_face<C, S>(
+    face: &Face<Point3, C, S>,
+    raw_chunks: Vec<RawLoopChunk<'_, C>>,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+    tol: f64,
+    area_tolerance: f64,
+) -> Option<Vec<FaceWithShapesOpStatus<C, S>>>
+where
+    C: Clone,
+    S: Clone + ParametricSurface3D,
+{
+    let surface = face.surface();
+    let any_u = raw_chunks.iter().any(|(_, _, wu, _)| *wu != 0);
+    let any_v = raw_chunks.iter().any(|(_, _, _, wv)| *wv != 0);
+    if any_u && any_v {
+        return None;
+    }
+    let winding_axis = usize::from(any_v);
+    let stacking_axis = 1 - winding_axis;
+    let stacking_period = if stacking_axis == 0 {
+        period_u
+    } else {
+        period_v
+    };
+    if stacking_period.is_some() {
+        return None;
+    }
+    let mean_stack = |poly: &PolylineCurve<Point2>| -> f64 {
+        let n = poly.len().max(1) as f64;
+        poly.iter().map(|p| p[stacking_axis]).sum::<f64>() / n
+    };
+    let scale = |at: Point2| {
+        surface
+            .uder(at.x, at.y)
+            .cross(surface.vder(at.x, at.y))
+            .magnitude()
+    };
+    let negligible = |area: f64, at: Point2| (area * scale(at)).abs() < area_tolerance;
+
+    // Determine which winding sign sits at the lower stacking coordinate:
+    // on a standard `(u, v)` chart, `winding_axis == 0` has `+1` at lower `v`
+    // and `winding_axis == 1` has `-1` at lower `u`, but an inverted processor
+    // can flip the sign. Detect it directly from the extrema when unambiguous.
+    let mut pos_w: Vec<(f64, PolylineCurve<Point2>, &BoundaryWire<Point3, C>)> = Vec::new();
+    let mut neg_w: Vec<(f64, PolylineCurve<Point2>, &BoundaryWire<Point3, C>)> = Vec::new();
+    let mut positive_caps: Vec<Vec<WireChunk<'_, C>>> = Vec::new();
+    let mut negative_holes: Vec<WireChunk<'_, C>> = Vec::new();
+
+    for (poly, wire, wu, wv) in raw_chunks {
+        let w = if winding_axis == 0 { wu } else { wv };
+        if w != 0 {
+            if w.abs() != 1 {
+                return None;
+            }
+            let level = mean_stack(&poly);
+            if w > 0 {
+                pos_w.push((level, poly, wire));
+            } else {
+                neg_w.push((level, poly, wire));
+            }
+        } else {
+            let area = poly.area();
+            if negligible(area, poly.front()) {
+                continue;
+            }
+            if area > 0.0 {
+                positive_caps.push(vec![WireChunk { poly, wire }]);
+            } else {
+                negative_holes.push(WireChunk { poly, wire });
+            }
+        }
+    }
+
+    if pos_w.len() != neg_w.len() || pos_w.is_empty() {
+        return None;
+    }
+    pos_w.sort_by(|a, b| a.0.total_cmp(&b.0));
+    neg_w.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (lowers, uppers) = if pos_w[0].0 <= neg_w[0].0 {
+        (pos_w, neg_w)
+    } else {
+        (neg_w, pos_w)
+    };
+
+    struct Band<'a, C> {
+        low: f64,
+        high: f64,
+        wires: Vec<&'a BoundaryWire<Point3, C>>,
+    }
+    let level_tol = tol.max(TOLERANCE) * 1.0e-3;
+    let mut bands: Vec<Band<'_, C>> = Vec::with_capacity(lowers.len());
+    for ((low_level, _, low_wire), (high_level, _, high_wire)) in lowers.into_iter().zip(uppers) {
+        if high_level < low_level - level_tol {
+            return None;
+        }
+        if high_level - low_level <= level_tol {
+            // Degenerate zero-height band (e.g. intersection coincident with boundary).
+            continue;
+        }
+        bands.push(Band {
+            low: low_level,
+            high: high_level,
+            wires: vec![low_wire, high_wire],
+        });
+    }
+
+    // Assign each contractible negative hole either to the smallest containing
+    // positive cap (if nested inside a cap) or to the band spanning its stacking coordinate.
+    for hole in negative_holes {
+        let pt = beside(&hole.poly);
+        let hole_area = hole.poly.area();
+        let containing: Vec<usize> = (0..positive_caps.len())
+            .filter(|&i| {
+                !positive_caps[i].is_empty()
+                    && include_periodic(&positive_caps[i][0].poly, pt, period_u, period_v)
+            })
+            .collect();
+        let is_inverse = |i: usize| negligible(positive_caps[i][0].poly.area() + hole_area, pt);
+        let parent_cap = containing
+            .iter()
+            .copied()
+            .filter(|&i| !is_inverse(i))
+            .min_by(|&a, &b| {
+                positive_caps[a][0]
+                    .poly
+                    .area()
+                    .total_cmp(&positive_caps[b][0].poly.area())
+            });
+        match (parent_cap, containing.first()) {
+            (Some(i), _) => positive_caps[i].push(hole),
+            (None, Some(&i)) => positive_caps[i].clear(),
+            (None, None) => {
+                let s = mean_stack(&hole.poly);
+                if let Some(band) = bands
+                    .iter_mut()
+                    .find(|band| s >= band.low - level_tol && s <= band.high + level_tol)
+                {
+                    band.wires.push(hole.wire);
+                }
+            }
+        }
+    }
+
+    let mut parts: Vec<FaceWithShapesOpStatus<C, S>> =
+        Vec::with_capacity(bands.len() + positive_caps.len());
+    for band in bands {
+        let status = combined_status(band.wires.iter().map(|w| w.status()));
+        let wires: Vec<Wire<Point3, C>> =
+            band.wires.into_iter().map(|w| w.deref().clone()).collect();
+        parts.push(closed_face_part(face, wires, status)?);
+    }
+    for cap in positive_caps.into_iter().filter(|cap| !cap.is_empty()) {
+        let status = combined_status(cap.iter().map(|chunk| chunk.wire.status()));
+        let wires: Vec<Wire<Point3, C>> = cap
+            .into_iter()
+            .map(|chunk| chunk.wire.deref().clone())
+            .collect();
+        parts.push(closed_face_part(face, wires, status)?);
+    }
+    Some(parts)
 }
 
 pub(super) fn divide_faces<C, S>(
