@@ -101,6 +101,17 @@ impl ArcLengthWire {
             .collect()
     }
 
+    /// Returns the ordered start vertex of each edge curve in the loop.
+    fn vertices(&self) -> Vec<Point3> {
+        self.curves
+            .iter()
+            .map(|c| {
+                let (t0, _) = c.range_tuple();
+                c.evaluate(t0)
+            })
+            .collect()
+    }
+
     /// Evaluates the closed loop at normalized arc length `s in [0, 1]`.
     fn eval_at(&self, s_raw: f64) -> Point3 {
         let s = s_raw.rem_euclid(1.0);
@@ -194,6 +205,23 @@ fn curve_arc_length(curve: &Curve, steps: usize) -> f64 {
         prev = p;
     }
     len
+}
+
+/// Returns the cyclic rotation `rot` in `0..curr.len()` minimizing the sum of
+/// squared vertex distances between `prev` and `curr` rotated by `rot`.
+/// Preserves the smallest `rot` on exact ties (within relative tolerance) so
+/// symmetric twists such as 45 degrees stay deterministic.
+fn best_cyclic_rotation(prev: &[Point3], curr: &[Point3]) -> usize {
+    let n = prev.len();
+    let (mut best_rot, mut best_cost) = (0usize, f64::INFINITY);
+    for rot in 0..n {
+        let cost: f64 = (0..n).map(|k| prev[k].distance2(curr[(k + rot) % n])).sum();
+        if cost < best_cost * (1.0 - 1.0e-12) - 1.0e-12 {
+            best_cost = cost;
+            best_rot = rot;
+        }
+    }
+    best_rot
 }
 
 /// Merges two normalized breakpoint lists in `[0, 1)`, dropping near-duplicates.
@@ -409,35 +437,6 @@ pub fn loft_sections(
         }
     }
 
-    // Compute unified breakpoint set from all wire sections aligned to the first wire.
-    let first_wire_idx = parsed_wires
-        .iter()
-        .position(Option::is_some)
-        .ok_or(ModelingError::InvalidSection("no wire section provided"))?;
-    let first_wire = parsed_wires[first_wire_idx]
-        .as_ref()
-        .ok_or(ModelingError::InvalidSection("missing first wire"))?;
-    let first_start_pt = first_wire.eval_at(0.0);
-
-    let mut shifts = vec![0.0_f64; sections.len()];
-    let mut breakpoints = first_wire.normalized_breakpoints();
-    for (idx, maybe_aw) in parsed_wires.iter().enumerate() {
-        if idx == first_wire_idx {
-            continue;
-        }
-        if let Some(aw) = maybe_aw {
-            let shift = aw.align_start_to(first_start_pt);
-            shifts[idx] = shift;
-            breakpoints =
-                merge_breakpoints(&breakpoints, &aw.normalized_breakpoints(), shift, 0.01);
-        }
-    }
-    if breakpoints.len() < 3 {
-        return Err(ModelingError::InvalidSection(
-            "merged loft loop has fewer than 3 vertices",
-        ));
-    }
-
     // Build shared vertices and ring edges for each section.
     enum Ring {
         Apex(Vertex),
@@ -447,38 +446,113 @@ pub fn loft_sections(
         },
     }
 
-    let n_seg = breakpoints.len();
-    let mut rings: Vec<Ring> = Vec::with_capacity(sections.len());
-    for (idx, sec) in sections.iter().enumerate() {
-        match sec {
-            LoftSection::Point(p) => {
-                rings.push(Ring::Apex(Vertex::new(*p)));
-            }
-            LoftSection::Wire(_) => {
-                let aw = parsed_wires[idx]
-                    .as_ref()
-                    .ok_or(ModelingError::InvalidSection("missing parsed wire"))?;
-                let shift = shifts[idx];
-                let verts: Vec<Vertex> = breakpoints
-                    .iter()
-                    .map(|&s| Vertex::new(aw.eval_at(s + shift)))
-                    .collect();
-                let edges: Vec<Edge> = (0..n_seg)
-                    .map(|k| {
-                        let kn = (k + 1) % n_seg;
-                        if aw.all_lines {
-                            builder::line(&verts[k], &verts[kn])
-                        } else {
-                            // Keep straight chord edges for exact closed loop compatibility
-                            // unless the section is curved (ruled side faces still match).
-                            builder::line(&verts[k], &verts[kn])
-                        }
-                    })
-                    .collect();
-                rings.push(Ring::Loop { verts, edges });
+    // When every wire section has the same edge count, pair vertices directly via
+    // sequential minimum-twist cyclic rotation so no spurious mid-edge breakpoints
+    // are inserted on twisted sections.
+    let first_wire_idx = parsed_wires
+        .iter()
+        .position(Option::is_some)
+        .ok_or(ModelingError::InvalidSection("no wire section provided"))?;
+    let first_wire = parsed_wires[first_wire_idx]
+        .as_ref()
+        .ok_or(ModelingError::InvalidSection("missing first wire"))?;
+    let common_count = first_wire.curves.len();
+    let equal_edge_counts = parsed_wires
+        .iter()
+        .filter_map(Option::as_ref)
+        .all(|aw| aw.curves.len() == common_count);
+
+    let (n_seg, rings) = if equal_edge_counts {
+        let mut prev_pts: Option<Vec<Point3>> = None;
+        let mut rings: Vec<Ring> = Vec::with_capacity(sections.len());
+        for (idx, sec) in sections.iter().enumerate() {
+            match sec {
+                LoftSection::Point(p) => {
+                    rings.push(Ring::Apex(Vertex::new(*p)));
+                }
+                LoftSection::Wire(_) => {
+                    let aw = parsed_wires[idx]
+                        .as_ref()
+                        .ok_or(ModelingError::InvalidSection("missing parsed wire"))?;
+                    let raw_pts = aw.vertices();
+                    let rot = prev_pts
+                        .as_deref()
+                        .map_or(0, |prev| best_cyclic_rotation(prev, &raw_pts));
+                    let aligned_pts: Vec<Point3> = (0..common_count)
+                        .map(|k| raw_pts[(k + rot) % common_count])
+                        .collect();
+                    let verts: Vec<Vertex> = aligned_pts.iter().copied().map(Vertex::new).collect();
+                    let edges: Vec<Edge> = (0..common_count)
+                        .map(|k| {
+                            let kn = (k + 1) % common_count;
+                            let curve_idx = (k + rot) % common_count;
+                            if aw.all_lines {
+                                builder::line(&verts[k], &verts[kn])
+                            } else {
+                                Edge::new_unchecked(
+                                    &verts[k],
+                                    &verts[kn],
+                                    aw.curves[curve_idx].clone(),
+                                )
+                            }
+                        })
+                        .collect();
+                    prev_pts = Some(aligned_pts);
+                    rings.push(Ring::Loop { verts, edges });
+                }
             }
         }
-    }
+        (common_count, rings)
+    } else {
+        // Compute unified breakpoint set from all wire sections aligned to the first wire.
+        let first_start_pt = first_wire.eval_at(0.0);
+        let mut shifts = vec![0.0_f64; sections.len()];
+        let mut breakpoints = first_wire.normalized_breakpoints();
+        for (idx, maybe_aw) in parsed_wires.iter().enumerate() {
+            if idx == first_wire_idx {
+                continue;
+            }
+            if let Some(aw) = maybe_aw {
+                let shift = aw.align_start_to(first_start_pt);
+                shifts[idx] = shift;
+                breakpoints =
+                    merge_breakpoints(&breakpoints, &aw.normalized_breakpoints(), shift, 0.01);
+            }
+        }
+        if breakpoints.len() < 3 {
+            return Err(ModelingError::InvalidSection(
+                "merged loft loop has fewer than 3 vertices",
+            ));
+        }
+
+        let n_seg = breakpoints.len();
+        let mut rings: Vec<Ring> = Vec::with_capacity(sections.len());
+        for (idx, sec) in sections.iter().enumerate() {
+            match sec {
+                LoftSection::Point(p) => {
+                    rings.push(Ring::Apex(Vertex::new(*p)));
+                }
+                LoftSection::Wire(_) => {
+                    let aw = parsed_wires[idx]
+                        .as_ref()
+                        .ok_or(ModelingError::InvalidSection("missing parsed wire"))?;
+                    let shift = shifts[idx];
+                    let verts: Vec<Vertex> = breakpoints
+                        .iter()
+                        .map(|&s| Vertex::new(aw.eval_at(s + shift)))
+                        .collect();
+                    let edges: Vec<Edge> = (0..n_seg)
+                        .map(|k| {
+                            let kn = (k + 1) % n_seg;
+                            builder::line(&verts[k], &verts[kn])
+                        })
+                        .collect();
+                    rings.push(Ring::Loop { verts, edges });
+                }
+            }
+        }
+        (n_seg, rings)
+    };
 
     // Assemble shell faces.
     let mut shell = Shell::new();
