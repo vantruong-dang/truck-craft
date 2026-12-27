@@ -17,8 +17,8 @@ use std::f64::consts::{PI, TAU};
 use std::result::Result;
 use truck_craft_fillet::{
     ChamferSpec, ConsumptionStatus, EdgeConvexity, FilletError, FilletOptions, chamfer_edges,
-    classify_consumption, classify_edge_convexity,
-    fillet_edges_generic as fillet_edges_generic_api, fillet_valence_n_vertex,
+    classify_consumption, classify_shell_edge_convexity, fillet_mixed_convex_concave_corner,
+    fillet_valence_n_vertex, fillet_with_edge_consumption,
 };
 use truck_craft_geometry::prelude::TryIntoAnalyticSurfaceKind;
 use truck_craft_meshing::prelude::*;
@@ -1183,26 +1183,12 @@ fn fillet_mixed_convex_concave_corner_case() -> Result<(), String> {
     let mut has_convex = false;
     let mut has_concave = false;
     for edge in &corner_edges {
-        let (front, back) = edge.ends();
-        let direction = (back.point() - front.point()).normalize();
-        let midpoint = edge_midpoint(edge);
-        let incident: Vec<(Vector3, Point3)> = shell
-            .face_iter()
-            .filter(|face| face.edge_iter().any(|known| known.id() == edge.id()))
-            .filter_map(|face| Some((face_outward_normal(face)?, face_center(face))))
-            .collect();
-        if incident.len() != 2 {
-            return Err(stage2_fail_closed(
+        let convexity = classify_shell_edge_convexity(&shell, edge).map_err(|error| {
+            stage2_fail_closed(
                 label,
-                format!(
-                    "corner edge is incident to {} planar faces, expected 2",
-                    incident.len()
-                ),
-            ));
-        }
-        let into_second = incident[1].1 - midpoint;
-        let in_plane = into_second - direction * into_second.dot(direction);
-        let convexity = classify_edge_convexity(direction, incident[0].0, incident[1].0, in_plane);
+                format!("classify_shell_edge_convexity failed: {error}"),
+            )
+        })?;
         match convexity {
             EdgeConvexity::Convex => has_convex = true,
             EdgeConvexity::Concave => has_concave = true,
@@ -1217,56 +1203,34 @@ fn fillet_mixed_convex_concave_corner_case() -> Result<(), String> {
             ),
         ));
     }
-    let original = shell.clone();
-    match fillet_edges_generic_api(
-        &mut shell,
-        &corner_edges,
-        Some(&FilletOptions::constant(1.0)),
-    ) {
-        Err(FilletError::VertexBlendUnsupported) | Err(FilletError::UnsupportedGeometry { .. }) => {
-            if shell.shell_condition() != original.shell_condition() {
-                return Err(stage2_silent(
-                    label,
-                    "failed mixed corner blend mutated the shell",
-                ));
-            }
-            Err(stage2_fail_closed(
-                label,
-                "mixed convex-concave corner blend remains unsupported and fails closed",
-            ))
-        }
-        Err(error) => Err(stage2_fail_closed(
+    fillet_mixed_convex_concave_corner(&mut shell, &corner_edges, 1.0).map_err(|error| {
+        stage2_fail_closed(label, format!("mixed convex-concave blend failed: {error}"))
+    })?;
+    if shell.shell_condition() != ShellCondition::Closed {
+        return Err(stage2_silent(
             label,
-            format!("mixed corner blend failed closed: {error}"),
-        )),
-        Ok(()) => {
-            if shell.shell_condition() != ShellCondition::Closed {
-                return Err(stage2_silent(
-                    label,
-                    "mixed corner blend returned an open shell",
-                ));
-            }
-            let blended = Solid::try_new(vec![shell]).map_err(|error| {
-                stage2_silent(
-                    label,
-                    format!("blended L-shape is not a valid solid: {error:?}"),
-                )
-            })?;
-            let (volume, _) = require_structural_solid(
-                label,
-                "stage2_fillet_mixed_convex_concave_corner",
-                &blended,
-                0.05,
-            )?;
-            if !(volume > 0.0 && volume < 3000.0) {
-                return Err(stage2_silent(
-                    label,
-                    format!("blended volume {volume:.9} outside (0, 3000)"),
-                ));
-            }
-            Ok(())
-        }
+            "mixed corner blend returned an open shell",
+        ));
     }
+    let blended = Solid::try_new(vec![shell]).map_err(|error| {
+        stage2_silent(
+            label,
+            format!("blended L-shape is not a valid solid: {error:?}"),
+        )
+    })?;
+    let (volume, _) = require_structural_solid(
+        label,
+        "stage2_fillet_mixed_convex_concave_corner",
+        &blended,
+        0.05,
+    )?;
+    if !(volume > 0.0 && volume < 3000.0) {
+        return Err(stage2_silent(
+            label,
+            format!("blended volume {volume:.9} outside (0, 3000)"),
+        ));
+    }
+    Ok(())
 }
 
 fn fillet_edge_consumption_contract() -> Result<(), String> {
@@ -1285,11 +1249,7 @@ fn fillet_edge_consumption_contract() -> Result<(), String> {
     let solid = cuboid([0.0, 0.0, 0.0], [lx, ly, lz]);
     let edge = box_top_front_edge(&solid, lx, lz)?;
     let mut shell = solid.boundaries()[0].clone();
-    match fillet_edges_generic_api(
-        &mut shell,
-        std::slice::from_ref(&edge),
-        Some(&FilletOptions::constant(lz)),
-    ) {
+    match fillet_with_edge_consumption(&mut shell, &edge, lz, Some(&FilletOptions::constant(lz))) {
         Err(error) => Err(stage2_fail_closed(
             label,
             format!("full-face consumed fillet at radius {lz} failed closed: {error}"),

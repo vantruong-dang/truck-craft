@@ -655,11 +655,6 @@ pub fn self_intersection_count(mesh: &TriangleMesh, tolerance: f64) -> usize {
                                 return;
                             }
                             if triangles_intersect(a.2, b.2) {
-                                static PRINTED: std::sync::atomic::AtomicUsize =
-                                    std::sync::atomic::AtomicUsize::new(0);
-                                if PRINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                                    eprintln!("SI pair {} {:?} | {} {:?}", index, a.2, other, b.2);
-                                }
                                 intersections += 1;
                             }
                         });

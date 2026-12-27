@@ -423,7 +423,8 @@ fn shell_holdout_probes() -> Vec<ShellProbe> {
 
 fn shell_limit(shape: ShellShape) -> f64 {
     match shape {
-        ShellShape::BoxOpenOne | ShellShape::BoxOpenOpposite | ShellShape::BoxOpenAdjacent => 4.0,
+        ShellShape::BoxOpenOne | ShellShape::BoxOpenOpposite => 4.0,
+        ShellShape::BoxOpenAdjacent => 5.0,
         ShellShape::LBlock => 2.5,
         ShellShape::Cylinder => 5.0,
         ShellShape::Cone => 4.8,

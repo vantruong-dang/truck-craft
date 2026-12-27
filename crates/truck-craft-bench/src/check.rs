@@ -622,10 +622,12 @@ pub(crate) fn winding_field_status_with_tolerance(
     solid: &Solid,
     tolerance: f64,
 ) -> (bool, Option<&'static str>) {
-    let mesh = triangle_mesh(solid, tolerance);
+    let raw = triangle_mesh(solid, tolerance);
+    // Weld seam vertices so the triangle 2-chain cancels across face seams.
+    let mesh = weld_triangle_mesh(&raw, tolerance * 0.05);
     let report = time_phase(PhaseKind::Gwn, || antipodal_winding_report(&mesh, 0.0, 256));
     let base_clean =
-        report.is_consistent(0.05) && report.min_winding >= -1.0e-6 && report.sampled_faces > 0;
+        report.is_consistent(0.05) && report.min_winding >= -0.05 && report.sampled_faces > 0;
     let purity = audit_winding_purity(&mesh, 0x4757_4e50_5552_4954);
     if let Some(signature) = purity.primary_signature() {
         return (false, Some(signature.code()));

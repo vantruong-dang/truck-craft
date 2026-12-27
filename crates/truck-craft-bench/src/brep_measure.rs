@@ -743,6 +743,7 @@ fn build_uv_edge(
         }
         if let Some(((natural_umin, natural_umax), (natural_vmin, natural_vmax))) =
             surface_parameter_bounds(surface)
+            && !matches!(surface, Surface::RevolutionSurface(_))
         {
             if periods.0.is_none() {
                 uv.0 = uv.0.clamp(natural_umin, natural_umax);
@@ -793,6 +794,7 @@ fn build_uv_edge(
         knots[index].v = knots[first].v + (knots[second].v - knots[first].v) * ratio;
         if let Some(((natural_umin, natural_umax), (natural_vmin, natural_vmax))) =
             surface_parameter_bounds(surface)
+            && !matches!(surface, Surface::RevolutionSurface(_))
         {
             if periods.0.is_none() {
                 knots[index].u = knots[index].u.clamp(natural_umin, natural_umax);
@@ -1021,6 +1023,9 @@ fn surface_axis_breaks(surface: &Surface, u_axis: bool) -> Vec<f64> {
 fn valid_surface_uv(surface: &Surface, uv: (f64, f64)) -> Option<(f64, f64)> {
     if !(uv.0.is_finite() && uv.1.is_finite()) {
         return None;
+    }
+    if matches!(surface, Surface::RevolutionSurface(_)) {
+        return Some(uv);
     }
     if let Some(((umin, umax), (vmin, vmax))) = surface_parameter_bounds(surface) {
         let u_margin = (umax - umin).max(1.0e-12) * 0.5;
@@ -1604,11 +1609,24 @@ fn periodic_face_contribution(
         (Some(_), None) => false,
         (None, None) => return None,
     };
-    let (s0, s1, circle_period, circle_start, scan_period) = if scan_u {
+    let (mut s0, mut s1, circle_period, circle_start, scan_period) = if scan_u {
         (u0, u1, period_v?, v0, period_u)
     } else {
         (v0, v1, period_u?, u0, period_v)
     };
+    if matches!(surface, Surface::RevolutionSurface(_)) {
+        for wire in wires {
+            for edge in &wire.edges {
+                for knot in &edge.knots {
+                    let value = if scan_u { knot.u } else { knot.v };
+                    if value.is_finite() {
+                        s0 = s0.min(value);
+                        s1 = s1.max(value);
+                    }
+                }
+            }
+        }
+    }
     if !(s1 > s0 && circle_period.is_finite() && circle_period > 0.0) {
         return None;
     }
@@ -1774,7 +1792,10 @@ fn untrimmed_surface_contribution(
 ) -> Option<FaceContribution> {
     if !matches!(
         surface,
-        Surface::SphericalSurface(_) | Surface::ToroidalSurface(_)
+        Surface::SphericalSurface(_)
+            | Surface::ToroidalSurface(_)
+            | Surface::BsplineSurface(_)
+            | Surface::NurbsSurface(_)
     ) {
         return None;
     }
