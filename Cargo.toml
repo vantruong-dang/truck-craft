@@ -162,3 +162,12 @@ trim-paths = "all"
 
 [profile.release.package.truck-craft-wasm]
 opt-level = "z"
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+trim-paths = "all"
