@@ -45,6 +45,7 @@ use thiserror::Error as ThisError;
 use truck_craft_core::tolerance::TOLERANCE;
 use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
+use truck_craft_modeling::{Curve as ModelCurve, Surface as ModelSurface};
 use truck_craft_topology::{shell::ShellCondition, *};
 
 use crate::post_audit::{
@@ -57,6 +58,7 @@ use crate::shelling_rim::{
 use crate::{ShapeOpsCurve, ShapeOpsSurface};
 
 type ShellResult<T> = std::result::Result<T, ShellError>;
+type ModelSolid = Solid<Point3, ModelCurve, ModelSurface>;
 
 /// Fail-closed errors for [`shell_solid`].
 #[derive(Debug, Clone, PartialEq, Eq, ThisError)]
@@ -117,7 +119,154 @@ pub enum ShellError {
 /// assert_eq!(hollow.boundaries()[0].shell_condition(), truck_craft_topology::shell::ShellCondition::Closed);
 /// # let _: Option<ShellError> = None;
 /// ```
-pub fn shell_solid<C, S>(
+pub fn shell_solid(
+    solid: &ModelSolid,
+    open_faces: &[FaceId<ModelSurface>],
+    thickness: f64,
+) -> ShellResult<ModelSolid> {
+    let expanded_open_faces = expand_coplanar_open_faces(solid, open_faces);
+    let open_faces = expanded_open_faces.as_slice();
+    match shell_solid_legacy(solid, open_faces, thickness) {
+        Ok(result) => Ok(result),
+        Err(legacy_error) => match legacy_error {
+            ShellError::WallTooThick if !has_tangent_open_rim(solid, open_faces) => {
+                Err(legacy_error)
+            }
+            _ => match crate::shell_solid_with_side(
+                solid,
+                open_faces,
+                thickness,
+                crate::ShellSide::Inward,
+            ) {
+                Ok(result) => Ok(result),
+                Err(_) => Err(legacy_error),
+            },
+        },
+    }
+}
+
+/// Adds every face connected to a planar open face on the same plane.
+///
+/// A revolved planar cap can arrive split into several coplanar wedges; opening
+/// one of them must open the whole cap, matching the single-face planar cap of
+/// analytic primitives.
+fn expand_coplanar_open_faces(
+    solid: &ModelSolid,
+    open_faces: &[FaceId<ModelSurface>],
+) -> Vec<FaceId<ModelSurface>> {
+    let Some(shell) = solid.boundaries().first() else {
+        return open_faces.to_vec();
+    };
+    let faces: Vec<&Face<Point3, ModelCurve, ModelSurface>> = shell.face_iter().collect();
+    let plane_of = |surface: &ModelSurface| match surface {
+        ModelSurface::Plane(plane) => Some(*plane),
+        _ => None,
+    };
+    let same_plane = |first: &Plane, second: &Plane| {
+        let scale = first
+            .origin()
+            .to_vec()
+            .magnitude()
+            .max(second.origin().to_vec().magnitude())
+            .max(1.0);
+        let normal_dot = first.normal().dot(second.normal());
+        let offset = first.normal().dot(first.origin() - second.origin());
+        normal_dot.abs() >= 1.0 - 1.0e-9 && offset.abs() <= 1.0e-9 * scale
+    };
+    let mut selected: Vec<FaceId<ModelSurface>> = open_faces.to_vec();
+    loop {
+        let mut added = false;
+        for face in &faces {
+            if selected.contains(&face.id()) {
+                continue;
+            }
+            let Some(plane) = plane_of(&face.surface()) else {
+                continue;
+            };
+            let shares_edge = face.edge_iter().any(|edge| {
+                faces.iter().any(|candidate| {
+                    selected.contains(&candidate.id())
+                        && candidate.edge_iter().any(|known| known.id() == edge.id())
+                })
+            });
+            if !shares_edge {
+                continue;
+            }
+            let connected_coplanar = faces.iter().any(|candidate| {
+                selected.contains(&candidate.id())
+                    && plane_of(&candidate.surface())
+                        .is_some_and(|known| same_plane(&known, &plane))
+            });
+            if connected_coplanar {
+                selected.push(face.id());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    selected
+}
+
+/// Whether an open planar face meets a non-planar neighbour tangentially.
+///
+/// The legacy shelling path refuses such tangent rims fail-closed with
+/// [`ShellError::WallTooThick`]; the unified offset engine builds the offset
+/// rim analytically, so only this legacy refusal may fall through to it.
+fn has_tangent_open_rim(solid: &ModelSolid, open_faces: &[FaceId<ModelSurface>]) -> bool {
+    let Some(shell) = solid.boundaries().first() else {
+        return false;
+    };
+    let faces: Vec<&Face<Point3, ModelCurve, ModelSurface>> = shell.face_iter().collect();
+    for open_id in open_faces {
+        let Some(open_face) = faces.iter().find(|face| face.id() == *open_id) else {
+            continue;
+        };
+        let open_surface = open_face.surface();
+        if !matches!(open_surface, ModelSurface::Plane(_)) {
+            continue;
+        }
+        let open_edges: Vec<EdgeId<ModelCurve>> =
+            open_face.edge_iter().map(|edge| edge.id()).collect();
+        for other in &faces {
+            if other.id() == open_face.id() {
+                continue;
+            }
+            let other_surface = other.surface();
+            if matches!(other_surface, ModelSurface::Plane(_)) {
+                continue;
+            }
+            for edge in other.edge_iter() {
+                if !open_edges.contains(&edge.id()) {
+                    continue;
+                }
+                let curve = edge.oriented_curve();
+                let (t0, t1) = curve.range_tuple();
+                let midpoint = curve.evaluate((t0 + t1) * 0.5);
+                let Some((u0, v0)) = open_surface.search_nearest_parameter(midpoint, None, 64)
+                else {
+                    continue;
+                };
+                let Some((u1, v1)) = other_surface.search_nearest_parameter(midpoint, None, 64)
+                else {
+                    continue;
+                };
+                let normal0 = open_surface.normal(u0, v0);
+                let normal1 = other_surface.normal(u1, v1);
+                if normal0.magnitude() > 0.5
+                    && normal1.magnitude() > 0.5
+                    && normal0.normalize().dot(normal1.normalize()).abs() > 1.0 - 1.0e-6
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn shell_solid_legacy<C, S>(
     solid: &Solid<Point3, C, S>,
     open_faces: &[FaceId<S>],
     thickness: f64,

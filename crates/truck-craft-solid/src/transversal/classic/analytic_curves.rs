@@ -1915,6 +1915,29 @@ where
                     let last = run.len() - 1;
                     run[last] = back;
                 }
+                let within_strict_trim = |point: Point3| {
+                    trim_violation(surface0, trim0, point) <= 1.0e-6
+                        && trim_violation(surface1, trim1, point) <= 1.0e-6
+                };
+                if run.len() > 2 {
+                    let interior = &run[1..run.len() - 1];
+                    let mut lead = 0usize;
+                    while lead < interior.len() && !within_strict_trim(interior[lead]) {
+                        lead += 1;
+                    }
+                    let mut trail = interior.len();
+                    while trail > lead && !within_strict_trim(interior[trail - 1]) {
+                        trail -= 1;
+                    }
+                    if lead > 0 || trail < interior.len() {
+                        let mut cleaned =
+                            Vec::with_capacity(run.len() - (interior.len() - (trail - lead)));
+                        cleaned.push(run[0]);
+                        cleaned.extend_from_slice(&interior[lead..trail]);
+                        cleaned.push(*run.last().unwrap());
+                        run = cleaned;
+                    }
+                }
                 let all_on_boundary = |trim: &FaceTrim, surface: &S| {
                     let mut hint = None;
                     run.iter().all(|&point| {
@@ -1934,6 +1957,7 @@ where
                 if on_b0 && on_b1 {
                     continue;
                 }
+
                 let polyline = PolylineCurve(run);
                 let curve =
                     IntersectionCurve::new(surface0.clone(), surface1.clone(), polyline.clone());

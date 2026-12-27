@@ -1306,17 +1306,12 @@ fn shell_create_polygon<S: PreMeshableSurface>(
         }
     } else {
         boundary::projection_debug_set_face(face_idx);
+        let boundary_repair = repair_collapsed_poles && tolerance < LEGACY_COARSE_TOLERANCE;
         let preboundary = wires
             .iter()
             .map(|wire: &Wire<_, _>| {
                 let wire_iter = wire.iter().map(Edge::oriented_curve);
-                PolyBoundaryPiece::try_new(
-                    surface,
-                    wire_iter,
-                    &sp,
-                    tolerance,
-                    repair_collapsed_poles,
-                )
+                PolyBoundaryPiece::try_new(surface, wire_iter, &sp, tolerance, boundary_repair)
             })
             .collect::<Option<Vec<_>>>();
         preboundary.map(|preboundary| {

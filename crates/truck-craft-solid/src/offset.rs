@@ -264,8 +264,10 @@ fn offset_recognized_carrier(source: &ModelSurface, distance: f64) -> OffsetResu
                 let surface = ModelSurface::RevolutionSurface(Processor::new(revolution));
                 Ok(target_outcome(
                     surface.clone(),
-                    Constraint::Generic {
-                        surface: Box::new(surface.clone()),
+                    Constraint::Cone {
+                        apex: new_apex,
+                        axis,
+                        half_angle,
                     },
                     OffsetSurface::Analytic(surface),
                 ))
@@ -517,9 +519,102 @@ enum Constraint {
         major: f64,
         minor: f64,
     },
+    Cone {
+        apex: Point3,
+        axis: Vector3,
+        half_angle: f64,
+    },
     Generic {
         surface: Box<ModelSurface>,
     },
+}
+
+fn same_constraint(first: &Constraint, second: &Constraint) -> bool {
+    let scale = |point: Point3| point.to_vec().magnitude().max(1.0);
+    match (first, second) {
+        (
+            Constraint::Plane {
+                origin: o0,
+                normal: n0,
+            },
+            Constraint::Plane {
+                origin: o1,
+                normal: n1,
+            },
+        ) => {
+            n0.dot(*n1).abs() >= 1.0 - 1.0e-9
+                && n0.dot(*o0 - *o1).abs() <= 1.0e-9 * scale(*o0).max(scale(*o1))
+        }
+        (
+            Constraint::Cylinder {
+                origin: o0,
+                axis: a0,
+                radius: r0,
+            },
+            Constraint::Cylinder {
+                origin: o1,
+                axis: a1,
+                radius: r1,
+            },
+        ) => {
+            a0.dot(*a1).abs() >= 1.0 - 1.0e-9
+                && (r0 - r1).abs() <= 1.0e-9 * scale(*o0).max(scale(*o1))
+                && {
+                    let delta = *o1 - *o0;
+                    let radial = delta - *a0 * delta.dot(*a0);
+                    radial.magnitude() <= 1.0e-9 * scale(*o0).max(scale(*o1))
+                }
+        }
+        (
+            Constraint::Sphere {
+                center: c0,
+                radius: r0,
+            },
+            Constraint::Sphere {
+                center: c1,
+                radius: r1,
+            },
+        ) => {
+            c0.distance(*c1) <= 1.0e-9 * scale(*c0).max(scale(*c1))
+                && (r0 - r1).abs() <= 1.0e-9 * scale(*c0).max(scale(*c1))
+        }
+        (
+            Constraint::Torus {
+                center: c0,
+                axis: a0,
+                major: m0,
+                minor: n0,
+            },
+            Constraint::Torus {
+                center: c1,
+                axis: a1,
+                major: m1,
+                minor: n1,
+            },
+        ) => {
+            c0.distance(*c1) <= 1.0e-9 * scale(*c0).max(scale(*c1))
+                && a0.dot(*a1).abs() >= 1.0 - 1.0e-9
+                && (m0 - m1).abs() <= 1.0e-9 * scale(*c0).max(scale(*c1))
+                && (n0 - n1).abs() <= 1.0e-9 * scale(*c0).max(scale(*c1))
+        }
+        (
+            Constraint::Cone {
+                apex: a0,
+                axis: x0,
+                half_angle: h0,
+            },
+            Constraint::Cone {
+                apex: a1,
+                axis: x1,
+                half_angle: h1,
+            },
+        ) => {
+            a0.distance(*a1) <= 1.0e-9 * scale(*a0).max(scale(*a1))
+                && x0.dot(*x1).abs() >= 1.0 - 1.0e-9
+                && (h0 - h1).abs() <= 1.0e-9
+        }
+        _ => false,
+    }
 }
 
 impl Constraint {
@@ -573,6 +668,25 @@ impl Constraint {
                     return Err(OffsetError::TopologyCollapsed);
                 }
                 Ok((length - *minor, tube / length))
+            }
+            Self::Cone {
+                apex,
+                axis,
+                half_angle,
+            } => {
+                let delta = point - *apex;
+                let axial = delta.dot(*axis);
+                let radial = delta - *axis * axial;
+                let length = radial.magnitude();
+                let tan = half_angle.tan();
+                if !length.is_finite() || !tan.is_finite() {
+                    return Err(OffsetError::TopologyCollapsed);
+                }
+                if length <= TOLERANCE {
+                    return Ok((-axial * tan, -*axis * tan));
+                }
+                let radial_unit = radial / length;
+                Ok((length - axial * tan, radial_unit - *axis * tan))
             }
             Self::Generic { surface } => {
                 let (u, v) = generic_nearest_parameter(surface, point, *hint)?;
@@ -850,15 +964,23 @@ fn gather_constraints<'a>(
     optional: &[bool],
     include_optional: bool,
 ) -> Vec<&'a Constraint> {
-    indices
-        .iter()
-        .filter_map(|face_idx| {
-            if !include_optional && optional.get(*face_idx).copied().unwrap_or(false) {
-                return None;
-            }
-            constraints.get(*face_idx).and_then(|c| c.as_ref())
-        })
-        .collect()
+    let mut selected: Vec<&Constraint> = Vec::new();
+    for face_idx in indices {
+        if !include_optional && optional.get(*face_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(constraint) = constraints.get(*face_idx).and_then(|c| c.as_ref()) else {
+            continue;
+        };
+        if selected
+            .iter()
+            .any(|existing| same_constraint(existing, constraint))
+        {
+            continue;
+        }
+        selected.push(constraint);
+    }
+    selected
 }
 
 fn solve_with_optional(
@@ -1831,6 +1953,233 @@ fn shell_solid_with_vanished(
     Ok(result)
 }
 
+#[derive(Clone, Copy)]
+struct SphericalFaceInfo {
+    center: Point3,
+    radius: f64,
+    surface_orientation: bool,
+    face_orientation: bool,
+}
+
+fn spherical_face_info(face: &MFace) -> Option<SphericalFaceInfo> {
+    let surface = face.surface();
+    let CanonicalSurface::Sphere(sphere) = CanonicalSurface::recognize(&surface)? else {
+        return None;
+    };
+    let surface_orientation = match &surface {
+        ModelSurface::RevolutionSurface(surface) => surface.orientation(),
+        ModelSurface::SphericalSurface(surface) => surface.orientation(),
+        _ => return None,
+    };
+    Some(SphericalFaceInfo {
+        center: sphere.center(),
+        radius: sphere.radius(),
+        surface_orientation,
+        face_orientation: face.orientation(),
+    })
+}
+
+fn same_spherical_face(a: SphericalFaceInfo, b: SphericalFaceInfo) -> bool {
+    if a.surface_orientation != b.surface_orientation || a.face_orientation != b.face_orientation {
+        return false;
+    }
+    let scale = a.radius.max(b.radius).abs().max(1.0);
+    let tolerance = scale * 1.0e-7;
+    a.radius.is_finite()
+        && b.radius.is_finite()
+        && (a.radius - b.radius).abs() <= tolerance
+        && a.center.distance(b.center) <= tolerance
+}
+
+fn faces_share_edge(first: &MFace, second: &MFace) -> bool {
+    let first_edges: Vec<EdgeId<ModelCurve>> = first
+        .absolute_boundaries()
+        .iter()
+        .flat_map(|wire| wire.iter())
+        .map(|edge| edge.id())
+        .collect();
+    second
+        .absolute_boundaries()
+        .iter()
+        .flat_map(|wire| wire.iter())
+        .any(|edge| first_edges.contains(&edge.id()))
+}
+
+fn merge_face_component(faces: &[MFace], component: &[usize]) -> Option<MFace> {
+    struct EdgeUse {
+        count: usize,
+        first_face: usize,
+    }
+    let mut uses: HashMap<EdgeId<ModelCurve>, EdgeUse> = HashMap::default();
+    for (local_index, &face_index) in component.iter().enumerate() {
+        for wire in faces[face_index].absolute_boundaries() {
+            for edge in wire.iter() {
+                let id = edge.id();
+                match uses.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let record = entry.get_mut();
+                        if record.first_face == local_index || record.count >= 2 {
+                            return None;
+                        }
+                        record.count += 1;
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(EdgeUse {
+                            count: 1,
+                            first_face: local_index,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let mut kept: Vec<MEdge> = Vec::new();
+    for &face_index in component {
+        for wire in faces[face_index].absolute_boundaries() {
+            for edge in wire.iter() {
+                if uses.get(&edge.id()).is_some_and(|record| record.count == 1) {
+                    kept.push(edge.clone());
+                }
+            }
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let mut outgoing: HashMap<VertexId<Point3>, usize> = HashMap::default();
+    for (index, edge) in kept.iter().enumerate() {
+        if outgoing.insert(edge.front().id(), index).is_some() {
+            return None;
+        }
+    }
+    let mut used = vec![false; kept.len()];
+    let mut wires = Vec::new();
+    for start in 0..kept.len() {
+        if used[start] {
+            continue;
+        }
+        let start_vertex = kept[start].front().id();
+        let mut current = start;
+        let mut wire_edges = Vec::new();
+        loop {
+            if used[current] {
+                return None;
+            }
+            used[current] = true;
+            let edge = kept[current].clone();
+            let next_vertex = edge.back().id();
+            wire_edges.push(edge);
+            if next_vertex == start_vertex {
+                break;
+            }
+            let &next = outgoing.get(&next_vertex)?;
+            current = next;
+        }
+        if wire_edges.is_empty() {
+            return None;
+        }
+        wires.push(MWire::from(wire_edges));
+    }
+    if wires.is_empty() {
+        return None;
+    }
+    let template = &faces[*component.first()?];
+    let mut merged = Face::new_unchecked(wires, template.surface());
+    if !template.orientation() {
+        merged.invert();
+    }
+    Some(merged)
+}
+
+/// Merges adjacent faces that share one spherical carrier into one face per
+/// connected component.
+///
+/// A revolved sphere arrives as angular lune sectors whose boundary wires meet
+/// at the poles. Keeping those pole vertices makes UV trimming ambiguous at the
+/// singular point, so merging the sectors into a single cap leaves only the
+/// regular equator rim.
+fn merge_spherical_sector_faces(faces: Vec<MFace>) -> Vec<MFace> {
+    let infos: Vec<Option<SphericalFaceInfo>> = faces.iter().map(spherical_face_info).collect();
+    let mut assigned = vec![false; faces.len()];
+    let mut replacements: HashMap<usize, MFace> = HashMap::default();
+    let mut skipped: Vec<bool> = vec![false; faces.len()];
+    for index in 0..faces.len() {
+        if assigned[index] {
+            continue;
+        }
+        let Some(info) = infos[index] else {
+            continue;
+        };
+        let mut group = vec![index];
+        assigned[index] = true;
+        for other in index + 1..faces.len() {
+            if assigned[other] {
+                continue;
+            }
+            if infos[other].is_some_and(|other_info| same_spherical_face(info, other_info)) {
+                assigned[other] = true;
+                group.push(other);
+            }
+        }
+        if group.len() < 2 {
+            continue;
+        }
+        let mut parent: Vec<usize> = (0..group.len()).collect();
+        let find = |parent: &mut Vec<usize>, mut node: usize| {
+            while parent[node] != node {
+                parent[node] = parent[parent[node]];
+                node = parent[node];
+            }
+            node
+        };
+        for a in 0..group.len() {
+            for b in a + 1..group.len() {
+                if faces_share_edge(&faces[group[a]], &faces[group[b]]) {
+                    let root_a = find(&mut parent, a);
+                    let root_b = find(&mut parent, b);
+                    if root_a != root_b {
+                        parent[root_b] = root_a;
+                    }
+                }
+            }
+        }
+        let mut components: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (member, &face_index) in group.iter().enumerate() {
+            let root = find(&mut parent, member);
+            match components.iter_mut().find(|(known, _)| *known == root) {
+                Some((_, members)) => members.push(face_index),
+                None => components.push((root, vec![face_index])),
+            }
+        }
+        for (_, mut members) in components {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_unstable();
+            let merged = merge_face_component(&faces, &members);
+            if let Some(face) = merged {
+                let representative = members[0];
+                replacements.insert(representative, face);
+                for &member in members.iter().skip(1) {
+                    skipped[member] = true;
+                }
+            }
+        }
+    }
+    let mut result = Vec::with_capacity(faces.len());
+    for (index, face) in faces.into_iter().enumerate() {
+        if let Some(merged) = replacements.get(&index) {
+            result.push(merged.clone());
+            continue;
+        }
+        if skipped[index] {
+            continue;
+        }
+        result.push(face);
+    }
+    result
+}
+
 fn shell_solid_offset(
     solid: &MSolid,
     open_faces: &[FaceId<ModelSurface>],
@@ -1933,6 +2282,7 @@ fn shell_solid_offset(
     if new_faces.is_empty() {
         return Err(ShellError::WallTooThick);
     }
+    let new_faces = merge_spherical_sector_faces(new_faces);
     let new_shell = MShell::from(new_faces);
     if new_shell.shell_condition() != ShellCondition::Closed {
         return Err(ShellError::InvalidOutput("resulting shell is not closed"));

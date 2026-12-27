@@ -281,6 +281,13 @@ fn nearest_periodic_angle(angle: f64, hint: Option<f64>) -> f64 {
     }
 }
 
+/// Normalizes an `atan2` angle into the declared `[0, 2 pi)` parameter range.
+#[inline]
+fn normalized_periodic_angle(angle: f64) -> f64 {
+    let wrapped = angle.rem_euclid(2.0 * PI);
+    if wrapped == 0.0 { 0.0 } else { wrapped }
+}
+
 impl SearchParameter<SurfaceParameter> for Torus {
     type Point = Point3;
     fn search_parameter<H: Into<SearchParameterHint2D>>(
@@ -291,22 +298,35 @@ impl SearchParameter<SurfaceParameter> for Torus {
     ) -> Option<(f64, f64)> {
         let hint = hint_parameter(hint.into());
         let r = point - self.center();
-        let rxy = Vector2::new(r.x, r.y);
-        let v = f64::asin(f64::clamp(r.z / self.small_radius(), -1.0, 1.0));
-        let minus = rxy.magnitude2() < self.large_radius() * self.large_radius();
-        let v = match (minus, v < 0.0) {
-            (true, _) => PI - v,
-            (false, false) => v,
-            (false, true) => 2.0 * PI + v,
-        };
-        let v = nearest_periodic_angle(v, hint.map(|hint| hint.1));
-        let rxy_n = rxy.normalize();
-        let u = f64::acos(f64::clamp(rxy_n.x, -1.0, 1.0));
-        let u = match rxy_n.y < 0.0 {
-            true => 2.0 * PI - u,
-            false => u,
-        };
+        // The spindle regime (`R < r`) self-intersects and its inverse stays
+        // deliberately unsound; the STEP loader refuses that regime.
+        if self.large_radius() < self.small_radius() {
+            let rxy = Vector2::new(r.x, r.y);
+            let v = f64::asin(f64::clamp(r.z / self.small_radius(), -1.0, 1.0));
+            let minus = rxy.magnitude2() < self.large_radius() * self.large_radius();
+            let v = match (minus, v < 0.0) {
+                (true, _) => PI - v,
+                (false, false) => v,
+                (false, true) => 2.0 * PI + v,
+            };
+            let v = nearest_periodic_angle(v, hint.map(|hint| hint.1));
+            let rxy_n = rxy.normalize();
+            let u = f64::acos(f64::clamp(rxy_n.x, -1.0, 1.0));
+            let u = match rxy_n.y < 0.0 {
+                true => 2.0 * PI - u,
+                false => u,
+            };
+            let u = nearest_periodic_angle(u, hint.map(|hint| hint.0));
+            return match self.subs(u, v).near(&point) {
+                true => Some((u, v)),
+                false => None,
+            };
+        }
+        let rho = Vector2::new(r.x, r.y).magnitude();
+        let u = normalized_periodic_angle(r.y.atan2(r.x));
+        let v = normalized_periodic_angle(r.z.atan2(rho - self.large_radius()));
         let u = nearest_periodic_angle(u, hint.map(|hint| hint.0));
+        let v = nearest_periodic_angle(v, hint.map(|hint| hint.1));
         // Still the SAME acceptance test on the SAME surface: `subs` is
         // `2 * PI`-periodic, so a re-spelled parameter evaluates to the very
         // same point and this check is unweakened by the re-spelling.
@@ -331,31 +351,42 @@ impl SearchNearestParameter<SurfaceParameter> for Torus {
         if rxy.so_small() {
             return None;
         }
-        let rxy_n = rxy.normalize();
-        let large_r = self.large_radius() * rxy_n.extend(0.0);
-        let diff = r - large_r;
+        let rho = rxy.magnitude();
+        let diff = Vector2::new(rho - self.large_radius(), r.z);
         if diff.so_small() {
             return None;
         }
-        let small_r = diff.normalize();
-
-        let u = f64::acos(f64::clamp(rxy_n.x, -1.0, 1.0));
-        let u = match rxy_n.y < 0.0 {
-            true => 2.0 * PI - u,
-            false => u,
-        };
+        if self.large_radius() < self.small_radius() {
+            let rxy_n = rxy.normalize();
+            let large_r = self.large_radius() * rxy_n.extend(0.0);
+            let diff = r - large_r;
+            if diff.so_small() {
+                return None;
+            }
+            let small_r = diff.normalize();
+            let u = f64::acos(f64::clamp(rxy_n.x, -1.0, 1.0));
+            let u = match rxy_n.y < 0.0 {
+                true => 2.0 * PI - u,
+                false => u,
+            };
+            let u = nearest_periodic_angle(u, hint.map(|hint| hint.0));
+            let v = f64::asin(f64::clamp(small_r.z, -1.0, 1.0));
+            let v = match (small_r.dot(large_r) < 0.0, v < 0.0) {
+                (true, _) => PI - v,
+                (false, false) => v,
+                (false, true) => 2.0 * PI + v,
+            };
+            let v = nearest_periodic_angle(v, hint.map(|hint| hint.1));
+            return Some((u, v));
+        }
+        let u = normalized_periodic_angle(r.y.atan2(r.x));
+        let v = normalized_periodic_angle(r.z.atan2(rho - self.large_radius()));
         // The same seam disambiguation as the exact solver above -- see
         // [`nearest_periodic_angle`]. The two are twins over the same branch
         // arithmetic and `project_onto_surface_domain` ALTERNATES between them
         // (attempts 0/2 exact, 1/3 nearest), so teaching only one would leave
         // the defect reachable on every other attempt.
         let u = nearest_periodic_angle(u, hint.map(|hint| hint.0));
-        let v = f64::asin(f64::clamp(small_r.z, -1.0, 1.0));
-        let v = match (small_r.dot(large_r) < 0.0, v < 0.0) {
-            (true, _) => PI - v,
-            (false, false) => v,
-            (false, true) => 2.0 * PI + v,
-        };
         let v = nearest_periodic_angle(v, hint.map(|hint| hint.1));
         Some((u, v))
     }
