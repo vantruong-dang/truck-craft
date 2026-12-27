@@ -49,6 +49,20 @@ pub struct FilletOptions {
     pub divisions: NonZeroUsize,
     /// Profile shape. Default: [`FilletProfile::Round`].
     pub profile: FilletProfile,
+    /// Enables extended vertex-blend routing (mixed convex-concave corners and
+    /// valence >= 4 junctions).
+    ///
+    /// Defaults to `false` so callers expecting unsupported junctions to fail
+    /// closed retain existing behavior.
+    pub allow_vertex_blends: bool,
+    /// Allows accurate (`<= 1e-9`) NURBS curve approximation for non-exact
+    /// curves (such as `ParameterCurve` or `IntersectionCurve` with non-exact
+    /// leaders) during conversion.
+    ///
+    /// Closed shells enable this automatically during chained fillet calls;
+    /// open shells keep this `false` by default so non-exact curves fail closed
+    /// with [`FilletError::UnsupportedGeometry`](super::FilletError::UnsupportedGeometry).
+    pub allow_curve_approximation: bool,
 }
 
 impl Default for FilletOptions {
@@ -58,6 +72,8 @@ impl Default for FilletOptions {
             // SAFETY: 5 is a non-zero constant.
             divisions: NonZeroUsize::new(5).unwrap(),
             profile: FilletProfile::default(),
+            allow_vertex_blends: false,
+            allow_curve_approximation: false,
         }
     }
 }
@@ -94,6 +110,18 @@ impl FilletOptions {
     /// Sets the fillet profile.
     pub fn with_profile(mut self, profile: FilletProfile) -> Self {
         self.profile = profile;
+        self
+    }
+
+    /// Enables or disables extended vertex-blend routing.
+    pub fn with_allow_vertex_blends(mut self, allow: bool) -> Self {
+        self.allow_vertex_blends = allow;
+        self
+    }
+
+    /// Enables or disables accurate NURBS curve approximation for non-exact curves.
+    pub fn with_allow_curve_approximation(mut self, allow: bool) -> Self {
+        self.allow_curve_approximation = allow;
         self
     }
 }

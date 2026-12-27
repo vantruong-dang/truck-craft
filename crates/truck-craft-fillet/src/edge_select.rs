@@ -10,7 +10,9 @@ use truck_craft_traits::{
     BoundedCurve, BoundedSurface, ParametricCurve, ParametricSurface, SearchNearestParameter,
 };
 
-use super::convert::{FilletableCurve, FilletableSurface, convert_shell_in, convert_shell_out};
+use super::convert::{
+    FilletableCurve, FilletableSurface, convert_shell_in_with_options, convert_shell_out,
+};
 use super::error::FilletError;
 use super::ops;
 use super::params::{FilletOptions, RadiusSpec};
@@ -528,10 +530,35 @@ pub fn fillet_edges(
                     Ok((edge_id, radius))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            if super::vertex_blend::try_fillet_vertex_blend(shell, &entries, options)? {
-                return Ok(());
+            match super::vertex_blend::try_fillet_vertex_blend(shell, &entries, options) {
+                Ok(true) => return Ok(()),
+                Ok(false) | Err(FilletError::VertexBlendUnsupported) => {
+                    if options.allow_vertex_blends
+                        && let RadiusSpec::Constant(radius) = options.radius
+                    {
+                        if edge_ids.len() >= 4 {
+                            match super::vertex_blend::valence_n::fillet_valence_n_vertex_internal(
+                                shell, edge_ids, radius,
+                            ) {
+                                Ok(()) => return Ok(()),
+                                Err(FilletError::VertexBlendUnsupported) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        if edge_ids.len() == 3 {
+                            match super::vertex_blend::mixed::fillet_mixed_convex_concave_corner_internal(
+                                shell, edge_ids, radius,
+                            ) {
+                                Ok(()) => return Ok(()),
+                                Err(FilletError::VertexBlendUnsupported) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                    return Err(FilletError::VertexBlendUnsupported);
+                }
+                Err(err) => return Err(err),
             }
-            return Err(FilletError::VertexBlendUnsupported);
         }
     }
 
@@ -665,6 +692,8 @@ pub fn fillet_edges(
                     radius: RadiusSpec::Constant(radii[edge_id_to_idx[&original_eid]]),
                     divisions: options.divisions,
                     profile: options.profile.clone(),
+                    allow_vertex_blends: options.allow_vertex_blends,
+                    allow_curve_approximation: options.allow_curve_approximation,
                 };
                 &chain_opts
             } else {
@@ -737,6 +766,8 @@ pub fn fillet_edges(
                     radius: RadiusSpec::PerEdge(chain_radii),
                     divisions: options.divisions,
                     profile: options.profile.clone(),
+                    allow_vertex_blends: options.allow_vertex_blends,
+                    allow_curve_approximation: options.allow_curve_approximation,
                 };
                 &chain_opts
             } else {
@@ -799,6 +830,8 @@ pub fn fillet_edges(
                             radius: RadiusSpec::Constant(radii[edge_id_to_idx[&original_eid]]),
                             divisions: options.divisions,
                             profile: options.profile.clone(),
+                            allow_vertex_blends: options.allow_vertex_blends,
+                            allow_curve_approximation: options.allow_curve_approximation,
                         };
                         &single_edge_opts
                     } else {
@@ -848,7 +881,27 @@ where
 {
     let default_options = FilletOptions::default();
     let options = params.unwrap_or(&default_options);
-    let (mut internal_shell, internal_edge_ids, originals) = convert_shell_in(shell, edges)?;
+    fillet_edges_with_options(shell, edges, options)
+}
+
+/// Fillets the specified edges of a shell with explicit [`FilletOptions`].
+///
+/// Enables chained fillet conversion (exact line/arc detection and `1e-9`
+/// accurate cubic B-spline approximation for `ParameterCurve` /
+/// `IntersectionCurve` edges on closed shells or when
+/// [`FilletOptions::allow_curve_approximation`] is set) and extended
+/// vertex-blend routing when [`FilletOptions::allow_vertex_blends`] is set.
+pub fn fillet_edges_with_options<C, S>(
+    shell: &mut truck_craft_topology::Shell<Point3, C, S>,
+    edges: &[truck_craft_topology::Edge<Point3, C>],
+    options: &FilletOptions,
+) -> Result<()>
+where
+    C: FilletableCurve,
+    S: FilletableSurface,
+{
+    let (mut internal_shell, internal_edge_ids, originals) =
+        convert_shell_in_with_options(shell, edges, options.allow_curve_approximation)?;
     let original_shell = internal_shell.clone();
     fillet_edges(&mut internal_shell, &internal_edge_ids, Some(options))?;
     if internal_shell.shell_condition() != ShellCondition::Closed
