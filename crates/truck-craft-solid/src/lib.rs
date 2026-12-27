@@ -60,3 +60,7 @@ pub use truck_craft_modeling::{
 mod shelling;
 mod shelling_rim;
 pub use shelling::{ShellError, shell_solid};
+pub mod direct_edit;
+pub use direct_edit::{SolidError, delete_faces, move_faces, push_pull_face};
+pub mod draft;
+pub use draft::draft_faces;
