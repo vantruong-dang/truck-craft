@@ -98,6 +98,8 @@ pub(crate) fn fillet_with_edge_consumption_internal(
             radius: crate::params::RadiusSpec::Constant(radius),
             divisions: o.divisions,
             profile: o.profile.clone(),
+            allow_vertex_blends: o.allow_vertex_blends,
+            allow_curve_approximation: o.allow_curve_approximation,
         })
         .unwrap_or_else(|| FilletOptions::constant(radius));
 

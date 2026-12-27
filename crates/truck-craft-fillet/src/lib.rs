@@ -55,7 +55,7 @@ pub use edge_consumption::{
     ConsumptionStatus, classify_consumption, collapse_degenerate_edges,
     fillet_with_edge_consumption,
 };
-pub use edge_select::{fillet_edges, fillet_edges_generic};
+pub use edge_select::{fillet_edges, fillet_edges_generic, fillet_edges_with_options};
 pub use error::FilletError;
 pub use ops::{fillet, fillet_along_wire, fillet_with_side};
 pub use params::{FilletOptions, FilletProfile, RadiusSpec};
