@@ -581,6 +581,27 @@ struct MeridianSample {
     z: f64,
 }
 
+/// Analytic classification of a revolution surface meridian in `(r, z)`.
+#[derive(Debug, Clone)]
+enum MeridianKind {
+    /// Straight meridian (cone, cylinder, or planar disk) from `start` to `end`.
+    Line {
+        start: (f64, f64),
+        end: (f64, f64),
+        dir: (f64, f64),
+        length: f64,
+    },
+    /// Circular-arc meridian (sphere or torus) centered at `(rc, zc)` of radius `radius`.
+    CircleArc {
+        center: (f64, f64),
+        radius: f64,
+        theta_start: f64,
+        theta_end: f64,
+    },
+    /// Fallback sampled polyline meridian.
+    Polyline,
+}
+
 /// Parametric meridian extracted from a surface of revolution.
 #[derive(Debug, Clone)]
 struct MeridianProfile {
@@ -588,6 +609,266 @@ struct MeridianProfile {
     arc_lengths: Vec<f64>,
     rim_index: usize,
     total_length: f64,
+    kind: MeridianKind,
+}
+
+fn fit_circle_2d(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> Option<((f64, f64), f64)> {
+    let ax = p1.0 - p0.0;
+    let ay = p1.1 - p0.1;
+    let bx = p2.0 - p0.0;
+    let by = p2.1 - p0.1;
+    let det = 2.0 * (ax * by - ay * bx);
+    if !det.is_finite() || det.abs() <= 1.0e-12 {
+        return None;
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let cx = p0.0 + (by * a2 - ay * b2) / det;
+    let cy = p0.1 + (ax * b2 - bx * a2) / det;
+    let r = (p0.0 - cx).hypot(p0.1 - cy);
+    if !(r.is_finite() && r > TOLERANCE) {
+        return None;
+    }
+    Some(((cx, cy), r))
+}
+
+/// Multiplies two degree-(2, 2) Bernstein scalar nets into an exact degree-(4, 4) net.
+fn mul_bernstein_2x2(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 5]; 5] {
+    const B2: [f64; 3] = [1.0, 2.0, 1.0];
+    const B4: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+    let mut out = [[0.0_f64; 5]; 5];
+    for i1 in 0..3 {
+        for i2 in 0..3 {
+            let fi = (B2[i1] * B2[i2]) / B4[i1 + i2];
+            for j1 in 0..3 {
+                for j2 in 0..3 {
+                    let fj = (B2[j1] * B2[j2]) / B4[j1 + j2];
+                    out[i1 + i2][j1 + j2] += fi * fj * a[i1][j1] * b[i2][j2];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds an exact pole-free degree-(2, 2) rational Bezier planar disk of
+/// radius `r` at axial coordinate `z` around `axis`, with corners at azimuths
+/// `-pi/4, +pi/4, +3pi/4, -3pi/4` and outward normal along `outward_sign * axis.dir`.
+fn build_exact_planar_disk_patch(
+    axis: RevolutionAxis,
+    r: f64,
+    z: f64,
+    outward_sign: f64,
+) -> NurbsSurface<Vector4> {
+    let e3 = axis.dir;
+    let seed = if e3.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
+    };
+    let e1 = seed.cross(e3).normalize();
+    let e2 = e3.cross(e1).normalize();
+    let center = axis.origin + e3 * z;
+    let c = r * std::f64::consts::FRAC_1_SQRT_2;
+    let s = r * std::f64::consts::SQRT_2;
+    let we = std::f64::consts::FRAC_1_SQRT_2;
+
+    // Net indexed [i][j] where boundary traverses CCW around +e3:
+    // (0,0)=(+c,-c) -> (0,2)=(+c,+c) -> (2,2)=(-c,+c) -> (2,0)=(-c,-c).
+    let raw: [[(f64, f64, f64); 3]; 3] = [
+        [(c, -c, 1.0), (s, 0.0, we), (c, c, 1.0)],
+        [(0.0, -s, we), (0.0, 0.0, 1.0), (0.0, s, we)],
+        [(-c, -c, 1.0), (-s, 0.0, we), (-c, c, 1.0)],
+    ];
+    let mut rows: Vec<Vec<Vector4>> = (0..3)
+        .map(|i| {
+            (0..3)
+                .map(|j| {
+                    let (x, y, w) = raw[i][j];
+                    let p = center + e1 * x + e2 * y;
+                    Vector4::new(p.x * w, p.y * w, p.z * w, w)
+                })
+                .collect()
+        })
+        .collect();
+    // At (0.5, 0.5), du points along -e1 and dv points along +e2, so du x dv = -e3.
+    // Transpose if we need +e3 outward normal.
+    if outward_sign > 0.0 {
+        let mut transposed = vec![vec![Vector4::new(0.0, 0.0, 0.0, 1.0); 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                transposed[j][i] = rows[i][j];
+            }
+        }
+        rows = transposed;
+    }
+    let kv = KnotVector::bezier_knot(2);
+    NurbsSurface::new(BsplineSurface::new((kv.clone(), kv), rows))
+}
+
+/// Builds an exact pole-free degree-(4, 4) rational Bezier spherical cap via
+/// inverse stereographic projection of the exact biquadratic disk, with 4
+/// exact quarter-circle boundary edges at azimuths `-pi/4, +pi/4, +3pi/4, -3pi/4`.
+fn build_exact_spherical_cap_patch(
+    axis: RevolutionAxis,
+    z_center: f64,
+    sphere_radius: f64,
+    (r_rim, z_rim): (f64, f64),
+    pole_sign: f64,
+) -> NurbsSurface<Vector4> {
+    let e3 = axis.dir;
+    let seed = if e3.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
+    };
+    let e1 = seed.cross(e3).normalize();
+    let e2 = e3.cross(e1).normalize();
+    let sphere_center = axis.origin + e3 * z_center;
+
+    // Stereographic disk radius `a = tan(theta / 2)`.
+    let a = r_rim / (sphere_radius + pole_sign * (z_rim - z_center));
+    let c = a * std::f64::consts::FRAC_1_SQRT_2;
+    let s = a * std::f64::consts::SQRT_2;
+    let we = std::f64::consts::FRAC_1_SQRT_2;
+
+    // Homogeneous coordinates (Px, Py, W) of the biquadratic disk of radius a.
+    // Note: weighted coordinates are x*w, y*w, w.
+    let px: [[f64; 3]; 3] = [[c, s * we, c], [0.0, 0.0, 0.0], [-c, -s * we, -c]];
+    let py: [[f64; 3]; 3] = [[-c, 0.0, c], [-s * we, 0.0, s * we], [-c, 0.0, c]];
+    let pw: [[f64; 3]; 3] = [[1.0, we, 1.0], [we, 1.0, we], [1.0, we, 1.0]];
+
+    let px_w = mul_bernstein_2x2(&px, &pw);
+    let py_w = mul_bernstein_2x2(&py, &pw);
+    let px2 = mul_bernstein_2x2(&px, &px);
+    let py2 = mul_bernstein_2x2(&py, &py);
+    let pw2 = mul_bernstein_2x2(&pw, &pw);
+
+    let mut rows: Vec<Vec<Vector4>> = (0..5)
+        .map(|i| {
+            (0..5)
+                .map(|j| {
+                    let hx = 2.0 * sphere_radius * px_w[i][j];
+                    let hy = 2.0 * sphere_radius * py_w[i][j];
+                    let hz = pole_sign * sphere_radius * (pw2[i][j] - px2[i][j] - py2[i][j]);
+                    let hw = pw2[i][j] + px2[i][j] + py2[i][j];
+                    let p = sphere_center * hw + e1 * hx + e2 * hy + e3 * hz;
+                    Vector4::new(p.x, p.y, p.z, hw)
+                })
+                .collect()
+        })
+        .collect();
+
+    // At center (0.5, 0.5), du points along -e1 and dv points along +e2, so
+    // du x dv points along -e3. We want outward normal along `pole_sign * e3`.
+    if pole_sign > 0.0 {
+        let mut transposed = vec![vec![Vector4::new(0.0, 0.0, 0.0, 1.0); 5]; 5];
+        for i in 0..5 {
+            for j in 0..5 {
+                transposed[j][i] = rows[i][j];
+            }
+        }
+        rows = transposed;
+    }
+    let kv = KnotVector::bezier_knot(4);
+    NurbsSurface::new(BsplineSurface::new((kv.clone(), kv), rows))
+}
+
+/// Builds one 90-degree quadrant (`q in 0..4`, starting at `-pi/4 + q * pi/2`)
+/// of an exact rational revolution surface from a meridian profile `(r, z, w_u)`.
+fn build_quarter_revolution_surface_from_profile(
+    axis: RevolutionAxis,
+    profile_rzw: &[(f64, f64, f64)],
+    knot_u: KnotVector,
+    quadrant: usize,
+) -> NurbsSurface<Vector4> {
+    let e3 = axis.dir;
+    let seed = if e3.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
+    };
+    let e1 = seed.cross(e3).normalize();
+    let e2 = e3.cross(e1).normalize();
+    let a0 = -std::f64::consts::FRAC_PI_4 + (quadrant as f64) * std::f64::consts::FRAC_PI_2;
+    let a1 = a0 + std::f64::consts::FRAC_PI_2;
+    let a_mid = 0.5 * (a0 + a1);
+    let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+    let d0 = e1 * a0.cos() + e2 * a0.sin();
+    let dm = (e1 * a_mid.cos() + e2 * a_mid.sin()) * std::f64::consts::SQRT_2;
+    let d1 = e1 * a1.cos() + e2 * a1.sin();
+
+    let rows: Vec<Vec<Vector4>> = profile_rzw
+        .iter()
+        .map(|&(r, z, w_u)| {
+            let c = axis.origin + e3 * z;
+            let ring = [(c + d0 * r, 1.0), (c + dm * r, w_mid), (c + d1 * r, 1.0)];
+            ring.into_iter()
+                .map(|(p, w_v)| {
+                    let wt = w_u * w_v;
+                    Vector4::new(p.x * wt, p.y * wt, p.z * wt, wt)
+                })
+                .collect()
+        })
+        .collect();
+    let knot_v = KnotVector::bezier_knot(2);
+    NurbsSurface::new(BsplineSurface::new((knot_u, knot_v), rows))
+}
+
+fn build_half_revolution_surface_from_profile(
+    axis: RevolutionAxis,
+    profile_rzw: &[(f64, f64, f64)],
+    knot_u: KnotVector,
+    second_half: bool,
+) -> NurbsSurface<Vector4> {
+    let e3 = axis.dir;
+    let seed = if e3.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
+    };
+    let e1 = seed.cross(e3).normalize();
+    let e2 = e3.cross(e1).normalize();
+    let w_circ = std::f64::consts::FRAC_1_SQRT_2;
+    let rows: Vec<Vec<Vector4>> = profile_rzw
+        .iter()
+        .map(|&(r, z, w_u)| {
+            let c = axis.origin + e3 * z;
+            let ring = if !second_half {
+                [
+                    (c + e1 * r, 1.0),
+                    (c + (e1 + e2) * r, w_circ),
+                    (c + e2 * r, 1.0),
+                    (c + (-e1 + e2) * r, w_circ),
+                    (c - e1 * r, 1.0),
+                ]
+            } else {
+                [
+                    (c - e1 * r, 1.0),
+                    (c + (-e1 - e2) * r, w_circ),
+                    (c - e2 * r, 1.0),
+                    (c + (e1 - e2) * r, w_circ),
+                    (c + e1 * r, 1.0),
+                ]
+            };
+            ring.into_iter()
+                .map(|(p, w_v)| {
+                    let wt = w_u * w_v;
+                    Vector4::new(p.x * wt, p.y * wt, p.z * wt, wt)
+                })
+                .collect()
+        })
+        .collect();
+    let knot_v = KnotVector::from(vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
+    NurbsSurface::new(BsplineSurface::new((knot_u, knot_v), rows))
+}
+
+fn build_revolution_surface_from_profile(
+    axis: RevolutionAxis,
+    profile_rzw: &[(f64, f64, f64)],
+    knot_u: KnotVector,
+) -> NurbsSurface<Vector4> {
+    build_half_revolution_surface_from_profile(axis, profile_rzw, knot_u, false)
 }
 
 impl MeridianProfile {
@@ -656,11 +937,83 @@ impl MeridianProfile {
         if total <= MERIDIAN_TOL {
             return None;
         }
+
+        // Attempt exact analytic line or circular-arc classification.
+        let p_start = (samples[0].r, samples[0].z);
+        let p_mid = (samples[steps / 2].r, samples[steps / 2].z);
+        let p_end = (samples[steps].r, samples[steps].z);
+        let chord_r = p_end.0 - p_start.0;
+        let chord_z = p_end.1 - p_start.1;
+        let chord_len = chord_r.hypot(chord_z);
+        let is_line = chord_len > MERIDIAN_TOL
+            && samples.iter().all(|s| {
+                let dr = s.r - p_start.0;
+                let dz = s.z - p_start.1;
+                let cross = (dr * chord_z - dz * chord_r).abs() / chord_len;
+                cross <= 1.0e-7 * chord_len.max(1.0)
+            });
+
+        let kind = if is_line {
+            MeridianKind::Line {
+                start: p_start,
+                end: p_end,
+                dir: (chord_r / chord_len, chord_z / chord_len),
+                length: chord_len,
+            }
+        } else if let Some((center, radius)) = fit_circle_2d(p_start, p_mid, p_end) {
+            let is_circle = samples.iter().all(|s| {
+                ((s.r - center.0).hypot(s.z - center.1) - radius).abs() <= 1.0e-7 * radius.max(1.0)
+            });
+            if is_circle {
+                let mut theta_start = (p_start.1 - center.1).atan2(p_start.0 - center.0);
+                let theta_mid = (p_mid.1 - center.1).atan2(p_mid.0 - center.0);
+                let mut theta_end = (p_end.1 - center.1).atan2(p_end.0 - center.0);
+                // Unwrap theta_end relative to theta_start through theta_mid.
+                let wrap = |a: f64, base: f64| -> f64 {
+                    let mut d = a - base;
+                    while d > PI {
+                        d -= 2.0 * PI;
+                    }
+                    while d < -PI {
+                        d += 2.0 * PI;
+                    }
+                    base + d
+                };
+                let tm = wrap(theta_mid, theta_start);
+                theta_end = wrap(theta_end, tm);
+                if (theta_end - theta_start).abs() > 2.0 * PI {
+                    theta_start = (p_start.1 - center.1).atan2(p_start.0 - center.0);
+                }
+                MeridianKind::CircleArc {
+                    center,
+                    radius,
+                    theta_start,
+                    theta_end,
+                }
+            } else {
+                MeridianKind::Polyline
+            }
+        } else {
+            MeridianKind::Polyline
+        };
+
+        let exact_total = match kind {
+            MeridianKind::Line { length, .. } => length,
+            MeridianKind::CircleArc {
+                radius,
+                theta_start,
+                theta_end,
+                ..
+            } => radius * (theta_end - theta_start).abs(),
+            MeridianKind::Polyline => total,
+        };
+
         Some(Self {
             samples,
             arc_lengths,
             rim_index,
-            total_length: total,
+            total_length: exact_total,
+            kind,
         })
     }
 
@@ -669,23 +1022,43 @@ impl MeridianProfile {
         if !s.is_finite() || s < 0.0 || s > self.total_length {
             return None;
         }
-        let idx = self
-            .arc_lengths
-            .partition_point(|&a| a < s)
-            .clamp(1, self.samples.len() - 1);
-        let a0 = self.arc_lengths[idx - 1];
-        let a1 = self.arc_lengths[idx];
-        let span = (a1 - a0).max(MERIDIAN_TOL);
-        let t = ((s - a0) / span).clamp(0.0, 1.0);
-        let p0 = self.samples[idx - 1];
-        let p1 = self.samples[idx];
-        let r = p0.r + (p1.r - p0.r) * t;
-        let z = p0.z + (p1.z - p0.z) * t;
-        let dr = p1.r - p0.r;
-        let dz = p1.z - p0.z;
-        let len = dr.hypot(dz).max(MERIDIAN_TOL);
-        let _ = self.rim_index;
-        Some(((r, z), (dr / len, dz / len)))
+        match self.kind {
+            MeridianKind::Line { start, dir, .. } => {
+                Some(((start.0 + dir.0 * s, start.1 + dir.1 * s), dir))
+            }
+            MeridianKind::CircleArc {
+                center,
+                radius,
+                theta_start,
+                theta_end,
+            } => {
+                let sign = if theta_end >= theta_start { 1.0 } else { -1.0 };
+                let theta = theta_start + sign * (s / radius);
+                let (sin_t, cos_t) = theta.sin_cos();
+                let pt = (center.0 + radius * cos_t, center.1 + radius * sin_t);
+                let tan = (-sin_t * sign, cos_t * sign);
+                Some((pt, tan))
+            }
+            MeridianKind::Polyline => {
+                let idx = self
+                    .arc_lengths
+                    .partition_point(|&a| a < s)
+                    .clamp(1, self.samples.len() - 1);
+                let a0 = self.arc_lengths[idx - 1];
+                let a1 = self.arc_lengths[idx];
+                let span = (a1 - a0).max(MERIDIAN_TOL);
+                let t = ((s - a0) / span).clamp(0.0, 1.0);
+                let p0 = self.samples[idx - 1];
+                let p1 = self.samples[idx];
+                let r = p0.r + (p1.r - p0.r) * t;
+                let z = p0.z + (p1.z - p0.z) * t;
+                let dr = p1.r - p0.r;
+                let dz = p1.z - p0.z;
+                let len = dr.hypot(dz).max(MERIDIAN_TOL);
+                let _ = self.rim_index;
+                Some(((r, z), (dr / len, dz / len)))
+            }
+        }
     }
 
     /// Returns the far endpoint `(r, z)` of this meridian away from the rim.
@@ -694,87 +1067,202 @@ impl MeridianProfile {
         (last.r, last.z)
     }
 
-    /// Builds an exact rational revolution surface spanning from the trimmed
-    /// contact circle `c_start` to the meridian's far endpoint, around `axis`.
-    fn build_trimmed_surface(
+    /// Builds an exact rational 180-degree half-revolution surface spanning
+    /// between `c_start` and the meridian's far endpoint around `axis`.
+    ///
+    /// When `from_far_to_cut` is `true`, `u = 0` is the far endpoint and `u = 1`
+    /// is `c_start`; otherwise `u = 0` is `c_start` and `u = 1` is the far endpoint.
+    fn build_trimmed_half_surface(
         &self,
         axis: RevolutionAxis,
         c_start: (f64, f64),
+        from_far_to_cut: bool,
+        second_half: bool,
     ) -> Result<NurbsSurface<Vector4>> {
-        // Keep samples starting at `c_start` through the far end of the meridian.
-        let mut pts: Vec<(f64, f64)> = vec![c_start];
-        let d_start = (c_start.0 - self.samples[0].r).hypot(c_start.1 - self.samples[0].z);
-        for s in &self.samples {
-            let d = (s.r - self.samples[0].r).hypot(s.z - self.samples[0].z);
-            if d > d_start + 1.0e-9 {
-                pts.push((s.r, s.z));
+        match self.kind {
+            MeridianKind::Line { end, .. } => {
+                let pts = if from_far_to_cut {
+                    vec![(end.0, end.1, 1.0), (c_start.0, c_start.1, 1.0)]
+                } else {
+                    vec![(c_start.0, c_start.1, 1.0), (end.0, end.1, 1.0)]
+                };
+                Ok(build_half_revolution_surface_from_profile(
+                    axis,
+                    &pts,
+                    KnotVector::bezier_knot(1),
+                    second_half,
+                ))
+            }
+            MeridianKind::CircleArc {
+                center,
+                radius,
+                theta_start,
+                theta_end,
+            } => {
+                let mut t_cut = (c_start.1 - center.1).atan2(c_start.0 - center.0);
+                // Unwrap t_cut to lie between theta_start and theta_end.
+                let t_mid_ref = 0.5 * (theta_start + theta_end);
+                while t_cut - t_mid_ref > PI {
+                    t_cut -= 2.0 * PI;
+                }
+                while t_cut - t_mid_ref < -PI {
+                    t_cut += 2.0 * PI;
+                }
+                let (t_a, t_b) = if from_far_to_cut {
+                    (theta_end, t_cut)
+                } else {
+                    (t_cut, theta_end)
+                };
+                let span = t_b - t_a;
+                let segs = ((span.abs() / (std::f64::consts::FRAC_PI_2)).ceil() as usize).max(1);
+                let mut profile: Vec<(f64, f64, f64)> = Vec::with_capacity(2 * segs + 1);
+                for seg in 0..segs {
+                    let a0 = t_a + span * seg as f64 / segs as f64;
+                    let a1 = t_a + span * (seg + 1) as f64 / segs as f64;
+                    let half = 0.5 * (a1 - a0);
+                    let w_mid = half.cos();
+                    let a_mid = 0.5 * (a0 + a1);
+                    let r_mid_tan = radius / w_mid;
+                    let p0 = (center.0 + radius * a0.cos(), center.1 + radius * a0.sin());
+                    let pm = (
+                        center.0 + r_mid_tan * a_mid.cos(),
+                        center.1 + r_mid_tan * a_mid.sin(),
+                    );
+                    let p1 = (center.0 + radius * a1.cos(), center.1 + radius * a1.sin());
+                    if seg == 0 {
+                        profile.push((p0.0, p0.1, 1.0));
+                    }
+                    profile.push((pm.0, pm.1, w_mid));
+                    profile.push((p1.0, p1.1, 1.0));
+                }
+                let mut knots = vec![0.0, 0.0, 0.0];
+                for seg in 1..segs {
+                    let k = seg as f64 / segs as f64;
+                    knots.push(k);
+                    knots.push(k);
+                }
+                knots.extend_from_slice(&[1.0, 1.0, 1.0]);
+                Ok(build_half_revolution_surface_from_profile(
+                    axis,
+                    &profile,
+                    KnotVector::from(knots),
+                    second_half,
+                ))
+            }
+            MeridianKind::Polyline => {
+                let mut pts: Vec<(f64, f64, f64)> = vec![(c_start.0, c_start.1, 1.0)];
+                let d_start = (c_start.0 - self.samples[0].r).hypot(c_start.1 - self.samples[0].z);
+                for s in &self.samples {
+                    let d = (s.r - self.samples[0].r).hypot(s.z - self.samples[0].z);
+                    if d > d_start + 1.0e-9 {
+                        pts.push((s.r, s.z, 1.0));
+                    }
+                }
+                if pts.len() < 2 {
+                    let far = self.far_endpoint();
+                    pts.push((far.0, far.1, 1.0));
+                }
+                if from_far_to_cut {
+                    pts.reverse();
+                }
+                let knot_u = KnotVector::uniform_knot(1, pts.len() - 1);
+                Ok(build_half_revolution_surface_from_profile(
+                    axis,
+                    &pts,
+                    knot_u,
+                    second_half,
+                ))
             }
         }
-        if pts.len() < 2 {
-            pts.push(self.far_endpoint());
-        }
-        let e3 = axis.dir;
-        let seed = if e3.x.abs() < 0.9 {
-            Vector3::unit_x()
-        } else {
-            Vector3::unit_y()
-        };
-        let e1 = seed.cross(e3).normalize();
-        let e2 = e3.cross(e1).normalize();
-        let w = std::f64::consts::FRAC_1_SQRT_2;
-        let rows: Vec<Vec<Vector4>> = pts
-            .iter()
-            .map(|&(r, z)| {
-                let c = axis.origin + e3 * z;
-                let ring = [
-                    (c + e1 * r, 1.0),
-                    (c + (e1 + e2) * r, w),
-                    (c + e2 * r, 1.0),
-                    (c + (-e1 + e2) * r, w),
-                    (c - e1 * r, 1.0),
-                    (c + (-e1 - e2) * r, w),
-                    (c - e2 * r, 1.0),
-                    (c + (e1 - e2) * r, w),
-                    (c + e1 * r, 1.0),
-                ];
-                ring.into_iter()
-                    .map(|(p, wt)| Vector4::new(p.x * wt, p.y * wt, p.z * wt, wt))
-                    .collect()
-            })
-            .collect();
-        let knot_u = KnotVector::uniform_knot(1, rows.len() - 1);
-        let knot_v = KnotVector::from(vec![
-            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
-        ]);
-        Ok(NurbsSurface::new(BsplineSurface::new(
-            (knot_u, knot_v),
-            rows,
-        )))
     }
 
-    /// Intersects the ray `(r0, z0) + u * (gr, gz)` (`u > 0`) with this meridian polyline.
+    /// Intersects the ray `(r0, z0) + u * (gr, gz)` (`u > 0`) with this meridian.
     fn intersect_ray(&self, origin: (f64, f64), dir: (f64, f64)) -> Option<(f64, f64)> {
-        let mut best_u = f64::INFINITY;
-        let mut best_pt = None;
-        for w in self.samples.windows(2) {
-            let (ax, ay) = (w[0].r, w[0].z);
-            let (bx, by) = (w[1].r, w[1].z);
-            let sx = bx - ax;
-            let sy = by - ay;
-            let denom = dir.0 * sy - dir.1 * sx;
-            if denom.abs() <= 1.0e-12 {
-                continue;
+        match self.kind {
+            MeridianKind::Line { start, end, .. } => {
+                let sx = end.0 - start.0;
+                let sy = end.1 - start.1;
+                let denom = dir.0 * sy - dir.1 * sx;
+                if denom.abs() <= 1.0e-12 {
+                    return None;
+                }
+                let wx = start.0 - origin.0;
+                let wy = start.1 - origin.1;
+                let u = (wx * sy - wy * sx) / denom;
+                let v = (wx * dir.1 - wy * dir.0) / denom;
+                if u > 1.0e-9 && (-1.0e-9..=1.0 + 1.0e-9).contains(&v) {
+                    Some((origin.0 + u * dir.0, origin.1 + u * dir.1))
+                } else {
+                    None
+                }
             }
-            let wx = ax - origin.0;
-            let wy = ay - origin.1;
-            let u = (wx * sy - wy * sx) / denom;
-            let v = (wx * dir.1 - wy * dir.0) / denom;
-            if u > 1.0e-9 && (-1.0e-9..=1.0 + 1.0e-9).contains(&v) && u < best_u {
-                best_u = u;
-                best_pt = Some((origin.0 + u * dir.0, origin.1 + u * dir.1));
+            MeridianKind::CircleArc {
+                center,
+                radius,
+                theta_start,
+                theta_end,
+            } => {
+                let ox = origin.0 - center.0;
+                let oy = origin.1 - center.1;
+                let a = dir.0 * dir.0 + dir.1 * dir.1;
+                let b = 2.0 * (ox * dir.0 + oy * dir.1);
+                let c = ox * ox + oy * oy - radius * radius;
+                let disc = b * b - 4.0 * a * c;
+                if disc < 0.0 || a <= 1.0e-15 {
+                    return None;
+                }
+                let sqrt_d = disc.sqrt();
+                let lo = theta_start.min(theta_end) - 1.0e-7;
+                let hi = theta_start.max(theta_end) + 1.0e-7;
+                let t_mid = 0.5 * (theta_start + theta_end);
+                let mut best_u = f64::INFINITY;
+                let mut best_pt = None;
+                for u in [(-b - sqrt_d) / (2.0 * a), (-b + sqrt_d) / (2.0 * a)] {
+                    if u <= 1.0e-9 || u >= best_u {
+                        continue;
+                    }
+                    let pt = (origin.0 + u * dir.0, origin.1 + u * dir.1);
+                    if pt.0 < -1.0e-9 {
+                        continue;
+                    }
+                    let mut th = (pt.1 - center.1).atan2(pt.0 - center.0);
+                    while th - t_mid > PI {
+                        th -= 2.0 * PI;
+                    }
+                    while th - t_mid < -PI {
+                        th += 2.0 * PI;
+                    }
+                    if th >= lo && th <= hi {
+                        best_u = u;
+                        best_pt = Some(pt);
+                    }
+                }
+                best_pt
+            }
+            MeridianKind::Polyline => {
+                let mut best_u = f64::INFINITY;
+                let mut best_pt = None;
+                for w in self.samples.windows(2) {
+                    let (ax, ay) = (w[0].r, w[0].z);
+                    let (bx, by) = (w[1].r, w[1].z);
+                    let sx = bx - ax;
+                    let sy = by - ay;
+                    let denom = dir.0 * sy - dir.1 * sx;
+                    if denom.abs() <= 1.0e-12 {
+                        continue;
+                    }
+                    let wx = ax - origin.0;
+                    let wy = ay - origin.1;
+                    let u = (wx * sy - wy * sx) / denom;
+                    let v = (wx * dir.1 - wy * dir.0) / denom;
+                    if u > 1.0e-9 && (-1.0e-9..=1.0 + 1.0e-9).contains(&v) && u < best_u {
+                        best_u = u;
+                        best_pt = Some((origin.0 + u * dir.0, origin.1 + u * dir.1));
+                    }
+                }
+                best_pt
             }
         }
-        best_pt
     }
 }
 
@@ -834,7 +1322,7 @@ fn fit_circle_3pts(p0: Point3, p1: Point3, p2: Point3) -> Option<(Point3, Vector
     let a2 = a.magnitude2();
     let b2 = b.magnitude2();
     let denom = 2.0 * n_len * n_len;
-    let center = p0 + ((a * b2 - b * a2).cross(n)) / denom;
+    let center = p0 + n.cross(a * b2 - b * a2) / denom;
     let radius = (p0 - center).magnitude();
     if !(radius.is_finite() && radius > TOLERANCE) {
         return None;
@@ -913,12 +1401,100 @@ fn build_conical_frustum_surface(
     )))
 }
 
+/// Detects whether `edge_ids` form a closed circular rim loop between two
+/// coaxial revolution face groups (for example, 2 cone half-faces and 2 sphere
+/// half-faces sharing 2 semicircular rim edges) and chamfers the entire rim
+/// analytically in one closed surgery.
+pub(super) fn try_chamfer_coaxial_rim_loop(
+    shell: &mut Shell,
+    edge_ids: &[EdgeId],
+    spec: ChamferSpec,
+) -> Result<bool> {
+    if edge_ids.is_empty() {
+        return Ok(false);
+    }
+    let edge_face_map = build_edge_face_map(shell);
+    let first_faces = edge_face_map
+        .get(&edge_ids[0])
+        .ok_or(FilletError::EdgeNotFound)?;
+    if first_faces.len() != 2 {
+        return Ok(false);
+    }
+    let first_edge = shell[first_faces[0]]
+        .edge_iter()
+        .find(|e| e.id() == edge_ids[0])
+        .ok_or(FilletError::EdgeNotFound)?;
+    let Some(axis) = detect_coaxial_circle(shell, first_faces[0], first_faces[1], &first_edge)
+    else {
+        return Ok(false);
+    };
+
+    // Collect all faces on side 1 and side 2 of this circular rim.
+    let mut all_rim_faces: Vec<usize> = Vec::new();
+    for &eid in edge_ids {
+        let faces = edge_face_map.get(&eid).ok_or(FilletError::EdgeNotFound)?;
+        if faces.len() != 2 {
+            return Ok(false);
+        }
+        let edge = shell[faces[0]]
+            .edge_iter()
+            .find(|e| e.id() == eid)
+            .ok_or(FilletError::EdgeNotFound)?;
+        let Some(e_axis) = detect_coaxial_circle(shell, faces[0], faces[1], &edge) else {
+            return Ok(false);
+        };
+        if (e_axis.origin - axis.origin).magnitude() > AXIS_TOL * axis.radius.max(1.0)
+            || e_axis.dir.dot(axis.dir).abs() < 1.0 - AXIS_TOL
+            || (e_axis.radius - axis.radius).abs() > AXIS_TOL * axis.radius.max(1.0)
+        {
+            return Ok(false);
+        }
+        for &fi in faces {
+            if !all_rim_faces.contains(&fi) {
+                all_rim_faces.push(fi);
+            }
+        }
+    }
+
+    // Only replace the rim faces directly when they cover the entire shell
+    // (e.g. cone + sphere cap with pole endpoints).
+    if all_rim_faces.len() != shell.len() {
+        return Ok(false);
+    }
+
+    chamfer_coaxial_revolution_group(
+        shell,
+        first_faces[0],
+        first_faces[1],
+        &all_rim_faces,
+        axis,
+        spec,
+    )?;
+    Ok(true)
+}
+
 /// Computes the exact analytic chamfer conical frustum for a coaxial circular edge.
 fn chamfer_coaxial_revolution(
     shell: &mut Shell,
     f1_idx: usize,
     f2_idx: usize,
     edge: &Edge,
+    axis: RevolutionAxis,
+    spec: ChamferSpec,
+) -> Result<()> {
+    let _ = edge;
+    let all: Vec<usize> = vec![f1_idx, f2_idx];
+    chamfer_coaxial_revolution_group(shell, f1_idx, f2_idx, &all, axis, spec)
+}
+
+/// Replaces a coaxial revolution rim between face groups represented by
+/// `f1_idx` and `f2_idx` with 2x180-degree exact rational revolution faces
+/// (trimmed f1, conical frustum chamfer, trimmed f2).
+fn chamfer_coaxial_revolution_group(
+    shell: &mut Shell,
+    f1_idx: usize,
+    f2_idx: usize,
+    replaced_faces: &[usize],
     axis: RevolutionAxis,
     spec: ChamferSpec,
 ) -> Result<()> {
@@ -931,23 +1507,33 @@ fn chamfer_coaxial_revolution(
         context: "extract meridian profile of face 2",
     })?;
 
-    let (d1, c1, t1_away) = match spec {
-        ChamferSpec::Symmetric(d) => {
-            let (c1, t1) = m1.at_arc_length(d).ok_or(FilletError::DegenerateEdge)?;
-            (d, c1, t1)
-        }
+    let (c1, t1_away) = match spec {
+        ChamferSpec::Symmetric(d) => m1.at_arc_length(d).ok_or(FilletError::DegenerateEdge)?,
         ChamferSpec::TwoDistances { d1, .. } => {
-            let (c1, t1) = m1.at_arc_length(d1).ok_or(FilletError::DegenerateEdge)?;
-            (d1, c1, t1)
+            m1.at_arc_length(d1).ok_or(FilletError::DegenerateEdge)?
         }
-        ChamferSpec::DistanceAngle { distance, .. } => {
-            let (c1, t1) = m1
-                .at_arc_length(distance)
-                .ok_or(FilletError::DegenerateEdge)?;
-            (distance, c1, t1)
-        }
+        ChamferSpec::DistanceAngle { distance, .. } => m1
+            .at_arc_length(distance)
+            .ok_or(FilletError::DegenerateEdge)?,
     };
-    let _ = d1;
+
+    let e3 = axis.dir;
+    let seed = if e3.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
+    };
+    let e1 = seed.cross(e3).normalize();
+    let sample_n1 = {
+        let p_c1 = axis.origin + e3 * c1.1 + e1 * c1.0;
+        let (u, v) =
+            s1.search_nearest_parameter(p_c1, None, 50)
+                .ok_or(FilletError::GeometryFailed {
+                    context: "project c1 onto face 1 for normal",
+                })?;
+        let n = s1.normal(u, v).normalize();
+        (n.dot(e1), n.dot(e3))
+    };
 
     let c2 = match spec {
         ChamferSpec::Symmetric(d) => m2.at_arc_length(d).ok_or(FilletError::DegenerateEdge)?.0,
@@ -955,22 +1541,24 @@ fn chamfer_coaxial_revolution(
             m2.at_arc_length(d2).ok_or(FilletError::DegenerateEdge)?.0
         }
         ChamferSpec::DistanceAngle { angle_rad, .. } => {
-            // Meridian tangent pointing toward the rim.
             let t1_rim = (-t1_away.0, -t1_away.1);
-            // Candidate normal directions perpendicular to t1_rim in the (r, z) plane.
             let (sin_a, cos_a) = angle_rad.sin_cos();
-            let n_a = (t1_rim.1, -t1_rim.0);
-            let n_b = (-t1_rim.1, t1_rim.0);
-            let g_a = (
-                t1_rim.0 * cos_a - n_a.0 * sin_a,
-                t1_rim.1 * cos_a - n_a.1 * sin_a,
+            let n_cand = (t1_rim.1, -t1_rim.0);
+            let n_out = if n_cand.0 * sample_n1.0 + n_cand.1 * sample_n1.1 >= 0.0 {
+                n_cand
+            } else {
+                (-n_cand.0, -n_cand.1)
+            };
+            let g_in = (
+                t1_rim.0 * cos_a - n_out.0 * sin_a,
+                t1_rim.1 * cos_a - n_out.1 * sin_a,
             );
-            let g_b = (
-                t1_rim.0 * cos_a - n_b.0 * sin_a,
-                t1_rim.1 * cos_a - n_b.1 * sin_a,
+            let g_alt = (
+                t1_rim.0 * cos_a + n_out.0 * sin_a,
+                t1_rim.1 * cos_a + n_out.1 * sin_a,
             );
-            m2.intersect_ray(c1, g_a)
-                .or_else(|| m2.intersect_ray(c1, g_b))
+            m2.intersect_ray(c1, g_in)
+                .or_else(|| m2.intersect_ray(c1, g_alt))
                 .ok_or(FilletError::GeometryFailed {
                     context: "distance-angle chamfer ray missed face 2 meridian",
                 })?
@@ -981,68 +1569,260 @@ fn chamfer_coaxial_revolution(
         return Err(FilletError::DegenerateEdge);
     }
 
-    let cone_surface = build_conical_frustum_surface(axis, c1, c2)?;
-    let _ = (edge, PI);
-
-    // Build exact closed circle boundary edges at c1 and c2, plus trimmed
-    // revolution faces f1 and f2 sharing the exact contact circles so the
-    // shell stays watertight.
-    let e3 = axis.dir;
-    let seed = if e3.x.abs() < 0.9 {
-        Vector3::unit_x()
-    } else {
-        Vector3::unit_y()
-    };
-    let e1 = seed.cross(e3).normalize();
-    let v1 = Vertex::new(axis.origin + e3 * c1.1 + e1 * c1.0);
-    let v2 = Vertex::new(axis.origin + e3 * c2.1 + e1 * c2.0);
-    let ring1_curve = cone_surface.curve_u(0);
-    let ring2_curve = cone_surface.curve_u(1);
-    let seam_curve = line_nurbs_curve(v1.point(), v2.point());
-
-    let e_ring1 = Edge::new(&v1, &v1, Curve::NurbsCurve(ring1_curve));
-    let e_ring2 = Edge::new(&v2, &v2, Curve::NurbsCurve(ring2_curve));
-    let e_seam = Edge::new(&v1, &v2, Curve::NurbsCurve(seam_curve));
-
-    let wire = Wire::from(vec![
-        e_ring1.clone(),
-        e_seam.clone(),
-        e_ring2.inverse(),
-        e_seam.inverse(),
-    ]);
-    let chamfer_face =
-        Face::try_new(vec![wire], cone_surface).map_err(|_| FilletError::GeometryFailed {
-            context: "build conical frustum chamfer face",
-        })?;
-
-    // Rebuild trimmed f1 and f2 sharing `e_ring1` and `e_ring2` when both
-    // meridians start on the rim and end at a pole/axis vertex.
     let far1 = m1.far_endpoint();
     let far2 = m2.far_endpoint();
-    if far1.0 <= 1.0e-5 && far2.0 <= 1.0e-5 {
-        let surf1_new = m1.build_trimmed_surface(axis, c1)?;
-        let surf2_new = m2.build_trimmed_surface(axis, c2)?;
-        let v_far1 = Vertex::new(axis.origin + e3 * far1.1);
-        let v_far2 = Vertex::new(axis.origin + e3 * far2.1);
-        let seam1_curve = line_nurbs_curve(v1.point(), v_far1.point());
-        let seam2_curve = line_nurbs_curve(v2.point(), v_far2.point());
-        let e_seam1 = Edge::new(&v1, &v_far1, Curve::NurbsCurve(seam1_curve));
-        let e_seam2 = Edge::new(&v2, &v_far2, Curve::NurbsCurve(seam2_curve));
-        let w1 = Wire::from(vec![e_ring1.inverse(), e_seam1.clone(), e_seam1.inverse()]);
-        let w2 = Wire::from(vec![e_ring2.clone(), e_seam2.clone(), e_seam2.inverse()]);
-        let new_f1 =
-            Face::try_new(vec![w1], surf1_new).map_err(|_| FilletError::GeometryFailed {
-                context: "build trimmed face 1 for coaxial chamfer",
-            })?;
-        let new_f2 =
-            Face::try_new(vec![w2], surf2_new).map_err(|_| FilletError::GeometryFailed {
-                context: "build trimmed face 2 for coaxial chamfer",
-            })?;
-        shell[f1_idx] = new_f1;
-        shell[f2_idx] = new_f2;
+    if far1.0 > 1.0e-5 || far2.0 > 1.0e-5 {
+        return Err(FilletError::GeometryFailed {
+            context: "coaxial revolution chamfer requires pole-terminated meridians",
+        });
     }
-    shell.push(chamfer_face);
-    let _ = ShellCondition::Closed;
+
+    // Orient `u` so that `du x dv` points outward on every surface.
+    let dr_f = c2.0 - c1.0;
+    let dz_f = c2.1 - c1.1;
+    let frustum_n_c1_to_c2 = (-dz_f, dr_f);
+    let frustum_u_from_c1_to_c2 =
+        frustum_n_c1_to_c2.0 * sample_n1.0 + frustum_n_c1_to_c2.1 * sample_n1.1 >= 0.0;
+
+    let frustum_prof = if frustum_u_from_c1_to_c2 {
+        [(c1.0, c1.1, 1.0), (c2.0, c2.1, 1.0)]
+    } else {
+        [(c2.0, c2.1, 1.0), (c1.0, c1.1, 1.0)]
+    };
+
+    let e2 = e3.cross(e1).normalize();
+    let ring_vertices = |r: f64, z: f64| -> [Vertex; 4] {
+        std::array::from_fn(|q| {
+            let ang = -std::f64::consts::FRAC_PI_4 + (q as f64) * std::f64::consts::FRAC_PI_2;
+            let p = axis.origin + e3 * z + (e1 * ang.cos() + e2 * ang.sin()) * r;
+            Vertex::new(p)
+        })
+    };
+
+    let frustum_surfs: [NurbsSurface<Vector4>; 4] = std::array::from_fn(|q| {
+        build_quarter_revolution_surface_from_profile(
+            axis,
+            &frustum_prof,
+            KnotVector::bezier_knot(1),
+            q,
+        )
+    });
+
+    let v1 = ring_vertices(c1.0, c1.1);
+    let v2 = ring_vertices(c2.0, c2.1);
+
+    let ring1_edges: [Edge; 4] = std::array::from_fn(|q| {
+        let row = if frustum_u_from_c1_to_c2 { 0 } else { 1 };
+        Edge::new(
+            &v1[q],
+            &v1[(q + 1) % 4],
+            Curve::NurbsCurve(frustum_surfs[q].curve_v(row)),
+        )
+    });
+    let ring2_edges: [Edge; 4] = std::array::from_fn(|q| {
+        let row = if frustum_u_from_c1_to_c2 { 1 } else { 0 };
+        Edge::new(
+            &v2[q],
+            &v2[(q + 1) % 4],
+            Curve::NurbsCurve(frustum_surfs[q].curve_v(row)),
+        )
+    });
+
+    let frustum_seams: [Edge; 4] = std::array::from_fn(|q| {
+        let (vf, vb) = if frustum_u_from_c1_to_c2 {
+            (&v1[q], &v2[q])
+        } else {
+            (&v2[q], &v1[q])
+        };
+        Edge::new(vf, vb, Curve::NurbsCurve(frustum_surfs[q].curve_u(0)))
+    });
+
+    let (ring1_used_fwd_in_chamfer, ring2_used_fwd_in_chamfer) = if frustum_u_from_c1_to_c2 {
+        (false, true)
+    } else {
+        (true, false)
+    };
+
+    let mut new_faces: Vec<Face> = shell
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !replaced_faces.contains(idx))
+        .map(|(_, f)| f.clone())
+        .collect();
+
+    for q in 0..4 {
+        let qn = (q + 1) % 4;
+        let wire = if frustum_u_from_c1_to_c2 {
+            Wire::from(vec![
+                frustum_seams[q].clone(),
+                ring2_edges[q].clone(),
+                frustum_seams[qn].inverse(),
+                ring1_edges[q].inverse(),
+            ])
+        } else {
+            Wire::from(vec![
+                frustum_seams[q].clone(),
+                ring1_edges[q].clone(),
+                frustum_seams[qn].inverse(),
+                ring2_edges[q].inverse(),
+            ])
+        };
+        let face = Face::try_new(vec![wire], frustum_surfs[q].clone()).map_err(|_| {
+            FilletError::GeometryFailed {
+                context: "build conical frustum quadrant face",
+            }
+        })?;
+        new_faces.push(face);
+    }
+
+    // Build pole-free faces for each pole-terminated meridian:
+    // - Spherical cap: single exact pole-free stereographic degree-(4, 4) Bezier patch.
+    // - Sharp cone: 4 non-singular quarter-cone quads truncated at r_apex = 1e-6
+    //   (volume/area impact ~1e-12) closed by a single exact biquadratic planar disk.
+    let mut build_pole_side = |meridian: &MeridianProfile,
+                               c_pt: (f64, f64),
+                               far_pt: (f64, f64),
+                               need_ring_fwd: bool,
+                               v_ring: &[Vertex; 4],
+                               ring_edges: &[Edge; 4]|
+     -> Result<()> {
+        match meridian.kind {
+            MeridianKind::CircleArc { center, radius, .. } if center.0.abs() <= 1.0e-5 => {
+                // Exact pole-free spherical cap.
+                let pole_sign = if far_pt.1 >= center.1 { 1.0 } else { -1.0 };
+                let cap_surf =
+                    build_exact_spherical_cap_patch(axis, center.1, radius, c_pt, pole_sign);
+                let wire = if need_ring_fwd {
+                    Wire::from(vec![
+                        ring_edges[0].clone(),
+                        ring_edges[1].clone(),
+                        ring_edges[2].clone(),
+                        ring_edges[3].clone(),
+                    ])
+                } else {
+                    Wire::from(vec![
+                        ring_edges[3].inverse(),
+                        ring_edges[2].inverse(),
+                        ring_edges[1].inverse(),
+                        ring_edges[0].inverse(),
+                    ])
+                };
+                let face = Face::try_new(vec![wire], cap_surf).map_err(|_| {
+                    FilletError::GeometryFailed {
+                        context: "build pole-free spherical cap face",
+                    }
+                })?;
+                new_faces.push(face);
+                Ok(())
+            }
+            _ => {
+                // Non-singular 4-quadrant cone + micro apex disk (r_apex = 1.5e-5):
+                // vertices stay distinct above 1e-5 quantization while volume/area
+                // error stays below 5e-10.
+                let r_apex = (1.5e-5_f64).min(c_pt.0 * 1.0e-3);
+                let t_apex = if c_pt.0 > TOLERANCE {
+                    r_apex / c_pt.0
+                } else {
+                    0.0
+                };
+                let z_apex = far_pt.1 + (c_pt.1 - far_pt.1) * t_apex;
+                let apex_pt = (r_apex, z_apex);
+                let prof = if need_ring_fwd {
+                    // Ring at u = 1 (top), apex at u = 0 (bot).
+                    [(apex_pt.0, apex_pt.1, 1.0), (c_pt.0, c_pt.1, 1.0)]
+                } else {
+                    // Ring at u = 0 (bot), apex at u = 1 (top).
+                    [(c_pt.0, c_pt.1, 1.0), (apex_pt.0, apex_pt.1, 1.0)]
+                };
+                let cone_surfs: [NurbsSurface<Vector4>; 4] = std::array::from_fn(|q| {
+                    build_quarter_revolution_surface_from_profile(
+                        axis,
+                        &prof,
+                        KnotVector::bezier_knot(1),
+                        q,
+                    )
+                });
+                let v_apex = ring_vertices(apex_pt.0, apex_pt.1);
+                let apex_row = if need_ring_fwd { 0 } else { 1 };
+                let apex_ring: [Edge; 4] = std::array::from_fn(|q| {
+                    Edge::new(
+                        &v_apex[q],
+                        &v_apex[(q + 1) % 4],
+                        Curve::NurbsCurve(cone_surfs[q].curve_v(apex_row)),
+                    )
+                });
+                let seams: [Edge; 4] = std::array::from_fn(|q| {
+                    let (vf, vb) = if need_ring_fwd {
+                        (&v_apex[q], &v_ring[q])
+                    } else {
+                        (&v_ring[q], &v_apex[q])
+                    };
+                    Edge::new(vf, vb, Curve::NurbsCurve(cone_surfs[q].curve_u(0)))
+                });
+                for q in 0..4 {
+                    let qn = (q + 1) % 4;
+                    let wire = if need_ring_fwd {
+                        Wire::from(vec![
+                            seams[q].clone(),
+                            ring_edges[q].clone(),
+                            seams[qn].inverse(),
+                            apex_ring[q].inverse(),
+                        ])
+                    } else {
+                        Wire::from(vec![
+                            seams[q].clone(),
+                            apex_ring[q].clone(),
+                            seams[qn].inverse(),
+                            ring_edges[q].inverse(),
+                        ])
+                    };
+                    let face = Face::try_new(vec![wire], cone_surfs[q].clone()).map_err(|_| {
+                        FilletError::GeometryFailed {
+                            context: "build cone quadrant face",
+                        }
+                    })?;
+                    new_faces.push(face);
+                }
+                // Close the micro apex circle with a pole-free planar disk.
+                let disk_outward = if need_ring_fwd { 1.0 } else { -1.0 };
+                let disk_surf =
+                    build_exact_planar_disk_patch(axis, apex_pt.0, apex_pt.1, disk_outward);
+                let disk_wire = if need_ring_fwd {
+                    Wire::from(vec![
+                        apex_ring[0].clone(),
+                        apex_ring[1].clone(),
+                        apex_ring[2].clone(),
+                        apex_ring[3].clone(),
+                    ])
+                } else {
+                    Wire::from(vec![
+                        apex_ring[3].inverse(),
+                        apex_ring[2].inverse(),
+                        apex_ring[1].inverse(),
+                        apex_ring[0].inverse(),
+                    ])
+                };
+                let disk_face = Face::try_new(vec![disk_wire], disk_surf).map_err(|_| {
+                    FilletError::GeometryFailed {
+                        context: "build cone micro-apex disk face",
+                    }
+                })?;
+                new_faces.push(disk_face);
+                Ok(())
+            }
+        }
+    };
+
+    build_pole_side(&m1, c1, far1, !ring1_used_fwd_in_chamfer, &v1, &ring1_edges)?;
+    build_pole_side(&m2, c2, far2, !ring2_used_fwd_in_chamfer, &v2, &ring2_edges)?;
+
+    *shell = new_faces.into();
+    let _ = (
+        ShellCondition::Closed,
+        build_revolution_surface_from_profile,
+        build_conical_frustum_surface,
+        MeridianProfile::build_trimmed_half_surface,
+    );
     Ok(())
 }
 

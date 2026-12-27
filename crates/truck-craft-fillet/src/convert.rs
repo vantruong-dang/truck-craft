@@ -129,10 +129,17 @@ pub(super) fn convert_shell_in<C: FilletableCurve, S: FilletableSurface>(
     shell: &truck_craft_topology::Shell<Point3, C, S>,
     edges: &[truck_craft_topology::Edge<Point3, C>],
 ) -> std::result::Result<ConvertedShell<C, S>, FilletError> {
-    // Collect endpoint pairs for requested edges (front, back).
-    let edge_endpoints: Vec<(Point3, Point3)> = edges
+    // Collect endpoint and midpoint signatures for requested edges so distinct
+    // curved arcs sharing endpoints (e.g. two semicircular rim edges) match
+    // unambiguously.
+    let edge_signatures: Vec<(Point3, Point3, Point3)> = edges
         .iter()
-        .map(|e| (e.absolute_front().point(), e.absolute_back().point()))
+        .map(|e| {
+            let curve = e.curve();
+            let (t0, t1) = curve.range_tuple();
+            let mid = curve.evaluate(0.5 * (t0 + t1));
+            (e.absolute_front().point(), mid, e.absolute_back().point())
+        })
         .collect();
 
     let originals = RefCell::new(Originals {
@@ -163,17 +170,24 @@ pub(super) fn convert_shell_in<C: FilletableCurve, S: FilletableSurface>(
             context: "failed to convert shell curves or surfaces to NURBS",
         })?;
 
-    // Match external edges to internal edges by endpoint positions.
-    let internal_edge_ids: Vec<types::EdgeId> = edge_endpoints
+    // Match external edges to internal edges by endpoints and curve midpoint.
+    let internal_edge_ids: Vec<types::EdgeId> = edge_signatures
         .iter()
-        .map(|(ext_front, ext_back)| {
+        .map(|(ext_front, ext_mid, ext_back)| {
             internal_shell
                 .edge_iter()
                 .find(|ie| {
                     let f = ie.absolute_front().point();
                     let b = ie.absolute_back().point();
-                    (f.near(ext_front) && b.near(ext_back))
-                        || (f.near(ext_back) && b.near(ext_front))
+                    let endpoints_match = (f.near(ext_front) && b.near(ext_back))
+                        || (f.near(ext_back) && b.near(ext_front));
+                    if !endpoints_match {
+                        return false;
+                    }
+                    let c = ie.curve();
+                    let (t0, t1) = c.range_tuple();
+                    let m = c.evaluate(0.5 * (t0 + t1));
+                    m.near(ext_mid)
                 })
                 .map(|ie| ie.id())
                 .ok_or(FilletError::EdgeNotFound)

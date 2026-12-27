@@ -136,6 +136,9 @@ pub fn chamfer_shell(
 
     if per_vertex.values().any(|&count| count >= 3) {
         corner::chamfer_corner_clusters(shell, edge_ids, spec)?;
+    } else if analytic::try_chamfer_coaxial_rim_loop(shell, edge_ids, spec)? {
+        // Coaxial circular rim loop (2+ arc edges forming a full 360-degree rim)
+        // was chamfered analytically in one closed revolution surgery.
     } else if edge_ids.len() == 1 {
         analytic::chamfer_single_edge(shell, edge_ids[0], spec)?;
     } else {
