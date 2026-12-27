@@ -126,7 +126,24 @@ mod multi_sweep;
 pub mod primitive;
 /// Planar profile normalization and solid construction from profiles.
 pub mod profile;
+#[path = "sweep.rs"]
 mod sweep;
+/// General RMF path sweep with analytic surface preservation and corner modes.
+#[path = "sweep/mod.rs"]
+pub mod sweep_path;
+pub use sweep_path::{
+    CornerMode, ModelingError, RmfFrame, SweepOptions, compute_double_reflection_frames,
+    sweep_profile_along_path,
+};
+/// N-sided boundary wire surface fill via exact compatible Coons patches.
+pub mod fill;
+pub use fill::fill_boundary_wire;
+/// General multi-section loft supporting wire-to-wire and corner-to-side transitions.
+pub mod loft;
+pub use loft::{LoftOptions, LoftSection, loft_sections};
+/// Analytical swept-volume envelope construction for linear and planar-arc motions.
+pub mod swept;
+pub use swept::{sweep_solid_linear, sweep_solid_planar_arc};
 mod topo_impls;
 
 #[cfg(feature = "fillet")]
