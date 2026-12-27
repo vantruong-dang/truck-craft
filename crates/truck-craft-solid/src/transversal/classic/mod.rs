@@ -443,7 +443,10 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
             });
             make_loops_stores(poly_shell0.as_ref(), poly_shell1.as_ref())?
         }
-        None => return None,
+        None => {
+            eprintln!("DBG3 loops store none");
+            return None;
+        }
     };
     let loops_store::LoopsStoreQuadruple {
         geom_loops_store0: mut loops_store0,
@@ -457,6 +460,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         loops_store1.clear_status();
     }
     let cls0 = divide_face::divide_faces(shell0, &loops_store0, tol, geometric_only);
+    eprintln!("DBG3 cls0 {} cls1 {}", cls0.is_some(), divide_face::divide_faces(shell1, &loops_store1, tol, geometric_only).is_some());
     let mut cls0 = cls0?;
     let cls1 = divide_face::divide_faces(shell1, &loops_store1, tol, geometric_only);
     let mut cls1 = cls1?;
@@ -1056,6 +1060,7 @@ fn process_one_pair_with_retry<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }
     let retry = process_one_pair_of_shells_classified(shell0, shell1, tol, keep_and, true)
         .map(|shell| split_singular_vertices(&shell).unwrap_or(shell));
+    eprintln!("DBG2 part {} retry {}", part.is_some(), retry.is_some());
     let part = match part {
         Some(part) => part,
         None => match retry.as_ref() {

@@ -1569,6 +1569,9 @@ where
                 _ => None,
             }
         };
+        if analytic.is_none() && !analytic_disabled {
+            eprintln!("DBG4 analytic none pair ({face_index0},{face_index1}) canon {:?} {:?} trims {} {}", canonical0[face_index0].is_some(), canonical1[face_index1].is_some(), trims0[face_index0].is_some(), trims1[face_index1].is_some());
+        }
         let (is_analytic, curves, singular_points) = if let Some(ssi) = analytic {
             (true, ssi.curves, ssi.singular_points)
         } else {
