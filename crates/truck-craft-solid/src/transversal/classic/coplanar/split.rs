@@ -108,14 +108,15 @@ pub(super) fn split_points<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 })
                 .collect()
         };
+        let corner_tol = (tol * 100.0).max(TOLERANCE * 10.0);
         for corner in corners(edges1, &b) {
             let flat = frame.flat(corner);
             for (ia, _, fa) in &a {
                 if fa
                     .windows(2)
-                    .any(|s| segment_distance(flat, s[0], s[1]) < tol)
+                    .any(|s| segment_distance(flat, s[0], s[1]) < corner_tol)
                 {
-                    note_split(&mut splits0, *ia, &edges0[*ia], corner, tol);
+                    note_split(&mut splits0, *ia, &edges0[*ia], corner, corner_tol);
                 }
             }
         }
@@ -124,9 +125,9 @@ pub(super) fn split_points<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             for (ib, _, fb) in &b {
                 if fb
                     .windows(2)
-                    .any(|s| segment_distance(flat, s[0], s[1]) < tol)
+                    .any(|s| segment_distance(flat, s[0], s[1]) < corner_tol)
                 {
-                    note_split(&mut splits1, *ib, &edges1[*ib], corner, tol);
+                    note_split(&mut splits1, *ib, &edges1[*ib], corner, corner_tol);
                 }
             }
         }

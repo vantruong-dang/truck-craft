@@ -341,6 +341,43 @@ fn offset_recognized_carrier(source: &ModelSurface, distance: f64) -> OffsetResu
                 ))
             }
         }
+    } else if let Some((center, axis, major, minor, sign)) = detect_toroidal_patch(source)? {
+        let new_minor = minor + sign * distance;
+        if !new_minor.is_finite() || new_minor <= TOLERANCE {
+            return Ok(CarrierOutcome::Vanished);
+        }
+        if new_minor >= major - TOLERANCE {
+            return Err(OffsetError::SelfIntersectingOffset);
+        }
+        let reference = if axis.x.abs() < 0.9 {
+            Vector3::unit_x()
+        } else {
+            Vector3::unit_y()
+        };
+        let x = axis.cross(reference).normalize();
+        let y = axis.cross(x).normalize();
+        let transform = Matrix4::from_cols(
+            x.extend(0.0),
+            y.extend(0.0),
+            axis.extend(0.0),
+            center.to_homogeneous(),
+        );
+        let mut processor =
+            Processor::with_transform(Torus::new(Point3::origin(), major, new_minor), transform);
+        if sign < 0.0 {
+            processor.invert();
+        }
+        let surface = ModelSurface::ToroidalSurface(processor);
+        Ok(target_outcome(
+            surface.clone(),
+            Constraint::Torus {
+                center,
+                axis,
+                major,
+                minor: new_minor,
+            },
+            OffsetSurface::Analytic(surface),
+        ))
     } else if let Some(sphere) = detect_spherical_patch(source)? {
         let (center, radius, sign) = sphere;
         let new_radius = radius + sign * distance;
@@ -372,6 +409,93 @@ fn offset_recognized_carrier(source: &ModelSurface, distance: f64) -> OffsetResu
             OffsetSurface::Nurbs(fitted),
         ))
     }
+}
+
+type ToroidalPatch = (Point3, Vector3, f64, f64, f64);
+
+fn detect_toroidal_patch(surface: &ModelSurface) -> OffsetResult<Option<ToroidalPatch>> {
+    let ModelSurface::RevolutionSurface(proc) = surface else {
+        return Ok(None);
+    };
+    let rev = proc.entity();
+    let xform = *proc.transform();
+    let curve = rev.entity_curve();
+    let (t0, t1) = curve.range_tuple();
+    if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= TOLERANCE {
+        return Ok(None);
+    }
+    let axis_origin = xform.transform_point(rev.origin());
+    let axis_vec = xform.transform_vector(rev.axis());
+    if !axis_vec.magnitude().is_finite() || axis_vec.magnitude() <= TOLERANCE {
+        return Ok(None);
+    }
+    let axis = axis_vec.normalize();
+    let pts: Vec<Point3> = (0..=8)
+        .map(|k| {
+            let t = t0 + (t1 - t0) * (k as f64 / 8.0);
+            xform.transform_point(curve.evaluate(t))
+        })
+        .collect();
+    let p0 = pts[0];
+    let p_mid = pts[4];
+    let p_end = pts[8];
+    let v0 = p_mid - p0;
+    let v1 = p_end - p0;
+    let normal = v0.cross(v1);
+    let det_normal = normal.magnitude2();
+    let bounds: BoundingBox<Point3> = pts.iter().copied().collect();
+    let scale = bounds.diameter().max(1.0);
+    if !det_normal.is_finite() || det_normal <= 1.0e-20 * scale.powi(4) {
+        return Ok(None);
+    }
+    let a2 = v0.magnitude2();
+    let ab = v0.dot(v1);
+    let b2 = v1.magnitude2();
+    let alpha = b2 * (a2 - ab) / (2.0 * det_normal);
+    let beta = a2 * (b2 - ab) / (2.0 * det_normal);
+    let circle_center = p0 + v0 * alpha + v1 * beta;
+    let minor = circle_center.distance(p0);
+    if !minor.is_finite() || minor <= TOLERANCE {
+        return Ok(None);
+    }
+    let plane_normal = normal / normal.magnitude();
+    let tol = 1.0e-6 * scale;
+    // All profile points must lie on the circle in the meridian plane.
+    if pts.iter().any(|&p| {
+        let offset = p - circle_center;
+        (offset.magnitude() - minor).abs() > tol || offset.dot(plane_normal).abs() > tol
+    }) {
+        return Ok(None);
+    }
+    // The meridian plane must contain the revolution axis.
+    if axis.dot(plane_normal).abs() > 1.0e-6
+        || (circle_center - axis_origin).dot(plane_normal).abs() > tol
+    {
+        return Ok(None);
+    }
+    let axial = (circle_center - axis_origin).dot(axis);
+    let center = axis_origin + axis * axial;
+    let major = circle_center.distance(center);
+    if !major.is_finite() || major <= TOLERANCE {
+        return Ok(None);
+    }
+    let (sample, surf_normal) = sample_surface(surface)?;
+    let offset = sample - center;
+    let radial = offset - axis * offset.dot(axis);
+    if radial.magnitude() <= TOLERANCE {
+        return Ok(None);
+    }
+    let major_point = center + radial.normalize() * major;
+    let tube = sample - major_point;
+    if tube.magnitude() <= TOLERANCE {
+        return Ok(None);
+    }
+    let sign = if surf_normal.dot(tube.normalize()) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    Ok(Some((center, axis, major, minor, sign)))
 }
 
 fn detect_spherical_patch(surface: &ModelSurface) -> OffsetResult<Option<(Point3, f64, f64)>> {
@@ -1173,10 +1297,10 @@ fn exact_circle_arc_from_samples(points: &[Point3], scale: f64) -> Option<ModelC
     }
     let start = points[0];
     let end = *points.last()?;
-    let middle = points[points.len() / 2];
     if start.distance(end) <= TOLERANCE {
-        return None;
+        return exact_full_circle_from_samples(points, scale);
     }
+    let middle = points[points.len() / 2];
     let v0 = middle - start;
     let v1 = end - start;
     let normal = v0.cross(v1);
@@ -1230,6 +1354,56 @@ fn exact_circle_arc_from_samples(points: &[Point3], scale: f64) -> Option<ModelC
     let (curve_start, curve_mid) = (curve.evaluate(0.0), curve.evaluate(0.5));
     if curve_start.distance(start) <= tolerance * 32.0
         && curve_mid.distance(middle) <= tolerance * 32.0
+    {
+        Some(curve)
+    } else {
+        None
+    }
+}
+
+fn exact_full_circle_from_samples(points: &[Point3], scale: f64) -> Option<ModelCurve> {
+    if points.len() < 5 {
+        return None;
+    }
+    let start = points[0];
+    let third = points[points.len() / 3];
+    let two_thirds = points[(2 * points.len()) / 3];
+    let v0 = third - start;
+    let v1 = two_thirds - start;
+    let normal = v0.cross(v1);
+    let det_normal = normal.magnitude2();
+    if !det_normal.is_finite() || det_normal <= 1.0e-24 * scale.max(1.0).powi(4) {
+        return None;
+    }
+    let a2 = v0.magnitude2();
+    let ab = v0.dot(v1);
+    let b2 = v1.magnitude2();
+    let alpha = b2 * (a2 - ab) / (2.0 * det_normal);
+    let beta = a2 * (b2 - ab) / (2.0 * det_normal);
+    let center = start + v0 * alpha + v1 * beta;
+    let radius = center.distance(start);
+    if !radius.is_finite() || radius <= TOLERANCE {
+        return None;
+    }
+    let tolerance = 1.0e-8 * scale.max(1.0);
+    let axis = normal / normal.magnitude();
+    if points.iter().any(|point| {
+        let offset = *point - center;
+        (offset.magnitude() - radius).abs() > tolerance || offset.dot(axis).abs() > tolerance
+    }) {
+        return None;
+    }
+    let u = (start - center) / radius;
+    let mut v = axis.cross(u);
+    let third_angle = (third - center).dot(v).atan2((third - center).dot(u));
+    if third_angle < 0.0 {
+        v = -v;
+    }
+    let curve =
+        truck_craft_modeling::ellipse_arc(center, u, v, radius, radius, 0.0, std::f64::consts::TAU);
+    let middle = points[points.len() / 2];
+    if curve.evaluate(0.0).distance(start) <= tolerance * 32.0
+        && curve.evaluate(0.5).distance(middle) <= tolerance * 32.0
     {
         Some(curve)
     } else {
@@ -1658,7 +1832,7 @@ pub fn offset_solid(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
         return Err(OffsetError::TopologyCollapsed);
     }
     if vanished.iter().any(|flag| *flag) {
-        return collapse_vanished_offset_solid(&faces, &targets, &vanished, scale);
+        return collapse_vanished_offset_solid(&faces, &constraints, &targets, &vanished, scale);
     }
     let optional = vec![false; faces.len()];
     let layer = build_layer(&faces, constraints, optional, scale)?;
@@ -1681,18 +1855,459 @@ pub fn offset_solid(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
 
 fn collapse_vanished_offset_solid(
     faces: &[MFace],
+    constraints: &[Option<Constraint>],
     targets: &[Option<ModelSurface>],
     vanished: &[bool],
     scale: f64,
 ) -> OffsetResult<MSolid> {
     let open_set: HashMap<FaceId<ModelSurface>, ()> = HashMap::default();
-    let clips = pre_check_planar_targets(faces, &open_set, targets, vanished, false)?;
-    let polyhedron = build_convex_polyhedron(&clips, scale)?;
-    let shell = MShell::from(polyhedron.faces);
-    if shell.shell_condition() != ShellCondition::Closed {
+    match pre_check_planar_targets(faces, &open_set, targets, vanished, false) {
+        Ok(clips) => {
+            let polyhedron = build_convex_polyhedron(&clips, scale)?;
+            let shell = MShell::from(polyhedron.faces);
+            if shell.shell_condition() != ShellCondition::Closed {
+                return Err(OffsetError::InvalidOutput("collapsed shell is not closed"));
+            }
+            let result = MSolid::try_new(vec![shell])
+                .map_err(|_| OffsetError::InvalidOutput("collapsed solid is invalid"))?;
+            validate_output_solid(&result, scale, None)?;
+            Ok(result)
+        }
+        Err(OffsetError::UnsupportedSurface) => {
+            collapse_general_vanished_solid(faces, constraints, targets, vanished, scale)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VanishedProjector {
+    Point(Point3),
+    Axis {
+        origin: Point3,
+        axis: Vector3,
+    },
+    Circle {
+        center: Point3,
+        axis: Vector3,
+        major_radius: f64,
+    },
+}
+
+impl VanishedProjector {
+    fn project(self, point: Point3) -> Option<Point3> {
+        match self {
+            Self::Point(center) => Some(center),
+            Self::Axis { origin, axis } => Some(origin + axis * (point - origin).dot(axis)),
+            Self::Circle {
+                center,
+                axis,
+                major_radius,
+            } => {
+                let delta = point - center;
+                let radial = delta - axis * delta.dot(axis);
+                let length = radial.magnitude();
+                (length.is_finite() && length > TOLERANCE)
+                    .then(|| center + (radial / length) * major_radius)
+            }
+        }
+    }
+}
+
+fn vanished_projector(surface: &ModelSurface) -> OffsetResult<VanishedProjector> {
+    if let Some(canonical) = CanonicalSurface::recognize(surface) {
+        match canonical {
+            CanonicalSurface::Sphere(sphere) => Ok(VanishedProjector::Point(sphere.center())),
+            CanonicalSurface::Cone(cone) => Ok(VanishedProjector::Point(cone.apex())),
+            CanonicalSurface::Cylinder(cylinder) => Ok(VanishedProjector::Axis {
+                origin: cylinder.origin(),
+                axis: cylinder.axis().normalize(),
+            }),
+            CanonicalSurface::Torus(torus) => Ok(VanishedProjector::Circle {
+                center: torus.center(),
+                axis: torus.axis().normalize(),
+                major_radius: torus.major_radius(),
+            }),
+            CanonicalSurface::Plane(_) => Err(OffsetError::TopologyCollapsed),
+        }
+    } else if let Some((center, axis, major_radius, _, _)) = detect_toroidal_patch(surface)? {
+        Ok(VanishedProjector::Circle {
+            center,
+            axis,
+            major_radius,
+        })
+    } else if let Some((center, _, _)) = detect_spherical_patch(surface)? {
+        Ok(VanishedProjector::Point(center))
+    } else {
+        Err(OffsetError::TopologyCollapsed)
+    }
+}
+
+fn uf_find(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        let next = parent[index];
+        parent[index] = parent[next];
+        index = next;
+    }
+    index
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra;
+        } else {
+            parent[ra] = rb;
+        }
+    }
+}
+
+fn curve_midpoint_and_tangent(curve: &ModelCurve) -> OffsetResult<(Point3, Vector3)> {
+    let (t0, t1) = curve.range_tuple();
+    if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= f64::EPSILON {
+        return Err(OffsetError::UnsupportedSurface);
+    }
+    let mid_t = 0.5 * (t0 + t1);
+    let mid = curve.evaluate(mid_t);
+    let tangent = curve.derivative(mid_t);
+    Ok((mid, tangent))
+}
+
+/// Collapses vanished analytic faces on a general (possibly curved) solid by
+/// unifying vertices along each vanished face's medial axis and stitching the
+/// surviving neighbor surfaces directly along their intersection edges.
+fn collapse_general_vanished_solid(
+    faces: &[MFace],
+    constraints: &[Option<Constraint>],
+    targets: &[Option<ModelSurface>],
+    vanished: &[bool],
+    scale: f64,
+) -> OffsetResult<MSolid> {
+    let collapse_tol = (1.0e-5 * scale.max(1.0)).max(TOLERANCE * 100.0);
+    let mut projectors: Vec<Option<VanishedProjector>> = vec![None; faces.len()];
+    for (face_idx, face) in faces.iter().enumerate() {
+        if vanished[face_idx] {
+            projectors[face_idx] = Some(vanished_projector(&face.surface())?);
+        }
+    }
+
+    // Collect all vertices deterministically in face/wire traversal order.
+    let mut vertex_list: Vec<Vertex<Point3>> = Vec::new();
+    let mut vertex_lookup: HashMap<VertexId<Point3>, usize> = HashMap::default();
+    for face in faces {
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                for vertex in [edge.front(), edge.back()] {
+                    vertex_lookup.entry(vertex.id()).or_insert_with(|| {
+                        let idx = vertex_list.len();
+                        vertex_list.push(vertex.clone());
+                        idx
+                    });
+                }
+            }
+        }
+    }
+
+    let mut parent: Vec<usize> = (0..vertex_list.len()).collect();
+    for (face_idx, face) in faces.iter().enumerate() {
+        let Some(projector) = projectors[face_idx] else {
+            continue;
+        };
+        let mut face_vertices: Vec<usize> = Vec::new();
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                for vertex in [edge.front(), edge.back()] {
+                    if let Some(&idx) = vertex_lookup.get(&vertex.id())
+                        && !face_vertices.contains(&idx)
+                    {
+                        face_vertices.push(idx);
+                    }
+                }
+            }
+        }
+        let projected: Vec<Option<Point3>> = face_vertices
+            .iter()
+            .map(|&idx| projector.project(vertex_list[idx].point()))
+            .collect();
+        for a in 0..face_vertices.len() {
+            let Some(pa) = projected[a] else {
+                continue;
+            };
+            for b in (a + 1)..face_vertices.len() {
+                let Some(pb) = projected[b] else {
+                    continue;
+                };
+                if pa.distance(pb) <= collapse_tol {
+                    uf_union(&mut parent, face_vertices[a], face_vertices[b]);
+                }
+            }
+        }
+    }
+
+    // Compress all union-find roots.
+    let roots: Vec<usize> = (0..vertex_list.len())
+        .map(|idx| uf_find(&mut parent, idx))
+        .collect();
+
+    // Gather surviving-face incidence and original vertex positions per root.
+    let mut root_faces: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let mut root_vertices: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (face_idx, face) in faces.iter().enumerate() {
+        if vanished[face_idx] {
+            continue;
+        }
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                for vertex in [edge.front(), edge.back()] {
+                    if let Some(&idx) = vertex_lookup.get(&vertex.id()) {
+                        let root = roots[idx];
+                        let f_list = root_faces.entry(root).or_default();
+                        if !f_list.contains(&face_idx) {
+                            f_list.push(face_idx);
+                        }
+                        let v_list = root_vertices.entry(root).or_default();
+                        if !v_list.contains(&idx) {
+                            v_list.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let optional = vec![false; faces.len()];
+    let mut mapped_vertices: HashMap<usize, Vertex<Point3>> = HashMap::default();
+    for (&root, f_list) in &root_faces {
+        let v_list = root_vertices
+            .get(&root)
+            .ok_or(OffsetError::TopologyCollapsed)?;
+        let sum = v_list.iter().fold(Vector3::zero(), |acc, &idx| {
+            acc + vertex_list[idx].point().to_vec()
+        });
+        let guess = Point3::from_vec(sum / v_list.len() as f64);
+        let active = gather_constraints(f_list, constraints, &optional, true);
+        let solved = solve_point(&active, guess, scale)?;
+        mapped_vertices.insert(root, Vertex::new(solved));
+    }
+
+    let (edge_records, _) = collect_edge_records(faces);
+    let mut collapsed_edges: HashMap<EdgeId<ModelCurve>, ()> = HashMap::default();
+    let mut mapped_edges: HashMap<EdgeId<ModelCurve>, (bool, MEdge)> = HashMap::default();
+
+    struct BoundaryStub {
+        record_idx: usize,
+        u: usize,
+        w: usize,
+        surv_faces: Vec<usize>,
+        proj_mid: Option<Point3>,
+        tangent: Vector3,
+    }
+    let mut stubs: Vec<BoundaryStub> = Vec::new();
+
+    for (record_idx, record) in edge_records.iter().enumerate() {
+        let surv_faces: Vec<usize> = record
+            .faces
+            .iter()
+            .copied()
+            .filter(|&fi| !vanished[fi])
+            .collect();
+        if surv_faces.is_empty() {
+            continue;
+        }
+        let van_faces: Vec<usize> = record
+            .faces
+            .iter()
+            .copied()
+            .filter(|&fi| vanished[fi])
+            .collect();
+        let edge = &record.canonical;
+        let &u_orig = vertex_lookup
+            .get(&edge.front().id())
+            .ok_or(OffsetError::InvalidOutput("edge front vertex missing"))?;
+        let &w_orig = vertex_lookup
+            .get(&edge.back().id())
+            .ok_or(OffsetError::InvalidOutput("edge back vertex missing"))?;
+        let u = roots[u_orig];
+        let w = roots[w_orig];
+
+        let ordered_curve = edge.oriented_curve();
+        let (mid, tangent) = curve_midpoint_and_tangent(&ordered_curve)?;
+
+        // Check whether this edge collapsed to a single point.
+        if u == w {
+            if u_orig != w_orig {
+                collapsed_edges.insert(edge.id(), ());
+                continue;
+            }
+            // Originally closed edge: check whether it collapsed under an adjacent vanished face.
+            let closed_collapsed = van_faces.iter().any(|&fi| {
+                projectors[fi].is_some_and(|proj| {
+                    matches!(
+                        (proj.project(edge.front().point()), proj.project(mid)),
+                        (Some(pf), Some(pm)) if pf.distance(pm) <= collapse_tol
+                    )
+                })
+            });
+            if closed_collapsed {
+                collapsed_edges.insert(edge.id(), ());
+                continue;
+            }
+        }
+
+        if van_faces.is_empty() {
+            let active = gather_constraints(&surv_faces, constraints, &optional, true);
+            let start_v = mapped_vertices
+                .get(&u)
+                .ok_or(OffsetError::InvalidOutput("mapped start vertex missing"))?;
+            let end_v = mapped_vertices
+                .get(&w)
+                .ok_or(OffsetError::InvalidOutput("mapped end vertex missing"))?;
+            let mapped_curve = map_edge_curve(
+                &ordered_curve,
+                &active,
+                start_v.point(),
+                end_v.point(),
+                scale,
+            )?;
+            let mapped_edge = Edge::new_unchecked(start_v, end_v, mapped_curve);
+            mapped_edges.insert(edge.id(), (record.orientation, mapped_edge));
+        } else {
+            let proj_mid = van_faces
+                .iter()
+                .find_map(|&fi| projectors[fi].and_then(|proj| proj.project(mid)));
+            stubs.push(BoundaryStub {
+                record_idx,
+                u,
+                w,
+                surv_faces,
+                proj_mid,
+                tangent,
+            });
+        }
+    }
+
+    // Pair surviving boundary edges across vanished faces to stitch surviving neighbors directly.
+    let mut paired = vec![false; stubs.len()];
+    for i in 0..stubs.len() {
+        if paired[i] {
+            continue;
+        }
+        let key_i = (stubs[i].u.min(stubs[i].w), stubs[i].u.max(stubs[i].w));
+        let mut best_match: Option<(usize, f64)> = None;
+        for j in (i + 1)..stubs.len() {
+            if paired[j] {
+                continue;
+            }
+            let key_j = (stubs[j].u.min(stubs[j].w), stubs[j].u.max(stubs[j].w));
+            if key_i != key_j {
+                continue;
+            }
+            let dist = match (stubs[i].proj_mid, stubs[j].proj_mid) {
+                (Some(pi), Some(pj)) => pi.distance(pj),
+                _ => 0.0,
+            };
+            if best_match.is_none_or(|(_, best_dist)| dist < best_dist) {
+                best_match = Some((j, dist));
+            }
+        }
+        let Some((j, dist)) = best_match else {
+            return Err(OffsetError::TopologyCollapsed);
+        };
+        if stubs[i].proj_mid.is_some() && stubs[j].proj_mid.is_some() && dist > collapse_tol * 16.0
+        {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+        paired[i] = true;
+        paired[j] = true;
+
+        let mut combined_faces = stubs[i].surv_faces.clone();
+        for &fi in &stubs[j].surv_faces {
+            if !combined_faces.contains(&fi) {
+                combined_faces.push(fi);
+            }
+        }
+        combined_faces.sort_unstable();
+        let active = gather_constraints(&combined_faces, constraints, &optional, true);
+
+        let rec_i = &edge_records[stubs[i].record_idx];
+        let rec_j = &edge_records[stubs[j].record_idx];
+        let start_v = mapped_vertices
+            .get(&stubs[i].u)
+            .ok_or(OffsetError::InvalidOutput("mapped stitch start missing"))?;
+        let end_v = mapped_vertices
+            .get(&stubs[i].w)
+            .ok_or(OffsetError::InvalidOutput("mapped stitch end missing"))?;
+        let guide_curve = rec_i.canonical.oriented_curve();
+        let mapped_curve =
+            map_edge_curve(&guide_curve, &active, start_v.point(), end_v.point(), scale)?;
+        let shared_edge = Edge::new_unchecked(start_v, end_v, mapped_curve);
+
+        mapped_edges.insert(
+            rec_i.canonical.id(),
+            (rec_i.orientation, shared_edge.clone()),
+        );
+        let same_dir = if stubs[i].u != stubs[i].w {
+            stubs[j].u == stubs[i].u && stubs[j].w == stubs[i].w
+        } else {
+            stubs[i].tangent.dot(stubs[j].tangent) >= 0.0
+        };
+        let j_orientation = if same_dir {
+            rec_j.orientation
+        } else {
+            !rec_j.orientation
+        };
+        mapped_edges.insert(rec_j.canonical.id(), (j_orientation, shared_edge));
+    }
+
+    // Rebuild all surviving faces with collapsed edges removed and stitched edges shared.
+    let mut new_faces: Vec<MFace> = Vec::with_capacity(faces.len());
+    for (face_idx, face) in faces.iter().enumerate() {
+        if vanished[face_idx] {
+            continue;
+        }
+        let target_surface = targets
+            .get(face_idx)
+            .and_then(|s| s.as_ref())
+            .ok_or(OffsetError::TopologyCollapsed)?;
+        let mut wires: Vec<MWire> = Vec::new();
+        for wire in face.absolute_boundaries() {
+            let mut new_edges: Vec<MEdge> = Vec::with_capacity(wire.len());
+            for edge in wire.iter() {
+                if collapsed_edges.contains_key(&edge.id()) {
+                    continue;
+                }
+                let (stored_orientation, mapped) = mapped_edges
+                    .get(&edge.id())
+                    .ok_or(OffsetError::InvalidOutput("collapsed edge missing"))?;
+                new_edges.push(if edge.orientation() == *stored_orientation {
+                    mapped.clone()
+                } else {
+                    mapped.inverse()
+                });
+            }
+            if !new_edges.is_empty() {
+                wires.push(MWire::from(new_edges));
+            }
+        }
+        if wires.is_empty() {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+        let mut built = Face::new_unchecked(wires, target_surface.clone());
+        if !face.orientation() {
+            built.invert();
+        }
+        new_faces.push(built);
+    }
+
+    let new_shell = MShell::from(new_faces);
+    if new_shell.shell_condition() != ShellCondition::Closed {
         return Err(OffsetError::InvalidOutput("collapsed shell is not closed"));
     }
-    let result = MSolid::try_new(vec![shell])
+    let result = MSolid::try_new(vec![new_shell])
         .map_err(|_| OffsetError::InvalidOutput("collapsed solid is invalid"))?;
     validate_output_solid(&result, scale, None)?;
     Ok(result)

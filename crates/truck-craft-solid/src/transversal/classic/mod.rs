@@ -374,8 +374,10 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     };
     let has_curved_overlap = !curved.skip_pairs.is_empty();
     let flat = imprinted.is_some() || has_curved_overlap;
-    let skip_polygon_shells =
-        !flat && !has_curved_overlap && loops_store::can_skip_polygon_shells(shell0, shell1, tol);
+    let all_planar = loops_store::all_planar_shells(shell0, shell1);
+    let skip_polygon_shells = !has_curved_overlap
+        && ((flat && all_planar)
+            || (!flat && loops_store::can_skip_polygon_shells(shell0, shell1, tol)));
     let mut poly_shell0 = (!skip_polygon_shells).then(|| {
         triangulate_with_spans_with_options(
             shell0,
@@ -398,24 +400,58 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         )
         .shell
     });
+    let make_loops_stores =
+        |p0: Option<&Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>>,
+         p1: Option<&Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>>| {
+            loops_store::create_loops_stores(
+                shell0,
+                p0,
+                shell1,
+                p1,
+                loops_store::LoopsStoreRequest {
+                    flat: flat.then_some(layers.coplanar_eps),
+                    boundary_tol: tol,
+                    skip_pairs: &curved.skip_pairs,
+                    synchronize_boundary_splits: geometric_only || flat,
+                },
+            )
+        };
+    let loops_quad = match make_loops_stores(poly_shell0.as_ref(), poly_shell1.as_ref()) {
+        Some(quad) => quad,
+        None if skip_polygon_shells => {
+            poly_shell0.get_or_insert_with(|| {
+                triangulate_with_spans_with_options(
+                    shell0,
+                    TessellationOptions {
+                        tolerance: tol,
+                        repair_collapsed_poles: false,
+                        ..Default::default()
+                    },
+                )
+                .shell
+            });
+            poly_shell1.get_or_insert_with(|| {
+                triangulate_with_spans_with_options(
+                    shell1,
+                    TessellationOptions {
+                        tolerance: tol,
+                        repair_collapsed_poles: false,
+                        ..Default::default()
+                    },
+                )
+                .shell
+            });
+            make_loops_stores(poly_shell0.as_ref(), poly_shell1.as_ref())?
+        }
+        None => return None,
+    };
     let loops_store::LoopsStoreQuadruple {
         geom_loops_store0: mut loops_store0,
         geom_loops_store1: mut loops_store1,
         has_singular,
         needs_sew: loops_need_sew,
         ..
-    } = loops_store::create_loops_stores(
-        shell0,
-        poly_shell0.as_ref(),
-        shell1,
-        poly_shell1.as_ref(),
-        loops_store::LoopsStoreRequest {
-            flat: flat.then_some(layers.coplanar_eps),
-            boundary_tol: tol,
-            skip_pairs: &curved.skip_pairs,
-            synchronize_boundary_splits: geometric_only || flat,
-        },
-    )?;
+    } = loops_quad;
     if geometric_only {
         loops_store0.clear_status();
         loops_store1.clear_status();
@@ -455,8 +491,10 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     let [mut and0, mut or0, unknown0] = cls0.and_or_unknown();
     let [mut and1, mut or1, unknown1] = cls1.and_or_unknown();
     if !unknown0.is_empty() || !unknown1.is_empty() {
-        if poly_shell0.is_none() || poly_shell1.is_none() {
-            poly_shell0.get_or_insert_with(|| {
+        let need_shell0_poly = !unknown1.is_empty();
+        let need_shell1_poly = !unknown0.is_empty();
+        if need_shell0_poly && poly_shell0.is_none() {
+            poly_shell0 = Some(
                 triangulate_with_spans_with_options(
                     shell0,
                     TessellationOptions {
@@ -465,9 +503,11 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                         ..Default::default()
                     },
                 )
-                .shell
-            });
-            poly_shell1.get_or_insert_with(|| {
+                .shell,
+            );
+        }
+        if need_shell1_poly && poly_shell1.is_none() {
+            poly_shell1 = Some(
                 triangulate_with_spans_with_options(
                     shell1,
                     TessellationOptions {
@@ -476,37 +516,73 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                         ..Default::default()
                     },
                 )
-                .shell
-            });
+                .shell,
+            );
         }
-        // SAFETY: the block above fills both polygon shells when either is missing.
-        let poly_shell0 = poly_shell0.as_ref().unwrap();
-        // SAFETY: as above.
-        let poly_shell1 = poly_shell1.as_ref().unwrap();
-        let bounds0 = shell_mesh_bounds(poly_shell0);
-        let bounds1 = shell_mesh_bounds(poly_shell1);
-        let face_bounds0 = face_mesh_bounds(shell0, poly_shell0);
-        let face_bounds1 = face_mesh_bounds(shell1, poly_shell1);
+        let bounds0 = poly_shell0
+            .as_ref()
+            .and_then(shell_mesh_bounds)
+            .or_else(|| {
+                let bb: BoundingBox<Point3> =
+                    shell0.vertex_iter().map(|vertex| vertex.point()).collect();
+                (!bb.is_empty()).then_some(bb)
+            });
+        let bounds1 = poly_shell1
+            .as_ref()
+            .and_then(shell_mesh_bounds)
+            .or_else(|| {
+                let bb: BoundingBox<Point3> =
+                    shell1.vertex_iter().map(|vertex| vertex.point()).collect();
+                (!bb.is_empty()).then_some(bb)
+            });
+        let face_bounds0 = match poly_shell0.as_ref() {
+            Some(poly) => face_mesh_bounds(shell0, poly),
+            None if all_planar => shell0
+                .face_iter()
+                .filter_map(|face| {
+                    let bb: BoundingBox<Point3> = face.vertex_iter().map(|v| v.point()).collect();
+                    (!bb.is_empty()).then_some((face.id(), bb))
+                })
+                .collect(),
+            None => HashMap::default(),
+        };
+        let face_bounds1 = match poly_shell1.as_ref() {
+            Some(poly) => face_mesh_bounds(shell1, poly),
+            None if all_planar => shell1
+                .face_iter()
+                .filter_map(|face| {
+                    let bb: BoundingBox<Point3> = face.vertex_iter().map(|v| v.point()).collect();
+                    (!bb.is_empty()).then_some((face.id(), bb))
+                })
+                .collect(),
+            None => HashMap::default(),
+        };
         // Hybrid classification is on-demand: use the winding-number oracle
         // for coplanar/curved overlaps, singular wires, geometric retries and
         // cases that will need sewing, and keep the fast classic ray path for
         // ordinary Boolean cases.
         let use_hybrid =
             geometric_only || flat || has_curved_overlap || has_singular || loops_need_sew;
-        let meshes0: Option<HashMap<FaceId<S>, PolygonMesh>> = use_hybrid.then(|| {
-            shell0
-                .face_iter()
-                .zip(poly_shell0.face_iter())
-                .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
-                .collect()
-        });
-        let meshes1: Option<HashMap<FaceId<S>, PolygonMesh>> = use_hybrid.then(|| {
-            shell1
-                .face_iter()
-                .zip(poly_shell1.face_iter())
-                .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
-                .collect()
-        });
+        let meshes0: Option<HashMap<FaceId<S>, PolygonMesh>> = use_hybrid
+            .then_some(poly_shell0.as_ref())
+            .flatten()
+            .map(|poly0| {
+                shell0
+                    .face_iter()
+                    .zip(poly0.face_iter())
+                    .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
+                    .collect()
+            });
+        let meshes1: Option<HashMap<FaceId<S>, PolygonMesh>> = use_hybrid
+            .then_some(poly_shell1.as_ref())
+            .flatten()
+            .map(|poly1| {
+                shell1
+                    .face_iter()
+                    .zip(poly1.face_iter())
+                    .filter_map(|(face, poly)| Some((face.id(), poly.surface()?)))
+                    .collect()
+            });
         let probe = |face: &Face<Point3, C, S>| -> Point3 {
             let from_mesh = || {
                 let mesh = meshes0
@@ -558,9 +634,14 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         let inverted = |poly: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>| -> isize {
             isize::from(poly.to_polygon().volume() < 0.0)
         };
-        let (shift0, shift1) = (inverted(poly_shell0), inverted(poly_shell1));
-        let winding0 = use_hybrid.then(|| winding_mesh_of(poly_shell0)).flatten();
-        let winding1 = use_hybrid.then(|| winding_mesh_of(poly_shell1)).flatten();
+        let shift0 = poly_shell0.as_ref().map_or(0, inverted);
+        let shift1 = poly_shell1.as_ref().map_or(0, inverted);
+        let winding0 = use_hybrid
+            .then(|| poly_shell0.as_ref().and_then(winding_mesh_of))
+            .flatten();
+        let winding1 = use_hybrid
+            .then(|| poly_shell1.as_ref().and_then(winding_mesh_of))
+            .flatten();
         let classifier_extent = bounds0
             .as_ref()
             .map(|bounds| bounds.diameter())
@@ -578,18 +659,28 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
             let need_probes0: Vec<_> = unknown0_faces
                 .iter()
                 .filter(|face| {
-                    meshes0
-                        .as_ref()
-                        .is_some_and(|meshes| !meshes.contains_key(&face.id()))
+                    let disjoint = face_bounds0
+                        .get(&face.id())
+                        .zip(bounds1.as_ref())
+                        .is_some_and(|(fb, ob)| bounds_disjoint(fb, ob, tol));
+                    !disjoint
+                        && meshes0
+                            .as_ref()
+                            .is_none_or(|meshes| !meshes.contains_key(&face.id()))
                 })
                 .cloned()
                 .collect();
             let need_probes1: Vec<_> = unknown1_faces
                 .iter()
                 .filter(|face| {
-                    meshes1
-                        .as_ref()
-                        .is_some_and(|meshes| !meshes.contains_key(&face.id()))
+                    let disjoint = face_bounds1
+                        .get(&face.id())
+                        .zip(bounds0.as_ref())
+                        .is_some_and(|(fb, ob)| bounds_disjoint(fb, ob, tol));
+                    !disjoint
+                        && meshes1
+                            .as_ref()
+                            .is_none_or(|meshes| !meshes.contains_key(&face.id()))
                 })
                 .cloned()
                 .collect();
@@ -640,18 +731,20 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                             pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
                         );
                         let count = poly_shell1
-                            .iter()
-                            .try_fold(0, |count, face| {
-                                let poly = face.surface()?;
-                                let crossed = poly.signed_crossing_faces(pt, dir);
-                                Some(
-                                    count
-                                        + if face.orientation() {
-                                            crossed
-                                        } else {
-                                            -crossed
-                                        },
-                                )
+                            .as_ref()
+                            .and_then(|poly1| {
+                                poly1.iter().try_fold(0, |count, face| {
+                                    let poly = face.surface()?;
+                                    let crossed = poly.signed_crossing_faces(pt, dir);
+                                    Some(
+                                        count
+                                            + if face.orientation() {
+                                                crossed
+                                            } else {
+                                                -crossed
+                                            },
+                                    )
+                                })
                             })
                             .unwrap_or(0);
                         if count + shift1 >= 1 {
@@ -704,18 +797,20 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                             pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
                         );
                         let count = poly_shell0
-                            .iter()
-                            .try_fold(0, |count, face| {
-                                let poly = face.surface()?;
-                                let crossed = poly.signed_crossing_faces(pt, dir);
-                                Some(
-                                    count
-                                        + if face.orientation() {
-                                            crossed
-                                        } else {
-                                            -crossed
-                                        },
-                                )
+                            .as_ref()
+                            .and_then(|poly0| {
+                                poly0.iter().try_fold(0, |count, face| {
+                                    let poly = face.surface()?;
+                                    let crossed = poly.signed_crossing_faces(pt, dir);
+                                    Some(
+                                        count
+                                            + if face.orientation() {
+                                                crossed
+                                            } else {
+                                                -crossed
+                                            },
+                                    )
+                                })
                             })
                             .unwrap_or(0);
                         if count + shift0 >= 1 {
@@ -753,7 +848,11 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         shell.append(&mut or0);
         shell
     };
-    let needs_sew = flat || has_curved_overlap || has_singular || loops_need_sew;
+    let needs_sew = flat
+        || has_curved_overlap
+        || has_singular
+        || loops_need_sew
+        || shell.shell_condition() != ShellCondition::Closed;
     match needs_sew {
         true => coplanar::sew(&shell, layers.local_tol),
         false => Some(shell),

@@ -118,6 +118,60 @@ pub(super) fn operands_share_interior<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         || probe_against(&verts0, &tris0, &wind0, &wind1, &bounds1)
 }
 
+/// Exact signed volume of an all-planar, straight-edged polyhedral solid
+/// computed directly from boundary polygons without running CDT tessellation.
+fn fast_planar_signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    solid: &Solid<Point3, C, S>,
+) -> Option<f64> {
+    let mut face_vols: Vec<f64> = Vec::new();
+    for shell in solid.boundaries() {
+        for face in shell.face_iter() {
+            let is_plane = face.with_surface(|s| {
+                matches!(
+                    s.try_into_analytic_surface_kind(),
+                    Some(AnalyticSurfaceKind::Plane(_))
+                )
+            });
+            if !is_plane {
+                return None;
+            }
+            let wires = face.boundaries();
+            if wires.len() != 1 {
+                return None;
+            }
+            let wire = &wires[0];
+            if wire.len() < 3 {
+                return None;
+            }
+            let mut pts: Vec<Point3> = Vec::with_capacity(wire.len());
+            for edge in wire.edge_iter() {
+                let p0 = edge.front().point();
+                let p1 = edge.back().point();
+                let chord = p0.distance(p1);
+                let is_straight = edge.with_curve(|c| {
+                    let (t0, t1) = c.range_tuple();
+                    let mid = c.evaluate(0.5 * (t0 + t1));
+                    let expected = p0 + (p1 - p0) * 0.5;
+                    mid.distance(expected) <= TOLERANCE * 10.0 * chord.max(1.0)
+                });
+                if !is_straight {
+                    return None;
+                }
+                pts.push(p0);
+            }
+            let p0 = pts[0].to_vec();
+            let mut acc = 0.0_f64;
+            for idx in 1..(pts.len() - 1) {
+                let a = pts[idx].to_vec();
+                let b = pts[idx + 1].to_vec();
+                acc += p0.dot(a.cross(b));
+            }
+            face_vols.push(acc / 6.0);
+        }
+    }
+    Some(super::super::deterministic::deterministic_sum(face_vols))
+}
+
 /// Validates a Boolean output against topology, orientation, winding field, and
 /// volume inclusion-exclusion invariants before returning `Ok`.
 pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -172,32 +226,53 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let audit_tol = (out_extent * 1.0e-3)
         .min(feature_tol)
         .max(out_extent * 1.0e-6);
-    let triangulated = out.triangulation_with_options(TessellationOptions {
-        tolerance: audit_tol,
-        repair_collapsed_poles: false,
-        ..Default::default()
-    });
-    let mut v_out = signed_volume_from_triangulated(&triangulated);
-    if !v_out.is_finite() {
-        return Err(ShapeOpsError::InvalidOutputGeometry {
-            operation,
-            reason: "non-finite signed volume",
-        });
-    }
-    let flipped = if v_out < 0.0 {
-        out.not();
-        v_out = -v_out;
-        true
-    } else {
-        false
-    };
+    let (v_out, flipped, has_winding_defect) =
+        if let Some(planar_vol) = fast_planar_signed_volume(&out) {
+            if !planar_vol.is_finite() {
+                return Err(ShapeOpsError::InvalidOutputGeometry {
+                    operation,
+                    reason: "non-finite signed volume",
+                });
+            }
+            let (v, flip) = if planar_vol < 0.0 {
+                out.not();
+                (-planar_vol, true)
+            } else {
+                (planar_vol, false)
+            };
+            (v, flip, false)
+        } else {
+            let triangulated = out.triangulation_with_options(TessellationOptions {
+                tolerance: audit_tol,
+                repair_collapsed_poles: false,
+                ..Default::default()
+            });
+            let mut v = signed_volume_from_triangulated(&triangulated);
+            if !v.is_finite() {
+                return Err(ShapeOpsError::InvalidOutputGeometry {
+                    operation,
+                    reason: "non-finite signed volume",
+                });
+            }
+            let flip = if v < 0.0 {
+                out.not();
+                v = -v;
+                true
+            } else {
+                false
+            };
+            let defect =
+                winding_field_defect_from_triangulated(&triangulated, flip, out_extent).is_some();
+            (v, flip, defect)
+        };
+    let _ = flipped;
     if v_out <= 0.0 {
         return Err(ShapeOpsError::InvalidOutputGeometry {
             operation,
             reason: "non-positive signed volume",
         });
     }
-    if winding_field_defect_from_triangulated(&triangulated, flipped, out_extent).is_some() {
+    if has_winding_defect {
         return Err(ShapeOpsError::InvalidOutputGeometry {
             operation,
             reason: "output shell has overlapping or inverted winding field",
@@ -209,8 +284,10 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let combined_extent = bounds0.diameter().max(bounds1.diameter()).max(out_extent);
     let op_tol = (combined_extent * 2.0e-3).max(1.0e-6);
     let _ = tol;
-    let va_signed = solid_signed_volume(solid0, op_tol);
-    let vb_signed = solid_signed_volume(solid1, op_tol);
+    let va_signed =
+        fast_planar_signed_volume(solid0).unwrap_or_else(|| solid_signed_volume(solid0, op_tol));
+    let vb_signed =
+        fast_planar_signed_volume(solid1).unwrap_or_else(|| solid_signed_volume(solid1, op_tol));
     let va = va_signed.abs();
     let vb = vb_signed.abs();
     let slack = 2.0e-2 * va.max(vb).max(1.0e-12);
