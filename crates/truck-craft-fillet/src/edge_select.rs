@@ -4,7 +4,7 @@ use std::env;
 use crate::HashSet;
 
 use smallvec::SmallVec;
-use truck_craft_geometry::prelude::{NurbsSurface, Point3, Vector4};
+use truck_craft_geometry::prelude::{InnerSpace, NurbsSurface, Point3, Vector4};
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_traits::{
     BoundedCurve, BoundedSurface, ParametricCurve, ParametricSurface, SearchNearestParameter,
@@ -55,6 +55,25 @@ fn sampled_curve_distance_squared(curve: &Curve, point: Point3, sample_count: us
             squared_distance(curve.subs(t), point)
         })
         .fold(f64::INFINITY, f64::min)
+}
+
+fn edge_is_straight(edge: &Edge) -> bool {
+    let curve = edge.curve();
+    let (t0, t1) = curve.range_tuple();
+    let p0 = curve.evaluate(t0);
+    let p1 = curve.evaluate(t1);
+    let chord = p1 - p0;
+    let len = chord.magnitude();
+    if !(len.is_finite() && len > 1.0e-12) {
+        return false;
+    }
+    let dir = chord / len;
+    (1..8).all(|i| {
+        let t = t0 + (t1 - t0) * (i as f64) / 8.0;
+        let off = curve.evaluate(t) - p0;
+        let perp = off - dir * off.dot(dir);
+        perp.magnitude() <= 1.0e-7 * len.max(1.0)
+    })
 }
 
 fn sampled_variable_radius_upper_bound(radius: &dyn Fn(f64) -> f64, sample_count: usize) -> f64 {
@@ -562,7 +581,9 @@ pub fn fillet_edges(
         }
     }
 
-    // Reject edges that are too short for the requested fillet radius.
+    // Reject edges too short for the requested fillet radius. Straight edges
+    // need the full 2r setback span; curved edges can connect through their
+    // tangential chain while still requiring enough arc to place the contact.
     {
         let variable_radius_upper_bound = if let RadiusSpec::Variable(f) = &options.radius {
             sampled_variable_radius_upper_bound(f.as_ref(), 32)
@@ -580,7 +601,8 @@ pub fn fillet_edges(
                 .find(|e| e.id() == eid)
                 .ok_or(FilletError::EdgeNotFound)?;
             let length = approximate_edge_length(&edge, 16);
-            if length < 2.0 * effective_radius {
+            let factor = if edge_is_straight(&edge) { 2.0 } else { 1.5 };
+            if length < factor * effective_radius {
                 return Err(FilletError::DegenerateEdge);
             }
         }
