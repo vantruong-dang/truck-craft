@@ -10,6 +10,7 @@
 //! `truck-craft-solid` marching kernel and any external SSI boolean backend
 //! rather than inside either.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), deny(warnings))]
 #![deny(clippy::all, rust_2018_idioms)]
 #![warn(
@@ -35,6 +36,8 @@ mod ops;
 
 mod chain;
 mod convert;
+#[allow(private_interfaces)]
+mod curved_fillet;
 mod error;
 mod geometry;
 mod params;

@@ -7,19 +7,21 @@
 //! inward normals), and the transition gap is closed by G1-matched rational
 //! Bezier patches sharing exact boundary curves.
 
+use std::collections::BTreeMap;
+
 use rustc_hash::FxHashMap;
 
 use truck_craft_geometry::prelude::*;
 use truck_craft_topology::shell::ShellCondition;
 
 use super::{
-    build_face_map, cylinder_surface, failed, g1_patch, homogeneous, make_curve_edge,
+    VertexPool, build_face_map, build_vertex_faces, cylinder_surface, failed, make_curve_edge,
     make_line_edge, make_oriented_face, planar_outward_normal, quarter_arc_control_points,
-    rational_arc_curve, solve_linear3,
+    rational_arc_curve, rebuild_face, solve_linear3,
 };
 use crate::convert::{FilletableCurve, FilletableSurface, convert_shell_in, convert_shell_out};
 use crate::error::FilletError;
-use crate::types::{Edge, EdgeId, Face, Shell, Vertex, VertexId, Wire};
+use crate::types::{Edge, EdgeId, Shell, Vertex, VertexId};
 
 type Result<T> = std::result::Result<T, FilletError>;
 
@@ -233,163 +235,337 @@ pub(crate) fn fillet_mixed_convex_concave_corner_internal(
         normals[i] = planar_outward_normal(&shell[opp_face[i]], corner_pt)?;
     }
 
-    // Sign per face: concave edge shares two faces; if an edge is concave
-    // relative to the corner, the rolling ball lies on the positive normal side.
-    let mut face_sign = [-1.0_f64; 3];
-    for i in 0..3 {
-        let dot = normals[i].dot(dirs[i]);
-        face_sign[i] = if dot < 0.0 { -1.0 } else { 1.0 };
+    // Identify the 1 concave edge and 2 convex edges meeting at `corner_vid`.
+    let concave_indices: Vec<usize> = (0..3)
+        .filter(|&i| convexities[i] == EdgeConvexity::Concave)
+        .collect();
+    let convex_indices: Vec<usize> = (0..3)
+        .filter(|&i| convexities[i] == EdgeConvexity::Convex)
+        .collect();
+    if concave_indices.len() != 1 || convex_indices.len() != 2 {
+        return Err(FilletError::VertexBlendUnsupported);
     }
 
-    // Compute cylinder offsets and setback stations for each edge.
-    let setback = radius * 1.05;
-    for &len in &lens {
-        if setback >= len - TOLERANCE {
-            return Err(FilletError::DegenerateEdge);
+    let ic = concave_indices[0];
+    let ia = convex_indices[0];
+    let ib = convex_indices[1];
+
+    // Check edge lengths accommodate the rolling-ball setback (2r on convex edges, r on concave).
+    if lens[ic] <= radius + TOLERANCE
+        || lens[ia] <= 2.0 * radius + TOLERANCE
+        || lens[ib] <= 2.0 * radius + TOLERANCE
+    {
+        return Err(FilletError::DegenerateEdge);
+    }
+
+    // Verify orthogonal trihedral mixed corner (L-shape reentrant corner):
+    // n_a . n_b == 0, n_a . n_c == 0, n_b . n_c == 0.
+    let na = normals[ia];
+    let nb = normals[ib];
+    let nc = normals[ic];
+    if na.dot(nb).abs() > 1.0e-5 || na.dot(nc).abs() > 1.0e-5 || nb.dot(nc).abs() > 1.0e-5 {
+        return Err(FilletError::VertexBlendUnsupported);
+    }
+
+    // Solve for the torus axis origin: n_a . q = +r, n_b . q = +r, n_c . q = -r.
+    let q_torus = solve_linear3([na, nb, nc], [radius, radius, -radius])
+        .ok_or(FilletError::VertexBlendUnsupported)?;
+    let torus_center = corner_pt + q_torus;
+
+    let mut pool = VertexPool::new(corner_pt);
+
+    // Canonical corner contact vertices:
+    // - p_ac on F_a (opp ia) where e_c concave rail meets e_b convex rail:
+    //   torus_center - na * r = corner_pt + nb * r - nc * r.
+    // - p_bc on F_b (opp ib) where e_c concave rail meets e_a convex rail:
+    //   torus_center - nb * r = corner_pt + na * r - nc * r.
+    // - p_top_b on F_c (opp ic) where e_b top rail starts:
+    //   torus_center - na * (2r) + nc * r = corner_pt - na * r + nb * r.
+    // - p_top_a on F_c (opp ic) where e_a top rail starts:
+    //   torus_center - nb * (2r) + nc * r = corner_pt + na * r - nb * r.
+    let v_ac = pool.vertex(torus_center - na * radius);
+    let v_bc = pool.vertex(torus_center - nb * radius);
+    let v_top_b = pool.vertex(torus_center - na * (2.0 * radius) + nc * radius);
+    let v_top_a = pool.vertex(torus_center - nb * (2.0 * radius) + nc * radius);
+
+    // Far contact vertices at the far end of each of the 3 edges.
+    let dc_len = lens[ic] - radius;
+    let da_len = lens[ia] - radius;
+    let db_len = lens[ib] - radius;
+    let v_ac_end = pool.vertex(v_ac.point() + dirs[ic] * dc_len);
+    let v_bc_end = pool.vertex(v_bc.point() + dirs[ic] * dc_len);
+    let v_bc_end_a = pool.vertex(v_bc.point() + dirs[ia] * da_len);
+    let v_top_a_end = pool.vertex(v_top_a.point() + dirs[ia] * da_len);
+    let v_ac_end_b = pool.vertex(v_ac.point() + dirs[ib] * db_len);
+    let v_top_b_end = pool.vertex(v_top_b.point() + dirs[ib] * db_len);
+
+    // Build exact rational quarter-torus blend surface:
+    // u in [0, 1] sweeps azimuth from -na to -nb around nc;
+    // v in [0, 1] sweeps meridian from inner circle (r) to top circle (2r).
+    let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+    let u_dirs = [(-na, 1.0), (-na - nb, w_mid), (-nb, 1.0)];
+    let torus_ctrl: Vec<Vec<Vector4>> = u_dirs
+        .iter()
+        .map(|&(u_dir, wu)| {
+            // Meridian circle of radius r centered at torus_center + u_dir * (2r):
+            // v=0: inner point at torus_center + u_dir * r (tangent along nc)
+            // v=mid: tangent intersection at torus_center + u_dir * r + nc * r (weight w_mid)
+            // v=1: top point at torus_center + u_dir * (2r) + nc * r (tangent along u_dir)
+            let p0 = torus_center + u_dir * radius;
+            let pm = torus_center + u_dir * radius + nc * radius;
+            let p1 = torus_center + u_dir * (2.0 * radius) + nc * radius;
+            let pts = [(p0, 1.0), (pm, w_mid), (p1, 1.0)];
+            pts.into_iter()
+                .map(|(p, wv)| {
+                    let wt = wu * wv;
+                    Vector4::new(p.x * wt, p.y * wt, p.z * wt, wt)
+                })
+                .collect()
+        })
+        .collect();
+    let torus_surf = NurbsSurface::new(BsplineSurface::new(
+        (KnotVector::bezier_knot(2), KnotVector::bezier_knot(2)),
+        torus_ctrl,
+    ));
+
+    // Exact shared boundary arcs of the quarter-torus.
+    let arc_c_top = make_curve_edge(
+        &v_ac,
+        &v_bc,
+        rational_arc_curve(torus_center, radius, -na, -nb),
+        "mixed concave top arc",
+    )?;
+    let arc_top_outer = make_curve_edge(
+        &v_top_b,
+        &v_top_a,
+        rational_arc_curve(torus_center + nc * radius, 2.0 * radius, -na, -nb),
+        "mixed top outer arc",
+    )?;
+    let c_b_start = torus_center - na * (2.0 * radius);
+    let arc_b_start = make_curve_edge(
+        &v_ac,
+        &v_top_b,
+        rational_arc_curve(c_b_start, radius, na, nc),
+        "mixed convex b start arc",
+    )?;
+    let c_a_start = torus_center - nb * (2.0 * radius);
+    let arc_a_start = make_curve_edge(
+        &v_bc,
+        &v_top_a,
+        rational_arc_curve(c_a_start, radius, nb, nc),
+        "mixed convex a start arc",
+    )?;
+
+    // Orient torus face outward (normal at center points into the reentrant
+    // corner exterior along `na + nb + nc`).
+    let torus_outward = (na + nb + nc).normalize();
+    let torus_face = make_oriented_face(
+        vec![
+            arc_c_top.clone(),
+            arc_a_start.clone(),
+            arc_top_outer.inverse(),
+            arc_b_start.inverse(),
+        ],
+        torus_surf,
+        move |_| torus_outward,
+        "mixed quarter-torus face",
+    )?;
+
+    // Build the 3 cylinder strips (1 concave + 2 convex).
+    let arc_c_cps = quarter_arc_control_points(torus_center, radius, -na, -nb);
+    let cyl_c_surf = cylinder_surface(&arc_c_cps, dirs[ic] * dc_len);
+    let arc_c_end = make_curve_edge(
+        &v_ac_end,
+        &v_bc_end,
+        rational_arc_curve(torus_center + dirs[ic] * dc_len, radius, -na, -nb),
+        "mixed concave end arc",
+    )?;
+    let rail_c_a = make_line_edge(&v_ac, &v_ac_end, "mixed rail c on F_a")?;
+    let rail_c_b = make_line_edge(&v_bc, &v_bc_end, "mixed rail c on F_b")?;
+    let c_mid = torus_center + dirs[ic] * (0.5 * dc_len);
+    // Concave cylinder outward normal points TOWARD its axis center `c_mid`.
+    let cyl_c_face = make_oriented_face(
+        vec![
+            arc_c_top.clone(),
+            rail_c_b.clone(),
+            arc_c_end.inverse(),
+            rail_c_a.inverse(),
+        ],
+        cyl_c_surf,
+        move |p| c_mid - p,
+        "mixed concave cylinder face",
+    )?;
+
+    let arc_a_cps = quarter_arc_control_points(c_a_start, radius, nb, nc);
+    let cyl_a_surf = cylinder_surface(&arc_a_cps, dirs[ia] * da_len);
+    let arc_a_end = make_curve_edge(
+        &v_bc_end_a,
+        &v_top_a_end,
+        rational_arc_curve(c_a_start + dirs[ia] * da_len, radius, nb, nc),
+        "mixed convex a end arc",
+    )?;
+    let rail_a_b = make_line_edge(&v_bc, &v_bc_end_a, "mixed rail a on F_b")?;
+    let rail_a_c = make_line_edge(&v_top_a, &v_top_a_end, "mixed rail a on F_c")?;
+    let a_mid = c_a_start + dirs[ia] * (0.5 * da_len);
+    let cyl_a_face = make_oriented_face(
+        vec![
+            arc_a_start.clone(),
+            rail_a_c.clone(),
+            arc_a_end.inverse(),
+            rail_a_b.inverse(),
+        ],
+        cyl_a_surf,
+        move |p| p - a_mid,
+        "mixed convex a cylinder face",
+    )?;
+
+    let arc_b_cps = quarter_arc_control_points(c_b_start, radius, na, nc);
+    let cyl_b_surf = cylinder_surface(&arc_b_cps, dirs[ib] * db_len);
+    let arc_b_end = make_curve_edge(
+        &v_ac_end_b,
+        &v_top_b_end,
+        rational_arc_curve(c_b_start + dirs[ib] * db_len, radius, na, nc),
+        "mixed convex b end arc",
+    )?;
+    let rail_b_a = make_line_edge(&v_ac, &v_ac_end_b, "mixed rail b on F_a")?;
+    let rail_b_c = make_line_edge(&v_top_b, &v_top_b_end, "mixed rail b on F_c")?;
+    let b_mid = c_b_start + dirs[ib] * (0.5 * db_len);
+    let cyl_b_face = make_oriented_face(
+        vec![
+            arc_b_start.clone(),
+            rail_b_c.clone(),
+            arc_b_end.inverse(),
+            rail_b_a.inverse(),
+        ],
+        cyl_b_surf,
+        move |p| p - b_mid,
+        "mixed convex b cylinder face",
+    )?;
+
+    // Register rail replacements and far-end neighbor edge shortenings.
+    let face_a = opp_face[ia];
+    let face_b = opp_face[ib];
+    let face_c = opp_face[ic];
+
+    let mut rail_map: FxHashMap<(usize, EdgeId), Edge> = FxHashMap::default();
+    rail_map.insert((face_a, edges[ic].id()), rail_c_a);
+    rail_map.insert((face_b, edges[ic].id()), rail_c_b);
+    rail_map.insert((face_b, edges[ia].id()), rail_a_b);
+    rail_map.insert((face_c, edges[ia].id()), rail_a_c);
+    rail_map.insert((face_a, edges[ib].id()), rail_b_a);
+    rail_map.insert((face_c, edges[ib].id()), rail_b_c);
+
+    let mut gap_edges_by_face: BTreeMap<usize, Vec<Edge>> = BTreeMap::new();
+    gap_edges_by_face
+        .entry(face_c)
+        .or_default()
+        .push(arc_top_outer);
+
+    let vertex_faces = build_vertex_faces(shell);
+    let mut neighbor_trims: Vec<(EdgeId, Vec<(VertexId, Vertex)>)> = Vec::new();
+    let mut record_trim = |edge_id: EdgeId, old_vid: VertexId, new_v: Vertex| {
+        if let Some((_, list)) = neighbor_trims.iter_mut().find(|(id, _)| *id == edge_id) {
+            if !list.iter().any(|(vid, _)| *vid == old_vid) {
+                list.push((old_vid, new_v));
+            }
+        } else {
+            neighbor_trims.push((edge_id, vec![(old_vid, new_v)]));
+        }
+    };
+
+    let far_configs = [
+        (ic, face_a, face_b, &v_ac_end, &v_bc_end, &arc_c_end),
+        (ia, face_b, face_c, &v_bc_end_a, &v_top_a_end, &arc_a_end),
+        (ib, face_a, face_c, &v_ac_end_b, &v_top_b_end, &arc_b_end),
+    ];
+    for (idx, f_first, f_second, v_end_first, v_end_second, end_arc) in far_configs {
+        let far_vid = far_verts[idx].id();
+        if let Some(far_faces) = vertex_faces.get(&far_vid)
+            && let Some(&end_fi) = far_faces.iter().find(|&&f| f != f_first && f != f_second)
+        {
+            gap_edges_by_face
+                .entry(end_fi)
+                .or_default()
+                .push(end_arc.clone());
+        }
+        for edge in shell[f_first].edge_iter() {
+            if edge.id() != edges[idx].id()
+                && (edge.front().id() == far_vid || edge.back().id() == far_vid)
+            {
+                record_trim(edge.id(), far_vid, v_end_first.clone());
+            }
+        }
+        for edge in shell[f_second].edge_iter() {
+            if edge.id() != edges[idx].id()
+                && (edge.front().id() == far_vid || edge.back().id() == far_vid)
+            {
+                record_trim(edge.id(), far_vid, v_end_second.clone());
+            }
         }
     }
 
-    let mut arc_centers = [Point3::origin(); 3];
-    let mut arc_cps: [Vec<Vector4>; 3] = Default::default();
-    let mut contact_start: [[Vertex; 3]; 3] = std::array::from_fn(|_| {
-        let v = Vertex::new(corner_pt);
-        [v.clone(), v.clone(), v]
-    });
-    let mut contact_end: [[Vertex; 3]; 3] = std::array::from_fn(|_| {
-        let v = Vertex::new(corner_pt);
-        [v.clone(), v.clone(), v]
-    });
-
-    for i in 0..3 {
-        let j = (i + 1) % 3;
-        let k = (i + 2) % 3;
-        let s_j = if convexities[i] == EdgeConvexity::Concave {
-            1.0
-        } else {
-            face_sign[j]
-        };
-        let s_k = if convexities[i] == EdgeConvexity::Concave {
-            1.0
-        } else {
-            face_sign[k]
-        };
-        let q = solve_linear3(
-            [normals[j], normals[k], dirs[i]],
-            [s_j * radius, s_k * radius, 0.0],
-        )
-        .ok_or(FilletError::VertexBlendUnsupported)?;
-        let c_start = corner_pt + dirs[i] * setback + q;
-        let c_end = corner_pt + dirs[i] * lens[i] + q;
-        arc_centers[i] = c_start;
-        let r_j = -normals[j] * s_j;
-        let r_k = -normals[k] * s_k;
-        arc_cps[i] = quarter_arc_control_points(c_start, radius, r_j, r_k);
-        contact_start[i][j] = Vertex::new(c_start + r_j * radius);
-        contact_start[i][k] = Vertex::new(c_start + r_k * radius);
-        contact_end[i][j] = Vertex::new(c_end + r_j * radius);
-        contact_end[i][k] = Vertex::new(c_end + r_k * radius);
+    let mut neighbor_replacements: FxHashMap<EdgeId, (VertexId, VertexId, Edge)> =
+        FxHashMap::default();
+    for (old_edge_id, trims) in &neighbor_trims {
+        let old_edge = shell
+            .edge_iter()
+            .find(|e| e.id() == *old_edge_id)
+            .ok_or(FilletError::EdgeNotFound)?;
+        let old_front = old_edge.absolute_front().clone();
+        let old_back = old_edge.absolute_back().clone();
+        let new_front = trims
+            .iter()
+            .find(|(vid, _)| *vid == old_front.id())
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| old_front.clone());
+        let new_back = trims
+            .iter()
+            .find(|(vid, _)| *vid == old_back.id())
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| old_back.clone());
+        if new_front.point().distance(new_back.point()) <= TOLERANCE {
+            return Err(FilletError::DegenerateEdge);
+        }
+        let new_edge = make_line_edge(&new_front, &new_back, "mixed shortened neighbor edge")?;
+        neighbor_replacements.insert(*old_edge_id, (old_front.id(), old_back.id(), new_edge));
     }
 
-    // Build center vertex and shared normal for the 3-patch G1 corner blend.
-    let avg_normal = (normals[0] + normals[1] + normals[2]).normalize();
-    let center_pt = (contact_start[0][1].point().to_vec()
-        + contact_start[1][2].point().to_vec()
-        + contact_start[2][0].point().to_vec())
-        / 3.0;
-    let center_vertex = Vertex::new(Point3::new(center_pt.x, center_pt.y, center_pt.z));
-
-    let mut cylinder_faces: Vec<Face> = Vec::with_capacity(3);
-    for i in 0..3 {
-        let j = (i + 1) % 3;
-        let k = (i + 2) % 3;
-        let s_j = if convexities[i] == EdgeConvexity::Concave {
-            1.0
-        } else {
-            face_sign[j]
-        };
-        let s_k = if convexities[i] == EdgeConvexity::Concave {
-            1.0
-        } else {
-            face_sign[k]
-        };
-        let r_j = -normals[j] * s_j;
-        let r_k = -normals[k] * s_k;
-        let axis_delta = dirs[i] * (lens[i] - setback);
-        let surf = cylinder_surface(&arc_cps[i], axis_delta);
-        let a_start = make_curve_edge(
-            &contact_start[i][j],
-            &contact_start[i][k],
-            rational_arc_curve(arc_centers[i], radius, r_j, r_k),
-            "mixed start arc",
-        )?;
-        let a_end = make_curve_edge(
-            &contact_end[i][j],
-            &contact_end[i][k],
-            rational_arc_curve(arc_centers[i] + axis_delta, radius, r_j, r_k),
-            "mixed end arc",
-        )?;
-        let rail_j = make_line_edge(&contact_start[i][j], &contact_end[i][j], "mixed rail j")?;
-        let rail_k = make_line_edge(&contact_start[i][k], &contact_end[i][k], "mixed rail k")?;
-        let mid_c = arc_centers[i] + axis_delta * 0.5;
-        let cyl = make_oriented_face(
-            vec![a_start, rail_k, a_end.inverse(), rail_j.inverse()],
-            surf,
-            |p| p - mid_c,
-            "mixed cylinder face",
-        )?;
-        cylinder_faces.push(cyl);
-    }
-
-    // Build 3 G1 rational Bezier patches sealing the mixed corner around center_vertex.
-    let mut patch_faces: Vec<Face> = Vec::with_capacity(3);
-    for i in 0..3 {
-        let j = (i + 1) % 3;
-        let k = (i + 2) % 3;
-        let s_j = if convexities[i] == EdgeConvexity::Concave {
-            1.0
-        } else {
-            face_sign[j]
-        };
-        let s_k = if convexities[i] == EdgeConvexity::Concave {
-            1.0
-        } else {
-            face_sign[k]
-        };
-        let arc_e = make_curve_edge(
-            &contact_start[i][j],
-            &contact_start[i][k],
-            rational_arc_curve(arc_centers[i], radius, -normals[j] * s_j, -normals[k] * s_k),
-            "mixed patch arc",
-        )?;
-        let conn_e = make_line_edge(
-            &contact_start[i][k],
-            &contact_start[j][k],
-            "mixed setback connector",
-        )?;
-        let spoke_j = make_line_edge(&contact_start[j][k], &center_vertex, "mixed spoke j")?;
-        let spoke_i = make_line_edge(&contact_start[i][j], &center_vertex, "mixed spoke i")?;
-        let c_i = arc_centers[i];
-        let n_k = normals[k];
-        let bottom = move |_: f64, p: Point3| p - c_i;
-        let right = move |_: f64, _: Point3| n_k;
-        let top = move |_: f64, _: Point3| avg_normal;
-        let left = move |_: f64, _: Point3| avg_normal;
-        let loop_edges = vec![arc_e, conn_e, spoke_j, spoke_i.inverse()];
-        let surf = g1_patch(&loop_edges, [&bottom, &right, &top, &left], None)?;
-        let interior = corner_pt + (dirs[0] + dirs[1] + dirs[2]) * setback;
-        patch_faces.push(make_oriented_face(
-            loop_edges,
-            surf,
-            |p| p - interior,
-            "mixed corner patch",
-        )?);
-    }
-
+    // Rebuild all existing faces with replaced rails, shortened neighbor edges, and gap arcs.
     let mut result = shell.clone();
-    result.extend(cylinder_faces);
-    result.extend(patch_faces);
-    let _ = Wire::new();
-    let _ = homogeneous(corner_pt, 1.0);
+    for (face_idx, old_face) in shell.iter().enumerate() {
+        let gaps = gap_edges_by_face
+            .get(&face_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let rebuilt = rebuild_face(old_face, gaps, |old| {
+            if let Some(rail) = rail_map.get(&(face_idx, old.id())) {
+                return Ok(if old.front().id() == corner_vid {
+                    rail.clone()
+                } else {
+                    rail.inverse()
+                });
+            }
+            if let Some((orig_front_id, orig_back_id, new_edge)) =
+                neighbor_replacements.get(&old.id())
+            {
+                return Ok(if old.front().id() == *orig_front_id {
+                    new_edge.clone()
+                } else if old.front().id() == *orig_back_id {
+                    new_edge.inverse()
+                } else {
+                    new_edge.clone()
+                });
+            }
+            Ok(old.clone())
+        })?;
+        result[face_idx] = rebuilt;
+    }
+
+    result.push(cyl_c_face);
+    result.push(cyl_a_face);
+    result.push(cyl_b_face);
+    result.push(torus_face);
+
     if input_was_closed && result.shell_condition() != ShellCondition::Closed {
         *shell = original_shell;
         return Err(failed("mixed corner blend produced non-closed shell"));

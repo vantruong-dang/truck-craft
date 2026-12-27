@@ -312,10 +312,20 @@ pub(crate) fn fillet_valence_n_vertex_internal(
     }
 
     // Common center vertex and unit normal for the N-sided G1 fan.
-    let center_avg = (0..n).fold(Vector3::zero(), |acc, i| {
+    // Place the dome apex at the exact inscribed-sphere elevation above the
+    // contact ring so every spoke arches strictly upward and inward without
+    // dipping into the adjacent rolling-ball cylinders.
+    let ring_center = (0..n).fold(Vector3::zero(), |acc, i| {
         acc + start_prev[i].point().to_vec() + start_next[i].point().to_vec()
     }) / (2.0 * n as f64);
-    let center_pt = Point3::new(center_avg.x, center_avg.y, center_avg.z);
+    let ring_pt = Point3::new(ring_center.x, ring_center.y, ring_center.z);
+    let mean_normal_cos = normals
+        .iter()
+        .map(|n_i| n_i.dot(apex_normal).max(0.0))
+        .sum::<f64>()
+        / n as f64;
+    let dome_alpha = (mean_normal_cos / (1.0 + mean_normal_cos)).clamp(0.15, 0.48);
+    let center_pt = ring_pt + (apex_pt - ring_pt) * dome_alpha;
     let center_vertex = pool.vertex(center_pt);
 
     // Build N rational quadratic spoke curves from each arc start to center_vertex.

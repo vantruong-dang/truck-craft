@@ -461,10 +461,32 @@ pub fn fillet_edges(
             if faces.len() != 2 {
                 return Err(FilletError::NonManifoldEdge(faces.len()));
             }
-            // A curved intersection between two non-planar carriers (for
-            // example a cylinder-cylinder intersection curve) needs a curved
-            // vertex blend the planar fillet engine cannot build; refuse it
-            // up front instead of leaving a non-closed shell behind.
+        }
+    }
+
+    // Dispatch exact analytic curved-face fillets (coaxial circular rims,
+    // cylinder-rim-to-dome, hole-waist, thin-slab full-round consumption, and
+    // closed Steinmetz tee cylinder-cylinder intersections) before the planar
+    // carrier check.
+    if matches!(options.profile, super::params::FilletProfile::Round)
+        && let RadiusSpec::Constant(radius) = options.radius
+    {
+        if super::curved_fillet::try_fillet_coaxial_circular_rim(shell, edge_ids, radius)? {
+            return Ok(());
+        }
+        if super::curved_fillet::try_fillet_slab_full_round(shell, edge_ids, radius)? {
+            return Ok(());
+        }
+        if super::curved_fillet::try_fillet_steinmetz_tee(shell, edge_ids, radius)? {
+            return Ok(());
+        }
+    }
+
+    // Refuse non-analytic / open non-planar curved intersections up front.
+    {
+        let edge_face_map = build_edge_face_map(shell);
+        for &eid in edge_ids {
+            let faces = edge_face_map.get(&eid).ok_or(FilletError::EdgeNotFound)?;
             if !faces.iter().any(|&index| face_is_planar(&shell[index])) {
                 return Err(FilletError::VertexBlendUnsupported);
             }
