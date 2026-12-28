@@ -10,6 +10,7 @@ use rustc_hash::FxHashMap as HashMap;
 use thiserror::Error as ThisError;
 use truck_craft_core::tolerance::TOLERANCE;
 use truck_craft_geometry::prelude::*;
+use truck_craft_geometry::spine::{ComputeBudget, ScratchVec};
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::{Curve as ModelCurve, Surface as ModelSurface};
 use truck_craft_topology::{shell::ShellCondition, *};
@@ -1196,6 +1197,8 @@ fn build_layer(
         mapped_vertices.insert(vertex.id(), Vertex::new(point));
     }
     let mut mapped_edges: HashMap<EdgeId<ModelCurve>, (bool, MEdge)> = HashMap::default();
+    let mut curve_scratch: ScratchVec<Point3> = ScratchVec::new();
+    let mut budget = ComputeBudget::meshing_default();
     for record in &edge_records {
         let active = gather_constraints(&record.faces, &constraints, &optional, true);
         let reduced = gather_constraints(&record.faces, &constraints, &optional, false);
@@ -1209,20 +1212,24 @@ fn build_layer(
             .ok_or(OffsetError::InvalidOutput("mapped edge vertex missing"))?
             .clone();
         let ordered_curve = edge.oriented_curve();
-        let mapped_curve = match map_edge_curve(
+        let mapped_curve = match map_edge_curve_with_scratch(
             &ordered_curve,
             &active,
             start_vertex.point(),
             back_vertex.point(),
             scale,
+            &mut curve_scratch,
+            &mut budget,
         ) {
             Ok(curve) => curve,
-            Err(error) => map_edge_curve(
+            Err(error) => map_edge_curve_with_scratch(
                 &ordered_curve,
                 &reduced,
                 start_vertex.point(),
                 back_vertex.point(),
                 scale,
+                &mut curve_scratch,
+                &mut budget,
             )
             .map_err(|_| error)?,
         };
@@ -1240,6 +1247,20 @@ fn map_edge_curve(
     start: Point3,
     end: Point3,
     scale: f64,
+) -> OffsetResult<ModelCurve> {
+    let mut scratch = ScratchVec::new();
+    let mut budget = ComputeBudget::meshing_default();
+    map_edge_curve_with_scratch(curve, active, start, end, scale, &mut scratch, &mut budget)
+}
+
+fn map_edge_curve_with_scratch(
+    curve: &ModelCurve,
+    active: &[&Constraint],
+    start: Point3,
+    end: Point3,
+    scale: f64,
+    points: &mut ScratchVec<Point3>,
+    budget: &mut ComputeBudget,
 ) -> OffsetResult<ModelCurve> {
     const SAMPLES: usize = 65;
     let line = if let ModelCurve::Line(line) = curve {
@@ -1294,13 +1315,17 @@ fn map_edge_curve(
         }
         return Ok(ModelCurve::Line(Line(start, end)));
     }
-    let mut points = Vec::with_capacity(SAMPLES);
+    points.clear();
+    points
+        .try_reserve(SAMPLES, budget)
+        .map_err(|_| OffsetError::InvalidOutput("edge sampling exceeded memory budget"))?;
     points.push(start);
     for sample in 1..SAMPLES - 1 {
         let fraction = sample as f64 / (SAMPLES - 1) as f64;
         let original = evaluate(fraction);
         let point = solve_point(active, original, scale)?;
         if points
+            .as_slice()
             .last()
             .is_none_or(|last| last.distance(point) > 1.0e-12 * scale.max(1.0))
         {
@@ -1308,25 +1333,27 @@ fn map_edge_curve(
         }
     }
     if points
+        .as_slice()
         .last()
         .is_none_or(|last| last.distance(end) > 1.0e-12 * scale.max(1.0))
     {
         points.push(end);
-    } else if let Some(last) = points.last_mut() {
+    } else if let Some(last) = points.as_mut_slice().last_mut() {
         *last = end;
     }
-    if points.len() == 2 || points_are_collinear(&points, scale) {
+    let slice = points.as_slice();
+    if slice.len() == 2 || points_are_collinear(slice, scale) {
         return Ok(ModelCurve::Line(Line(
-            points[0],
-            *points
+            slice[0],
+            *slice
                 .last()
                 .ok_or(OffsetError::InvalidOutput("empty mapped edge"))?,
         )));
     }
-    if let Some(circle) = exact_circle_arc_from_samples(&points, scale) {
+    if let Some(circle) = exact_circle_arc_from_samples(slice, scale) {
         return Ok(circle);
     }
-    let curve = interpolate_points(&points)?;
+    let curve = interpolate_points(slice)?;
     Ok(ModelCurve::NurbsCurve(curve))
 }
 
@@ -1790,8 +1817,15 @@ fn validate_output_solid(solid: &MSolid, scale: f64, max_volume: Option<f64>) ->
             return Err(OffsetError::InvalidOutput("shell is not closed"));
         }
     }
+    // INVARIANT (WHY): Scaling the validation tessellation tolerance directly
+    // with `scale` without a hard `1e-2` upper clamp prevents quadratic
+    // triangle and RAM blowups (`157 MiB` on `scale = 100x` spherical
+    // thickening) while maintaining uniform relative accuracy across scales.
+    // Guarded by
+    // `stage2g_2a_ram_and_transversal::thicken_surface_multiscale_and_rotated_bounded`.
+    let validate_tol = (scale * 2.0e-3).max(1.0e-5);
     let triangulated = solid.triangulation_with_options(TessellationOptions {
-        tolerance: (scale * 1.0e-3).clamp(1.0e-5, 1.0e-2),
+        tolerance: validate_tol,
         repair_collapsed_poles: false,
         ..Default::default()
     });
@@ -1841,6 +1875,104 @@ pub fn offset_solid(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
     seal_offset_solid(result)
 }
 
+fn planar_face_twice_signed_area(face: &MFace) -> Option<f64> {
+    let ModelSurface::Plane(plane) = face.oriented_surface() else {
+        return None;
+    };
+    let normal = plane.normal();
+    let norm_len = normal.magnitude();
+    if !norm_len.is_finite() || norm_len <= 1.0e-12 {
+        return None;
+    }
+    let unit = normal / norm_len;
+    let origin = plane.origin();
+    let mut twice_area = 0.0_f64;
+    for wire in face.boundaries() {
+        for edge in wire.edge_iter() {
+            let curve = edge.oriented_curve();
+            match curve {
+                ModelCurve::Line(line) => {
+                    twice_area += (line.0 - origin).cross(line.1 - origin).dot(unit);
+                }
+                _ => {
+                    let (t0, t1) = curve.range_tuple();
+                    if !(t0.is_finite() && t1.is_finite()) {
+                        return None;
+                    }
+                    const SAMPLES: usize = 16;
+                    let mut prev = curve.evaluate(t0);
+                    for step in 1..=SAMPLES {
+                        let t = t0 + (t1 - t0) * (step as f64 / SAMPLES as f64);
+                        let curr = curve.evaluate(t);
+                        twice_area += (prev - origin).cross(curr - origin).dot(unit);
+                        prev = curr;
+                    }
+                }
+            }
+        }
+    }
+    Some(twice_area)
+}
+
+/// Rejects topology-preserving offsets that collapsed or reversed any linear
+/// edge or inverted any planar face past the medial axis.
+// INVARIANT (WHY): Double-axis inward inversion (e.g. `4 < |d| < 5` on a
+// `10x8x6` cuboid, or an over-offset triangular prism with no opposing
+// parallel walls) preserves positive 3D signed volume (`(+)(-)(-) > 0`) while
+// inverting individual face wires and normals (`WINDING_JUMP_BROKEN`). Every
+// surviving linear edge must keep positive forward projection and every
+// surviving planar face must keep strictly positive signed 2D area along its
+// outward normal. Guarded by
+// `stage2g_2a_ram_and_transversal::offset_vanished_inward_sweep_never_inverts_winding`.
+fn validate_layer_non_inversion(
+    original_faces: &[MFace],
+    mapped_faces: &[MFace],
+    layer: &MappedLayer,
+    scale: f64,
+) -> OffsetResult<()> {
+    let edge_tol = (scale * 1.0e-7).max(TOLERANCE);
+    let area_tol = edge_tol * edge_tol;
+    let (records, _) = collect_edge_records(original_faces);
+    for record in &records {
+        let orig = &record.canonical;
+        let orig_chord = orig.back().point() - orig.front().point();
+        let orig_len = orig_chord.magnitude();
+        if !orig_len.is_finite() || orig_len <= edge_tol {
+            continue;
+        }
+        let Some((first_orientation, mapped)) = layer.edges.get(&orig.id()) else {
+            return Err(OffsetError::InvalidOutput("mapped edge missing"));
+        };
+        let mapped_aligned = if orig.orientation() == *first_orientation {
+            mapped.clone()
+        } else {
+            mapped.inverse()
+        };
+        let mapped_chord = mapped_aligned.back().point() - mapped_aligned.front().point();
+        let mapped_len = mapped_chord.magnitude();
+        if !mapped_len.is_finite() || mapped_len <= edge_tol {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+        let is_linear = matches!(orig.oriented_curve(), ModelCurve::Line(_))
+            || matches!(mapped_aligned.oriented_curve(), ModelCurve::Line(_));
+        if is_linear && orig_chord.dot(mapped_chord) <= 0.0 {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+    }
+    for (orig_face, mapped_face) in original_faces.iter().zip(mapped_faces.iter()) {
+        if let (Some(orig_area), Some(mapped_area)) = (
+            planar_face_twice_signed_area(orig_face),
+            planar_face_twice_signed_area(mapped_face),
+        ) && (!mapped_area.is_finite()
+            || mapped_area.abs() <= area_tol
+            || orig_area * mapped_area <= 0.0)
+        {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+    }
+    Ok(())
+}
+
 fn offset_solid_impl(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
     if !distance.is_finite() {
         return Err(OffsetError::InvalidDistance);
@@ -1857,6 +1989,10 @@ fn offset_solid_impl(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
         return Err(OffsetError::UnsupportedSurface);
     }
     let scale = solid_scale(shell);
+    if distance < 0.0 {
+        check_opposing_closed_planes(&faces, &HashMap::default(), -distance, scale)
+            .map_err(|_| OffsetError::TopologyCollapsed)?;
+    }
     let mut constraints = Vec::with_capacity(faces.len());
     let mut targets = Vec::with_capacity(faces.len());
     let mut vanished = Vec::with_capacity(faces.len());
@@ -1897,6 +2033,7 @@ fn offset_solid_impl(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
             .ok_or(OffsetError::TopologyCollapsed)?;
         new_faces.push(build_layer_face(face, surface, &layer, face.orientation())?);
     }
+    validate_layer_non_inversion(&faces, &new_faces, &layer, scale)?;
     let new_shell = MShell::from(new_faces);
     if new_shell.shell_condition() != ShellCondition::Closed {
         return Err(OffsetError::InvalidOutput("offset shell is not closed"));
@@ -2990,7 +3127,7 @@ fn shell_solid_offset_impl(
     }
     let original_volume = if matches!(side, OffsetSide::Inward) {
         let tri = solid.triangulation_with_options(TessellationOptions {
-            tolerance: (scale * 1.0e-3).clamp(1.0e-5, 1.0e-2),
+            tolerance: (scale * 2.0e-3).max(1.0e-5),
             repair_collapsed_poles: false,
             ..Default::default()
         });

@@ -1477,15 +1477,26 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
-    let mut best: Option<((f64, f64), Point3)> = None;
+    let mut best: Option<((f64, f64, f64), Point3)> = None;
+    // INVARIANT (WHY): Any boundary candidate within `param_tol` of both face
+    // trims (`violation <= 1.0`) is valid (inscribed chord polygons of curved
+    // rims have non-zero sagitta violation `< 1.0` at exact rim points). Rank
+    // valid candidates by proximity to `point` instead of raw violation so an
+    // endpoint on a curved rim is never snapped to a distant interior seam.
+    // Guarded by
+    // `stage2g_2a_ram_and_transversal::cross_holes_4_then_boolean_bounded_and_closed`.
     let mut consider = |candidate: Point3| {
         let violation0 = trim_violation(surface0, trim0, candidate);
         let violation1 = trim_violation(surface1, trim1, candidate);
         if !violation0.is_finite() || !violation1.is_finite() {
             return;
         }
-        let key = (violation0 + violation1, candidate.distance(point));
-        if best.is_none_or(|(known, _)| key.0 < known.0 || (key.0 == known.0 && key.1 < known.1)) {
+        let excess = (violation0 - 1.0).max(0.0) + (violation1 - 1.0).max(0.0);
+        let key = (excess, candidate.distance(point), violation0 + violation1);
+        if best.is_none_or(|(known, _)| {
+            key.0 < known.0
+                || (key.0 == known.0 && (key.1 < known.1 || (key.1 == known.1 && key.2 < known.2)))
+        }) {
             best = Some((key, candidate));
         }
     };
@@ -1518,23 +1529,30 @@ where
             (None, None) => point,
         };
     }
-    if let Some(((violation, _), candidate)) = best
-        && violation > 1.0
+    if let Some(((excess, _, violation), candidate)) = best
+        && excess > 0.0
     {
         // Fallback for a boundary-touching curve clipped inside the tolerance
         // band: snap in the carrier's own parameter space to the trim edge and
         // keep the candidate only when it still lies on the other surface.
-        let mut best_snap: Option<((f64, f64), Point3)> = None;
+        let mut best_snap: Option<((f64, f64, f64), Point3)> = None;
         let mut consider_snap = |candidate: Point3| {
             let violation0 = trim_violation(surface0, trim0, candidate);
             let violation1 = trim_violation(surface1, trim1, candidate);
             if !violation0.is_finite() || !violation1.is_finite() {
                 return;
             }
-            let key = (violation0 + violation1, candidate.distance(point));
-            if best_snap
-                .is_none_or(|(known, _)| key.0 < known.0 || (key.0 == known.0 && key.1 < known.1))
-            {
+            let snap_excess = (violation0 - 1.0).max(0.0) + (violation1 - 1.0).max(0.0);
+            let key = (
+                snap_excess,
+                candidate.distance(point),
+                violation0 + violation1,
+            );
+            if best_snap.is_none_or(|(known, _)| {
+                key.0 < known.0
+                    || (key.0 == known.0
+                        && (key.1 < known.1 || (key.1 == known.1 && key.2 < known.2)))
+            }) {
                 best_snap = Some((key, candidate));
             }
         };
@@ -1548,7 +1566,7 @@ where
         {
             consider_snap(snapped);
         }
-        if let Some(((snap_violation, _), snapped)) = best_snap
+        if let Some(((_, _, snap_violation), snapped)) = best_snap
             && snap_violation < violation
         {
             return snapped;
@@ -2439,17 +2457,24 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
-    let (normal0, normal1) = (first.normal(), second.normal());
-    let direction = normal0.cross(normal1);
-    if direction.magnitude() <= 1.0e-10 {
+    let (normal0, normal1) = (first.normal().normalize(), second.normal().normalize());
+    let cross = normal0.cross(normal1);
+    let cross_len2 = cross.magnitude2();
+    if cross_len2 <= 1.0e-20 {
         return Some(Vec::new());
     }
-    let direction = direction.normalize();
+    let direction = cross / cross_len2.sqrt();
     let d0 = normal0.dot(first.origin().to_vec());
     let d1 = normal1.dot(second.origin().to_vec());
-    let origin = Point3::from_vec(
-        (normal1.cross(direction) * d0 + direction.cross(normal0) * d1) / direction.magnitude2(),
-    );
+    // INVARIANT (WHY): The plane-plane intersection origin formula
+    // `((n1 x cross) d0 + (cross x n0) d1) / |cross|^2` requires the
+    // unnormalized cross product `cross = n0 x n1` so `n0 . origin == d0` and
+    // `n1 . origin == d1` for non-orthogonal planes. Normalizing before
+    // computing `origin` shifts the line off both planes by `d * (1 - sin(theta))`.
+    // Guarded by
+    // `stage2g_2a_ram_and_transversal::cross_holes_4_then_boolean_bounded_and_closed`.
+    let origin =
+        Point3::from_vec((normal1.cross(cross) * d0 + cross.cross(normal0) * d1) / cross_len2);
     let PlaneLineIntervals {
         closed: closed0,
         strict: strict0,
@@ -2625,6 +2650,12 @@ fn refine_grazing_cylinder_plane_branches(
         return branches;
     }
     // `cos(alpha) in [c_lo, c_hi]` for `alpha = theta - phi0 in [-pi, pi]`.
+    // INVARIANT (WHY): When the clipped range reaches either ellipse apex
+    // (`c_hi >= 1` or `c_lo <= -1`), the two symmetric halves meet at an
+    // interior apex of the ellipse and MUST be emitted as one continuous arc
+    // instead of splitting at `phi0` or `phi0 ± pi` (which leaves an
+    // unattached open endpoint inside the face and opens the shell). Guarded
+    // by `stage2g_2a_ram_and_transversal::cross_holes_4_then_boolean_bounded_and_closed`.
     let a_start = c_hi.acos();
     let a_end = c_lo.acos();
     if !(a_start.is_finite() && a_end.is_finite() && a_end > a_start + 1.0e-12) {
@@ -2635,20 +2666,29 @@ fn refine_grazing_cylinder_plane_branches(
         let h = h0 + coeff_cos * c + coeff_sin * s;
         origin + u * (radius * c) + v * (radius * s) + axis * h
     };
-    let sample_arc = |lo: f64, hi: f64| -> IntersectionBranch {
-        const SAMPLES: usize = 256;
-        let points = (0..=SAMPLES)
-            .map(|k| eval_theta(lo + (hi - lo) * (k as f64 / SAMPLES as f64)))
+    let sample_arc = |lo: f64, hi: f64, samples: usize| -> IntersectionBranch {
+        let points = (0..=samples)
+            .map(|k| eval_theta(lo + (hi - lo) * (k as f64 / samples as f64)))
             .collect();
         IntersectionBranch {
             points,
             closed: false,
         }
     };
-    vec![
-        sample_arc(phi0 + a_start, phi0 + a_end),
-        sample_arc(phi0 - a_end, phi0 - a_start),
-    ]
+    if c_hi >= 1.0 - 1.0e-12 {
+        vec![sample_arc(phi0 - a_end, phi0 + a_end, 512)]
+    } else if c_lo <= -1.0 + 1.0e-12 {
+        vec![sample_arc(
+            phi0 + a_start,
+            phi0 + std::f64::consts::TAU - a_start,
+            512,
+        )]
+    } else {
+        vec![
+            sample_arc(phi0 + a_start, phi0 + a_end, 256),
+            sample_arc(phi0 - a_end, phi0 - a_start, 256),
+        ]
+    }
 }
 
 /// Returns `Some` when the carrier pair is in the analytic table. The returned
@@ -2685,31 +2725,11 @@ where
             singular_points: Vec::new(),
         });
     }
-    let plane_torus_general = match (canonical0, canonical1) {
-        (CanonicalSurface::Plane(plane), CanonicalSurface::Torus(torus))
-        | (CanonicalSurface::Torus(torus), CanonicalSurface::Plane(plane)) => {
-            let alignment = plane.normal().dot(torus.axis()).abs();
-            if alignment >= 1.0 - 1.0e-9 {
-                false
-            } else if alignment <= 1.0e-9 {
-                let offset = plane.normal().dot(plane.origin() - torus.center());
-                let scale = 1.0
-                    + torus.major_radius()
-                    + torus.minor_radius()
-                    + torus.center().to_vec().magnitude()
-                    + plane.origin().to_vec().magnitude();
-                offset.abs() > 1.0e-7 * scale
-            } else {
-                true
-            }
-        }
-        _ => false,
-    };
-    if plane_torus_general {
-        // Only axis-aligned planes have a closed-form plane/torus section;
-        // let the general NURBS or marching paths intersect oblique ones.
-        return None;
-    }
+    // INVARIANT (WHY): `intersect_canonical` solves all `Plane x Torus`
+    // orientations (horizontal, meridian, offset-vertical, and oblique)
+    // analytically in the torus `CanonicalFrame`, so rotated tori never fall
+    // back to 4D NURBS subdivision. Guarded by
+    // `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
     let result = intersect_canonical(canonical0, canonical1)?;
     if result.branches.is_empty() && result.singular_points.is_empty() {
         return Some(ClippedSsiResult {

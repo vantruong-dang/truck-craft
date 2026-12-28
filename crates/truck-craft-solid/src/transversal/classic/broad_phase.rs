@@ -7,6 +7,7 @@
 
 use smallvec::SmallVec;
 use truck_craft_geometry::prelude::*;
+use truck_craft_geometry::spine::{BudgetError, ComputeBudget, ScratchVec, try_reserve_budgeted};
 
 const LEAF_SIZE: usize = 4;
 
@@ -204,7 +205,10 @@ impl BroadPhase {
                 stack.push((left as usize, start, mid));
             }
         }
-        nodes.shrink_to_fit();
+        // INVARIANT (WHY): On Rust 1.101+, `Vec::into_boxed_slice` shrinks
+        // excess capacity in place without an extra reallocation pass, keeping
+        // broad-phase `Box<[BvhNode]>` and `Box<[Option<FaceAabb>]>` compact.
+        // Guarded by `stage2g_2a_ram_and_transversal::cross_holes_4_then_boolean_bounded_and_closed`.
         Self {
             bounds,
             order: order.into_boxed_slice(),
@@ -218,25 +222,35 @@ impl BroadPhase {
         self.bounds.len()
     }
 
-    /// Returns deterministically sorted candidate `(i, j)` pairs whose
-    /// conservative boxes are within `margin` of each other.
+    /// Writes deterministically sorted candidate `(i, j)` pairs whose
+    /// conservative boxes are within `margin` of each other into `out`,
+    /// bounded by `budget`.
     #[optimize(speed)]
-    pub(super) fn overlapping_pairs(&self, other: &Self, margin: f64) -> Vec<(usize, usize)> {
-        let mut pairs = Vec::new();
+    pub(super) fn overlapping_pairs_into(
+        &self,
+        other: &Self,
+        margin: f64,
+        out: &mut ScratchVec<(usize, usize)>,
+        budget: &mut ComputeBudget,
+    ) -> std::result::Result<(), BudgetError> {
+        out.clear();
         for &i in &self.unbounded {
+            try_reserve_budgeted(out.as_vec_mut(), other.len(), budget)?;
             for j in 0..other.len() {
-                pairs.push((i as usize, j));
+                out.push((i as usize, j));
             }
         }
         for &j in &other.unbounded {
+            try_reserve_budgeted(out.as_vec_mut(), self.len(), budget)?;
             for i in 0..self.len() {
-                pairs.push((i, j as usize));
+                out.push((i, j as usize));
             }
         }
         if !self.nodes.is_empty() && !other.nodes.is_empty() {
             let mut stack: SmallVec<[(u32, u32); 64]> = SmallVec::new();
             stack.push((0, 0));
             while let Some((ia, ib)) = stack.pop() {
+                budget.charge_step()?;
                 let node_a = &self.nodes[ia as usize];
                 let node_b = &other.nodes[ib as usize];
                 if !node_a.bounds.intersects(&node_b.bounds, margin) {
@@ -254,7 +268,7 @@ impl BroadPhase {
                                     continue;
                                 };
                                 if box_a.intersects(&box_b, margin) {
-                                    pairs.push((i as usize, j as usize));
+                                    out.try_push((i as usize, j as usize), budget)?;
                                 }
                             }
                         }
@@ -277,8 +291,19 @@ impl BroadPhase {
                 }
             }
         }
+        let pairs = out.as_vec_mut();
         pairs.sort_unstable();
         pairs.dedup();
-        pairs
+        Ok(())
+    }
+
+    /// Returns deterministically sorted candidate `(i, j)` pairs whose
+    /// conservative boxes are within `margin` of each other.
+    #[optimize(speed)]
+    pub(super) fn overlapping_pairs(&self, other: &Self, margin: f64) -> Vec<(usize, usize)> {
+        let mut out = ScratchVec::new();
+        let mut budget = ComputeBudget::meshing_default();
+        let _ = self.overlapping_pairs_into(other, margin, &mut out, &mut budget);
+        out.into_vec()
     }
 }
