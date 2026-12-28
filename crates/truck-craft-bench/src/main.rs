@@ -4,9 +4,11 @@
 
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use truck_craft_bench::run_canary_isolated;
 #[cfg(not(target_arch = "wasm32"))]
-use truck_craft_bench::run_suites_isolated_with_rss;
+use truck_craft_bench::run_suites_isolated_with_rss_timeout;
 use truck_craft_bench::{
     Outcome, SsiCaseRecord, Suite, WorkerCaseResult, json_report, markdown_report_with_ssi,
     run_case_by_id, run_oracles, run_ssi_corpus, summary_report,
@@ -59,6 +61,7 @@ fn main() -> std::process::ExitCode {
     let mut stage2_gate = false;
     let mut generalization_gate = false;
     let mut isolate_rss = false;
+    let mut case_timeout_secs: Option<u64> = None;
     let mut confirm_suspect = false;
     let mut diff_paths: Option<(String, String)> = None;
     let mut arguments = raw_arguments.into_iter();
@@ -82,6 +85,19 @@ fn main() -> std::process::ExitCode {
             "--stage2-gate" => stage2_gate = true,
             "--generalization-gate" => generalization_gate = true,
             "--isolate-rss" => isolate_rss = true,
+            "--case-timeout-secs" => match arguments.next() {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(seconds) if seconds > 0 => case_timeout_secs = Some(seconds),
+                    _ => {
+                        eprintln!("--case-timeout-secs requires a positive integer");
+                        return std::process::ExitCode::from(2);
+                    }
+                },
+                None => {
+                    eprintln!("--case-timeout-secs requires a positive integer");
+                    return std::process::ExitCode::from(2);
+                }
+            },
             "--diff" => {
                 let Some(base) = arguments.next() else {
                     eprintln!("--diff requires <base.json> <head.json>");
@@ -219,14 +235,24 @@ fn main() -> std::process::ExitCode {
     let mut records = if canary {
         run_canary_isolated()
     } else if paper_gate || stage2_gate || generalization_gate {
-        truck_craft_bench::run_gates_isolated_with_rss(
+        let isolate_rss_effective = isolate_rss || generalization_gate;
+        let timeout = case_timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| {
+                truck_craft_bench::default_case_timeout(isolate_rss_effective, generalization_gate)
+            });
+        truck_craft_bench::run_gates_isolated_with_rss_timeout(
             paper_gate,
             stage2_gate,
             generalization_gate,
-            isolate_rss || generalization_gate,
+            isolate_rss_effective,
+            timeout,
         )
     } else {
-        run_suites_isolated_with_rss(
+        let timeout = case_timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| truck_craft_bench::default_case_timeout(isolate_rss, false));
+        run_suites_isolated_with_rss_timeout(
             if suites.is_empty() {
                 &[
                     Suite::A,
@@ -249,8 +275,11 @@ fn main() -> std::process::ExitCode {
                 &suites
             },
             isolate_rss,
+            timeout,
         )
     };
+    #[cfg(target_arch = "wasm32")]
+    let _ = case_timeout_secs;
     #[cfg(target_arch = "wasm32")]
     let mut records = if canary {
         truck_craft_bench::run_canary_isolated()
@@ -477,7 +506,7 @@ fn discover_roundtrip_steps() -> Vec<String> {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K|matrix|paper|stage2 ...] [--strict] [--json PATH] [--canary] [--paper-gate] [--stage2-gate] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW] [--confirm-suspect]\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K|matrix|paper|stage2 ...] [--strict] [--json PATH] [--canary] [--paper-gate] [--stage2-gate] [--generalization-gate] [--case-timeout-secs N] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW] [--confirm-suspect]\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\
@@ -485,6 +514,7 @@ fn print_help() {
          `--paper-gate` runs only the paper suite, SSI corpus and named readiness hotspots.\n\
          `--stage2-gate` runs Stage 2 offset/shell/fillet contracts and prints the Stage 2 scorecard.\n\
          `--generalization-gate` runs the six `gen/*` anti-overfitting torture matrices and prints the Generalization scorecard.\n\
+         `--case-timeout-secs N` sets the hard per-worker watchdog timeout (release default: 30s for `--generalization-gate`/`--isolate-rss`, else 180s).\n\
          `--isolate-rss` reads PeakWorkingSet64 once per isolated worker for per-case RAM_BLOAT detection.\n\
          `--canary` runs a compact parallel smoke selection; `--strict` exits non-zero\n\
          when any case fails or a strict `--diff` sees a severe perf regression.\n\

@@ -37,6 +37,8 @@ pub enum FailureTriage {
     StepEntityLoss,
     /// One case worker exceeded the single-case memory budget.
     RamBloat,
+    /// The isolated case worker was killed by the hard timeout watchdog.
+    TimeoutBlowup,
     /// The case failed because of a budget timeout or excessive bloat.
     PerfBloat,
     /// A Boolean result had no boundary shells at all.
@@ -65,6 +67,7 @@ impl FailureTriage {
             Self::NonGeneralHardcode => "NON_GENERAL_HARDCODE",
             Self::StepEntityLoss => "STEP_ENTITY_LOSS",
             Self::RamBloat => "RAM_BLOAT",
+            Self::TimeoutBlowup => "TIMEOUT_BLOWUP",
             Self::PerfBloat => "PERF_BLOAT",
             Self::BooleanNoBoundary => "BOOLEAN_NO_BOUNDARY",
             Self::BooleanOpenShell => "BOOLEAN_OPEN_SHELL",
@@ -94,6 +97,8 @@ impl FailureTriage {
             Self::NonGeneralHardcode
         } else if lower.contains("step_entity_loss") || lower.contains("step entity loss") {
             Self::StepEntityLoss
+        } else if lower.contains("timeout_blowup") || lower.contains("timeout blowup") {
+            Self::TimeoutBlowup
         } else if lower.contains("ram_bloat") || lower.contains("ram bloat") {
             Self::RamBloat
         } else if lower.contains("silent_wrong_boundary") {
@@ -233,6 +238,10 @@ mod tests {
         assert_eq!(
             FailureTriage::classify("[RAM_BLOAT] 557 MiB", None),
             FailureTriage::RamBloat
+        );
+        assert_eq!(
+            FailureTriage::classify("[TIMEOUT_BLOWUP] killed at 30.0s", None),
+            FailureTriage::TimeoutBlowup
         );
         assert_eq!(
             FailureTriage::classify("something unexpected", None),

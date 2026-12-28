@@ -42,11 +42,12 @@ pub use confirm::{
 };
 pub use diff::{DiffReport, SeverePerfRegression, diff_files, diff_files_report};
 pub use scorecard::{
-    GeneralizationAxis, GeneralizationScorecardRow, Paper, ScorecardCase, ScorecardRow, Stage2Axis,
-    Stage2ScorecardRow, detail_si_positive, generalization_scorecard_rows, generalization_tags,
-    is_ram_bloat_case, paper_tags, render_generalization_details, render_generalization_scorecard,
-    render_ram_bloat_warnings, render_scorecard, render_stage2_scorecard, scorecard_cases,
-    scorecard_rows, stage2_scorecard_rows, stage2_tags,
+    GeneralizationAxis, GeneralizationScorecardRow, Paper, PriorityBugEntry, ScorecardCase,
+    ScorecardRow, Stage2Axis, Stage2ScorecardRow, detail_si_positive,
+    generalization_scorecard_rows, generalization_tags, is_ram_bloat_case, paper_tags,
+    priority_bug_queue, render_generalization_details, render_generalization_scorecard,
+    render_priority_bug_queue, render_ram_bloat_warnings, render_scorecard,
+    render_stage2_scorecard, scorecard_cases, scorecard_rows, stage2_scorecard_rows, stage2_tags,
 };
 
 /// Single-case peak RSS threshold above which `RAM_BLOAT` warnings are emitted.
@@ -101,7 +102,7 @@ pub struct GeneralizationSplit {
 use serde::Serialize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(not(target_arch = "wasm32"))]
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use truck_craft_verify::MinimizedRepro;
 
@@ -296,6 +297,55 @@ pub struct CaseRecord {
     pub generalization: Option<GeneralizationSplit>,
 }
 
+/// Peak resident set size of an arbitrary live process in MiB.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn process_peak_rss_mb(pid: u32) -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let mut parts = rest.split_whitespace();
+                let value = parts.next()?.parse::<f64>().ok()?;
+                let scale = match parts.next().unwrap_or("kB") {
+                    "MB" | "mB" => 1.0,
+                    _ => 1.0 / 1024.0,
+                };
+                let megabytes = value * scale;
+                return (megabytes.is_finite() && megabytes > 0.0).then_some(megabytes);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!("(Get-Process -Id {pid}).PeakWorkingSet64");
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let bytes = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<f64>()
+            .ok()?;
+        if !(bytes.is_finite() && bytes > 0.0) {
+            return None;
+        }
+        let megabytes = bytes / (1024.0 * 1024.0);
+        (megabytes.is_finite() && megabytes > 0.0).then_some(megabytes)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Peak resident set size of the current process in MiB when the platform
 /// exposes it (`/proc/self/status` `VmHWM` on Linux, PowerShell
 /// `PeakWorkingSet64` on Windows, otherwise `None`).
@@ -376,6 +426,8 @@ pub struct JsonReport<'a> {
     pub oracles: &'a [OracleRecord],
     /// Direct analytic SSI comparisons against the fetched corpus, when requested.
     pub ssi_corpus: &'a [SsiCaseRecord],
+    /// Real bugs ordered by builder priority, excluding clean fail-closed refusals.
+    pub priority_bug_queue: Vec<PriorityBugEntry>,
 }
 
 /// One direct analytic SSI comparison against an upstream corpus case.
@@ -439,18 +491,34 @@ pub fn run_suites(suites: &[Suite]) -> Vec<CaseRecord> {
     records
 }
 
-fn run_cases_isolated(cases: Vec<BenchCase>, isolate_rss: bool) -> Vec<CaseRecord> {
+/// Default per-case hard timeout for isolated workers.
+///
+/// Release builds enforce 30 seconds for `--generalization-gate` and
+/// `--isolate-rss`; debug builds keep the longer 180-second budget.
+pub fn default_case_timeout(isolate_rss: bool, generalization_gate: bool) -> Duration {
+    if cfg!(not(debug_assertions)) && (isolate_rss || generalization_gate) {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(180)
+    }
+}
+
+fn run_cases_isolated(
+    cases: Vec<BenchCase>,
+    isolate_rss: bool,
+    timeout: Duration,
+) -> Vec<CaseRecord> {
     #[cfg(not(target_arch = "wasm32"))]
     let mut records: Vec<_> = {
         use rayon::prelude::*;
         cases
             .par_iter()
-            .map(|case| run_case_isolated(case, isolate_rss))
+            .map(|case| run_case_isolated(case, isolate_rss, timeout))
             .collect()
     };
     #[cfg(target_arch = "wasm32")]
     let mut records: Vec<_> = {
-        let _ = isolate_rss;
+        let _ = (isolate_rss, timeout);
         cases.iter().map(run_case).collect()
     };
     records.sort_by_key(|record| record.id);
@@ -465,11 +533,24 @@ pub fn run_suites_isolated(suites: &[Suite]) -> Vec<CaseRecord> {
 /// Like [`run_suites_isolated`], optionally reading per-worker peak RSS once
 /// before each isolated worker exits.
 pub fn run_suites_isolated_with_rss(suites: &[Suite], isolate_rss: bool) -> Vec<CaseRecord> {
+    run_suites_isolated_with_rss_timeout(
+        suites,
+        isolate_rss,
+        default_case_timeout(isolate_rss, false),
+    )
+}
+
+/// Like [`run_suites_isolated_with_rss`], with an explicit per-worker timeout.
+pub fn run_suites_isolated_with_rss_timeout(
+    suites: &[Suite],
+    isolate_rss: bool,
+    timeout: Duration,
+) -> Vec<CaseRecord> {
     let cases = all_cases()
         .into_iter()
         .filter(|case| suites.contains(&case.suite))
         .collect();
-    run_cases_isolated(cases, isolate_rss)
+    run_cases_isolated(cases, isolate_rss, timeout)
 }
 
 /// Hotspot cases selected by the fast `--paper-gate` command.
@@ -494,7 +575,11 @@ pub fn paper_gate_cases() -> Vec<BenchCase> {
 
 /// Runs the `--paper-gate` selection with isolated case workers.
 pub fn run_paper_gate_isolated() -> Vec<CaseRecord> {
-    run_cases_isolated(paper_gate_cases(), false)
+    run_cases_isolated(
+        paper_gate_cases(),
+        false,
+        default_case_timeout(false, false),
+    )
 }
 
 /// Cases selected by `--stage2-gate`: Stage 2 contracts plus Stage 2 matrix and
@@ -516,7 +601,11 @@ pub fn stage2_gate_cases() -> Vec<BenchCase> {
 
 /// Runs the `--stage2-gate` selection with isolated case workers.
 pub fn run_stage2_gate_isolated() -> Vec<CaseRecord> {
-    run_cases_isolated(stage2_gate_cases(), false)
+    run_cases_isolated(
+        stage2_gate_cases(),
+        false,
+        default_case_timeout(false, false),
+    )
 }
 
 /// Cases selected by `--generalization-gate`: the six `gen/*` matrices.
@@ -531,7 +620,11 @@ pub fn generalization_gate_cases() -> Vec<BenchCase> {
 
 /// Runs the `--generalization-gate` selection with isolated case workers.
 pub fn run_generalization_gate_isolated() -> Vec<CaseRecord> {
-    run_cases_isolated(generalization_gate_cases(), true)
+    run_cases_isolated(
+        generalization_gate_cases(),
+        true,
+        default_case_timeout(true, true),
+    )
 }
 
 /// Runs the union of the requested gate selections with isolated workers.
@@ -545,6 +638,23 @@ pub fn run_gates_isolated_with_rss(
     stage2: bool,
     generalization: bool,
     isolate_rss: bool,
+) -> Vec<CaseRecord> {
+    run_gates_isolated_with_rss_timeout(
+        paper,
+        stage2,
+        generalization,
+        isolate_rss,
+        default_case_timeout(isolate_rss, generalization),
+    )
+}
+
+/// Like [`run_gates_isolated_with_rss`], with an explicit per-worker timeout.
+pub fn run_gates_isolated_with_rss_timeout(
+    paper: bool,
+    stage2: bool,
+    generalization: bool,
+    isolate_rss: bool,
+    timeout: Duration,
 ) -> Vec<CaseRecord> {
     let mut ids = std::collections::BTreeSet::new();
     let mut cases = Vec::new();
@@ -570,7 +680,7 @@ pub fn run_gates_isolated_with_rss(
         }
     }
     cases.sort_by_key(|case| case.id);
-    run_cases_isolated(cases, isolate_rss)
+    run_cases_isolated(cases, isolate_rss, timeout)
 }
 
 /// Canary cases selected for the pre-push smoke gate.
@@ -706,9 +816,114 @@ fn run_case(case: &BenchCase) -> CaseRecord {
     }
 }
 
+/// Outcome of a child process run under the hard timeout watchdog.
 #[cfg(not(target_arch = "wasm32"))]
-fn run_case_isolated(case: &BenchCase, isolate_rss: bool) -> CaseRecord {
-    run_case_isolated_with_timeout(case, Duration::from_secs(180), isolate_rss)
+#[derive(Clone, Debug)]
+pub struct WatchdogOutcome {
+    /// Whether the child was killed for exceeding the timeout.
+    pub timed_out: bool,
+    /// Whether the child exited successfully before the timeout.
+    pub success: bool,
+    /// Wall-clock duration until exit or kill.
+    pub elapsed: Duration,
+    /// Last observed peak RSS in MiB before a timeout kill, when available.
+    pub peak_rss_mb: Option<f64>,
+    /// Tagged `TIMEOUT_BLOWUP` detail when the watchdog fired.
+    pub detail: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum ChildWaitOutcome {
+    Exited(ExitStatus),
+    TimedOut {
+        elapsed: Duration,
+        peak_rss_mb: Option<f64>,
+    },
+    Error(String),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn timeout_blowup_detail(timeout: Duration, elapsed: Duration, peak_rss_mb: Option<f64>) -> String {
+    let budget = timeout.as_secs_f64();
+    let killed = elapsed.as_secs_f64();
+    let peak = peak_rss_mb.map_or_else(
+        || "PeakWorkingSet64=unavailable".to_owned(),
+        |value| format!("PeakWorkingSet64={value:.1} MiB"),
+    );
+    format!(
+        "[{}] case exceeded {budget:.1}s timeout: killed after {killed:.1}s (>{budget:.1}s budget), {peak}",
+        truck_craft_verify::FailureTriage::TimeoutBlowup.code()
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    started: Instant,
+) -> ChildWaitOutcome {
+    let deadline = started + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return ChildWaitOutcome::Exited(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let elapsed = started.elapsed();
+                let peak_rss_mb = process_peak_rss_mb(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return ChildWaitOutcome::TimedOut {
+                    elapsed,
+                    peak_rss_mb,
+                };
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ChildWaitOutcome::Error(format!(
+                    "failed while waiting for case worker: {error}"
+                ));
+            }
+        }
+    }
+}
+
+/// Runs an arbitrary child command under the same hard timeout watchdog used
+/// by isolated case workers.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_command_under_watchdog(
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<WatchdogOutcome, String> {
+    let started = Instant::now();
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not start watchdog child: {error}"))?;
+    match wait_child_with_timeout(&mut child, timeout, started) {
+        ChildWaitOutcome::Exited(status) => Ok(WatchdogOutcome {
+            timed_out: false,
+            success: status.success(),
+            elapsed: started.elapsed(),
+            peak_rss_mb: None,
+            detail: String::new(),
+        }),
+        ChildWaitOutcome::TimedOut {
+            elapsed,
+            peak_rss_mb,
+        } => Ok(WatchdogOutcome {
+            timed_out: true,
+            success: false,
+            elapsed,
+            peak_rss_mb,
+            detail: timeout_blowup_detail(timeout, elapsed, peak_rss_mb),
+        }),
+        ChildWaitOutcome::Error(error) => Err(error),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_case_isolated(case: &BenchCase, isolate_rss: bool, timeout: Duration) -> CaseRecord {
+    run_case_isolated_with_timeout(case, timeout, isolate_rss)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -727,33 +942,18 @@ fn run_case_isolated_with_timeout(
     if isolate_rss {
         command.env("TRUCK_CRAFT_ISOLATE_RSS", "1");
     }
-    let child = command.spawn();
-    match child {
-        Ok(mut child) => {
-            let deadline = Instant::now() + timeout;
-            let exit_status = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
-                    Ok(None) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let seconds = timeout.as_secs_f64();
-                        break Err(format!("case exceeded {seconds:.0} second timeout"));
-                    }
-                    Err(error) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(format!("failed while waiting for case worker: {error}"));
-                    }
-                }
-            };
-            let duration = started.elapsed();
-            if let Err(error) = exit_status {
-                failed_record(case, duration, error)
-            } else {
+    match command.spawn() {
+        Ok(mut child) => match wait_child_with_timeout(&mut child, timeout, started) {
+            ChildWaitOutcome::TimedOut {
+                elapsed,
+                peak_rss_mb,
+            } => {
+                let detail = timeout_blowup_detail(timeout, elapsed, peak_rss_mb);
+                failed_record_with_peak(case, elapsed, detail, peak_rss_mb, true)
+            }
+            ChildWaitOutcome::Error(error) => failed_record(case, started.elapsed(), error),
+            ChildWaitOutcome::Exited(_) => {
+                let duration = started.elapsed();
                 match child.wait_with_output() {
                     Ok(output) => {
                         match serde_json::from_slice::<WorkerCaseResult>(&output.stdout) {
@@ -786,7 +986,7 @@ fn run_case_isolated_with_timeout(
                     ),
                 }
             }
-        }
+        },
         Err(error) => failed_record(
             case,
             started.elapsed(),
@@ -828,7 +1028,26 @@ pub struct WorkerCaseResult {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRecord {
+    failed_record_with_peak(case, duration, detail, peak_rss_mb(), false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn failed_record_with_peak(
+    case: &BenchCase,
+    duration: Duration,
+    detail: String,
+    peak_rss_mb: Option<f64>,
+    timed_out: bool,
+) -> CaseRecord {
     let detail = triage_detail(Outcome::Fail, detail, None);
+    let minimized_repro = timed_out.then(|| MinimizedRepro {
+        parameter: format!("case={} timeout_kill", case.id),
+        seed: 0,
+        signature: truck_craft_verify::FailureTriage::TimeoutBlowup
+            .code()
+            .to_owned(),
+        steps: 1,
+    });
     CaseRecord {
         id: case.id,
         suite: case.suite,
@@ -840,8 +1059,8 @@ fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRe
         output_triangle_count: None,
         zero_area_face_count: None,
         phase_ms: None,
-        peak_rss_mb: peak_rss_mb(),
-        minimized_repro: None,
+        peak_rss_mb,
+        minimized_repro,
         generalization: None,
     }
 }
@@ -887,10 +1106,13 @@ pub fn json_report(
     oracles: &[OracleRecord],
     ssi_corpus: &[SsiCaseRecord],
 ) -> Result<String, serde_json::Error> {
+    let scorecard_cases = scorecard_cases(cases, ssi_corpus);
+    let queue = priority_bug_queue(&scorecard_cases);
     serde_json::to_string_pretty(&JsonReport {
         cases,
         oracles,
         ssi_corpus,
+        priority_bug_queue: queue,
     })
 }
 
@@ -1017,6 +1239,8 @@ pub fn markdown_report_with_ssi(records: &[CaseRecord], ssi_corpus: &[SsiCaseRec
         report.push('\n');
         report.push_str(&warnings);
     }
+    report.push('\n');
+    report.push_str(&render_priority_bug_queue(&priority_bug_queue(&cases)));
     report
 }
 
@@ -1363,5 +1587,72 @@ mod tests {
         }];
         let markdown = markdown_report_with_ssi(&records, &ssi);
         assert!(markdown.contains("| Paper 2 (NURBS SSI) | 1/1 |"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sleeping_child_command() -> Command {
+        #[cfg(target_os = "windows")]
+        {
+            let mut command = Command::new("ping");
+            command
+                .args(["-n", "6", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut command = Command::new("sleep");
+            command.arg("5").stdout(Stdio::null()).stderr(Stdio::null());
+            command
+        }
+    }
+
+    /// WHY: A hung case worker must be killed by a hard wall-clock watchdog so
+    /// one pathological case cannot stall the whole benchmark suite.
+    /// ROOT CAUSE: The isolated runner waited without a hard kill deadline and
+    /// reported generic perf bloat instead of a watchdog triage.
+    /// INVARIANT: A child exceeding a short 1s timeout is killed cleanly and
+    /// reported as `TIMEOUT_BLOWUP` within 3s.
+    /// GENERALIZATION: Applies to every isolated worker timeout, including the
+    /// three >300s acid stress cases in the generalization gate.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mutation_18_case_timeout_watchdog_is_caught() {
+        let started = Instant::now();
+        let mut command = sleeping_child_command();
+        let outcome = run_command_under_watchdog(&mut command, Duration::from_secs(1))
+            .expect("watchdog runs sleeping child");
+        let elapsed = started.elapsed();
+        assert!(outcome.timed_out, "watchdog did not time out: {outcome:?}");
+        assert!(!outcome.success);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "watchdog took {elapsed:?}, expected < 3s"
+        );
+        assert!(
+            outcome.detail.starts_with("[TIMEOUT_BLOWUP] "),
+            "timeout detail lacks tag: {}",
+            outcome.detail
+        );
+        assert!(
+            outcome.detail.contains(">1.0s"),
+            "timeout detail lacks elapsed marker: {}",
+            outcome.detail
+        );
+        assert_eq!(
+            truck_craft_verify::FailureTriage::classify(&outcome.detail, None),
+            truck_craft_verify::FailureTriage::TimeoutBlowup
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn watchdog_kills_timed_out_child_cleanly() {
+        let mut command = sleeping_child_command();
+        let outcome = run_command_under_watchdog(&mut command, Duration::from_millis(250))
+            .expect("watchdog runs sleeping child");
+        assert!(outcome.timed_out, "{outcome:?}");
+        assert!(outcome.elapsed < Duration::from_secs(3), "{outcome:?}");
     }
 }

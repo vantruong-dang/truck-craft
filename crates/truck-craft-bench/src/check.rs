@@ -122,6 +122,17 @@ pub(crate) fn record_minimized_repro(repro: truck_craft_verify::MinimizedRepro) 
     MINIMIZED_REPRO.with(|slot| *slot.borrow_mut() = Some(repro));
 }
 
+/// Stores a minimized reproducer only when the case has not recorded a more
+/// specific probe yet.
+pub(crate) fn record_minimized_repro_if_absent(repro: truck_craft_verify::MinimizedRepro) {
+    MINIMIZED_REPRO.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(repro);
+        }
+    });
+}
+
 /// Takes the minimized reproducer collected by the case that just ran.
 pub(crate) fn take_minimized_repro() -> Option<truck_craft_verify::MinimizedRepro> {
     MINIMIZED_REPRO.with(|slot| slot.borrow_mut().take())

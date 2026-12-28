@@ -6,8 +6,9 @@
 //! holdout sweeps, and analytic STEP entity/facet-budget fidelity.
 
 use super::super::check::{
-    cuboid, describe_error, record_minimized_repro, require_watertight_and_si,
-    step_roundtrip_clean, triangle_mesh, winding_field_status_with_tolerance,
+    cuboid, describe_error, record_minimized_repro, record_minimized_repro_if_absent,
+    require_watertight_and_si, step_roundtrip_clean, triangle_mesh,
+    winding_field_status_with_tolerance,
 };
 use super::suite_h::planar_face_on_plane;
 use super::suite_i::{v011_boolean_tolerance, v011_sphere};
@@ -37,8 +38,9 @@ use truck_craft_solid::{
 };
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_verify::{
-    FailureTriage, MetamorphicTransform, MinimizedRepro, audit_step_analytic_entities,
-    generalized_winding_number, over_faceted_signature,
+    FailureTriage, MetamorphicTransform, MinimizedRepro, VolumeOperation,
+    audit_operation_volume_sign, audit_prismatoid_volume, audit_step_analytic_entities,
+    generalized_winding_number, over_faceted_signature, twisted_prismatoid_volume,
 };
 
 macro_rules! gen_case {
@@ -85,6 +87,21 @@ pub fn cases() -> Vec<BenchCase> {
             "Analytic STEP entity fidelity and strict B-Rep facet budgets for shafts, pulleys, balls, cone, sphere and torus",
             step_fidelity_and_facet_guard
         ),
+        gen_case!(
+            "stress/sphere_1000_subtol_clip",
+            "Stress: diameter-1000 sphere clipped by a 2.5e-7 tall cap, isolated under the hard timeout watchdog",
+            stress_sphere_1000_subtol_clip
+        ),
+        gen_case!(
+            "stress/multi_hole_24_then_boolean",
+            "Stress: hollow ring drilled by 24 radial holes followed by one more Boolean cut, isolated under watchdog",
+            stress_multi_hole_24_then_boolean
+        ),
+        gen_case!(
+            "stress/cross_holes_4_then_boolean",
+            "Stress: cylinder with 4 crossing through holes followed by one more Boolean cut, isolated under watchdog",
+            stress_cross_holes_4_then_boolean
+        ),
     ]
 }
 
@@ -120,7 +137,7 @@ fn run_with_repro(
                 } else {
                     "SILENT_WRONG_BOUNDARY"
                 };
-                record_minimized_repro(MinimizedRepro {
+                record_minimized_repro_if_absent(MinimizedRepro {
                     parameter: format!("{label}: {parameter}"),
                     seed,
                     signature: recorded_signature.to_owned(),
@@ -995,7 +1012,26 @@ fn chain_a_fillet_fillet_shell(trace: &mut Vec<String>) -> Result<(), String> {
     .map_err(|error| fail_closed("chain A fillet 1", error))?;
     let stage1 = Solid::try_new(vec![shell.clone()])
         .map_err(|error| silent("chain A stage 1", format!("{error:?}")))?;
-    validate_solid("chain A stage 1 fillet", &stage1, 0.05, None)?;
+    let (stage1_volume, _) = validate_solid("chain A stage 1 fillet", &stage1, 0.05, None)?;
+    let initial_volume = lx * lx * lz;
+    let stage1_audit = audit_operation_volume_sign(
+        VolumeOperation::ConvexFillet {
+            radius: 1.3,
+            edge_length: lz,
+        },
+        initial_volume,
+        stage1_volume,
+        stage1.is_geometric_consistent(),
+    );
+    if !stage1_audit.passed {
+        let audit_label = "chain A stage 1 fillet volume";
+        if let Some(repro) = stage1_audit.minimized_repro(audit_label, GEN_SEED ^ 0xa1) {
+            record_minimized_repro(repro);
+        }
+        return Err(stage1_audit
+            .failure_message(audit_label)
+            .unwrap_or_else(|| silent(audit_label, "convex fillet volume audit failed")));
+    }
     trace.push("fillet1(R=1.3):ok".to_owned());
     let top_edges = unique_shell_edges(&shell)
         .into_iter()
@@ -1019,7 +1055,25 @@ fn chain_a_fillet_fillet_shell(trace: &mut Vec<String>) -> Result<(), String> {
     }
     let stage2 = Solid::try_new(vec![shell])
         .map_err(|error| silent("chain A stage 2", format!("{error:?}")))?;
-    let (before_shell, _) = validate_solid("chain A stage 2 fillet", &stage2, 0.05, None)?;
+    let (stage2_volume, _) = validate_solid("chain A stage 2 fillet", &stage2, 0.05, None)?;
+    let stage2_audit = audit_operation_volume_sign(
+        VolumeOperation::ConvexFillet {
+            radius: 1.29,
+            edge_length: 4.0 * lx,
+        },
+        stage1_volume,
+        stage2_volume,
+        stage2.is_geometric_consistent(),
+    );
+    if !stage2_audit.passed {
+        let audit_label = "chain A stage 2 fillet volume";
+        if let Some(repro) = stage2_audit.minimized_repro(audit_label, GEN_SEED ^ 0xa2) {
+            record_minimized_repro(repro);
+        }
+        return Err(stage2_audit
+            .failure_message(audit_label)
+            .unwrap_or_else(|| silent(audit_label, "top-loop fillet volume audit failed")));
+    }
     trace.push("fillet2(top_loop,R=1.29):ok".to_owned());
     let top = planar_face_on_plane(&stage2, "chain A top face", 2, lz)?;
     let shelled = match shell_solid_with_side(&stage2, &[top], 0.8, ShellSide::Inward) {
@@ -1027,11 +1081,23 @@ fn chain_a_fillet_fillet_shell(trace: &mut Vec<String>) -> Result<(), String> {
         Err(error) => return Err(fail_closed("chain A shell", format!("{error:?}"))),
     };
     let (after_shell, _) = validate_solid("chain A stage 3 shell", &shelled, 0.05, None)?;
-    if !(after_shell > 0.0 && after_shell < before_shell) {
-        return Err(silent(
-            "chain A stage 3 shell",
-            format!("shell volume {after_shell:.6} not below {before_shell:.6}"),
-        ));
+    let shell_audit = audit_operation_volume_sign(
+        VolumeOperation::BooleanDifference,
+        stage2_volume,
+        after_shell,
+        shelled.is_geometric_consistent(),
+    );
+    if !shell_audit.passed {
+        let audit_label = "chain A stage 3 shell volume";
+        if let Some(repro) = shell_audit.minimized_repro(audit_label, GEN_SEED ^ 0xa3) {
+            record_minimized_repro(repro);
+        }
+        return Err(shell_audit.failure_message(audit_label).unwrap_or_else(|| {
+            silent(
+                audit_label,
+                format!("shell volume {after_shell:.6} not below {stage2_volume:.6}"),
+            )
+        }));
     }
     validate_step_roundtrip("chain A stage 3 shell", "gen_chain_a_shell", &shelled, 0.05)?;
     trace.push("shell+step:ok".to_owned());
@@ -1052,13 +1118,16 @@ fn chain_b_twisted_loft_boolean_fillet(trace: &mut Vec<String>) -> Result<(), St
             LoftOptions::default(),
         )
         .map_err(|error| fail_closed(&label, format!("loft failed: {error}")))?;
-        let expected = height * side * side * (2.0 + twist.cos()) / 3.0;
+        let expected = twisted_prismatoid_volume(height, side, twist);
         let (volume, _) = validate_solid(&label, &solid, 0.05, None)?;
-        if (volume - expected).abs() > 2.0e-2 * expected.abs().max(1.0) {
-            return Err(silent(
-                &label,
-                format!("twisted loft volume {volume:.6} vs prismatoid {expected:.6}"),
-            ));
+        let audit = audit_prismatoid_volume(volume, expected);
+        if !audit.passed {
+            if let Some(repro) = audit.minimized_repro(&label, GEN_SEED ^ 0x42) {
+                record_minimized_repro(repro);
+            }
+            return Err(audit.failure_message(&label).unwrap_or_else(|| {
+                format!("twisted loft volume {volume:.6} vs prismatoid {expected:.6}")
+            }));
         }
         let mesh = triangle_mesh(&solid, 0.05);
         let inside = generalized_winding_number(&mesh, [0.0, 0.0, 50.0]);
@@ -2165,17 +2234,16 @@ fn probe_twisted_loft(seed: u64, _holdout: bool) -> ProbeOutcome {
     }
     let step = TAU / 4.0;
     let effective_twist = (twist + 0.5 * step).rem_euclid(step) - 0.5 * step;
-    let expected = height * side * side * (2.0 + effective_twist.cos()) / 3.0;
+    let expected = twisted_prismatoid_volume(height, side, effective_twist);
     let volume = match mesh_volume_area(&solid, 0.05) {
         Ok((volume, _)) => volume,
         Err(error) => return ProbeOutcome::Bug(error),
     };
-    if (volume - expected).abs() > 3.0e-2 * expected {
-        return ProbeOutcome::Bug(format!(
-            "twisted loft volume {volume:.6} vs prismatoid {expected:.6}"
-        ));
+    let audit = audit_prismatoid_volume(volume, expected);
+    match audit.failure_message("twisted_loft") {
+        Some(message) => ProbeOutcome::Bug(message),
+        None => ProbeOutcome::Ok,
     }
-    ProbeOutcome::Ok
 }
 
 fn probe_draft_angles(seed: u64, _holdout: bool) -> ProbeOutcome {
@@ -2249,6 +2317,48 @@ fn probe_direct_edit_rim(seed: u64, _holdout: bool) -> ProbeOutcome {
             Err(error) => ProbeOutcome::Bug(error),
         },
     }
+}
+
+fn loft_prismatoid_45deg_precision_probe() -> Result<(), String> {
+    let label = "loft/prismatoid_45deg_precision";
+    let side = 40.0_f64;
+    let height = 100.0_f64;
+    let twist = 45.0_f64.to_radians();
+    let solid = loft_sections(
+        &[
+            LoftSection::Wire(rotated_square_wire(side, 0.0, 0.0)),
+            LoftSection::Wire(rotated_square_wire(side, height, twist)),
+        ],
+        LoftOptions::default(),
+    )
+    .map_err(|error| fail_closed(label, format!("loft failed: {error}")))?;
+    let (volume, _) = validate_solid(label, &solid, 0.05, None)?;
+    let expected = twisted_prismatoid_volume(height, side, twist);
+    let audit = audit_prismatoid_volume(volume, expected);
+    if !audit.passed {
+        if let Some(repro) = audit.minimized_repro(label, GEN_SEED ^ 0x45) {
+            record_minimized_repro(repro);
+        }
+        return Err(audit
+            .failure_message(label)
+            .unwrap_or_else(|| format!("loft volume {volume:.9} vs prismatoid {expected:.9}")));
+    }
+    let mesh = triangle_mesh(&solid, 0.05);
+    let intersections = truck_craft_verify::self_intersection_count(&mesh, 0.05);
+    if intersections != 0 {
+        return Err(silent(
+            label,
+            format!("loft self-intersection count {intersections} != 0"),
+        ));
+    }
+    let probe = generalized_winding_number(&mesh, [0.0, 0.0, 0.5 * height]);
+    if !(probe.is_finite() && probe > 0.5) {
+        return Err(silent(
+            label,
+            format!("interior probe at center has winding {probe:.4}"),
+        ));
+    }
+    Ok(())
 }
 
 fn holdout_parameter_sweeps_inner() -> Result<(), String> {
@@ -2337,6 +2447,26 @@ fn holdout_parameter_sweeps_inner() -> Result<(), String> {
         holdout_fc_total += holdout_fc;
         holdout_bug_total += holdout_bug;
     }
+    let precision_result = loft_prismatoid_45deg_precision_probe();
+    let (precision_ok, precision_bug) = match &precision_result {
+        Ok(()) => (1u32, 0u32),
+        Err(_) => (0u32, 1u32),
+    };
+    let precision_detail = match precision_result {
+        Ok(()) => "Ok cells=[volume<=1e-4, SI==0, pure GWN, interior probe]".to_owned(),
+        Err(error) => {
+            failures.push(format!("loft/prismatoid_45deg_precision: {error}"));
+            error
+        }
+    };
+    details.push(GeneralizationCounter {
+        name: "loft/prismatoid_45deg_precision".to_owned(),
+        ok: precision_ok,
+        fail_closed: 0,
+        bug: precision_bug,
+        peak_rss_mb: None,
+        detail: precision_detail,
+    });
     let public_total = public_ok_total + public_fc_total + public_bug_total;
     let holdout_total = holdout_ok_total + holdout_fc_total + holdout_bug_total;
     let split = GeneralizationSplit {
@@ -2344,9 +2474,9 @@ fn holdout_parameter_sweeps_inner() -> Result<(), String> {
         public_total,
         holdout_pass: holdout_ok_total,
         holdout_total,
-        ok: public_ok_total + holdout_ok_total,
+        ok: public_ok_total + holdout_ok_total + precision_ok,
         fail_closed: public_fc_total + holdout_fc_total,
-        bug: public_bug_total + holdout_bug_total,
+        bug: public_bug_total + holdout_bug_total + precision_bug,
         details,
     };
     crate::check::record_generalization_split(split);
@@ -2383,6 +2513,180 @@ fn holdout_parameter_sweeps() -> Result<(), String> {
         HOLDOUT_SEED_V2,
         "8 families x 16 public/holdout probes",
         holdout_parameter_sweeps_inner,
+    )
+}
+
+fn run_stress_case(
+    name: &'static str,
+    seed: u64,
+    run: fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let result = run();
+    let (ok, fail_closed, bug) = match &result {
+        Ok(()) => (1u32, 0u32, 0u32),
+        Err(message) if message.to_ascii_lowercase().contains("fail-closed") => (0, 1, 0),
+        Err(_) => (0, 0, 1),
+    };
+    let detail = match &result {
+        Ok(()) => "Ok stress probe completed under watchdog".to_owned(),
+        Err(message) => message.clone(),
+    };
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok,
+        public_total: 1,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok,
+        fail_closed,
+        bug,
+        details: vec![GeneralizationCounter {
+            name: name.to_owned(),
+            ok,
+            fail_closed,
+            bug,
+            peak_rss_mb: None,
+            detail: detail.clone(),
+        }],
+    });
+    if let Err(message) = result {
+        if bug > 0 {
+            let classified = FailureTriage::classify(&message, None).code();
+            let signature = if classified == FailureTriage::Unclassified.code() {
+                FailureTriage::SilentWrongBoundary.code()
+            } else {
+                classified
+            };
+            record_minimized_repro(MinimizedRepro {
+                parameter: format!("{name}: {message}"),
+                seed,
+                signature: signature.to_owned(),
+                steps: 1,
+            });
+        }
+        return Err(message);
+    }
+    Ok(())
+}
+
+fn stress_sphere_1000_subtol_clip_inner() -> Result<(), String> {
+    let label = "stress/sphere_1000_subtol_clip";
+    let radius = 500.0_f64;
+    let height = 1000.0_f64 * 2.5e-7;
+    let z_cut = radius - height;
+    let ball = v011_sphere([0.0, 0.0, 0.0], radius).map_err(|error| fail_closed(label, error))?;
+    let cap = cuboid([-1000.0, -1000.0, z_cut], [1000.0, 1000.0, 1000.0]);
+    let tolerance = v011_boolean_tolerance(&ball, &cap).max(1.0e-9);
+    let solid = difference(&ball, &cap, tolerance)
+        .map_err(|error| fail_closed(label, describe_error(&error)))?;
+    let Some((_, cap_area)) = find_planar_face_at(&solid, 2, z_cut) else {
+        return Err(silent(
+            label,
+            format!("sub-tolerance cap cut returned Ok without planar cut face at z={z_cut:.9}"),
+        ));
+    };
+    let expected_cap_area = PI * (radius * radius - z_cut * z_cut);
+    if (cap_area - expected_cap_area).abs() > 5.0e-2 * expected_cap_area.max(1.0) {
+        return Err(silent(
+            label,
+            format!("planar cap area {cap_area:.9} against expected {expected_cap_area:.9}"),
+        ));
+    }
+    let measured = measure_brep_solid(&solid)
+        .ok_or_else(|| silent(label, "accepted stress sphere clip could not be measured"))?;
+    let expected_volume =
+        4.0 / 3.0 * PI * radius.powi(3) - PI * height * height * (3.0 * radius - height) / 3.0;
+    let expected_area = 4.0 * PI * radius * radius - 2.0 * PI * radius * height
+        + PI * (radius * radius - z_cut * z_cut);
+    if (measured.volume - expected_volume).abs() > 1.0e-3 * measured.volume.max(1.0)
+        || (measured.surface_area - expected_area).abs() > 2.0e-2 * measured.surface_area.max(1.0)
+    {
+        return Err(silent(
+            label,
+            format!(
+                "measure volume {:.6} area {:.6} vs analytic {expected_volume:.6}/{expected_area:.6}",
+                measured.volume, measured.surface_area
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn stress_sphere_1000_subtol_clip() -> Result<(), String> {
+    run_stress_case(
+        "stress/sphere_1000_subtol_clip",
+        GEN_SEED ^ 0x9001,
+        stress_sphere_1000_subtol_clip_inner,
+    )
+}
+
+fn stress_multi_hole_24_then_boolean_inner() -> Result<(), String> {
+    let label = "stress/multi_hole_24_then_boolean";
+    let drum_radius = 50.0_f64;
+    let drum_height = 120.0_f64;
+    let hole_radius = 3.0_f64;
+    let hole_depth = 20.0_f64;
+    let hole_count = 24usize;
+    let mut solid = cylinder_along(
+        Point3::origin(),
+        Vector3::unit_z(),
+        drum_radius,
+        drum_height,
+    );
+    for index in 0..hole_count {
+        let angle = TAU * index as f64 / hole_count as f64;
+        let radial = Vector3::new(angle.cos(), angle.sin(), 0.0);
+        let start = Point3::new(radial.x * drum_radius, radial.y * drum_radius, 20.0);
+        let hole = cylinder_along(start, -radial, hole_radius, hole_depth);
+        solid = difference(&solid, &hole, 0.05)
+            .map_err(|error| fail_closed(label, describe_error(&error)))?;
+    }
+    let extra = cylinder_along(
+        Point3::new(0.0, 0.0, -1.0),
+        Vector3::unit_z(),
+        10.0,
+        drum_height + 2.0,
+    );
+    let final_solid = difference(&solid, &extra, 0.05)
+        .map_err(|error| fail_closed(label, describe_error(&error)))?;
+    validate_solid(label, &final_solid, 0.1, None)?;
+    Ok(())
+}
+
+fn stress_multi_hole_24_then_boolean() -> Result<(), String> {
+    run_stress_case(
+        "stress/multi_hole_24_then_boolean",
+        GEN_SEED ^ 0x9002,
+        stress_multi_hole_24_then_boolean_inner,
+    )
+}
+
+fn stress_cross_holes_4_then_boolean_inner() -> Result<(), String> {
+    let label = "stress/cross_holes_4_then_boolean";
+    let body = cylinder_along(Point3::origin(), Vector3::unit_z(), 25.0, 60.0);
+    let mut solid = body;
+    for index in 0..4usize {
+        let angle = std::f64::consts::FRAC_PI_2 * index as f64 + 0.3;
+        let hole = cylinder_along(
+            Point3::new(0.0, 0.0, 20.0 + 6.0 * index as f64),
+            Vector3::new(angle.cos(), angle.sin(), 0.2),
+            4.0,
+            40.0,
+        );
+        solid = difference(&solid, &hole, 0.05)
+            .map_err(|error| fail_closed(label, describe_error(&error)))?;
+    }
+    let extra = cylinder_along(Point3::new(0.0, 0.0, -1.0), Vector3::unit_z(), 6.0, 62.0);
+    let final_solid = difference(&solid, &extra, 0.05)
+        .map_err(|error| fail_closed(label, describe_error(&error)))?;
+    validate_solid(label, &final_solid, 0.1, None)?;
+    Ok(())
+}
+
+fn stress_cross_holes_4_then_boolean() -> Result<(), String> {
+    run_stress_case(
+        "stress/cross_holes_4_then_boolean",
+        GEN_SEED ^ 0x9003,
+        stress_cross_holes_4_then_boolean_inner,
     )
 }
 

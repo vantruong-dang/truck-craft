@@ -4,11 +4,13 @@ use truck_craft_geometry::prelude::{Line, Plane, Point3};
 use truck_craft_topology::{Edge, Face, Shell, Vertex, wire};
 use truck_craft_verify::{
     BoundaryCandidate, FailureTriage, METAMORPHIC_EULER_DEGREES, MeasurementReference,
-    MetamorphicTransform, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, antipodal_winding_report,
-    audit_fail_closed_sweep, audit_fillet_c1_tangency, audit_measurements,
+    MetamorphicTransform, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, VolumeOperation,
+    antipodal_winding_report, audit_fail_closed_sweep, audit_fillet_c1_tangency,
+    audit_measurements, audit_operation_volume_sign, audit_prismatoid_volume,
     audit_step_analytic_entities, audit_step_independent_orientation, audit_winding_purity,
     generalized_winding_number, measure_triangle_mesh, over_faceted_signature,
-    shared_edge_watertightness, unmatched_triangle_edge_count, zero_area_face_count,
+    shared_edge_watertightness, twisted_prismatoid_volume, unmatched_triangle_edge_count,
+    zero_area_face_count,
 };
 
 fn cube_mesh() -> TriangleMesh {
@@ -547,4 +549,85 @@ fn mutation_15_step_analytic_downgrade() {
         FailureTriage::classify(&error, None),
         FailureTriage::StepEntityLoss
     );
+}
+
+/// WHY: A twisted 45-degree loft can pass loose 2--3% checks while carrying a
+/// +0.022% silent volume drift that `cad-acid-tests` flags as WRONG RESULT.
+/// ROOT CAUSE: The generalized loft/holdout oracle accepted a 2e-2 relative
+/// volume envelope instead of the closed-form prismatoid `1e-4` envelope.
+/// INVARIANT: Any prismatoid volume above `1e-4` relative error must fail with
+/// `SILENT_WRONG_BOUNDARY`, never return Ok.
+/// GENERALIZATION: Applies to every square-to-square twisted prismatoid with a
+/// closed-form `h * s^2 * (2 + cos(theta)) / 3` volume.
+#[test]
+fn mutation_16_twisted_loft_subtle_volume_drift_is_caught() {
+    let twist = 45.0_f64.to_radians();
+    let expected = twisted_prismatoid_volume(100.0, 40.0, twist);
+    let clean = audit_prismatoid_volume(expected, expected);
+    assert!(
+        clean.passed,
+        "clean prismatoid must pass 1e-4 audit: {clean:?}"
+    );
+
+    let drifted_volume = expected * 1.00022;
+    let drifted = audit_prismatoid_volume(drifted_volume, expected);
+    assert!(
+        !drifted.passed,
+        "+0.022% volume drift was not caught at 1e-4: {drifted:?}"
+    );
+    let message = drifted
+        .failure_message("loft/prismatoid_45deg_precision")
+        .expect("failure message");
+    assert!(message.starts_with("[SILENT_WRONG_BOUNDARY] "), "{message}");
+    assert_eq!(
+        FailureTriage::classify(&message, None),
+        FailureTriage::SilentWrongBoundary
+    );
+    let repro = drifted
+        .minimized_repro("loft/prismatoid_45deg_precision", 0x1616)
+        .expect("minimized repro");
+    assert_eq!(repro.signature, "SILENT_WRONG_BOUNDARY");
+    assert_eq!(repro.seed, 0x1616);
+}
+
+/// WHY: A convex edge fillet that reports a positive volume gain or removes
+/// far more than the radius-based geometric bound is silently wrong even when
+/// the shell closes cleanly.
+/// ROOT CAUSE: Structural audits checked shell closedness/GWN but did not
+/// verify the sign or magnitude of `V_after - V_before` per operator class.
+/// INVARIANT: `audit_operation_volume_sign` must reject inconsistent solids,
+/// wrong signs and deltas beyond `radius^2 * edge_length`.
+/// GENERALIZATION: Every convex/concave fillet, chamfer and Boolean operator
+/// with known operand volumes is checked by sign and geometric envelope.
+#[test]
+fn mutation_17_fillet_wrong_volume_sign_is_caught() {
+    let operation = VolumeOperation::ConvexFillet {
+        radius: 1.0,
+        edge_length: 10.0,
+    };
+    let clean = audit_operation_volume_sign(operation, 1000.0, 996.0, true);
+    assert!(clean.passed, "clean convex fillet must pass: {clean:?}");
+
+    let wrong_sign = audit_operation_volume_sign(operation, 1000.0, 1001.0, true);
+    assert!(
+        !wrong_sign.passed,
+        "convex fillet volume gain was not caught: {wrong_sign:?}"
+    );
+    let message = wrong_sign
+        .failure_message("mutation_17_fillet")
+        .expect("failure message");
+    assert!(message.starts_with("[SILENT_WRONG_BOUNDARY] "), "{message}");
+    assert!(message.contains("vol_delta=+1.000000"), "{message}");
+    assert_eq!(
+        FailureTriage::classify(&message, None),
+        FailureTriage::SilentWrongBoundary
+    );
+
+    let excessive = audit_operation_volume_sign(operation, 1000.0, 900.0, true);
+    assert!(
+        !excessive.passed,
+        "convex fillet beyond radius bound was not caught: {excessive:?}"
+    );
+    let inconsistent = audit_operation_volume_sign(operation, 1000.0, 996.0, false);
+    assert!(!inconsistent.passed, "inconsistent solid must fail closed");
 }

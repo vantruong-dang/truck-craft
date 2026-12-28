@@ -64,6 +64,12 @@ pub use winding::{
     AntipodalWindingReport, WindingPurityReport, antipodal_winding_report, audit_winding_purity,
     generalized_winding_number, scale_relative_tolerance,
 };
+mod volume;
+pub use volume::{
+    OperationVolumeSignAudit, PrismatoidVolumeAudit, TWISTED_PRISMATOID_RELATIVE_TOLERANCE,
+    VolumeOperation, audit_operation_volume_sign, audit_prismatoid_volume,
+    audit_prismatoid_volume_with_tolerance, twisted_prismatoid_volume,
+};
 
 /// One measured verification check.
 #[derive(Clone, Debug, PartialEq, Serialize)]

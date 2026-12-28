@@ -7,6 +7,7 @@
 //! refusals, self-intersection detections, median latency and peak RSS.
 
 use crate::{CaseRecord, GeneralizationSplit, Outcome, RAM_BLOAT_THRESHOLD_MB, SsiCaseRecord};
+use serde::Serialize;
 use truck_craft_verify::FailureTriage;
 
 /// One of the four paper suites measured by the scorecard.
@@ -211,6 +212,8 @@ pub struct ScorecardCase {
     pub generalization: Option<GeneralizationSplit>,
     /// Whether the case attached an auto-minimized reproducer.
     pub has_minimized_repro: bool,
+    /// Full auto-minimized reproducer when one was recorded.
+    pub minimized_repro: Option<truck_craft_verify::MinimizedRepro>,
 }
 
 impl ScorecardCase {
@@ -230,6 +233,7 @@ impl ScorecardCase {
             peak_rss_mb,
             generalization: None,
             has_minimized_repro: false,
+            minimized_repro: None,
         }
     }
 }
@@ -252,6 +256,7 @@ pub fn scorecard_cases(records: &[CaseRecord], ssi_corpus: &[SsiCaseRecord]) -> 
         );
         case.generalization = record.generalization.clone();
         case.has_minimized_repro = record.minimized_repro.is_some();
+        case.minimized_repro = record.minimized_repro.clone();
         case
     });
     let ssi = ssi_corpus.iter().map(|record| {
@@ -264,6 +269,199 @@ pub fn scorecard_cases(records: &[CaseRecord], ssi_corpus: &[SsiCaseRecord]) -> 
         )
     });
     cases.chain(ssi).collect()
+}
+
+/// One builder-priority bug entry for the console and JSON reports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PriorityBugEntry {
+    /// Stable case identifier.
+    pub case_id: String,
+    /// Structural triage label.
+    pub triage: String,
+    /// Exact metric extracted from the case (ms, MiB, vol_delta or non_manifold).
+    pub exact_metric: String,
+    /// Minimized reproducer seed/parameter or the isolated worker command.
+    pub minimized_repro_seed_or_cmd: String,
+}
+
+fn extract_token_after(text: &str, marker: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let index = lower.find(marker)? + marker.len();
+    let tail = text[index..].trim_start_matches(|character: char| {
+        character.is_whitespace() || matches!(character, '=' | ':')
+    });
+    let token: String = tail
+        .chars()
+        .take_while(|character| {
+            !character.is_whitespace() && !matches!(character, ',' | ';' | ')' | ']' | '}')
+        })
+        .collect();
+    (!token.is_empty()).then_some(token)
+}
+
+fn priority_ram_bloat(case: &ScorecardCase) -> bool {
+    case.peak_rss_mb
+        .is_some_and(|value| value.is_finite() && value > RAM_BLOAT_THRESHOLD_MB)
+        || case.detail.to_ascii_uppercase().contains("RAM_BLOAT")
+        || case.generalization.as_ref().is_some_and(|split| {
+            split.details.iter().any(|detail| {
+                detail
+                    .peak_rss_mb
+                    .is_some_and(|value| value.is_finite() && value > RAM_BLOAT_THRESHOLD_MB)
+                    || detail.detail.to_ascii_uppercase().contains("RAM_BLOAT")
+            })
+        })
+}
+
+fn priority_triages(case: &ScorecardCase) -> Vec<(u8, &'static str)> {
+    if case.outcome == "skip" {
+        return Vec::new();
+    }
+    let failed = case.outcome == "fail";
+    let code = FailureTriage::classify(&case.detail, None).code();
+    let upper = case.detail.to_ascii_uppercase();
+    let mut entries = Vec::new();
+    if failed
+        && (SILENT_WRONG_CODES.contains(&code)
+            || upper.contains("SILENT_WRONG_BOUNDARY")
+            || upper.contains("STEP_INVERTED"))
+    {
+        let triage = if upper.contains("STEP_INVERTED") {
+            "STEP_INVERTED"
+        } else if upper.contains("SILENT_WRONG_BOUNDARY") || code == "UNCLASSIFIED" {
+            "SILENT_WRONG_BOUNDARY"
+        } else {
+            code
+        };
+        entries.push((1, triage));
+    }
+    if failed && (code == "TIMEOUT_BLOWUP" || upper.contains("TIMEOUT_BLOWUP")) {
+        entries.push((2, "TIMEOUT_BLOWUP"));
+    }
+    if priority_ram_bloat(case) {
+        entries.push((3, "RAM_BLOAT"));
+    }
+    if failed
+        && (code == "NON_GENERAL_HARDCODE"
+            || upper.contains("NON_GENERAL_HARDCODE")
+            || upper.contains("NON-GENERAL HARDCODE"))
+    {
+        entries.push((4, "NON_GENERAL_HARDCODE"));
+    }
+    entries
+}
+
+fn priority_peak_rss(case: &ScorecardCase) -> Option<f64> {
+    let detail_peak = case.generalization.as_ref().and_then(|split| {
+        split
+            .details
+            .iter()
+            .filter_map(|detail| detail.peak_rss_mb)
+            .filter(|value| value.is_finite())
+            .reduce(f64::max)
+    });
+    match (case.peak_rss_mb, detail_peak) {
+        (Some(case_peak), Some(detail_peak)) => Some(case_peak.max(detail_peak)),
+        (Some(case_peak), None) => Some(case_peak),
+        (None, Some(detail_peak)) => Some(detail_peak),
+        (None, None) => None,
+    }
+}
+
+fn priority_exact_metric(case: &ScorecardCase, triage: &str) -> String {
+    if triage == "RAM_BLOAT" {
+        return priority_peak_rss(case)
+            .map_or_else(|| "RAM_BLOAT".to_owned(), |value| format!("{value:.1} MiB"));
+    }
+    if triage == "TIMEOUT_BLOWUP" {
+        return case
+            .duration_ms
+            .map_or_else(|| "timeout".to_owned(), |value| format!("{value:.1} ms"));
+    }
+    let mut parts = Vec::new();
+    if let Some(value) = extract_token_after(&case.detail, "non_manifold_edges")
+        .or_else(|| extract_token_after(&case.detail, "non_manifold"))
+    {
+        parts.push(format!("non_manifold={value}"));
+    }
+    if let Some(value) = extract_token_after(&case.detail, "vol_delta") {
+        parts.push(format!("vol_delta={value}"));
+    }
+    if parts.is_empty() {
+        case.duration_ms
+            .map_or_else(|| "N/A".to_owned(), |value| format!("{value:.1} ms"))
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn priority_repro(case: &ScorecardCase) -> String {
+    match &case.minimized_repro {
+        Some(repro) => format!(
+            "seed={:#x} parameter={}",
+            repro.seed,
+            repro.parameter.replace('|', "\\|").replace('\n', " ")
+        ),
+        None => format!(
+            "cargo run --release -p truck-craft-bench -- --case-worker {}",
+            case.id
+        ),
+    }
+}
+
+/// Builds the ordered `Priority Bug Queue for Builder` from scorecard cases.
+///
+/// Clean fail-closed refusals are excluded; real bugs are grouped in the fixed
+/// order `SILENT_WRONG_BOUNDARY/STEP_INVERTED`, `TIMEOUT_BLOWUP`,
+/// `RAM_BLOAT (> 150 MiB)`, then `NON_GENERAL_HARDCODE`.
+pub fn priority_bug_queue(cases: &[ScorecardCase]) -> Vec<PriorityBugEntry> {
+    let mut ranked: Vec<(u8, &str, PriorityBugEntry)> = cases
+        .iter()
+        .flat_map(|case| {
+            priority_triages(case).into_iter().map(|(rank, triage)| {
+                (
+                    rank,
+                    case.id.as_str(),
+                    PriorityBugEntry {
+                        case_id: case.id.clone(),
+                        triage: triage.to_owned(),
+                        exact_metric: priority_exact_metric(case, triage),
+                        minimized_repro_seed_or_cmd: priority_repro(case),
+                    },
+                )
+            })
+        })
+        .collect();
+    ranked.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.cmp(right.1))
+            .then_with(|| left.2.triage.cmp(&right.2.triage))
+    });
+    ranked.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
+/// Renders the `## Priority Bug Queue for Builder` Markdown table.
+pub fn render_priority_bug_queue(entries: &[PriorityBugEntry]) -> String {
+    let mut output = String::from(
+        "## Priority Bug Queue for Builder\n\n| Case | Triage | Exact Metric | Minimized Repro Seed / Command |\n| --- | --- | --- | --- |\n",
+    );
+    if entries.is_empty() {
+        output.push_str("| - | - | - | - |\n");
+    }
+    for entry in entries {
+        output.push_str(&format!(
+            "| `{}` | {} | {} | {} |\n",
+            entry.case_id,
+            entry.triage,
+            entry.exact_metric.replace('|', "\\|").replace('\n', " "),
+            entry
+                .minimized_repro_seed_or_cmd
+                .replace('|', "\\|")
+                .replace('\n', " ")
+        ));
+    }
+    output
 }
 
 /// One rendered scorecard row.
@@ -792,6 +990,10 @@ pub fn generalization_tags(case_id: &str) -> Vec<GeneralizationAxis> {
         Some(GeneralizationAxis::HoldoutParameterSweeps)
     } else if name.contains("step_fidelity") {
         Some(GeneralizationAxis::StepFidelityAndFacetGuard)
+    } else if name.contains("stress") && name.contains("subtol") {
+        Some(GeneralizationAxis::SubToleranceAndEdgeProbes)
+    } else if name.contains("stress") {
+        Some(GeneralizationAxis::OperatorChainingAcid)
     } else {
         None
     };
@@ -1318,5 +1520,81 @@ mod tests {
         );
         let legacy = stage2_scorecard_rows(&head, Some(&Vec::new()));
         assert_eq!(legacy[1].delta, "N/A (+2 new)");
+    }
+
+    #[test]
+    fn priority_bug_queue_orders_real_bugs_and_excludes_fail_closed() {
+        let mut silent = ScorecardCase::new(
+            "stage2/chamfer_cone_sphere_rim_distance_angle",
+            "fail",
+            "[SILENT_WRONG_BOUNDARY] stage2 chamfer: WatertightnessReport { open_boundary_edges: 0, non_manifold_edges: 24, t_junction_cracks: 0 }",
+            Some(125.0),
+            Some(80.0),
+        );
+        silent.minimized_repro = Some(truck_craft_verify::MinimizedRepro {
+            parameter: "stage2/chamfer_cone_sphere_rim: distance=2".to_owned(),
+            seed: 0x2bc05e,
+            signature: "SILENT_WRONG_BOUNDARY".to_owned(),
+            steps: 1,
+        });
+        let head = vec![
+            ScorecardCase::new(
+                "gen/holdout_parameter_sweeps",
+                "fail",
+                "[NON_GENERAL_HARDCODE] public - holdout gap",
+                Some(30.0),
+                Some(40.0),
+            ),
+            ScorecardCase::new(
+                "gen/stress/multi_hole_24_then_boolean",
+                "fail",
+                "[TIMEOUT_BLOWUP] case exceeded 30.0s timeout: killed after 30.0s (>30.0s budget)",
+                Some(30_050.0),
+                Some(20.0),
+            ),
+            ScorecardCase::new(
+                "gen/ram_case",
+                "pass",
+                "Ok but heavy",
+                Some(50.0),
+                Some(210.0),
+            ),
+            silent,
+            ScorecardCase::new(
+                "stage2/offset_adjacent_open_faces",
+                "fail",
+                "stage2 offset: fail-closed: adjacent open faces",
+                Some(2.0),
+                Some(16.0),
+            ),
+        ];
+        let queue = priority_bug_queue(&head);
+        let triages: Vec<_> = queue.iter().map(|entry| entry.triage.as_str()).collect();
+        assert_eq!(
+            triages,
+            vec![
+                "SILENT_WRONG_BOUNDARY",
+                "TIMEOUT_BLOWUP",
+                "RAM_BLOAT",
+                "NON_GENERAL_HARDCODE"
+            ]
+        );
+        assert_eq!(queue[0].exact_metric, "non_manifold=24");
+        assert!(
+            queue[0]
+                .minimized_repro_seed_or_cmd
+                .contains("seed=0x2bc05e")
+        );
+        assert!(queue[1].exact_metric.contains("ms"), "{:?}", queue[1]);
+        assert!(queue[2].exact_metric.contains("MiB"), "{:?}", queue[2]);
+        assert!(
+            queue[3]
+                .minimized_repro_seed_or_cmd
+                .contains("--case-worker")
+        );
+        let rendered = render_priority_bug_queue(&queue);
+        assert!(rendered.starts_with("## Priority Bug Queue for Builder\n\n"));
+        assert!(rendered.contains("`stage2/chamfer_cone_sphere_rim_distance_angle` | SILENT_WRONG_BOUNDARY | non_manifold=24"));
+        assert!(!rendered.contains("offset_adjacent_open_faces"));
     }
 }

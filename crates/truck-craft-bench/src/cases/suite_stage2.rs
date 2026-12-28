@@ -7,7 +7,8 @@
 
 use super::super::check::{
     antipodal_is_clean, assert_valid_solid, cuboid, cylinder_z, describe_error,
-    require_watertight_and_si, step_roundtrip_clean, verify_step_reload_audit,
+    record_minimized_repro, require_watertight_and_si, step_roundtrip_clean,
+    verify_step_reload_audit,
 };
 use super::suite_h::planar_face_on_plane;
 use super::suite_matrix;
@@ -29,7 +30,11 @@ use truck_craft_solid::{
     shell_solid_with_side, thicken_surface,
 };
 use truck_craft_topology::shell::ShellCondition;
-use truck_craft_verify::{MeasurementReference, audit_step_independent_orientation};
+use truck_craft_verify::{
+    FailureTriage, MeasurementReference, MinimizedRepro, VolumeOperation,
+    audit_operation_volume_sign, audit_prismatoid_volume, audit_step_independent_orientation,
+    twisted_prismatoid_volume,
+};
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {
@@ -1244,6 +1249,21 @@ fn fillet_chained_two_stage_contract() -> Result<(), String> {
             "first fillet stage returned an open shell",
         ));
     }
+    let first_solid = Solid::try_new(vec![shell.clone()]).map_err(|error| {
+        stage2_silent(label, format!("first fillet solid is not valid: {error:?}"))
+    })?;
+    let (first_volume, _) =
+        mesh_volume_area(&first_solid, 0.05).map_err(|error| stage2_silent(label, error))?;
+    stage2_volume_audit(
+        label,
+        VolumeOperation::ConvexFillet {
+            radius: 1.3,
+            edge_length: lz,
+        },
+        lx * ly * lz,
+        first_volume,
+        first_solid.is_geometric_consistent(),
+    )?;
     let top_edges: Vec<Edge> = unique_shell_edges(&shell)
         .into_iter()
         .filter(|edge| {
@@ -1292,6 +1312,16 @@ fn fillet_chained_two_stage_contract() -> Result<(), String> {
     })?;
     let (volume, _) =
         require_structural_solid(label, "stage2_fillet_chained_two_stage", &chained, 0.05)?;
+    stage2_volume_audit(
+        label,
+        VolumeOperation::ConvexFillet {
+            radius: 1.29,
+            edge_length: 4.0 * lx,
+        },
+        first_volume,
+        volume,
+        chained.is_geometric_consistent(),
+    )?;
     if !(volume > 0.0 && volume < lx * ly * lz) {
         return Err(stage2_silent(
             label,
@@ -1340,13 +1370,8 @@ fn loft_twisted_tower_contract() -> Result<(), String> {
         ));
     }
     let (volume, _) = require_si_and_pure_gwn(label, &tower, 0.02)?;
-    let expected = height * side * side * (2.0 + twist.cos()) / 3.0;
-    if (volume - expected).abs() > 0.02 * expected {
-        return Err(stage2_silent(
-            label,
-            format!("twisted tower volume {volume:.6} against analytic {expected:.6}"),
-        ));
-    }
+    let expected = twisted_prismatoid_volume(height, side, twist);
+    stage2_loft_volume_audit(label, volume, expected, 0x4500_0001)?;
 
     let angles = [0.0_f64, 22.5, 45.0, 90.0];
     let heights = [0.0_f64, 30.0, 60.0, 100.0];
@@ -1369,17 +1394,10 @@ fn loft_twisted_tower_contract() -> Result<(), String> {
         .map(|(angle_pair, height_pair)| {
             let delta = (angle_pair[1] - angle_pair[0]).to_radians();
             let dz = height_pair[1] - height_pair[0];
-            dz * side * side * (2.0 + delta.cos()) / 3.0
+            twisted_prismatoid_volume(dz, side, delta)
         })
         .sum();
-    if (multi_volume - expected_multi).abs() > 0.02 * expected_multi {
-        return Err(stage2_silent(
-            multi_label,
-            format!(
-                "multi-section twist volume {multi_volume:.6} against analytic {expected_multi:.6}"
-            ),
-        ));
-    }
+    stage2_loft_volume_audit(multi_label, multi_volume, expected_multi, 0x4500_0002)?;
     Ok(())
 }
 
@@ -1492,6 +1510,53 @@ fn stage2_silent(label: &str, detail: impl std::fmt::Display) -> String {
 
 fn stage2_fail_closed(label: &str, detail: impl std::fmt::Display) -> String {
     format!("{label}: fail-closed: {detail}")
+}
+
+fn stage2_volume_audit(
+    label: &str,
+    operation: VolumeOperation,
+    before_volume: f64,
+    after_volume: f64,
+    is_geometric_consistent: bool,
+) -> Result<(), String> {
+    let audit = audit_operation_volume_sign(
+        operation,
+        before_volume,
+        after_volume,
+        is_geometric_consistent,
+    );
+    if audit.passed {
+        Ok(())
+    } else {
+        if let Some(repro) = audit.minimized_repro(label, 0x5354_4147_4532_0001) {
+            record_minimized_repro(repro);
+        }
+        Err(audit
+            .failure_message(label)
+            .unwrap_or_else(|| stage2_silent(label, "operation volume sign audit failed")))
+    }
+}
+
+fn stage2_loft_volume_audit(
+    label: &str,
+    measured_volume: f64,
+    expected_volume: f64,
+    seed: u64,
+) -> Result<(), String> {
+    let audit = audit_prismatoid_volume(measured_volume, expected_volume);
+    if audit.passed {
+        Ok(())
+    } else {
+        if let Some(repro) = audit.minimized_repro(label, seed) {
+            record_minimized_repro(repro);
+        }
+        Err(audit.failure_message(label).unwrap_or_else(|| {
+            stage2_silent(
+                label,
+                format!("twisted loft volume {measured_volume:.9} vs {expected_volume:.9}"),
+            )
+        }))
+    }
 }
 
 fn stage2_step_name(label: &str) -> String {
@@ -1829,6 +1894,18 @@ fn chamfer_box_symmetric_two_distances() -> Result<(), String> {
             1.0e-4,
             0.02,
         )?;
+        let (after_volume, _) =
+            mesh_volume_area(&chamfered, 0.02).map_err(|error| stage2_silent(&label, error))?;
+        stage2_volume_audit(
+            &label,
+            VolumeOperation::ConvexChamfer {
+                distance: d1.max(d2),
+                edge_length: lx,
+            },
+            lx * ly * lz,
+            after_volume,
+            chamfered.is_geometric_consistent(),
+        )?;
     }
     let solid = cuboid([0.0, 0.0, 0.0], [lx, ly, lz]);
     let edge = box_top_front_edge(&solid, lx, lz)?;
@@ -1918,7 +1995,7 @@ fn chamfer_cone_sphere_rim_distance_angle() -> Result<(), String> {
         },
     )
     .map_err(|error| stage2_fail_closed(label, format!("chamfer_edges failed: {error}")))?;
-    require_analytic_solid(
+    if let Err(message) = require_analytic_solid(
         label,
         "stage2_chamfer_cone_sphere_rim",
         &chamfered,
@@ -1926,6 +2003,36 @@ fn chamfer_cone_sphere_rim_distance_angle() -> Result<(), String> {
         expected_area,
         2.0e-3,
         0.02,
+    ) {
+        let signature = FailureTriage::classify(&message, None).code();
+        let recorded = if signature == FailureTriage::Unclassified.code() {
+            FailureTriage::SilentWrongBoundary.code()
+        } else {
+            signature
+        };
+        record_minimized_repro(MinimizedRepro {
+            parameter: format!(
+                "{label}: distance={distance:.3} theta={theta:.6} rim_edges={}",
+                rim_edges.len()
+            ),
+            seed: 0x2b_c0_5e,
+            signature: recorded.to_owned(),
+            steps: 1,
+        });
+        return Err(message);
+    }
+    let before_volume = PI * 3.0 * 3.0 * 4.0 / 3.0 + PI * 1.0 * 1.0 * (15.0 - 1.0) / 3.0;
+    let (after_volume, _) =
+        mesh_volume_area(&chamfered, 0.02).map_err(|error| stage2_silent(label, error))?;
+    stage2_volume_audit(
+        label,
+        VolumeOperation::ConvexChamfer {
+            distance,
+            edge_length: 2.0 * PI * 3.0,
+        },
+        before_volume,
+        after_volume,
+        chamfered.is_geometric_consistent(),
     )
 }
 
@@ -1972,6 +2079,16 @@ fn fillet_valence_4_pyramid_apex() -> Result<(), String> {
         0.05,
     )?;
     let original_volume = 10.0 * 10.0 * 10.0 / 3.0;
+    stage2_volume_audit(
+        label,
+        VolumeOperation::ConvexFillet {
+            radius: 0.8,
+            edge_length: 4.0 * 125.0_f64.sqrt(),
+        },
+        original_volume,
+        volume,
+        blended.is_geometric_consistent(),
+    )?;
     if !(volume > 0.0 && volume < original_volume) {
         return Err(stage2_silent(
             label,
@@ -2001,6 +2118,8 @@ fn fillet_mixed_convex_concave_corner_case() -> Result<(), String> {
     }
     let mut has_convex = false;
     let mut has_concave = false;
+    let mut convex_edge_length = 0.0_f64;
+    let mut concave_edge_length = 0.0_f64;
     for edge in &corner_edges {
         let convexity = classify_shell_edge_convexity(&shell, edge).map_err(|error| {
             stage2_fail_closed(
@@ -2008,9 +2127,17 @@ fn fillet_mixed_convex_concave_corner_case() -> Result<(), String> {
                 format!("classify_shell_edge_convexity failed: {error}"),
             )
         })?;
+        let (front, back) = edge.ends();
+        let edge_length = front.point().distance(back.point());
         match convexity {
-            EdgeConvexity::Convex => has_convex = true,
-            EdgeConvexity::Concave => has_concave = true,
+            EdgeConvexity::Convex => {
+                has_convex = true;
+                convex_edge_length += edge_length;
+            }
+            EdgeConvexity::Concave => {
+                has_concave = true;
+                concave_edge_length += edge_length;
+            }
             EdgeConvexity::Smooth => {}
         }
     }
@@ -2042,6 +2169,17 @@ fn fillet_mixed_convex_concave_corner_case() -> Result<(), String> {
         "stage2_fillet_mixed_convex_concave_corner",
         &blended,
         0.05,
+    )?;
+    stage2_volume_audit(
+        label,
+        VolumeOperation::MixedFillet {
+            radius: 1.0,
+            convex_edge_length,
+            concave_edge_length,
+        },
+        3000.0,
+        volume,
+        blended.is_geometric_consistent(),
     )?;
     if !(volume > 0.0 && volume < 3000.0) {
         return Err(stage2_silent(
@@ -2085,6 +2223,16 @@ fn fillet_edge_consumption_contract() -> Result<(), String> {
             })?;
             let (volume, _) =
                 require_structural_solid(label, "stage2_fillet_edge_consumption", &consumed, 0.05)?;
+            stage2_volume_audit(
+                label,
+                VolumeOperation::ConvexFillet {
+                    radius: lz,
+                    edge_length: lx,
+                },
+                lx * ly * lz,
+                volume,
+                consumed.is_geometric_consistent(),
+            )?;
             if !(volume > 0.0 && volume < lx * ly * lz) {
                 return Err(stage2_silent(
                     label,
