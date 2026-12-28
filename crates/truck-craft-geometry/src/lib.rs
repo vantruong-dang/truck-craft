@@ -69,6 +69,8 @@ mod analytic_surface;
 mod content_hash_impls;
 /// Subdivision-based topology-guaranteed NURBS surface/surface intersection.
 pub mod nurbs_ssi;
+/// Kernel spine primitives: canonical coordinate frames and compute budgets.
+pub mod spine;
 /// Unified intersection topology and second-order surface jet evaluation.
 pub mod ssi_topology;
 /// Generalized winding numbers with the Antipodal method.
@@ -110,6 +112,10 @@ pub mod prelude {
     };
     pub use parameter_boundary::BoundaryCurve2D;
     pub use specifieds::*;
+    pub use spine::{
+        BudgetError, BudgetGuard, CanonicalFrame, ComputeBudget, LocalPoint, LocalVector,
+        ScratchVec, try_reserve_budgeted,
+    };
     pub use ssi_topology::{
         IntoSsiError, Jet2, OverlapLoop, SingularPoint, SsiTopology, SurfaceJet2, TrimmedSsiCurve,
     };

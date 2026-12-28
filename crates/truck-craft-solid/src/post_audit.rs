@@ -6,10 +6,292 @@
 //! inverted interior shells (`INVERTED_SHELL`) on a welded triangle mesh.
 
 use crate::transversal::deterministic::deterministic_sum;
-use std::collections::BTreeMap;
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, hash_map::Entry};
+use std::result::Result as StdResult;
+use thiserror::Error;
 use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
-use truck_craft_topology::*;
+use truck_craft_modeling::{Curve, Edge, Shell, Solid, Vertex};
+use truck_craft_topology::{EdgeId, Solid as TopologySolid, VertexId, shell::ShellCondition};
+
+/// Verification policy governing [`UnauditedSolid::audit_and_seal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditPolicy {
+    /// Whether boundary shells must satisfy watertightness and manifold limits.
+    pub check_watertight: bool,
+    /// Whether vertex, edge, and surface geometric consistency must hold.
+    pub check_geometric_consistent: bool,
+    /// Whether deterministic signed volume and outward winding must be positive.
+    pub check_volume_positive: bool,
+    /// Maximum tolerated open boundary edges when `check_watertight` is enabled.
+    pub max_open_edges: usize,
+    /// Maximum tolerated non-manifold edges when `check_watertight` is enabled.
+    pub max_non_manifold_edges: usize,
+}
+
+impl AuditPolicy {
+    /// Strict production policy: zero open edges, zero non-manifold edges,
+    /// zero T-junctions, geometric consistency, and strictly positive outward
+    /// signed volume.
+    pub const fn strict() -> Self {
+        Self {
+            check_watertight: true,
+            check_geometric_consistent: true,
+            check_volume_positive: true,
+            max_open_edges: 0,
+            max_non_manifold_edges: 0,
+        }
+    }
+}
+
+impl Default for AuditPolicy {
+    fn default() -> Self {
+        Self::strict()
+    }
+}
+
+/// Typed failure returned by [`UnauditedSolid::audit_and_seal`].
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum AuditFailure {
+    /// The solid contains more open boundary edges than allowed by [`AuditPolicy`].
+    #[error("solid has {0} open boundary edges.")]
+    OpenBoundary(usize),
+    /// The solid contains more non-manifold or incompatibly oriented edges than allowed.
+    #[error("solid has {0} non-manifold edges.")]
+    NonManifold(usize),
+    /// The solid contains open-boundary T-junction vertices lying on another open edge.
+    #[error("solid has {0} T-junction defects.")]
+    TJunction(usize),
+    /// One or more vertices, edges, or faces failed geometric consistency checks.
+    #[error("solid failed geometric consistency verification.")]
+    GeometricInconsistent,
+    /// The solid has non-positive, non-finite, or inverted signed volume.
+    #[error("solid has non-positive signed volume ({0}).")]
+    NonPositiveVolume(f64),
+}
+
+/// Unverified wrapper around a modeling [`Solid`] that must be sealed with
+/// [`UnauditedSolid::audit_and_seal`] before consumers may use it.
+#[derive(Clone, Debug)]
+#[must_use = "an `UnauditedSolid` must be verified with `audit_and_seal` before use"]
+pub struct UnauditedSolid(Solid);
+
+struct EdgeIncidence {
+    edge: Edge,
+    forward: usize,
+    backward: usize,
+}
+
+fn solid_vertex_extent(solid: &Solid) -> f64 {
+    let bounds: BoundingBox<Point3> = solid.vertex_iter().map(|vertex| vertex.point()).collect();
+    if bounds.is_empty() {
+        0.0
+    } else {
+        bounds.diameter()
+    }
+}
+
+fn count_shell_t_junctions(open_edges: &[Edge], tol: f64) -> usize {
+    if open_edges.len() < 2 {
+        return 0;
+    }
+    let mut vertex_indices = FxHashMap::<VertexId<Point3>, usize>::default();
+    let mut open_vertices: Vec<Vertex> = Vec::new();
+    for edge in open_edges {
+        for vertex in [edge.front().clone(), edge.back().clone()] {
+            let id = vertex.id();
+            if let Entry::Vacant(slot) = vertex_indices.entry(id) {
+                slot.insert(open_vertices.len());
+                open_vertices.push(vertex);
+            }
+        }
+    }
+
+    let mut t_junctions = 0_usize;
+    for edge in open_edges {
+        let front = edge.front();
+        let back = edge.back();
+        let p0 = front.point();
+        let p1 = back.point();
+        let chord = p0.distance(p1);
+        if !chord.is_finite() || chord <= tol * 2.0 {
+            continue;
+        }
+        let curve = edge.curve();
+        let (t0, t1) = curve.range_tuple();
+        let span = t1 - t0;
+        if !span.is_finite() || span <= 0.0 {
+            continue;
+        }
+        let param_eps = span * 1.0e-6;
+        for vertex in &open_vertices {
+            if vertex.id() == front.id() || vertex.id() == back.id() {
+                continue;
+            }
+            let pt = vertex.point();
+            if pt.distance(p0) <= tol || pt.distance(p1) <= tol {
+                continue;
+            }
+            if let Some(t) = curve.search_nearest_parameter(pt, None, 10)
+                && t > t0 + param_eps
+                && t < t1 - param_eps
+                && curve.evaluate(t).distance(pt) <= tol
+            {
+                t_junctions += 1;
+            }
+        }
+    }
+    t_junctions
+}
+
+fn inspect_shell_topology(shell: &Shell, tol: f64) -> (usize, usize, usize, usize) {
+    let mut edge_indices = FxHashMap::<EdgeId<Curve>, usize>::default();
+    let mut incidences: Vec<EdgeIncidence> = Vec::new();
+    for edge in shell.edge_iter() {
+        let id = edge.id();
+        let index = *edge_indices.entry(id).or_insert_with(|| {
+            let next = incidences.len();
+            incidences.push(EdgeIncidence {
+                edge: edge.clone(),
+                forward: 0,
+                backward: 0,
+            });
+            next
+        });
+        if edge.orientation() {
+            incidences[index].forward += 1;
+        } else {
+            incidences[index].backward += 1;
+        }
+    }
+
+    let mut open_edges: Vec<Edge> = Vec::new();
+    let mut non_manifold_edges = 0_usize;
+    for incidence in &incidences {
+        let total = incidence.forward + incidence.backward;
+        if total == 1 {
+            open_edges.push(incidence.edge.clone());
+        } else if total > 2 || (total == 2 && (incidence.forward == 0 || incidence.backward == 0)) {
+            non_manifold_edges += 1;
+        }
+    }
+
+    let t_junctions = count_shell_t_junctions(&open_edges, tol);
+    let singular_vertices = shell.singular_vertices().len();
+    (
+        open_edges.len(),
+        non_manifold_edges,
+        t_junctions,
+        singular_vertices,
+    )
+}
+
+impl UnauditedSolid {
+    /// Wraps `solid` in an unverified [`UnauditedSolid`] handle.
+    pub fn new(solid: Solid) -> Self {
+        Self(solid)
+    }
+
+    /// Audits the wrapped solid against `policy` and releases the sealed
+    /// [`Solid`] only when every enabled invariant holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`AuditFailure`] describing the first violated watertight,
+    /// manifold, T-junction, geometric-consistency, or positive-volume check.
+    pub fn audit_and_seal(self, policy: &AuditPolicy) -> StdResult<Solid, AuditFailure> {
+        // INVARIANT (WHY): Empty solids (zero boundary shells or zero faces)
+        // must fail closed rather than silently sealing an empty shell as valid
+        // geometry. Guarded by `post_audit_seal::audit_and_seal_rejects_empty_solid`.
+        if self.0.boundaries().is_empty()
+            || self.0.boundaries().iter().any(|shell| shell.is_empty())
+        {
+            return Err(AuditFailure::NonPositiveVolume(0.0));
+        }
+
+        let extent = solid_vertex_extent(&self.0);
+        let t_junction_tol = (extent * 1.0e-5).clamp(TOLERANCE, 1.0e-2);
+
+        if policy.check_watertight {
+            let mut total_open = 0_usize;
+            let mut total_non_manifold = 0_usize;
+            let mut total_t_junctions = 0_usize;
+            let mut total_singular = 0_usize;
+
+            for shell in self.0.boundaries() {
+                let (open, non_manifold, t_junctions, singular) =
+                    inspect_shell_topology(shell, t_junction_tol);
+                total_open += open;
+                total_non_manifold += non_manifold;
+                total_t_junctions += t_junctions;
+                total_singular += singular;
+            }
+
+            // INVARIANT (WHY): Checking non-manifold edges first, then
+            // T-junctions, then singular pinch vertices, then open boundaries
+            // guarantees fin edges report `NonManifold`, split seams report
+            // `TJunction` instead of masking behind pinch vertices, and simple
+            // missing faces report `OpenBoundary`. Guarded by
+            // `post_audit_seal::audit_and_seal_rejects_non_manifold_solid` and
+            // `post_audit_seal::audit_and_seal_rejects_t_junction_solid`.
+            if total_non_manifold > policy.max_non_manifold_edges {
+                return Err(AuditFailure::NonManifold(total_non_manifold));
+            }
+            if total_t_junctions > 0 {
+                return Err(AuditFailure::TJunction(total_t_junctions));
+            }
+            if total_singular > policy.max_non_manifold_edges {
+                return Err(AuditFailure::NonManifold(total_singular));
+            }
+            if total_open > policy.max_open_edges {
+                return Err(AuditFailure::OpenBoundary(total_open));
+            }
+            if policy.max_open_edges == 0 && policy.max_non_manifold_edges == 0 {
+                for shell in self.0.boundaries() {
+                    if shell.shell_condition() != ShellCondition::Closed {
+                        return Err(AuditFailure::OpenBoundary(1));
+                    }
+                }
+            }
+        }
+
+        if policy.check_geometric_consistent && !self.0.is_geometric_consistent() {
+            return Err(AuditFailure::GeometricInconsistent);
+        }
+
+        if policy.check_volume_positive {
+            if !extent.is_finite() || extent <= 0.0 {
+                return Err(AuditFailure::NonPositiveVolume(0.0));
+            }
+            let out_scale = extent.max(1.0e-6);
+            let tri_tol = (out_scale * 2.0e-3).clamp(1.0e-5, 0.05);
+            let triangulated = self.0.triangulation(tri_tol);
+            let volume = signed_volume_from_triangulated(&triangulated);
+            let volume_eps = 1.0e-12 * out_scale * out_scale * out_scale;
+
+            // INVARIANT (WHY): Checking both deterministic chunk-64 signed
+            // volume and Antipodal GWN winding-field orientation prevents
+            // inverted shells and double-covered cavities from sealing as
+            // positive solids. Guarded by
+            // `post_audit_seal::audit_and_seal_rejects_inverted_normal_solid`.
+            if !volume.is_finite() || volume <= volume_eps {
+                return Err(AuditFailure::NonPositiveVolume(volume));
+            }
+            match winding_field_defect_from_triangulated(&triangulated, false, out_scale) {
+                Some(WindingFieldDefect::InvertedShell) => {
+                    return Err(AuditFailure::NonPositiveVolume(-volume.abs()));
+                }
+                Some(WindingFieldDefect::DoubleCoverOverlap) => {
+                    return Err(AuditFailure::NonManifold(1));
+                }
+                None => {}
+            }
+        }
+
+        Ok(self.0)
+    }
+}
 
 /// Defect reported by the shared Antipodal GWN winding-field audit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +304,7 @@ pub(crate) enum WindingFieldDefect {
 
 /// Builds a welded winding mesh from an already-tessellated solid.
 pub(crate) fn build_winding_mesh_from_triangulated(
-    triangulated: &Solid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+    triangulated: &TopologySolid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
     flipped: bool,
     weld_tol: f64,
     min_area: f64,
@@ -89,7 +371,7 @@ pub(crate) fn build_winding_mesh_from_triangulated(
 
 /// Sums the tessellated shell signed volumes deterministically.
 pub(crate) fn signed_volume_from_triangulated(
-    triangulated: &Solid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+    triangulated: &TopologySolid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
 ) -> f64 {
     deterministic_sum(
         triangulated
@@ -101,7 +383,7 @@ pub(crate) fn signed_volume_from_triangulated(
 
 /// Sums the tessellated shell triangle surface areas deterministically.
 pub(crate) fn surface_area_from_triangulated(
-    triangulated: &Solid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+    triangulated: &TopologySolid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
 ) -> f64 {
     deterministic_sum(triangulated.boundaries().iter().map(|shell| {
         let poly = shell.to_polygon();
@@ -120,7 +402,7 @@ pub(crate) fn surface_area_from_triangulated(
 
 /// Checks the Antipodal GWN field for overlapping or inverted shells.
 pub(crate) fn winding_field_defect_from_triangulated(
-    triangulated: &Solid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+    triangulated: &TopologySolid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
     flipped: bool,
     out_extent: f64,
 ) -> Option<WindingFieldDefect> {
