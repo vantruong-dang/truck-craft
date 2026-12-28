@@ -319,12 +319,50 @@ impl<T: StepCurve> StepCurve for Box<T> {
     }
 }
 
+/// Closed periodic analytic surface parameters needed to write a valid
+/// ISO-10303 `EDGE_LOOP` boundary instead of a degenerate `VERTEX_LOOP`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StepPeriodicSurface {
+    /// A spherical surface with its world-space placement and radius.
+    Sphere {
+        /// Sphere center in world coordinates.
+        center: Point3,
+        /// Unit direction from the sphere center toward the positive parameter pole.
+        axis: Vector3,
+        /// Unit reference direction at parameter longitude zero.
+        ref_direction: Vector3,
+        /// Sphere radius in world units.
+        radius: f64,
+    },
+    /// A toroidal surface with its world-space placement and radii.
+    Torus {
+        /// Center of the torus in world coordinates.
+        center: Point3,
+        /// Unit direction of the torus revolution axis.
+        axis: Vector3,
+        /// Unit reference direction at parameter longitude zero.
+        ref_direction: Vector3,
+        /// Distance from the torus center to the tube center circle.
+        major_radius: f64,
+        /// Radius of the tube cross-section.
+        minor_radius: f64,
+    },
+}
+
 /// Additional information for output to `face_surface`.
 pub trait StepSurface {
     /// the parameter `same_sense`.
     #[inline(always)]
     fn same_sense(&self) -> bool {
         true
+    }
+
+    /// Closed periodic analytic surface placement when this surface is exported
+    /// as a single closed `SPHERICAL_SURFACE` or `TOROIDAL_SURFACE` face.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
+        None
     }
 }
 
@@ -333,12 +371,22 @@ impl<T: StepSurface> StepSurface for &T {
     fn same_sense(&self) -> bool {
         (*self).same_sense()
     }
+
+    #[inline(always)]
+    fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
+        (*self).periodic_surface()
+    }
 }
 
 impl<T: StepSurface> StepSurface for Box<T> {
     #[inline(always)]
     fn same_sense(&self) -> bool {
         self.as_ref().same_sense()
+    }
+
+    #[inline(always)]
+    fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
+        self.as_ref().periodic_surface()
     }
 }
 

@@ -48,6 +48,201 @@ struct StepFace<'a, S> {
     boundaries: Vec<Vec<CompressedEdgeIndex>>,
     orientation: bool,
     surface: &'a S,
+    periodic_loops: Vec<Vec<(usize, bool)>>,
+    shared_surface: bool,
+}
+
+/// A synthetic closed constant-parameter circle edge written for a split
+/// periodic analytic face. `axis` is the circle placement normal and
+/// `ref_direction` its zero-angle direction.
+struct SyntheticSemicircleEdge {
+    start_vertex: usize,
+    end_vertex: usize,
+    center: Point3,
+    axis: Vector3,
+    ref_direction: Vector3,
+    radius: f64,
+}
+
+struct SyntheticCircle {
+    first: usize,
+    second: usize,
+}
+
+struct SyntheticGeometry {
+    edges_base: usize,
+    edges: Vec<SyntheticSemicircleEdge>,
+    vertices: Vec<Point3>,
+    circle_indices: Vec<usize>,
+}
+
+impl SyntheticCircle {
+    fn forward_loop_uses(&self) -> Vec<(usize, bool)> {
+        vec![(self.first, true), (self.second, true)]
+    }
+
+    fn reverse_loop_uses(&self) -> Vec<(usize, bool)> {
+        vec![(self.second, false), (self.first, false)]
+    }
+}
+
+fn push_synthetic_circle(
+    vertices: &mut Vec<Point3>,
+    edges: &mut Vec<SyntheticSemicircleEdge>,
+    center: Point3,
+    axis: Vector3,
+    ref_direction: Vector3,
+    radius: f64,
+) -> SyntheticCircle {
+    let first_vertex = vertices.len();
+    vertices.push(center + ref_direction * radius);
+    let second_vertex = vertices.len();
+    vertices.push(center - ref_direction * radius);
+    let first = edges.len();
+    edges.push(SyntheticSemicircleEdge {
+        start_vertex: first_vertex,
+        end_vertex: second_vertex,
+        center,
+        axis,
+        ref_direction,
+        radius,
+    });
+    let second = edges.len();
+    edges.push(SyntheticSemicircleEdge {
+        start_vertex: second_vertex,
+        end_vertex: first_vertex,
+        center,
+        axis,
+        ref_direction,
+        radius,
+    });
+    SyntheticCircle { first, second }
+}
+
+// INVARIANT (WHY): Closed 0-boundary spherical and toroidal faces must be
+// written as two analytic patch faces bounded by shared `EDGE_LOOP` circles,
+// never as a degenerate `VERTEX_LOOP`, while preserving the analytic surface
+// entity and face orientation across rotations, translations, and uniform
+// scales; otherwise ISO-10303 boundary-loop mass integration cannot converge on
+// the periodic surface. Guarded by `stage2g_c1c_step_periodic_seam`.
+/// Splits a closed 0-boundary analytic sphere or torus at STEP save time into
+/// two analytic faces bounded by shared `EDGE_LOOP` circles.
+fn expand_periodic_face<'a, S: StepSurface>(
+    face: StepFace<'a, S>,
+    vertices: &mut Vec<Point3>,
+    edges: &mut Vec<SyntheticSemicircleEdge>,
+) -> Vec<StepFace<'a, S>> {
+    if !face.boundaries.is_empty() {
+        return vec![face];
+    }
+    let Some(periodic) = face.surface.periodic_surface() else {
+        return vec![face];
+    };
+    match periodic {
+        StepPeriodicSurface::Sphere {
+            center,
+            axis,
+            ref_direction,
+            radius,
+        } => {
+            let equator =
+                push_synthetic_circle(vertices, edges, center, axis, ref_direction, radius);
+            vec![
+                StepFace {
+                    boundaries: Vec::new(),
+                    orientation: face.orientation,
+                    surface: face.surface,
+                    periodic_loops: vec![equator.forward_loop_uses()],
+                    shared_surface: false,
+                },
+                StepFace {
+                    boundaries: Vec::new(),
+                    orientation: face.orientation,
+                    surface: face.surface,
+                    periodic_loops: vec![equator.reverse_loop_uses()],
+                    shared_surface: true,
+                },
+            ]
+        }
+        StepPeriodicSurface::Torus {
+            center,
+            axis,
+            ref_direction,
+            major_radius,
+            minor_radius,
+        } => {
+            let horn_tolerance = 1.0e-12 * (major_radius + minor_radius).max(1.0);
+            if major_radius <= minor_radius + horn_tolerance {
+                let first = push_synthetic_circle(
+                    vertices,
+                    edges,
+                    center + axis * minor_radius,
+                    axis,
+                    ref_direction,
+                    major_radius,
+                );
+                let second = push_synthetic_circle(
+                    vertices,
+                    edges,
+                    center - axis * minor_radius,
+                    axis,
+                    ref_direction,
+                    major_radius,
+                );
+                vec![
+                    StepFace {
+                        boundaries: Vec::new(),
+                        orientation: face.orientation,
+                        surface: face.surface,
+                        periodic_loops: vec![first.forward_loop_uses(), second.reverse_loop_uses()],
+                        shared_surface: false,
+                    },
+                    StepFace {
+                        boundaries: Vec::new(),
+                        orientation: face.orientation,
+                        surface: face.surface,
+                        periodic_loops: vec![second.forward_loop_uses(), first.reverse_loop_uses()],
+                        shared_surface: true,
+                    },
+                ]
+            } else {
+                let meridian_normal = ref_direction.cross(axis).normalize();
+                let first = push_synthetic_circle(
+                    vertices,
+                    edges,
+                    center + ref_direction * major_radius,
+                    meridian_normal,
+                    ref_direction,
+                    minor_radius,
+                );
+                let opposite = -ref_direction;
+                let second = push_synthetic_circle(
+                    vertices,
+                    edges,
+                    center + opposite * major_radius,
+                    opposite.cross(axis).normalize(),
+                    opposite,
+                    minor_radius,
+                );
+                vec![
+                    StepFace {
+                        boundaries: Vec::new(),
+                        orientation: face.orientation,
+                        surface: face.surface,
+                        periodic_loops: vec![first.reverse_loop_uses(), second.forward_loop_uses()],
+                        shared_surface: false,
+                    },
+                    StepFace {
+                        boundaries: Vec::new(),
+                        orientation: face.orientation,
+                        surface: face.surface,
+                        periodic_loops: vec![second.reverse_loop_uses(), first.forward_loop_uses()],
+                        shared_surface: true,
+                    },
+                ]
+            }
+        }
+    }
 }
 
 fn loop_points<P, C>(
@@ -324,6 +519,7 @@ pub(super) struct StepShell<'a, P, C, S> {
     idx: usize,
     face_indices: Vec<usize>,
     ep_edges: usize,
+    synthetic: Box<SyntheticGeometry>,
     ep_vertices: usize,
     surface_indices: Vec<usize>,
     edge_geometries: Vec<StepEdgeGeometry<'a, C>>,
@@ -336,7 +532,7 @@ impl<'a, P, C, S> StepShell<'a, P, C, S>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     fn new_curve3d_only(shell: &'a CompressedShell<P, C, S>, idx: usize, is_open: bool) -> Self {
         let faces = shell
@@ -346,6 +542,8 @@ where
                 boundaries: face.boundaries.clone(),
                 orientation: face.orientation,
                 surface: &face.surface,
+                periodic_loops: Vec::new(),
+                shared_surface: false,
             })
             .collect::<Vec<_>>();
         let edge_associations = std::iter::repeat_with(Vec::<EdgeAssociationSource<'a>>::new)
@@ -369,6 +567,8 @@ where
                 boundaries: face.boundaries.clone(),
                 orientation: face.orientation,
                 surface: &face.surface,
+                periodic_loops: Vec::new(),
+                shared_surface: false,
             })
             .collect::<Vec<_>>();
         let mut edge_associations = std::iter::repeat_with(Vec::<EdgeAssociationSource<'a>>::new)
@@ -398,7 +598,7 @@ impl<'a, P, C, S> StepShell<'a, P, C, S>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     fn new_trimmed<T>(
         shell: &'a CompressedTrimmedShell<P, C, S, T>,
@@ -432,6 +632,8 @@ where
                     .collect(),
                 orientation: face.orientation,
                 surface: &face.surface,
+                periodic_loops: Vec::new(),
+                shared_surface: false,
             })
             .collect::<Vec<_>>();
         let mut edge_associations = std::iter::repeat_with(Vec::<EdgeAssociationSource<'a>>::new)
@@ -467,39 +669,67 @@ where
         idx: usize,
         is_open: bool,
     ) -> Self {
+        let mut expanded_faces = Vec::with_capacity(faces.len());
+        let mut synthetic_vertices = Vec::new();
+        let mut synthetic_edges = Vec::new();
+        for face in faces {
+            expanded_faces.extend(expand_periodic_face(
+                face,
+                &mut synthetic_vertices,
+                &mut synthetic_edges,
+            ));
+        }
+        let faces = expanded_faces;
         let mut cursor = idx + 1;
         let face_indices = faces
             .iter()
             .map(|face| {
                 let res = cursor;
-                cursor += match face.boundaries.is_empty() {
+                cursor += if !face.periodic_loops.is_empty() {
+                    1 + face
+                        .periodic_loops
+                        .iter()
+                        .map(|loops| 2 + loops.len())
+                        .sum::<usize>()
+                } else if face.boundaries.is_empty() {
                     // `advanced_face`, `face_bound`, `vertex_loop`,
                     // `vertex_point`, `point_on_surface`.
-                    true => 5,
-                    false => {
-                        // One `advanced_face` plus, per boundary, a `face_bound`,
-                        // an `edge_loop`, and one `oriented_edge` per edge.
-                        1 + face
-                            .boundaries
-                            .iter()
-                            .map(|boundary| 2 + boundary.len())
-                            .sum::<usize>()
-                    }
+                    5
+                } else {
+                    // One `advanced_face` plus, per boundary, a `face_bound`,
+                    // an `edge_loop`, and one `oriented_edge` per edge.
+                    1 + face
+                        .boundaries
+                        .iter()
+                        .map(|boundary| 2 + boundary.len())
+                        .sum::<usize>()
                 };
                 res
             })
             .collect::<Vec<_>>();
         let ep_edges = cursor;
-        let ep_vertices = ep_edges + edges.len();
-        cursor = ep_vertices + vertices.len();
-        let surface_indices = faces
-            .iter()
-            .map(|face| {
-                let res = cursor;
+        let synthetic_edges_base = ep_edges + edges.len();
+        cursor = synthetic_edges_base + synthetic_edges.len();
+        let ep_vertices = cursor;
+        cursor = ep_vertices + vertices.len() + synthetic_vertices.len();
+        let mut surface_indices = Vec::with_capacity(faces.len());
+        for face in &faces {
+            if face.shared_surface {
+                let res = match surface_indices.last() {
+                    Some(&previous) => previous,
+                    None => {
+                        let index = cursor;
+                        cursor += face.surface.step_length();
+                        index
+                    }
+                };
+                surface_indices.push(res);
+            } else {
+                let index = cursor;
                 cursor += face.surface.step_length();
-                res
-            })
-            .collect::<Vec<_>>();
+                surface_indices.push(index);
+            }
+        }
         let edge_geometries = edges
             .iter()
             .enumerate()
@@ -536,6 +766,14 @@ where
                 res
             })
             .collect::<Vec<_>>();
+        let synthetic_circle_indices = synthetic_edges
+            .iter()
+            .map(|_| {
+                let res = cursor;
+                cursor += 5;
+                res
+            })
+            .collect::<Vec<_>>();
         let ep_points = cursor;
         StepShell {
             vertices,
@@ -544,6 +782,12 @@ where
             idx,
             face_indices,
             ep_edges,
+            synthetic: Box::new(SyntheticGeometry {
+                edges_base: synthetic_edges_base,
+                edges: synthetic_edges,
+                vertices: synthetic_vertices,
+                circle_indices: synthetic_circle_indices,
+            }),
             ep_vertices,
             surface_indices,
             edge_geometries,
@@ -568,6 +812,7 @@ where
             idx,
             face_indices,
             ep_edges,
+            synthetic,
             ep_vertices,
             surface_indices,
             edge_geometries,
@@ -575,6 +820,12 @@ where
             ep_points,
             is_open,
         } = self;
+        let SyntheticGeometry {
+            edges_base: synthetic_edges_base,
+            edges: synthetic_edges,
+            vertices: synthetic_vertices,
+            circle_indices: synthetic_circle_indices,
+        } = synthetic.as_ref();
         let shell_kind = match is_open {
             true => "OPEN_SHELL",
             false => "CLOSED_SHELL",
@@ -587,16 +838,22 @@ where
             let idx = face_indices[i];
             let mut cursor = idx + 1;
             let face_geometry = surface_indices[i];
-            let face_bounds = match f.boundaries.is_empty() {
-                true => vec![cursor],
-                false => {
-                    let closure = |b: &Vec<CompressedEdgeIndex>| {
-                        let res = cursor;
-                        cursor += 2 + b.len();
-                        res
-                    };
-                    f.boundaries.iter().map(closure).collect()
+            let face_bounds = if !f.periodic_loops.is_empty() {
+                let mut bounds = Vec::with_capacity(f.periodic_loops.len());
+                for loop_uses in &f.periodic_loops {
+                    bounds.push(cursor);
+                    cursor += 2 + loop_uses.len();
                 }
+                bounds
+            } else if f.boundaries.is_empty() {
+                vec![cursor]
+            } else {
+                let closure = |b: &Vec<CompressedEdgeIndex>| {
+                    let res = cursor;
+                    cursor += 2 + b.len();
+                    res
+                };
+                f.boundaries.iter().map(closure).collect()
             };
             // `advanced_face` is the AP203/AP214/AP242 canonical shell face: a
             // `face_surface` subtype placed directly into the shell instead of
@@ -610,7 +867,33 @@ where
                 face_bound = IndexSliceDisplay(face_bounds.clone()),
             ))?;
             cursor = idx + 1;
-            if f.boundaries.is_empty() {
+            if !f.periodic_loops.is_empty() {
+                let loop_orientation = BooleanDisplay(f.orientation != flip);
+                for loop_uses in &f.periodic_loops {
+                    let face_bound_idx = cursor;
+                    let edge_loop_idx = cursor + 1;
+                    let ep_oriented_edges = cursor + 2;
+                    cursor += 2 + loop_uses.len();
+                    formatter.write_fmt(format_args!(
+                        "#{face_bound_idx} = FACE_BOUND('', #{edge_loop_idx}, {loop_orientation});
+#{edge_loop_idx} = EDGE_LOOP('', {oriented_edge_indices});\n",
+                        oriented_edge_indices = IndexSliceDisplay(
+                            ep_oriented_edges..ep_oriented_edges + loop_uses.len()
+                        ),
+                    ))?;
+                    loop_uses
+                        .iter()
+                        .enumerate()
+                        .try_for_each(|(j, &(edge, forward))| {
+                            formatter.write_fmt(format_args!(
+                            "#{idx} = ORIENTED_EDGE('', *, *, #{edge_element}, {orientation});\n",
+                            idx = ep_oriented_edges + j,
+                            edge_element = synthetic_edges_base + edge,
+                            orientation = BooleanDisplay(forward),
+                        ))
+                        })?;
+                }
+            } else if f.boundaries.is_empty() {
                 let face_bound_idx = cursor;
                 let vertex_loop_idx = cursor + 1;
                 let vertex_idx = cursor + 2;
@@ -669,7 +952,19 @@ where
                     edge_geometry = curve_indices[i],
                 ))
             })?;
-        (0..vertices.len()).try_for_each(|i| {
+        synthetic_edges
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, edge)| {
+                let edge_idx = synthetic_edges_base + i;
+                let start_idx = ep_vertices + vertices.len() + edge.start_vertex;
+                let end_idx = ep_vertices + vertices.len() + edge.end_vertex;
+                let circle_idx = synthetic_circle_indices[i];
+                formatter.write_fmt(format_args!(
+                    "#{edge_idx} = EDGE_CURVE('', #{start_idx}, #{end_idx}, #{circle_idx}, .T.);\n"
+                ))
+            })?;
+        (0..vertices.len() + synthetic_vertices.len()).try_for_each(|i| {
             formatter.write_fmt(format_args!(
                 "#{idx} = VERTEX_POINT('', #{vertex_geometry});\n",
                 idx = ep_vertices + i,
@@ -677,16 +972,52 @@ where
             ))
         })?;
         faces.iter().zip(surface_indices).try_for_each(|(f, idx)| {
-            Display::fmt(&StepDisplay::new(&f.surface, *idx), formatter)
+            if f.shared_surface {
+                Ok(())
+            } else {
+                Display::fmt(&StepDisplay::new(&f.surface, *idx), formatter)
+            }
         })?;
         edge_geometries
             .iter()
             .zip(curve_indices)
             .try_for_each(|(geometry, idx)| StepFormat::fmt(geometry, *idx, formatter))?;
+        synthetic_edges
+            .iter()
+            .zip(synthetic_circle_indices)
+            .try_for_each(|(edge, &base)| {
+                let placement_idx = base + 1;
+                let location_idx = base + 2;
+                let axis_idx = base + 3;
+                let ref_direction_idx = base + 4;
+                formatter.write_fmt(format_args!(
+                    "#{base} = CIRCLE('', #{placement_idx}, {radius});
+#{placement_idx} = AXIS2_PLACEMENT_3D('', #{location_idx}, #{axis_idx}, #{ref_direction_idx});\n",
+                    radius = FloatDisplay(edge.radius),
+                ))?;
+                Display::fmt(&StepDisplay::new(edge.center, location_idx), formatter)?;
+                Display::fmt(
+                    &StepDisplay::new(VectorAsDirection(edge.axis), axis_idx),
+                    formatter,
+                )?;
+                Display::fmt(
+                    &StepDisplay::new(VectorAsDirection(edge.ref_direction), ref_direction_idx),
+                    formatter,
+                )
+            })?;
         vertices
             .iter()
             .enumerate()
-            .try_for_each(|(i, v)| Display::fmt(&StepDisplay::new(*v, ep_points + i), formatter))
+            .try_for_each(|(i, v)| Display::fmt(&StepDisplay::new(*v, ep_points + i), formatter))?;
+        synthetic_vertices
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, point)| {
+                Display::fmt(
+                    &StepDisplay::new(*point, ep_points + vertices.len() + i),
+                    formatter,
+                )
+            })
     }
 }
 
@@ -703,7 +1034,8 @@ where
 
 impl<P, C, S> StepLength for StepShell<'_, P, C, S> {
     fn step_length(&self) -> usize {
-        1 + self.ep_points + self.vertices.len() - self.face_indices[0]
+        1 + self.ep_points + self.vertices.len() + self.synthetic.vertices.len()
+            - self.face_indices[0]
     }
 }
 
@@ -716,7 +1048,7 @@ impl<'a, P, C, S> StepSolid<'a, P, C, S>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     fn new_curve3d_only(solid: &'a CompressedSolid<P, C, S>, idx: usize) -> Self {
         let mut cursor = idx + 1;
@@ -751,7 +1083,7 @@ impl<'a, P, C, S> StepSolid<'a, P, C, S>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     fn new_trimmed<T>(solid: &'a CompressedTrimmedSolid<P, C, S, T>, idx: usize) -> Self
     where
@@ -853,7 +1185,7 @@ impl<'a, P, C, S> From<&'a CompressedShell<P, C, S>> for PreStepModel<'a, P, C, 
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     fn from(shell: &'a CompressedShell<P, C, S>) -> Self {
         Self::Shell(StepShell::new(shell, 17, true))
@@ -864,7 +1196,7 @@ impl<'a, P, C, S> From<&'a CompressedSolid<P, C, S>> for PreStepModel<'a, P, C, 
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     fn from(solid: &'a CompressedSolid<P, C, S>) -> Self {
         Self::Solid(StepSolid::new(solid, 16))
@@ -875,7 +1207,7 @@ impl<'a, P, C, S, T> From<&'a CompressedTrimmedShell<P, C, S, T>> for PreStepMod
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
     T: StepFormat + StepLength,
 {
     fn from(shell: &'a CompressedTrimmedShell<P, C, S, T>) -> Self {
@@ -887,7 +1219,7 @@ impl<'a, P, C, S, T> From<&'a CompressedTrimmedSolid<P, C, S, T>> for PreStepMod
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
     T: StepFormat + StepLength,
 {
     fn from(solid: &'a CompressedTrimmedSolid<P, C, S, T>) -> Self {
@@ -929,7 +1261,7 @@ impl<'a, P, C, S> From<&'a CompressedShell<P, C, S>> for StepModel<'a, P, C, S>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     fn from(shell: &'a CompressedShell<P, C, S>) -> Self {
         Self(shell.into(), StepMeasurementContext::default())
@@ -940,7 +1272,7 @@ impl<'a, P, C, S> From<&'a CompressedSolid<P, C, S>> for StepModel<'a, P, C, S>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     fn from(solid: &'a CompressedSolid<P, C, S>) -> Self {
         Self(solid.into(), StepMeasurementContext::default())
@@ -951,7 +1283,7 @@ impl<'a, P, C, S> StepModel<'a, P, C, S>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     /// Creates a STEP model that exports only shared 3-dimensional edge curves.
     pub fn from_curve3d_only_shell(shell: &'a CompressedShell<P, C, S>) -> Self {
@@ -987,7 +1319,7 @@ impl<'a, P, C, S, T> From<&'a CompressedTrimmedShell<P, C, S, T>> for StepModel<
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
     T: StepFormat + StepLength,
 {
     fn from(shell: &'a CompressedTrimmedShell<P, C, S, T>) -> Self {
@@ -999,7 +1331,7 @@ impl<'a, P, C, S, T> From<&'a CompressedTrimmedSolid<P, C, S, T>> for StepModel<
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
     T: StepFormat + StepLength,
 {
     fn from(solid: &'a CompressedTrimmedSolid<P, C, S, T>) -> Self {
@@ -1056,7 +1388,7 @@ impl<'a, P, C, S> StepModels<'a, P, C, S>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     /// The next available entity index after all pushed models.
     pub fn next_idx(&self) -> usize {
@@ -1108,7 +1440,7 @@ impl<'a, P, C, S> StepModels<'a, P, C, S>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     /// Pushes a trimmed shell to step models.
     pub fn push_trimmed_shell<T>(&mut self, shell: &'a CompressedTrimmedShell<P, C, S, T>)
@@ -1135,7 +1467,7 @@ impl<'a, P, C, S> FromIterator<&'a CompressedShell<P, C, S>> for StepModels<'a, 
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     fn from_iter<T: IntoIterator<Item = &'a CompressedShell<P, C, S>>>(iter: T) -> Self {
         let mut next_idx = 16;
@@ -1159,7 +1491,7 @@ impl<'a, P, C, S> FromIterator<&'a CompressedSolid<P, C, S>> for StepModels<'a, 
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
 {
     fn from_iter<T: IntoIterator<Item = &'a CompressedSolid<P, C, S>>>(iter: T) -> Self {
         let mut next_idx = 16;
@@ -1184,7 +1516,7 @@ impl<'a, P, C, S, U> FromIterator<&'a CompressedTrimmedShell<P, C, S, U>>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
     U: StepFormat + StepLength,
 {
     fn from_iter<T: IntoIterator<Item = &'a CompressedTrimmedShell<P, C, S, U>>>(iter: T) -> Self {
@@ -1210,7 +1542,7 @@ impl<'a, P, C, S, U> FromIterator<&'a CompressedTrimmedSolid<P, C, S, U>>
 where
     P: Copy,
     C: StepLength,
-    S: StepLength,
+    S: StepLength + StepSurface,
     U: StepFormat + StepLength,
 {
     fn from_iter<T: IntoIterator<Item = &'a CompressedTrimmedSolid<P, C, S, U>>>(iter: T) -> Self {
