@@ -49,8 +49,8 @@ use truck_craft_modeling::{Curve as ModelCurve, Surface as ModelSurface};
 use truck_craft_topology::{shell::ShellCondition, *};
 
 use crate::post_audit::{
-    WindingFieldDefect, signed_volume_from_triangulated, surface_area_from_triangulated,
-    winding_field_defect_from_triangulated,
+    AuditFailure, AuditPolicy, UnauditedSolid, WindingFieldDefect, signed_volume_from_triangulated,
+    surface_area_from_triangulated, winding_field_defect_from_triangulated,
 };
 use crate::shelling_rim::{
     SplitMap, build_planar_rim_faces, build_split_chains, detect_rim_crossing, expand_wire,
@@ -128,7 +128,7 @@ pub fn shell_solid(
     let expanded_open_faces = expand_coplanar_open_faces(solid, open_faces);
     let open_faces = expanded_open_faces.as_slice();
     match shell_solid_legacy(solid, open_faces, thickness) {
-        Ok(result) => Ok(result),
+        Ok(result) => seal_legacy_shell(result),
         Err(legacy_error) => match legacy_error {
             ShellError::WallTooThick if !has_tangent_open_rim(solid, open_faces) => {
                 Err(legacy_error)
@@ -144,6 +144,25 @@ pub fn shell_solid(
             },
         },
     }
+}
+
+// INVARIANT (WHY): Legacy shelling results must also pass the strict
+// kernel-spine audit so topology defects are rejected instead of returned as
+// Ok. Guarded by `stage2g_1b_audit_and_draft::*` and `post_audit_seal::*`.
+fn seal_legacy_shell(solid: ModelSolid) -> ShellResult<ModelSolid> {
+    UnauditedSolid::new(solid)
+        .audit_and_seal(&AuditPolicy::strict())
+        .map_err(|failure| {
+            ShellError::InvalidOutput(match failure {
+                AuditFailure::OpenBoundary(_) => "shell output has open boundary edges",
+                AuditFailure::NonManifold(_) => "shell output has non-manifold edges",
+                AuditFailure::TJunction(_) => "shell output has T-junction defects",
+                AuditFailure::GeometricInconsistent => {
+                    "shell output is not geometrically consistent"
+                }
+                AuditFailure::NonPositiveVolume(_) => "shell output has non-positive signed volume",
+            })
+        })
 }
 
 /// Adds every face connected to a planar open face on the same plane.

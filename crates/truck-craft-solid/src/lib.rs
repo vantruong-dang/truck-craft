@@ -41,6 +41,7 @@
 )]
 
 mod post_audit;
+pub use post_audit::{AuditFailure, AuditPolicy, UnauditedSolid};
 mod transversal;
 pub use transversal::{
     PlaneCut, ShapeOpsCurve, ShapeOpsError, ShapeOpsSurface, ShellOrientationHints,
