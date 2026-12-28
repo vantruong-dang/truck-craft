@@ -611,24 +611,51 @@ fn failure_clusters_markdown(clusters: &BTreeMap<FailureSignature, FailureCluste
     output
 }
 
+fn snapshot_ram_bloat_rows(snapshot: &CaseSnapshot) -> Vec<(String, Option<f64>, String)> {
+    let mut rows = Vec::new();
+    if is_ram_bloat_case(snapshot.peak_rss_mb, &snapshot.detail) {
+        rows.push((
+            "case".to_owned(),
+            snapshot.peak_rss_mb,
+            snapshot.detail.clone(),
+        ));
+    }
+    if let Some(split) = &snapshot.generalization {
+        for detail in &split.details {
+            if is_ram_bloat_case(detail.peak_rss_mb, &detail.detail) {
+                rows.push((
+                    detail.name.clone(),
+                    detail.peak_rss_mb,
+                    detail.detail.clone(),
+                ));
+            }
+        }
+    }
+    rows
+}
+
+fn case_has_ram_bloat(snapshot: &CaseSnapshot) -> bool {
+    !snapshot_ram_bloat_rows(snapshot).is_empty()
+}
+
 fn ram_bloat_markdown(head_cases: &BTreeMap<String, CaseSnapshot>) -> (String, usize) {
-    let mut rows: Vec<(&str, f64, &str)> = head_cases
-        .iter()
-        .filter(|(_, snapshot)| is_ram_bloat_case(snapshot.peak_rss_mb, &snapshot.detail))
-        .map(|(id, snapshot)| {
-            (
-                id.as_str(),
-                snapshot.peak_rss_mb.unwrap_or(f64::NAN),
-                snapshot.detail.as_str(),
-            )
-        })
-        .collect();
+    let mut rows: Vec<(String, f64, String)> = Vec::new();
+    for (id, snapshot) in head_cases {
+        for (probe, rss, detail) in snapshot_ram_bloat_rows(snapshot) {
+            let label = if probe == "case" {
+                id.clone()
+            } else {
+                format!("{id}::{probe}")
+            };
+            rows.push((label, rss.unwrap_or(f64::NAN), detail));
+        }
+    }
     if rows.is_empty() {
         return (String::new(), 0);
     }
-    rows.sort_by(|left, right| left.0.cmp(right.0));
+    rows.sort_by(|left, right| left.0.cmp(&right.0));
     let mut output = format!(
-        "\n### RAM_BLOAT >= {RAM_BLOAT_THRESHOLD_MB:.0} MiB\n\n| Case | Peak RSS MiB | Detail |\n| --- | ---: | --- |\n"
+        "\n### RAM_BLOAT >= {RAM_BLOAT_THRESHOLD_MB:.0} MiB\n\n| Case / Probe | Peak RSS MiB | Detail |\n| --- | ---: | --- |\n"
     );
     for (id, rss, detail) in &rows {
         let rss_text = if rss.is_finite() {
@@ -717,7 +744,7 @@ fn scorecard_snapshot(
             snapshot.duration,
             snapshot.peak_rss_mb,
         );
-        case.generalization = snapshot.generalization;
+        case.generalization = snapshot.generalization.clone();
         case.has_minimized_repro = snapshot.has_minimized_repro;
         case
     });
@@ -806,7 +833,7 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
         bloat = bloat_rows(&base_cases, &head_cases);
         ram_bloat_warnings = head_cases
             .values()
-            .filter(|snapshot| is_ram_bloat_case(snapshot.peak_rss_mb, &snapshot.detail))
+            .filter(|snapshot| case_has_ram_bloat(snapshot))
             .count();
         rss_markdown = Some(render_rss_summary(&base_cases, &head_cases));
         for (id, head_case) in &head_cases {

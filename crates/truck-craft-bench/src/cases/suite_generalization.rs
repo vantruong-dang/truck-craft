@@ -19,7 +19,7 @@ use super::suite_stage2::{
 };
 use crate::brep_measure::measure_brep_solid;
 use crate::check::{boolean_and as and, boolean_difference as difference, boolean_or as or};
-use crate::{BenchCase, GeneralizationSplit, Suite};
+use crate::{BenchCase, GeneralizationCounter, GeneralizationSplit, Suite};
 use std::f64::consts::{PI, TAU};
 use std::result::Result;
 use truck_craft_fillet::{
@@ -32,7 +32,7 @@ use truck_craft_geometry::prelude::{
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::{
-    OffsetSide, ShellError, ShellSide, delete_faces, draft_faces, move_faces, offset_solid,
+    OffsetSide, ShellSide, delete_faces, draft_faces, move_faces, offset_solid,
     shell_solid_closed_void, shell_solid_with_side, thicken_surface,
 };
 use truck_craft_topology::shell::ShellCondition;
@@ -616,115 +616,199 @@ fn periodic_seam_torture() -> Result<(), String> {
 }
 
 fn sub_tolerance_and_edge_probes_inner() -> Result<(), String> {
+    let mut details = Vec::new();
+    let mut bugs = Vec::new();
+
     // 1. Sphere diameter 1000 cap cuts below TOLERANCE = 1e-6.
+    let mut cap_ok = 0u32;
+    let mut cap_fc = 0u32;
+    let mut cap_bug = 0u32;
     let radius = 500.0_f64;
     for scale in [1.0e-4_f64, 1.0e-5, 1.0e-6, 2.5e-7] {
         let label = format!("gen sub-tolerance sphere cap scale {scale:.1e}");
         let height = 1000.0 * scale;
         let z_cut = radius - height;
-        let ball =
-            v011_sphere([0.0, 0.0, 0.0], radius).map_err(|error| fail_closed(&label, error))?;
+        let ball = match v011_sphere([0.0, 0.0, 0.0], radius) {
+            Ok(solid) => solid,
+            Err(_) => {
+                cap_fc += 1;
+                continue;
+            }
+        };
         let cap = cuboid([-1000.0, -1000.0, z_cut], [1000.0, 1000.0, 1000.0]);
         let tolerance = v011_boolean_tolerance(&ball, &cap);
         let solid = match difference(&ball, &cap, tolerance) {
             Ok(solid) => solid,
-            Err(_) => continue, // fail-closed refusal is acceptable.
+            Err(_) => {
+                cap_fc += 1;
+                continue;
+            }
         };
-        let Some((_, cap_area)) = find_planar_face_at(&solid, 2, z_cut) else {
-            return Err(silent(
-                &label,
-                format!(
-                    "sub-tolerance cap cut returned Ok without the planar cut face at z={z_cut:.9}"
-                ),
-            ));
-        };
-        let expected_cap_area = PI * (radius * radius - z_cut * z_cut);
-        if (cap_area - expected_cap_area).abs() > 5.0e-2 * expected_cap_area.max(1.0) {
-            return Err(silent(
-                &label,
-                format!("planar cap area {cap_area:.9} against expected {expected_cap_area:.9}"),
-            ));
-        }
-        let measured = measure_brep_solid(&solid).ok_or_else(|| {
-            silent(
-                &label,
-                "accepted sub-tolerance cut could not be measured phát hiện trắng",
-            )
-        })?;
-        let expected_volume =
-            4.0 / 3.0 * PI * radius.powi(3) - PI * height * height * (3.0 * radius - height) / 3.0;
-        let expected_area = 4.0 * PI * radius * radius - 2.0 * PI * radius * height
-            + PI * (radius * radius - z_cut * z_cut);
-        if (measured.volume - expected_volume).abs() > 1.0e-3 * measured.volume.max(1.0)
-            || (measured.surface_area - expected_area).abs()
-                > 2.0e-2 * measured.surface_area.max(1.0)
-        {
-            return Err(silent(
-                &label,
-                format!(
-                    "measure volume {:.6} area {:.6} vs analytic {:.6}/{:.6}",
-                    measured.volume, measured.surface_area, expected_volume, expected_area
-                ),
-            ));
+        let check = (|| -> Result<(), String> {
+            let Some((_, cap_area)) = find_planar_face_at(&solid, 2, z_cut) else {
+                return Err(silent(
+                    &label,
+                    format!(
+                        "sub-tolerance cap cut returned Ok without the planar cut face at z={z_cut:.9}"
+                    ),
+                ));
+            };
+            let expected_cap_area = PI * (radius * radius - z_cut * z_cut);
+            if (cap_area - expected_cap_area).abs() > 5.0e-2 * expected_cap_area.max(1.0) {
+                return Err(silent(
+                    &label,
+                    format!(
+                        "planar cap area {cap_area:.9} against expected {expected_cap_area:.9}"
+                    ),
+                ));
+            }
+            let measured = measure_brep_solid(&solid).ok_or_else(|| {
+                silent(
+                    &label,
+                    "accepted sub-tolerance cut could not be measured analytically",
+                )
+            })?;
+            let expected_volume = 4.0 / 3.0 * PI * radius.powi(3)
+                - PI * height * height * (3.0 * radius - height) / 3.0;
+            let expected_area = 4.0 * PI * radius * radius - 2.0 * PI * radius * height
+                + PI * (radius * radius - z_cut * z_cut);
+            if (measured.volume - expected_volume).abs() > 1.0e-3 * measured.volume.max(1.0)
+                || (measured.surface_area - expected_area).abs()
+                    > 2.0e-2 * measured.surface_area.max(1.0)
+            {
+                return Err(silent(
+                    &label,
+                    format!(
+                        "measure volume {:.6} area {:.6} vs analytic {:.6}/{:.6}",
+                        measured.volume, measured.surface_area, expected_volume, expected_area
+                    ),
+                ));
+            }
+            Ok(())
+        })();
+        match check {
+            Ok(()) => cap_ok += 1,
+            Err(error) => {
+                cap_bug += 1;
+                bugs.push(error);
+            }
         }
     }
+    details.push(GeneralizationCounter {
+        name: "sub/sphere_cap".to_owned(),
+        ok: cap_ok,
+        fail_closed: cap_fc,
+        bug: cap_bug,
+        peak_rss_mb: None,
+        detail: "scales 1e-4, 1e-5, 1e-6, 2.5e-7".to_owned(),
+    });
 
     // 2. Shallow union/difference on a 50-mm cube at scales down to 4e-7.
+    let mut shallow_ok = 0u32;
+    let mut shallow_fc = 0u32;
+    let mut shallow_bug = 0u32;
     for scale in [1.0e-3_f64, 1.0e-5, 4.0e-7] {
         let delta = 50.0 * scale;
-        let label = format!("gen sub-tolerance shallow union scale {scale:.1e}");
         let base = cuboid([0.0, 0.0, 0.0], [50.0, 50.0, 50.0]);
         let shifted = cuboid([delta, 0.0, 0.0], [50.0 + delta, 50.0, 50.0]);
         let tolerance = v011_boolean_tolerance(&base, &shifted)
             .min(delta * 0.25)
             .max(1.0e-9);
-        match or(&base, &shifted, tolerance) {
-            Err(_) => {}
+        let union_label = format!("gen sub-tolerance shallow union scale {scale:.1e}");
+        let union_check = match or(&base, &shifted, tolerance) {
+            Err(_) => {
+                shallow_fc += 1;
+                None
+            }
             Ok(union) => {
                 let max_x = union
                     .vertex_iter()
                     .map(|vertex| vertex.point().x)
                     .fold(f64::NEG_INFINITY, f64::max);
-                if (max_x - (50.0 + delta)).abs() > 1.0e-7_f64.max(delta * 0.05) {
-                    return Err(silent(
-                        &label,
+                let result = if (max_x - (50.0 + delta)).abs() > 1.0e-7_f64.max(delta * 0.05) {
+                    Err(silent(
+                        &union_label,
                         format!("shallow union swallowed offset {delta:.3e}: max_x={max_x:.12}"),
-                    ));
+                    ))
+                } else {
+                    let expected_volume = 125_000.0 + delta * 2500.0;
+                    let expected_area = 15_000.0 + 200.0 * delta;
+                    validate_analytic_planar(
+                        &union_label,
+                        &union,
+                        expected_volume,
+                        expected_area,
+                        1.0e-3,
+                    )
+                    .map(|_| ())
+                };
+                Some(result)
+            }
+        };
+        if let Some(result) = union_check {
+            match result {
+                Ok(()) => shallow_ok += 1,
+                Err(error) => {
+                    shallow_bug += 1;
+                    bugs.push(error);
                 }
-                let expected_volume = 125_000.0 + delta * 2500.0;
-                let expected_area = 15_000.0 + 200.0 * delta;
-                validate_analytic_planar(&label, &union, expected_volume, expected_area, 1.0e-3)?;
             }
         }
-        let label = format!("gen sub-tolerance shallow difference scale {scale:.1e}");
+        let diff_label = format!("gen sub-tolerance shallow difference scale {scale:.1e}");
         match difference(&base, &shifted, tolerance) {
-            Err(_) => {}
+            Err(_) => shallow_fc += 1,
             Ok(cut) => {
                 let expected_volume = delta * 50.0 * 50.0;
                 let expected_area = 5000.0 + 200.0 * delta;
-                let (volume, _) =
-                    validate_analytic_planar(&label, &cut, expected_volume, expected_area, 1.0e-3)?;
-                if (volume - expected_volume).abs() > 1.0e-3 * expected_volume.max(1.0e-9) {
-                    return Err(silent(
-                        &label,
-                        format!(
-                            "shallow difference volume {volume:.9} vs expected {expected_volume:.9}"
-                        ),
-                    ));
+                let result = validate_analytic_planar(
+                    &diff_label,
+                    &cut,
+                    expected_volume,
+                    expected_area,
+                    1.0e-3,
+                )
+                .map(|_| ());
+                match result {
+                    Ok(()) => shallow_ok += 1,
+                    Err(error) => {
+                        shallow_bug += 1;
+                        bugs.push(error);
+                    }
                 }
             }
         }
     }
+    details.push(GeneralizationCounter {
+        name: "sub/shallow_boolean".to_owned(),
+        ok: shallow_ok,
+        fail_closed: shallow_fc,
+        bug: shallow_bug,
+        peak_rss_mb: None,
+        detail: "union+difference scales 1e-3, 1e-5, 4e-7".to_owned(),
+    });
 
     // 3. Radius ratio boundary probes 0.99 / 1.00 / 1.01 on a shell limit.
+    let mut ratio_ok = 0u32;
+    let mut ratio_fc = 0u32;
+    let mut ratio_bug = 0u32;
     for ratio in [0.99_f64, 1.00, 1.01] {
         let label = format!("gen edge-probe shell radius ratio {ratio:.2}");
         let thickness = ratio * 4.0;
         let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
-        let top = planar_face_on_plane(&block, &label, 2, 6.0)?;
-        match shell_solid_with_side(&block, &[top], thickness, ShellSide::Inward) {
-            Err(_) => {}
-            Ok(shelled) => {
+        let top = match planar_face_on_plane(&block, &label, 2, 6.0) {
+            Ok(face) => face,
+            Err(_) => {
+                ratio_fc += 1;
+                continue;
+            }
+        };
+        let chart = shell_solid_with_side(&block, &[top], thickness, ShellSide::Inward);
+        let result = match chart {
+            Err(_) => {
+                ratio_fc += 1;
+                continue;
+            }
+            Ok(shelled) => (|| -> Result<(), String> {
                 if ratio >= 1.0 {
                     return Err(silent(
                         &label,
@@ -741,12 +825,31 @@ fn sub_tolerance_and_edge_probes_inner() -> Result<(), String> {
                     &shelled,
                     0.02,
                     Some((expected_volume, expected_area, 5.0e-3)),
-                )?;
+                )
+                .map(|_| ())
+            })(),
+        };
+        match result {
+            Ok(()) => ratio_ok += 1,
+            Err(error) => {
+                ratio_bug += 1;
+                bugs.push(error);
             }
         }
     }
+    details.push(GeneralizationCounter {
+        name: "probe/radius_ratio".to_owned(),
+        ok: ratio_ok,
+        fail_closed: ratio_fc,
+        bug: ratio_bug,
+        peak_rss_mb: None,
+        detail: "ratios 0.99, 1.00, 1.01".to_owned(),
+    });
 
     // 4. Angle probes 90 +/- 1e-5 on a prism and sub-micron edge distance probes.
+    let mut angle_ok = 0u32;
+    let mut angle_fc = 0u32;
+    let mut angle_bug = 0u32;
     for offset in [-1.0e-5_f64, 0.0, 1.0e-5] {
         let label = format!("gen edge-probe right angle offset {offset:+.1e}");
         let angle = PI * 0.5 + offset;
@@ -762,17 +865,39 @@ fn sub_tolerance_and_edge_probes_inner() -> Result<(), String> {
             builder::line(&vertices[2], &vertices[0]),
         ]);
         let prism: Solid =
-            profile::solid_from_planar_profile(vec![wire], Vector3::new(0.0, 0.0, 5.0))
-                .map_err(|error| fail_closed(&label, format!("prism build failed: {error:?}")))?;
+            match profile::solid_from_planar_profile(vec![wire], Vector3::new(0.0, 0.0, 5.0)) {
+                Ok(solid) => solid,
+                Err(_) => {
+                    angle_fc += 1;
+                    continue;
+                }
+            };
         let expected_volume = 0.5 * 100.0 * angle.sin() * 5.0;
         let expected_area = 100.0 * angle.sin() + (20.0 + 20.0 * (0.5 * angle).sin()) * 5.0;
-        validate_solid(
+        match validate_solid(
             &label,
             &prism,
             0.02,
             Some((expected_volume, expected_area, 1.0e-3)),
-        )?;
+        ) {
+            Ok(_) => angle_ok += 1,
+            Err(error) => {
+                angle_bug += 1;
+                bugs.push(error);
+            }
+        }
     }
+    details.push(GeneralizationCounter {
+        name: "probe/angle_90eps".to_owned(),
+        ok: angle_ok,
+        fail_closed: angle_fc,
+        bug: angle_bug,
+        peak_rss_mb: None,
+        detail: "angle 90 deg +/-1e-5".to_owned(),
+    });
+
+    let mut edge_ok = 0u32;
+    let mut edge_bug = 0u32;
     let cube_mesh = triangle_mesh(&cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]), 0.05);
     for (label, point, expected_inside) in [
         (
@@ -789,13 +914,46 @@ fn sub_tolerance_and_edge_probes_inner() -> Result<(), String> {
         let winding = generalized_winding_number(&cube_mesh, point);
         let inside = winding.abs() > 0.5;
         if inside != expected_inside || !winding.is_finite() {
-            return Err(silent(
+            edge_bug += 1;
+            bugs.push(silent(
                 label,
                 format!("winding {winding:.6} does not match expected inside={expected_inside}"),
             ));
+        } else {
+            edge_ok += 1;
         }
     }
-    Ok(())
+    details.push(GeneralizationCounter {
+        name: "probe/edge_distance".to_owned(),
+        ok: edge_ok,
+        fail_closed: 0,
+        bug: edge_bug,
+        peak_rss_mb: None,
+        detail: "+1e-3 outside, -1e-6 inside".to_owned(),
+    });
+
+    let ok: u32 = details.iter().map(|d| d.ok).sum();
+    let fail_closed: u32 = details.iter().map(|d| d.fail_closed).sum();
+    let bug: u32 = details.iter().map(|d| d.bug).sum();
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok,
+        public_total: ok + fail_closed + bug,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok,
+        fail_closed,
+        bug,
+        details,
+    });
+    if let Some(error) = bugs.into_iter().next() {
+        Err(error)
+    } else if fail_closed > 0 {
+        Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED gen sub_tolerance_and_edge_probes: OK={ok} FAIL_CLOSED={fail_closed} BUG=0"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn sub_tolerance_and_edge_probes() -> Result<(), String> {
@@ -807,7 +965,7 @@ fn sub_tolerance_and_edge_probes() -> Result<(), String> {
     )
 }
 
-fn chain_a_fillet_fillet_shell() -> Result<(), String> {
+fn chain_a_fillet_fillet_shell(trace: &mut Vec<String>) -> Result<(), String> {
     let (lx, lz) = (10.0_f64, 10.0_f64);
     let cube = cuboid([0.0, 0.0, 0.0], [lx, lx, lz]);
     let mut shell = cube.boundaries()[0].clone();
@@ -838,6 +996,7 @@ fn chain_a_fillet_fillet_shell() -> Result<(), String> {
     let stage1 = Solid::try_new(vec![shell.clone()])
         .map_err(|error| silent("chain A stage 1", format!("{error:?}")))?;
     validate_solid("chain A stage 1 fillet", &stage1, 0.05, None)?;
+    trace.push("fillet1(R=1.3):ok".to_owned());
     let top_edges = unique_shell_edges(&shell)
         .into_iter()
         .filter(|edge| {
@@ -856,15 +1015,16 @@ fn chain_a_fillet_fillet_shell() -> Result<(), String> {
             .with_allow_vertex_blends(true),
     ) {
         Ok(()) => {}
-        Err(_) => return Ok(()), // documented fail-closed refusal path
+        Err(error) => return Err(fail_closed("chain A fillet 2", error)),
     }
     let stage2 = Solid::try_new(vec![shell])
         .map_err(|error| silent("chain A stage 2", format!("{error:?}")))?;
     let (before_shell, _) = validate_solid("chain A stage 2 fillet", &stage2, 0.05, None)?;
+    trace.push("fillet2(top_loop,R=1.29):ok".to_owned());
     let top = planar_face_on_plane(&stage2, "chain A top face", 2, lz)?;
     let shelled = match shell_solid_with_side(&stage2, &[top], 0.8, ShellSide::Inward) {
         Ok(solid) => solid,
-        Err(_) => return Ok(()),
+        Err(error) => return Err(fail_closed("chain A shell", format!("{error:?}"))),
     };
     let (after_shell, _) = validate_solid("chain A stage 3 shell", &shelled, 0.05, None)?;
     if !(after_shell > 0.0 && after_shell < before_shell) {
@@ -874,10 +1034,11 @@ fn chain_a_fillet_fillet_shell() -> Result<(), String> {
         ));
     }
     validate_step_roundtrip("chain A stage 3 shell", "gen_chain_a_shell", &shelled, 0.05)?;
+    trace.push("shell+step:ok".to_owned());
     Ok(())
 }
 
-fn chain_b_twisted_loft_boolean_fillet() -> Result<(), String> {
+fn chain_b_twisted_loft_boolean_fillet(trace: &mut Vec<String>) -> Result<(), String> {
     let side = 40.0_f64;
     let height = 100.0_f64;
     for degrees in [15.0_f64, 30.0, 45.0, 60.0] {
@@ -907,6 +1068,7 @@ fn chain_b_twisted_loft_boolean_fillet() -> Result<(), String> {
                 format!("interior probe at center has winding {inside:.4}"),
             ));
         }
+        trace.push(format!("twist{degrees}deg:ok"));
         if (degrees - 45.0).abs() < 1.0e-6 {
             let (before, _) = (volume, 0.0);
             let drill = cylinder_along(
@@ -919,6 +1081,7 @@ fn chain_b_twisted_loft_boolean_fillet() -> Result<(), String> {
                 .map_err(|error| fail_closed(&label, describe_error(&error)))?;
             let (drilled_volume, _) =
                 validate_solid(&format!("{label} drilled"), &drilled, 0.05, None)?;
+            trace.push("boolean_drill_45deg:ok".to_owned());
             if !(drilled_volume > 0.0 && drilled_volume < before) {
                 return Err(silent(
                     &label,
@@ -930,7 +1093,9 @@ fn chain_b_twisted_loft_boolean_fillet() -> Result<(), String> {
                 let (front, back) = edge.ends();
                 (front.point().z - 0.0).abs() < 1.0e-3 && (back.point().z - height).abs() < 1.0e-3
             });
-            if let Some(edge) = side_edge {
+            let edge =
+                side_edge.ok_or_else(|| fail_closed(&label, "side edge for fillet not found"))?;
+            {
                 match fillet_edges_with_options(
                     &mut shell,
                     &[edge],
@@ -951,8 +1116,11 @@ fn chain_b_twisted_loft_boolean_fillet() -> Result<(), String> {
                             ));
                         }
                         validate_step_roundtrip(&label, "gen_chain_b_filleted", &filleted, 0.05)?;
+                        trace.push("fillet+step:ok".to_owned());
                     }
-                    Err(_) => return Err(fail_closed(&label, "fillet refused")),
+                    Err(error) => {
+                        return Err(fail_closed(&label, format!("fillet refused: {error}")));
+                    }
                 }
             }
         }
@@ -960,7 +1128,7 @@ fn chain_b_twisted_loft_boolean_fillet() -> Result<(), String> {
     Ok(())
 }
 
-fn chain_c_spline_draft_shell() -> Result<(), String> {
+fn chain_c_spline_draft_shell(trace: &mut Vec<String>) -> Result<(), String> {
     let height = 25.0_f64;
     for degrees in [3.0_f64, 6.0, 10.0] {
         let label = format!("chain C spline draft {degrees} deg");
@@ -992,12 +1160,15 @@ fn chain_c_spline_draft_shell() -> Result<(), String> {
                 ),
             ));
         }
+        trace.push(format!("draft{degrees}deg:ok"));
         if (degrees - 3.0).abs() < 1.0e-6 {
             let top = find_planar_face_at(&drafted, 2, height)
                 .map(|(id, _)| id)
                 .ok_or_else(|| silent(&label, "top cap face missing after draft"))?;
             match shell_solid_with_side(&drafted, &[top], 2.0, ShellSide::Inward) {
-                Err(_) => return Ok(()), // clean fail-closed shell refusal allowed
+                Err(error) => {
+                    return Err(fail_closed("chain C spline shell", format!("{error:?}")));
+                }
                 Ok(shelled) => {
                     let (shelled_volume, _) =
                         validate_solid("chain C spline shell", &shelled, 0.05, None)?;
@@ -1009,12 +1180,14 @@ fn chain_c_spline_draft_shell() -> Result<(), String> {
                             ),
                         ));
                     }
+                    trace.push("shell:ok".to_owned());
                     validate_step_roundtrip(
                         "chain C spline shell",
                         "gen_chain_c_shell",
                         &shelled,
                         0.05,
                     )?;
+                    trace.push("step:ok".to_owned());
                 }
             }
         }
@@ -1022,7 +1195,7 @@ fn chain_c_spline_draft_shell() -> Result<(), String> {
     Ok(())
 }
 
-fn chain_d_helix_sweep_difference_void() -> Result<(), String> {
+fn chain_d_helix_sweep_difference_void(trace: &mut Vec<String>) -> Result<(), String> {
     let label = "chain D helix sweep";
     let radius = 4.0_f64;
     let pitch = 3.0_f64;
@@ -1039,15 +1212,24 @@ fn chain_d_helix_sweep_difference_void() -> Result<(), String> {
         },
     ) {
         Ok(solid) => solid,
-        Err(_) => return Ok(()), // Chain D contract: clean fail-closed allowed
+        Err(error) => {
+            return Err(fail_closed(label, format!("helix sweep refused: {error}")));
+        }
     };
     let (_sweep_volume, _) = validate_solid(label, &sweep, 0.03, None)?;
+    trace.push("helix_sweep:ok".to_owned());
     let block = primitive::cone(Point3::origin(), Vector3::unit_z(), 5.0, 5.0, 8.0);
     let drilled = match difference(&block, &sweep, 0.05) {
         Ok(solid) => solid,
-        Err(_) => return Ok(()),
+        Err(error) => {
+            return Err(fail_closed(
+                label,
+                format!("boolean difference refused: {}", describe_error(&error)),
+            ));
+        }
     };
     let (drilled_volume, _) = validate_solid(&format!("{label} difference"), &drilled, 0.03, None)?;
+    trace.push("boolean_difference:ok".to_owned());
     if !(drilled_volume > 0.0 && drilled_volume < PI * 25.0 * 8.0) {
         return Err(silent(
             label,
@@ -1056,10 +1238,12 @@ fn chain_d_helix_sweep_difference_void() -> Result<(), String> {
     }
     let voided = match shell_solid_closed_void(&drilled, 0.4) {
         Ok(solid) => solid,
-        Err(ShellError::WallTooThick | ShellError::InvalidThickness) => {
-            return Ok(());
+        Err(error) => {
+            return Err(fail_closed(
+                label,
+                format!("closed void refused: {error:?}"),
+            ));
         }
-        Err(_) => return Ok(()),
     };
     if voided.boundaries().len() != 2 {
         return Err(silent(
@@ -1074,11 +1258,13 @@ fn chain_d_helix_sweep_difference_void() -> Result<(), String> {
             format!("void volume {void_volume:.6} not below {drilled_volume:.6}"),
         ));
     }
+    trace.push("closed_void:ok".to_owned());
     validate_step_roundtrip(label, "gen_chain_d_void", &voided, 0.03)?;
+    trace.push("step:ok".to_owned());
     Ok(())
 }
 
-fn chain_e_five_holes_direct_edit_fillet_step() -> Result<(), String> {
+fn chain_e_five_holes_direct_edit_fillet_step(trace: &mut Vec<String>) -> Result<(), String> {
     let label = "chain E five holes";
     let (length, width, thickness) = (30.0_f64, 8.0_f64, 4.0_f64);
     let radius = 1.25_f64;
@@ -1095,6 +1281,7 @@ fn chain_e_five_holes_direct_edit_fillet_step() -> Result<(), String> {
             .map_err(|error| fail_closed(label, describe_error(&error)))?;
     }
     let (mut previous_volume, _) = validate_solid(&format!("{label} drilled"), &plate, 0.05, None)?;
+    trace.push("boolean_5holes:ok".to_owned());
 
     let hole_faces_for = |solid: &Solid, center_x: f64| -> Vec<FaceId> {
         solid.boundaries()[0]
@@ -1129,6 +1316,7 @@ fn chain_e_five_holes_direct_edit_fillet_step() -> Result<(), String> {
     let edited = delete_faces(&plate, &delete_faces_ids)
         .map_err(|error| fail_closed(label, format!("delete_faces failed: {error}")))?;
     let (edited_volume, _) = validate_solid(&format!("{label} delete 2"), &edited, 0.05, None)?;
+    trace.push("delete_2_holes:ok".to_owned());
     if edited_volume <= previous_volume {
         return Err(silent(
             label,
@@ -1146,6 +1334,7 @@ fn chain_e_five_holes_direct_edit_fillet_step() -> Result<(), String> {
         Err(_) => return Err(fail_closed(label, "move_faces through rim refused")),
     };
     let (moved_volume, _) = validate_solid(&format!("{label} move rim"), &moved, 0.05, None)?;
+    trace.push("move_1_through_rim:ok".to_owned());
     let expected_moved_volume = length * width * thickness
         - 2.0 * PI * radius * radius * thickness
         - 0.5 * PI * radius * radius * thickness;
@@ -1180,7 +1369,7 @@ fn chain_e_five_holes_direct_edit_fillet_step() -> Result<(), String> {
         &FilletOptions::constant(0.5).with_allow_curve_approximation(true),
     ) {
         Ok(()) => {}
-        Err(_) => return Ok(()),
+        Err(error) => return Err(fail_closed(label, format!("fillet refused: {error}"))),
     }
     let filleted = Solid::try_new(vec![shell])
         .map_err(|error| silent(label, format!("filleted solid invalid: {error:?}")))?;
@@ -1191,7 +1380,9 @@ fn chain_e_five_holes_direct_edit_fillet_step() -> Result<(), String> {
             format!("fillet volume {filleted_volume:.6} not below {previous_volume:.6}"),
         ));
     }
+    trace.push("fillet:ok".to_owned());
     validate_step_roundtrip(label, "gen_chain_e_filleted", &filleted, 0.05)?;
+    trace.push("step:ok".to_owned());
     Ok(())
 }
 
@@ -1206,30 +1397,129 @@ fn face_vertices_x_range(face: &Face) -> Option<(f64, f64)> {
     min.is_finite().then_some((min, max))
 }
 
+type AcidChain = fn(&mut Vec<String>) -> Result<(), String>;
+
 fn operator_chaining_acid_inner() -> Result<(), String> {
-    let mut errors = Vec::new();
-    for (label, result) in [
-        ("chain A", chain_a_fillet_fillet_shell()),
-        ("chain B", chain_b_twisted_loft_boolean_fillet()),
-        ("chain C", chain_c_spline_draft_shell()),
-        ("chain D", chain_d_helix_sweep_difference_void()),
-        ("chain E", chain_e_five_holes_direct_edit_fillet_step()),
-    ] {
-        if let Err(error) = result {
-            errors.push(format!("{label}: {error}"));
+    let mut details = Vec::new();
+    let mut bugs = Vec::new();
+    let mut fail_closed = Vec::new();
+    let mut ok_count = 0u32;
+    let mut fc_count = 0u32;
+    let mut bug_count = 0u32;
+    let chains: [(&str, AcidChain); 5] = [
+        ("chain A fillet->fillet->shell", chain_a_fillet_fillet_shell),
+        (
+            "chain B twisted loft->boolean->fillet",
+            chain_b_twisted_loft_boolean_fillet,
+        ),
+        ("chain C spline->draft->shell", chain_c_spline_draft_shell),
+        (
+            "chain D helix sweep->boolean->closed void",
+            chain_d_helix_sweep_difference_void,
+        ),
+        (
+            "chain E 5 holes->delete+move->fillet->STEP",
+            chain_e_five_holes_direct_edit_fillet_step,
+        ),
+    ];
+    for (label, chain) in chains {
+        let mut trace = Vec::new();
+        let outcome = chain(&mut trace);
+        let reached = if trace.is_empty() {
+            "none".to_owned()
+        } else {
+            trace.join(", ")
+        };
+        match outcome {
+            Ok(()) => {
+                ok_count += 1;
+                details.push(GeneralizationCounter {
+                    name: label.to_owned(),
+                    ok: 1,
+                    fail_closed: 0,
+                    bug: 0,
+                    peak_rss_mb: None,
+                    detail: format!("Ok stages=[{reached}]"),
+                });
+            }
+            Err(error) => {
+                let code = FailureTriage::classify(&error, None).code();
+                let upper = error.to_ascii_uppercase();
+                let is_bug = NON_SILENT_SIGNATURES.contains(&code)
+                    || upper.contains("SILENT_WRONG_BOUNDARY")
+                    || upper.contains("STEP_INVERTED")
+                    || matches!(
+                        code,
+                        "WINDING_JUMP_BROKEN"
+                            | "DOUBLE_COVER_OVERLAP"
+                            | "INVERTED_SHELL"
+                            | "STEP_RT_ORIENTATION"
+                            | "STEP_RT_DRIFT"
+                            | "DEGENERATE_AXIS_FACE"
+                            | "IN_MEM_TRIM_CRACK"
+                            | "ORACLE_PANIC"
+                    );
+                if is_bug {
+                    bug_count += 1;
+                    let kind = if matches!(
+                        code,
+                        "SILENT_WRONG_BOUNDARY"
+                            | "WINDING_JUMP_BROKEN"
+                            | "DOUBLE_COVER_OVERLAP"
+                            | "INVERTED_SHELL"
+                            | "STEP_INVERTED"
+                            | "STEP_RT_ORIENTATION"
+                    ) || upper.contains("SILENT_WRONG_BOUNDARY")
+                    {
+                        "SILENT_WRONG"
+                    } else {
+                        "BUG"
+                    };
+                    let detail = format!("{kind}[{code}] stopped_after=[{reached}] error={error}");
+                    bugs.push(format!("{label}: {detail}"));
+                    details.push(GeneralizationCounter {
+                        name: label.to_owned(),
+                        ok: 0,
+                        fail_closed: 0,
+                        bug: 1,
+                        peak_rss_mb: None,
+                        detail,
+                    });
+                } else {
+                    fc_count += 1;
+                    let detail = format!("FAIL_CLOSED stopped_after=[{reached}] error={error}");
+                    fail_closed.push(format!("{label}: {detail}"));
+                    details.push(GeneralizationCounter {
+                        name: label.to_owned(),
+                        ok: 0,
+                        fail_closed: 1,
+                        bug: 0,
+                        peak_rss_mb: None,
+                        detail,
+                    });
+                }
+            }
         }
     }
-    if errors.is_empty() {
-        Ok(())
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok_count,
+        public_total: 5,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok: ok_count,
+        fail_closed: fc_count,
+        bug: bug_count,
+        details,
+    });
+    if !bugs.is_empty() {
+        Err(bugs.join("; "))
+    } else if !fail_closed.is_empty() {
+        Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED operator chains: {}",
+            fail_closed.join("; ")
+        ))
     } else {
-        let priority = errors
-            .iter()
-            .find(|message| {
-                let code = FailureTriage::classify(message, None).code();
-                NON_SILENT_SIGNATURES.contains(&code)
-            })
-            .cloned();
-        Err(priority.unwrap_or_else(|| errors.join("; ")))
+        Ok(())
     }
 }
 
@@ -1242,40 +1532,334 @@ fn operator_chaining_acid() -> Result<(), String> {
     )
 }
 
-fn run_metamorphic_operator(
-    label: &str,
-    seed: u64,
-    mut evaluate: impl FnMut(Matrix4, f64) -> Result<f64, String>,
-) -> Result<(), String> {
+fn metamorphic_op_chamfer_edges(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let base = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
+    let solid = transform_solid(
+        &base,
+        matrix * Matrix4::from_nonuniform_scale(scale, scale, scale),
+    );
+    let tolerance = 1.0e-6 * scale.max(0.01);
+    let edge = nearest_edge_to_point(
+        &solid,
+        transform_point(
+            matrix * Matrix4::from_nonuniform_scale(scale, scale, scale),
+            Point3::new(5.0, 0.0, 6.0),
+        ),
+        tolerance * 100.0,
+    )
+    .ok_or_else(|| format!("chamfer edge not found at scale {scale}"))?;
+    let chamfered = chamfer_edges(&solid, &[edge], ChamferSpec::Symmetric(1.0 * scale))
+        .map_err(|error| format!("chamfer failed: {error}"))?;
+    metamorphic_solid_volume(&chamfered, scale)
+}
+
+fn metamorphic_op_fillet_valence_n_vertex(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let base = square_pyramid();
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let solid = transform_solid(&base, full);
+    let apex = transform_point(full, Point3::new(0.0, 0.0, 10.0));
+    let mut shell = solid.boundaries()[0].clone();
+    let edges = edges_at_point(&shell, apex, 1.0e-4 * scale.max(0.01))
+        .into_iter()
+        .collect::<Vec<_>>();
+    if edges.len() != 4 {
+        return Err(format!("expected 4 apex edges, got {}", edges.len()));
+    }
+    fillet_valence_n_vertex(&mut shell, &edges, 0.8 * scale)
+        .map_err(|error| format!("valence blend failed: {error}"))?;
+    let blended =
+        Solid::try_new(vec![shell]).map_err(|error| format!("blended invalid: {error:?}"))?;
+    metamorphic_solid_volume(&blended, scale)
+}
+
+fn metamorphic_op_fillet_mixed_convex_concave_corner(
+    matrix: Matrix4,
+    scale: f64,
+) -> Result<f64, String> {
+    let base = l_shape_solid();
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let solid = transform_solid(&base, full);
+    let corner = transform_point(full, Point3::new(10.0, 10.0, 10.0));
+    let mut shell = solid.boundaries()[0].clone();
+    let edges = edges_at_point(&shell, corner, 1.0e-4 * scale.max(0.01))
+        .into_iter()
+        .collect::<Vec<_>>();
+    if edges.len() != 3 {
+        return Err(format!("expected 3 corner edges, got {}", edges.len()));
+    }
+    let convexity = classify_shell_edge_convexity(&shell, &edges[0])
+        .map_err(|error| format!("convexity failed: {error}"))?;
+    let _ = matches!(
+        convexity,
+        EdgeConvexity::Convex | EdgeConvexity::Concave | EdgeConvexity::Smooth
+    );
+    fillet_mixed_convex_concave_corner(&mut shell, &edges, 1.0 * scale)
+        .map_err(|error| format!("mixed corner failed: {error}"))?;
+    let blended =
+        Solid::try_new(vec![shell]).map_err(|error| format!("mixed blend invalid: {error:?}"))?;
+    metamorphic_solid_volume(&blended, scale)
+}
+
+fn metamorphic_op_sweep_profile_along_path(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let profile = transform_wire(&rect_wire_xy(0.6, 0.6), full);
+    let vertices = builder::vertices([(0.0, 0.0, 0.0), (0.0, 0.0, 4.0), (4.0, 0.0, 4.0)]);
+    let path = Wire::from(vec![
+        builder::line(&vertices[0], &vertices[1]),
+        builder::line(&vertices[1], &vertices[2]),
+    ]);
+    let path = transform_wire(&path, full);
+    let solid = sweep_profile_along_path(
+        &profile,
+        &path,
+        SweepOptions {
+            corner_mode: CornerMode::Round,
+            preserve_analytic: true,
+            round_radius: Some(0.8 * scale),
+            divisions: 16,
+            ..SweepOptions::default()
+        },
+    )
+    .map_err(|error| format!("sweep failed: {error}"))?;
+    metamorphic_solid_volume(&solid, scale)
+}
+
+fn metamorphic_op_loft_sections(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let bottom = transform_wire(&rotated_square_wire(10.0, 0.0, 0.0), full);
+    let top = transform_wire(&rotated_square_wire(10.0, 8.0, 0.5), full);
+    let solid = loft_sections(
+        &[LoftSection::Wire(bottom), LoftSection::Wire(top)],
+        LoftOptions::default(),
+    )
+    .map_err(|error| format!("loft failed: {error}"))?;
+    metamorphic_solid_volume(&solid, scale)
+}
+
+fn metamorphic_op_sweep_solid_linear(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let base = cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let solid = transform_solid(&base, full);
+    let displacement = full.transform_vector(Vector3::new(3.0, 4.0, 5.0));
+    let swept = sweep_solid_linear(&solid, displacement)
+        .map_err(|error| format!("sweep_solid_linear failed: {error}"))?;
+    metamorphic_solid_volume(&swept, scale)
+}
+
+fn metamorphic_op_delete_faces(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 4.0]);
+    let hole = cylinder_along(Point3::new(5.0, 4.0, -1.0), Vector3::unit_z(), 1.5, 6.0);
+    let drilled =
+        difference(&block, &hole, 0.05).map_err(|error| format!("drill failed: {error:?}"))?;
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let solid = transform_solid(&drilled, full);
+    let target = transform_point(full, Point3::new(5.0, 4.0, 2.0));
+    let faces = solid
+        .face_iter()
+        .filter(|face| {
+            matches!(
+                face_analytic_carrier(face),
+                Some(AnalyticSurfaceKind::Cylindrical(_))
+            ) && face_centroid(face).distance(target) <= 5.0 * scale.max(0.01)
+        })
+        .map(|face| face.id())
+        .collect::<Vec<_>>();
+    if faces.is_empty() {
+        return Err("hole face not found".to_owned());
+    }
+    let edited =
+        delete_faces(&solid, &faces).map_err(|error| format!("delete_faces failed: {error}"))?;
+    metamorphic_solid_volume(&edited, scale)
+}
+
+fn metamorphic_op_move_faces(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 5.0]);
+    let hole = cylinder_along(Point3::new(5.0, 4.0, -1.0), Vector3::unit_z(), 1.5, 7.0);
+    let drilled =
+        difference(&block, &hole, 0.05).map_err(|error| format!("drill failed: {error:?}"))?;
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let solid = transform_solid(&drilled, full);
+    let target = transform_point(full, Point3::new(5.0, 4.0, 2.5));
+    let faces = solid
+        .face_iter()
+        .filter(|face| {
+            matches!(
+                face_analytic_carrier(face),
+                Some(AnalyticSurfaceKind::Cylindrical(_))
+            ) && face_centroid(face).distance(target) <= 5.0 * scale.max(0.01)
+        })
+        .map(|face| face.id())
+        .collect::<Vec<_>>();
+    if faces.is_empty() {
+        return Err("bore face not found".to_owned());
+    }
+    let delta = full.transform_vector(Vector3::new(5.0, 0.0, 0.0));
+    let moved =
+        move_faces(&solid, &faces, delta).map_err(|error| format!("move_faces failed: {error}"))?;
+    metamorphic_solid_volume(&moved, scale)
+}
+
+fn metamorphic_op_draft_faces(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let base = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let solid = transform_solid(&base, full);
+    let side_faces = solid
+        .face_iter()
+        .filter(|face| {
+            face_outward_normal(face).is_some_and(|normal| {
+                let transformed_z = full.transform_vector(Vector3::unit_z());
+                let unit = transformed_z.normalize();
+                normal.dot(unit).abs() < 0.1
+            })
+        })
+        .map(|face| face.id())
+        .collect::<Vec<_>>();
+    if side_faces.len() != 4 {
+        return Err(format!(
+            "expected 4 side faces at scale {scale}, got {}",
+            side_faces.len()
+        ));
+    }
+    let pull = full.transform_vector(Vector3::unit_z());
+    let origin = transform_point(full, Point3::origin());
+    let x_axis = transform_point(full, Point3::new(1.0, 0.0, 0.0));
+    let y_axis = transform_point(full, Point3::new(0.0, 1.0, 0.0));
+    let neutral = Plane::new(origin, x_axis, y_axis);
+    let drafted = draft_faces(&solid, &side_faces, pull, neutral, 0.1)
+        .map_err(|error| format!("draft_faces failed: {error}"))?;
+    metamorphic_solid_volume(&drafted, scale)
+}
+
+fn metamorphic_op_offset_solid(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let base = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let solid = transform_solid(&base, full);
+    let offset = offset_solid(&solid, 1.0 * scale)
+        .map_err(|error| format!("offset_solid failed: {error}"))?;
+    metamorphic_solid_volume(&offset, scale)
+}
+
+fn metamorphic_op_thicken_surface(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let base_radius = 5.0 * scale;
+    let equator: Wire = primitive::circle(
+        Point3::new(base_radius, 0.0, 0.0),
+        Point3::origin(),
+        Vector3::unit_z(),
+        8,
+    );
+    let sphere_surface =
+        Surface::SphericalSurface(Processor::new(Sphere::new(Point3::origin(), base_radius)));
+    let skin = Face::new_unchecked(vec![equator], sphere_surface);
+    let transformed_skin = builder::transformed(&skin, matrix);
+    let solid = thicken_surface(&transformed_skin, 1.0 * scale, OffsetSide::Outward)
+        .map_err(|error| format!("thicken_surface failed: {error}"))?;
+    metamorphic_solid_volume(&solid, scale)
+}
+
+type MetamorphicOp = fn(Matrix4, f64) -> Result<f64, String>;
+
+fn metamorphic_operators() -> [(&'static str, u64, MetamorphicOp); 11] {
+    [
+        (
+            "chamfer_edges",
+            GEN_SEED ^ 0x41,
+            metamorphic_op_chamfer_edges,
+        ),
+        (
+            "fillet_valence_n_vertex",
+            GEN_SEED ^ 0x42,
+            metamorphic_op_fillet_valence_n_vertex,
+        ),
+        (
+            "fillet_mixed_convex_concave_corner",
+            GEN_SEED ^ 0x43,
+            metamorphic_op_fillet_mixed_convex_concave_corner,
+        ),
+        (
+            "sweep_profile_along_path",
+            GEN_SEED ^ 0x44,
+            metamorphic_op_sweep_profile_along_path,
+        ),
+        (
+            "loft_sections",
+            GEN_SEED ^ 0x45,
+            metamorphic_op_loft_sections,
+        ),
+        (
+            "sweep_solid_linear",
+            GEN_SEED ^ 0x46,
+            metamorphic_op_sweep_solid_linear,
+        ),
+        ("delete_faces", GEN_SEED ^ 0x47, metamorphic_op_delete_faces),
+        ("move_faces", GEN_SEED ^ 0x48, metamorphic_op_move_faces),
+        ("draft_faces", GEN_SEED ^ 0x49, metamorphic_op_draft_faces),
+        ("offset_solid", GEN_SEED ^ 0x4a, metamorphic_op_offset_solid),
+        (
+            "thicken_surface",
+            GEN_SEED ^ 0x4b,
+            metamorphic_op_thicken_surface,
+        ),
+    ]
+}
+
+fn run_metamorphic_operator(label: &str, seed: u64, evaluate: MetamorphicOp) -> ProbeOutcome {
     let identity = Matrix4::identity();
-    let canonical_volume = evaluate(identity, 1.0)?;
+    let canonical_volume = match evaluate(identity, 1.0) {
+        Ok(volume) => volume,
+        Err(error) => return ProbeOutcome::FailClosed(format!("canonical: {error}")),
+    };
     if !(canonical_volume.is_finite() && canonical_volume > 0.0) {
-        return Err(non_general(
+        return ProbeOutcome::Bug(non_general(
             label,
             format!("canonical volume {canonical_volume:.9} is non-positive"),
         ));
     }
     let mut rng = SplitMix64::new(seed);
     let rotation = random_rotation_matrix(&mut rng);
-    let rotated_volume = evaluate(rotation, 1.0)?;
+    let rotated_volume = match evaluate(rotation, 1.0) {
+        Ok(volume) => volume,
+        Err(error) => {
+            return ProbeOutcome::Bug(non_general(
+                label,
+                format!("rotated failed after canonical Ok: {error}"),
+            ));
+        }
+    };
     if (rotated_volume - canonical_volume).abs() > 2.0e-2 * canonical_volume.abs().max(1.0e-9) {
-        return Err(non_general(
+        return ProbeOutcome::Bug(non_general(
             label,
             format!("canonical volume {canonical_volume:.9} vs rotated {rotated_volume:.9}"),
         ));
     }
     for scale in [0.01_f64, 100.0] {
-        let scaled_volume = evaluate(identity, scale)?;
+        let scaled_volume = match evaluate(identity, scale) {
+            Ok(volume) => volume,
+            Err(error) => {
+                return ProbeOutcome::Bug(non_general(
+                    label,
+                    format!("scale {scale} failed after canonical Ok: {error}"),
+                ));
+            }
+        };
         let expected = canonical_volume * scale.powi(3);
         let tolerance = 5.0e-2 * expected.abs().max(1.0e-9);
         if (scaled_volume - expected).abs() > tolerance {
-            return Err(non_general(
+            return ProbeOutcome::Bug(non_general(
                 label,
                 format!("scale {scale}: volume {scaled_volume:.9} vs expected {expected:.9}"),
             ));
         }
     }
-    Ok(())
+    ProbeOutcome::Ok
+}
+
+fn metamorphic_operator_named(name: &str) -> Option<ProbeOutcome> {
+    metamorphic_operators()
+        .into_iter()
+        .find(|(operator, _, _)| *operator == name)
+        .map(|(operator, seed, evaluate)| {
+            run_metamorphic_operator(&format!("metamorphic {operator}"), seed, evaluate)
+        })
 }
 
 fn metamorphic_solid_volume(solid: &Solid, scale: f64) -> Result<f64, String> {
@@ -1289,299 +1873,189 @@ fn metamorphic_solid_volume(solid: &Solid, scale: f64) -> Result<f64, String> {
     }
 }
 
-fn metamorphic_3d_and_multiscale_inner() -> Result<(), String> {
-    run_metamorphic_operator(
-        "metamorphic chamfer_edges",
-        GEN_SEED ^ 0x41,
-        |matrix, scale| {
-            let base = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
-            let solid = transform_solid(
-                &base,
-                matrix * Matrix4::from_nonuniform_scale(scale, scale, scale),
-            );
-            let tolerance = 1.0e-6 * scale.max(0.01);
-            let edge = nearest_edge_to_point(
-                &solid,
-                transform_point(
-                    matrix * Matrix4::from_nonuniform_scale(scale, scale, scale),
-                    Point3::new(5.0, 0.0, 6.0),
+#[cfg(not(target_arch = "wasm32"))]
+struct MetamorphicChildResult {
+    outcome_pass: bool,
+    detail: String,
+    peak_rss_mb: Option<f64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_metamorphic_operator_isolated(name: &str) -> MetamorphicChildResult {
+    use std::process::{Command, Stdio};
+    let Ok(executable) = std::env::current_exe() else {
+        return MetamorphicChildResult {
+            outcome_pass: false,
+            detail: "[SILENT_WRONG_BOUNDARY] could not resolve current worker executable"
+                .to_owned(),
+            peak_rss_mb: None,
+        };
+    };
+    let output = Command::new(executable)
+        .arg("--case-worker")
+        .arg("gen/metamorphic_3d_and_multiscale")
+        .env("TRUCK_CRAFT_METAMORPHIC_ONLY", name)
+        .env("TRUCK_CRAFT_ISOLATE_RSS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    match output {
+        Err(error) => MetamorphicChildResult {
+            outcome_pass: false,
+            detail: format!(
+                "[SILENT_WRONG_BOUNDARY] metamorphic child {name} spawn failed: {error}"
+            ),
+            peak_rss_mb: None,
+        },
+        Ok(output) => match serde_json::from_slice::<crate::WorkerCaseResult>(&output.stdout) {
+            Ok(result) => MetamorphicChildResult {
+                outcome_pass: result.outcome == crate::Outcome::Pass,
+                detail: result.detail,
+                peak_rss_mb: result.peak_rss_mb,
+            },
+            Err(error) => MetamorphicChildResult {
+                outcome_pass: false,
+                detail: format!(
+                    "[SILENT_WRONG_BOUNDARY] metamorphic child {name} returned invalid JSON: {error}"
                 ),
-                tolerance * 100.0,
-            )
-            .ok_or_else(|| format!("chamfer edge not found at scale {scale}"))?;
-            let chamfered = chamfer_edges(&solid, &[edge], ChamferSpec::Symmetric(1.0 * scale))
-                .map_err(|error| format!("chamfer failed: {error}"))?;
-            metamorphic_solid_volume(&chamfered, scale)
+                peak_rss_mb: None,
+            },
         },
-    )?;
+    }
+}
 
-    run_metamorphic_operator(
-        "metamorphic fillet_valence_n_vertex",
-        GEN_SEED ^ 0x42,
-        |matrix, scale| {
-            let base = square_pyramid();
-            let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
-            let solid = transform_solid(&base, full);
-            let apex = transform_point(full, Point3::new(0.0, 0.0, 10.0));
-            let mut shell = solid.boundaries()[0].clone();
-            let edges = edges_at_point(&shell, apex, 1.0e-4 * scale.max(0.01))
-                .into_iter()
-                .collect::<Vec<_>>();
-            if edges.len() != 4 {
-                return Err(format!("expected 4 apex edges, got {}", edges.len()));
+fn metamorphic_3d_and_multiscale_inner() -> Result<(), String> {
+    let only = std::env::var("TRUCK_CRAFT_METAMORPHIC_ONLY").ok();
+    if let Some(name) = only {
+        let outcome = metamorphic_operator_named(&name)
+            .ok_or_else(|| format!("unknown metamorphic operator {name}"))?;
+        match outcome {
+            ProbeOutcome::Ok => return Ok(()),
+            ProbeOutcome::FailClosed(reason) => {
+                return Err(format!("FAIL_CLOSED_OPERATOR {name}: {reason}"));
             }
-            fillet_valence_n_vertex(&mut shell, &edges, 0.8 * scale)
-                .map_err(|error| format!("valence blend failed: {error}"))?;
-            let blended = Solid::try_new(vec![shell])
-                .map_err(|error| format!("blended invalid: {error:?}"))?;
-            metamorphic_solid_volume(&blended, scale)
-        },
-    )?;
-
-    run_metamorphic_operator(
-        "metamorphic fillet_mixed_convex_concave_corner",
-        GEN_SEED ^ 0x43,
-        |matrix, scale| {
-            let base = l_shape_solid();
-            let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
-            let solid = transform_solid(&base, full);
-            let corner = transform_point(full, Point3::new(10.0, 10.0, 10.0));
-            let mut shell = solid.boundaries()[0].clone();
-            let edges = edges_at_point(&shell, corner, 1.0e-4 * scale.max(0.01))
-                .into_iter()
-                .collect::<Vec<_>>();
-            if edges.len() != 3 {
-                return Err(format!("expected 3 corner edges, got {}", edges.len()));
+            ProbeOutcome::Bug(message) => return Err(message),
+        }
+    }
+    let mut details = Vec::new();
+    let mut bugs = Vec::new();
+    let mut fail_closed_ops = Vec::new();
+    let mut ok_count = 0u32;
+    let mut fail_closed_count = 0u32;
+    let mut bug_count = 0u32;
+    let mut max_peak = 0.0_f64;
+    let mut max_peak_operator = String::new();
+    for (operator, _, _) in metamorphic_operators() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let (outcome, detail, peak_rss_mb) = {
+            let child = run_metamorphic_operator_isolated(operator);
+            if child.outcome_pass {
+                (ProbeOutcome::Ok, String::new(), child.peak_rss_mb)
+            } else if child.detail.contains("FAIL_CLOSED_OPERATOR") {
+                (
+                    ProbeOutcome::FailClosed(child.detail.clone()),
+                    child.detail,
+                    child.peak_rss_mb,
+                )
+            } else {
+                (
+                    ProbeOutcome::Bug(child.detail.clone()),
+                    child.detail,
+                    child.peak_rss_mb,
+                )
             }
-            let convexity = classify_shell_edge_convexity(&shell, &edges[0])
-                .map_err(|error| format!("convexity failed: {error}"))?;
-            let _ = matches!(
-                convexity,
-                EdgeConvexity::Convex | EdgeConvexity::Concave | EdgeConvexity::Smooth
-            );
-            fillet_mixed_convex_concave_corner(&mut shell, &edges, 1.0 * scale)
-                .map_err(|error| format!("mixed corner failed: {error}"))?;
-            let blended = Solid::try_new(vec![shell])
-                .map_err(|error| format!("mixed blend invalid: {error:?}"))?;
-            metamorphic_solid_volume(&blended, scale)
-        },
-    )?;
-
-    run_metamorphic_operator(
-        "metamorphic sweep_profile_along_path",
-        GEN_SEED ^ 0x44,
-        |matrix, scale| {
-            let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
-            let profile = transform_wire(&rect_wire_xy(0.6, 0.6), full);
-            let vertices = builder::vertices([(0.0, 0.0, 0.0), (0.0, 0.0, 4.0), (4.0, 0.0, 4.0)]);
-            let path = Wire::from(vec![
-                builder::line(&vertices[0], &vertices[1]),
-                builder::line(&vertices[1], &vertices[2]),
-            ]);
-            let path = transform_wire(&path, full);
-            let solid = sweep_profile_along_path(
-                &profile,
-                &path,
-                SweepOptions {
-                    corner_mode: CornerMode::Round,
-                    preserve_analytic: true,
-                    round_radius: Some(0.8 * scale),
-                    divisions: 16,
-                    ..SweepOptions::default()
-                },
-            )
-            .map_err(|error| format!("sweep failed: {error}"))?;
-            metamorphic_solid_volume(&solid, scale)
-        },
-    )?;
-
-    run_metamorphic_operator(
-        "metamorphic loft_sections",
-        GEN_SEED ^ 0x45,
-        |matrix, scale| {
-            let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
-            let bottom = transform_wire(&rotated_square_wire(10.0, 0.0, 0.0), full);
-            let top = transform_wire(&rotated_square_wire(10.0, 8.0, 0.5), full);
-            let solid = loft_sections(
-                &[LoftSection::Wire(bottom), LoftSection::Wire(top)],
-                LoftOptions::default(),
-            )
-            .map_err(|error| format!("loft failed: {error}"))?;
-            metamorphic_solid_volume(&solid, scale)
-        },
-    )?;
-
-    run_metamorphic_operator(
-        "metamorphic sweep_solid_linear",
-        GEN_SEED ^ 0x46,
-        |matrix, scale| {
-            let base = cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
-            let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
-            let solid = transform_solid(&base, full);
-            let displacement = full.transform_vector(Vector3::new(3.0, 4.0, 5.0));
-            let swept = sweep_solid_linear(&solid, displacement)
-                .map_err(|error| format!("sweep_solid_linear failed: {error}"))?;
-            metamorphic_solid_volume(&swept, scale)
-        },
-    )?;
-
-    run_metamorphic_operator(
-        "metamorphic delete_faces",
-        GEN_SEED ^ 0x47,
-        |matrix, scale| {
-            let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 4.0]);
-            let hole = cylinder_along(Point3::new(5.0, 4.0, -1.0), Vector3::unit_z(), 1.5, 6.0);
-            let drilled = difference(&block, &hole, 0.05)
-                .map_err(|error| format!("drill failed: {error:?}"))?;
-            let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
-            let solid = transform_solid(&drilled, full);
-            let target = transform_point(full, Point3::new(5.0, 4.0, 2.0));
-            let faces = solid
-                .face_iter()
-                .filter(|face| {
-                    matches!(
-                        face_analytic_carrier(face),
-                        Some(AnalyticSurfaceKind::Cylindrical(_))
-                    ) && face_centroid(face).distance(target) <= 5.0 * scale.max(0.01)
-                })
-                .map(|face| face.id())
-                .collect::<Vec<_>>();
-            if faces.is_empty() {
-                return Err("hole face not found".to_owned());
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (outcome, detail, peak_rss_mb) = {
+            let outcome = metamorphic_operator_named(operator)
+                .unwrap_or_else(|| ProbeOutcome::FailClosed("missing operator".to_owned()));
+            (outcome.clone(), String::new(), None::<f64>)
+        };
+        if let Some(peak) = peak_rss_mb
+            && peak.is_finite()
+            && peak > max_peak
+        {
+            max_peak = peak;
+            max_peak_operator = operator.to_owned();
+        }
+        match &outcome {
+            ProbeOutcome::Ok => ok_count += 1,
+            ProbeOutcome::FailClosed(_) => {
+                fail_closed_count += 1;
+                fail_closed_ops.push(format!("{operator}: {detail}"));
             }
-            let edited = delete_faces(&solid, &faces)
-                .map_err(|error| format!("delete_faces failed: {error}"))?;
-            metamorphic_solid_volume(&edited, scale)
-        },
-    )?;
-
-    run_metamorphic_operator(
-        "metamorphic move_faces",
-        GEN_SEED ^ 0x48,
-        |matrix, scale| {
-            let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 5.0]);
-            let hole = cylinder_along(Point3::new(5.0, 4.0, -1.0), Vector3::unit_z(), 1.5, 7.0);
-            let drilled = difference(&block, &hole, 0.05)
-                .map_err(|error| format!("drill failed: {error:?}"))?;
-            let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
-            let solid = transform_solid(&drilled, full);
-            let target = transform_point(full, Point3::new(5.0, 4.0, 2.5));
-            let faces = solid
-                .face_iter()
-                .filter(|face| {
-                    matches!(
-                        face_analytic_carrier(face),
-                        Some(AnalyticSurfaceKind::Cylindrical(_))
-                    ) && face_centroid(face).distance(target) <= 5.0 * scale.max(0.01)
-                })
-                .map(|face| face.id())
-                .collect::<Vec<_>>();
-            if faces.is_empty() {
-                return Err("bore face not found".to_owned());
+            ProbeOutcome::Bug(message) => {
+                bug_count += 1;
+                bugs.push(message.clone());
             }
-            let delta = full.transform_vector(Vector3::new(5.0, 0.0, 0.0));
-            let moved = move_faces(&solid, &faces, delta)
-                .map_err(|error| format!("move_faces failed: {error}"))?;
-            metamorphic_solid_volume(&moved, scale)
-        },
-    )?;
-
-    run_metamorphic_operator(
-        "metamorphic draft_faces",
-        GEN_SEED ^ 0x49,
-        |matrix, scale| {
-            let base = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
-            let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
-            let solid = transform_solid(&base, full);
-            let side_faces = solid
-                .face_iter()
-                .filter(|face| {
-                    face_outward_normal(face).is_some_and(|normal| {
-                        let transformed_z = full.transform_vector(Vector3::unit_z());
-                        let unit = transformed_z.normalize();
-                        normal.dot(unit).abs() < 0.1
-                    })
-                })
-                .map(|face| face.id())
-                .collect::<Vec<_>>();
-            if side_faces.len() != 4 {
-                return Err(format!(
-                    "expected 4 side faces at scale {scale}, got {}",
-                    side_faces.len()
-                ));
-            }
-            let pull = full.transform_vector(Vector3::unit_z());
-            let origin = transform_point(full, Point3::origin());
-            let x_axis = transform_point(full, Point3::new(1.0, 0.0, 0.0));
-            let y_axis = transform_point(full, Point3::new(0.0, 1.0, 0.0));
-            let neutral = Plane::new(origin, x_axis, y_axis);
-            let drafted = draft_faces(&solid, &side_faces, pull, neutral, 0.1)
-                .map_err(|error| format!("draft_faces failed: {error}"))?;
-            metamorphic_solid_volume(&drafted, scale)
-        },
-    )?;
-
-    run_metamorphic_operator(
-        "metamorphic offset_solid",
-        GEN_SEED ^ 0x4a,
-        |matrix, scale| {
-            let base = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
-            let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
-            let solid = transform_solid(&base, full);
-            let offset = offset_solid(&solid, 1.0 * scale)
-                .map_err(|error| format!("offset_solid failed: {error}"))?;
-            metamorphic_solid_volume(&offset, scale)
-        },
-    )?;
-
-    run_metamorphic_operator(
-        "metamorphic thicken_surface",
-        GEN_SEED ^ 0x4b,
-        |matrix, scale| {
-            let base_radius = 5.0 * scale;
-            let equator: Wire = primitive::circle(
-                Point3::new(base_radius, 0.0, 0.0),
-                Point3::origin(),
-                Vector3::unit_z(),
-                8,
-            );
-            let sphere_surface = Surface::SphericalSurface(Processor::new(Sphere::new(
-                Point3::origin(),
-                base_radius,
-            )));
-            let skin = Face::new_unchecked(vec![equator], sphere_surface);
-            let transformed_skin = builder::transformed(&skin, matrix);
-            let solid = thicken_surface(&transformed_skin, 1.0 * scale, OffsetSide::Outward)
-                .map_err(|error| format!("thicken_surface failed: {error}"))?;
-            metamorphic_solid_volume(&solid, scale)
-        },
-    )?;
-
+        }
+        let (ok, fc, bug) = match outcome {
+            ProbeOutcome::Ok => (1, 0, 0),
+            ProbeOutcome::FailClosed(_) => (0, 1, 0),
+            ProbeOutcome::Bug(_) => (0, 0, 1),
+        };
+        let detail = if fc > 0 && !detail.contains("UNSUPPORTED/FAIL_CLOSED") {
+            format!("UNSUPPORTED/FAIL_CLOSED {detail}")
+        } else {
+            detail
+        };
+        details.push(GeneralizationCounter {
+            name: operator.to_owned(),
+            ok,
+            fail_closed: fc,
+            bug,
+            peak_rss_mb,
+            detail,
+        });
+    }
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok_count,
+        public_total: 11,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok: ok_count,
+        fail_closed: fail_closed_count,
+        bug: bug_count,
+        details,
+    });
+    if max_peak >= crate::RAM_BLOAT_THRESHOLD_MB {
+        record_minimized_repro(MinimizedRepro {
+            parameter: format!("metamorphic operator={max_peak_operator}"),
+            seed: GEN_SEED ^ 0x40,
+            signature: "RAM_BLOAT".to_owned(),
+            steps: 1,
+        });
+    }
+    if !bugs.is_empty() {
+        return Err(bugs.into_iter().next().unwrap_or_default());
+    }
+    if !fail_closed_ops.is_empty() {
+        return Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED metamorphic operators: {}",
+            fail_closed_ops.join("; ")
+        ));
+    }
     Ok(())
 }
 
 fn metamorphic_3d_and_multiscale() -> Result<(), String> {
     let label = "gen metamorphic_3d_and_multiscale";
-    match run_with_repro(
+    run_with_repro(
         label,
         GEN_SEED ^ 0x40,
-        "11 operators x rotation/scale",
+        "11 operators isolated per-operator rotation/scale RSS",
         metamorphic_3d_and_multiscale_inner,
-    ) {
-        Ok(()) => {
-            crate::check::record_generalization_split(GeneralizationSplit {
-                public_pass: 1,
-                public_total: 1,
-                holdout_pass: 6,
-                holdout_total: 6,
-            });
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
+    )
 }
 
-fn probe_aslant(seed: u64, holdout: bool) -> Result<(), String> {
+#[derive(Clone, Debug)]
+enum ProbeOutcome {
+    Ok,
+    FailClosed(String),
+    Bug(String),
+}
+
+fn probe_aslant(seed: u64, _holdout: bool) -> ProbeOutcome {
     let mut rng = SplitMix64::new(seed);
     let tilt = (5.0 + 30.0 * rng.unit()).to_radians();
     let turn = TAU * rng.unit();
@@ -1594,19 +2068,15 @@ fn probe_aslant(seed: u64, holdout: bool) -> Result<(), String> {
     let drill = cylinder_along(start, axis, radius, length);
     let tolerance = v011_boolean_tolerance(&block, &drill).min(0.05);
     match difference(&block, &drill, tolerance) {
-        Err(_) => Ok(()),
-        Ok(solid) => {
-            let label = if holdout {
-                "holdout aslant_drill"
-            } else {
-                "public aslant_drill"
-            };
-            validate_solid(label, &solid, 0.05, None).map(|_| ())
-        }
+        Err(error) => ProbeOutcome::FailClosed(describe_error(&error)),
+        Ok(solid) => match validate_solid("aslant_drill", &solid, 0.05, None) {
+            Ok(_) => ProbeOutcome::Ok,
+            Err(error) => ProbeOutcome::Bug(error),
+        },
     }
 }
 
-fn probe_two_balls(seed: u64, holdout: bool) -> Result<(), String> {
+fn probe_two_balls(seed: u64, _holdout: bool) -> ProbeOutcome {
     let mut rng = SplitMix64::new(seed);
     let outer_radius = 5.511_f64;
     let inner_radius = 3.317_f64;
@@ -1618,35 +2088,27 @@ fn probe_two_balls(seed: u64, holdout: bool) -> Result<(), String> {
     let inner: Solid = primitive::sphere(Point3::from_vec(center), inner_radius);
     let tolerance = 1.0e-4;
     match and(&outer, &inner, tolerance) {
-        Err(_) => Ok(()),
-        Ok(solid) => {
-            let label = if holdout {
-                "holdout two_balls"
-            } else {
-                "public two_balls"
-            };
-            validate_solid(label, &solid, 0.005, None).map(|_| ())
-        }
+        Err(error) => ProbeOutcome::FailClosed(describe_error(&error)),
+        Ok(solid) => match validate_solid("two_balls", &solid, 0.005, None) {
+            Ok(_) => ProbeOutcome::Ok,
+            Err(error) => ProbeOutcome::Bug(error),
+        },
     }
 }
 
-fn probe_curved_fillet(seed: u64, holdout: bool) -> Result<(), String> {
+fn probe_curved_fillet(seed: u64, _holdout: bool) -> ProbeOutcome {
     let mut rng = SplitMix64::new(seed);
     let radius = 0.6 + 1.6 * rng.unit();
     let block = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
-    let edge = nearest_edge_to_point(&block, Point3::new(5.0, 0.0, 10.0), 1.0)
-        .ok_or_else(|| "fillet probe edge missing".to_owned())?;
-    let filleted = chamfer_or_fillet(&block, edge, radius);
-    match filleted {
-        Err(_) => Ok(()),
-        Ok(solid) => {
-            let label = if holdout {
-                "holdout curved_fillet"
-            } else {
-                "public curved_fillet"
-            };
-            validate_solid(label, &solid, 0.05, None).map(|_| ())
-        }
+    let Some(edge) = nearest_edge_to_point(&block, Point3::new(5.0, 0.0, 10.0), 1.0) else {
+        return ProbeOutcome::FailClosed("fillet probe edge missing".to_owned());
+    };
+    match chamfer_or_fillet(&block, edge, radius) {
+        Err(error) => ProbeOutcome::FailClosed(error),
+        Ok(solid) => match validate_solid("curved_fillet", &solid, 0.05, None) {
+            Ok(_) => ProbeOutcome::Ok,
+            Err(error) => ProbeOutcome::Bug(error),
+        },
     }
 }
 
@@ -1661,63 +2123,62 @@ fn chamfer_or_fillet(block: &Solid, edge: Edge, radius: f64) -> Result<Solid, St
     Solid::try_new(vec![shell]).map_err(|error| format!("fillet solid invalid: {error:?}"))
 }
 
-fn probe_cone_sphere_chamfer(seed: u64, holdout: bool) -> Result<(), String> {
+fn probe_cone_sphere_chamfer(seed: u64, _holdout: bool) -> ProbeOutcome {
     let mut rng = SplitMix64::new(seed);
     let distance = 0.3 + 0.8 * rng.unit();
     let cone: Solid = primitive::cone(Point3::origin(), Vector3::unit_z(), 4.0, 1.5, 6.0);
-    let rim_edge = unique_shell_edges(&cone.boundaries()[0])
+    let Some(rim_edge) = unique_shell_edges(&cone.boundaries()[0])
         .into_iter()
         .find(|edge| {
             let (front, back) = edge.ends();
             (front.point().z - 6.0).abs() < 1.0e-5 && (back.point().z - 6.0).abs() < 1.0e-5
         })
-        .ok_or_else(|| "cone rim edge missing".to_owned())?;
+    else {
+        return ProbeOutcome::FailClosed("cone rim edge missing".to_owned());
+    };
     match chamfer_edges(&cone, &[rim_edge], ChamferSpec::Symmetric(distance)) {
-        Err(_) => Ok(()),
-        Ok(solid) => {
-            let label = if holdout {
-                "holdout cone_sphere_chamfer"
-            } else {
-                "public cone_sphere_chamfer"
-            };
-            validate_solid(label, &solid, 0.03, None).map(|_| ())
-        }
+        Err(error) => ProbeOutcome::FailClosed(error.to_string()),
+        Ok(solid) => match validate_solid("cone_sphere_chamfer", &solid, 0.03, None) {
+            Ok(_) => ProbeOutcome::Ok,
+            Err(error) => ProbeOutcome::Bug(error),
+        },
     }
 }
 
-fn probe_twisted_loft(seed: u64, holdout: bool) -> Result<(), String> {
+fn probe_twisted_loft(seed: u64, _holdout: bool) -> ProbeOutcome {
     let mut rng = SplitMix64::new(seed);
     let twist = (10.0 + 70.0 * rng.unit()).to_radians();
     let height = 15.0 + 30.0 * rng.unit();
     let side = 20.0;
-    let solid = loft_sections(
+    let solid = match loft_sections(
         &[
             LoftSection::Wire(rotated_square_wire(side, 0.0, 0.0)),
             LoftSection::Wire(rotated_square_wire(side, height, twist)),
         ],
         LoftOptions::default(),
-    )
-    .map_err(|error| format!("twisted loft failed: {error}"))?;
-    let label = if holdout {
-        "holdout twisted_loft"
-    } else {
-        "public twisted_loft"
+    ) {
+        Ok(solid) => solid,
+        Err(error) => return ProbeOutcome::FailClosed(format!("twisted loft failed: {error}")),
     };
-    validate_solid(label, &solid, 0.05, None).map(|_| ())?;
+    if let Err(error) = validate_solid("twisted_loft", &solid, 0.05, None) {
+        return ProbeOutcome::Bug(error);
+    }
     let step = TAU / 4.0;
     let effective_twist = (twist + 0.5 * step).rem_euclid(step) - 0.5 * step;
     let expected = height * side * side * (2.0 + effective_twist.cos()) / 3.0;
-    let (volume, _) = mesh_volume_area(&solid, 0.05).map_err(|error| silent(label, error))?;
+    let volume = match mesh_volume_area(&solid, 0.05) {
+        Ok((volume, _)) => volume,
+        Err(error) => return ProbeOutcome::Bug(error),
+    };
     if (volume - expected).abs() > 3.0e-2 * expected {
-        return Err(silent(
-            label,
-            format!("twisted loft volume {volume:.6} vs prismatoid {expected:.6}"),
+        return ProbeOutcome::Bug(format!(
+            "twisted loft volume {volume:.6} vs prismatoid {expected:.6}"
         ));
     }
-    Ok(())
+    ProbeOutcome::Ok
 }
 
-fn probe_draft_angles(seed: u64, holdout: bool) -> Result<(), String> {
+fn probe_draft_angles(seed: u64, _holdout: bool) -> ProbeOutcome {
     let mut rng = SplitMix64::new(seed);
     let degrees = 1.0 + 9.0 * rng.unit();
     let base = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
@@ -1731,11 +2192,6 @@ fn probe_draft_angles(seed: u64, holdout: bool) -> Result<(), String> {
         Point3::new(1.0, 0.0, 2.0),
         Point3::new(0.0, 1.0, 2.0),
     );
-    let label = if holdout {
-        "holdout draft_angles"
-    } else {
-        "public draft_angles"
-    };
     match draft_faces(
         &base,
         &side_faces,
@@ -1743,33 +2199,36 @@ fn probe_draft_angles(seed: u64, holdout: bool) -> Result<(), String> {
         neutral,
         degrees.to_radians(),
     ) {
-        Err(_) => Ok(()),
-        Ok(solid) => validate_solid(label, &solid, 0.05, None).map(|_| ()),
+        Err(error) => ProbeOutcome::FailClosed(error.to_string()),
+        Ok(solid) => match validate_solid("draft_angles", &solid, 0.05, None) {
+            Ok(_) => ProbeOutcome::Ok,
+            Err(error) => ProbeOutcome::Bug(error),
+        },
     }
 }
 
-fn probe_offset_vanished(seed: u64, holdout: bool) -> Result<(), String> {
+fn probe_offset_vanished(seed: u64, _holdout: bool) -> ProbeOutcome {
     let mut rng = SplitMix64::new(seed);
     let distance = -(0.5 + 5.0 * rng.unit());
     let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
-    let label = if holdout {
-        "holdout offset_vanished"
-    } else {
-        "public offset_vanished"
-    };
     match offset_solid(&block, distance) {
-        Err(_) => Ok(()),
-        Ok(solid) => validate_solid(label, &solid, 0.05, None).map(|_| ()),
+        Err(error) => ProbeOutcome::FailClosed(error.to_string()),
+        Ok(solid) => match validate_solid("offset_vanished", &solid, 0.05, None) {
+            Ok(_) => ProbeOutcome::Ok,
+            Err(error) => ProbeOutcome::Bug(error),
+        },
     }
 }
 
-fn probe_direct_edit_rim(seed: u64, holdout: bool) -> Result<(), String> {
+fn probe_direct_edit_rim(seed: u64, _holdout: bool) -> ProbeOutcome {
     let mut rng = SplitMix64::new(seed);
     let radius = 1.0 + 1.0 * rng.unit();
     let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 5.0]);
     let hole = cylinder_along(Point3::new(5.0, 4.0, -1.0), Vector3::unit_z(), radius, 7.0);
-    let drilled =
-        difference(&block, &hole, 0.05).map_err(|error| format!("drill failed: {error:?}"))?;
+    let drilled = match difference(&block, &hole, 0.05) {
+        Ok(solid) => solid,
+        Err(error) => return ProbeOutcome::FailClosed(describe_error(&error)),
+    };
     let faces = drilled
         .face_iter()
         .filter(|face| {
@@ -1780,19 +2239,20 @@ fn probe_direct_edit_rim(seed: u64, holdout: bool) -> Result<(), String> {
         })
         .map(|face| face.id())
         .collect::<Vec<_>>();
-    let label = if holdout {
-        "holdout direct_edit_rim"
-    } else {
-        "public direct_edit_rim"
-    };
+    if faces.is_empty() {
+        return ProbeOutcome::FailClosed("drill produced no cylindrical face".to_owned());
+    }
     match move_faces(&drilled, &faces, Vector3::new(5.0, 0.0, 0.0)) {
-        Err(_) => Ok(()),
-        Ok(solid) => validate_solid(label, &solid, 0.05, None).map(|_| ()),
+        Err(error) => ProbeOutcome::FailClosed(error.to_string()),
+        Ok(solid) => match validate_solid("direct_edit_rim", &solid, 0.05, None) {
+            Ok(_) => ProbeOutcome::Ok,
+            Err(error) => ProbeOutcome::Bug(error),
+        },
     }
 }
 
 fn holdout_parameter_sweeps_inner() -> Result<(), String> {
-    type Probe = fn(u64, bool) -> Result<(), String>;
+    type Probe = fn(u64, bool) -> ProbeOutcome;
     let families: [(&str, Probe); 8] = [
         ("aslant_drill", probe_aslant),
         ("two_balls", probe_two_balls),
@@ -1803,53 +2263,115 @@ fn holdout_parameter_sweeps_inner() -> Result<(), String> {
         ("offset_vanished", probe_offset_vanished),
         ("direct_edit_rim", probe_direct_edit_rim),
     ];
-    let mut public_pass = 0u32;
-    let mut public_total = 0u32;
-    let mut holdout_pass = 0u32;
-    let mut holdout_total = 0u32;
+    let mut public_ok_total = 0u32;
+    let mut public_fc_total = 0u32;
+    let mut public_bug_total = 0u32;
+    let mut holdout_ok_total = 0u32;
+    let mut holdout_fc_total = 0u32;
+    let mut holdout_bug_total = 0u32;
+    let mut details = Vec::new();
     let mut failures = Vec::new();
     for (family_index, (family, probe)) in families.iter().enumerate() {
+        let mut public_ok = 0u32;
+        let mut public_fc = 0u32;
+        let mut public_bug = 0u32;
+        let mut holdout_ok = 0u32;
+        let mut holdout_fc = 0u32;
+        let mut holdout_bug = 0u32;
+        let mut first_public_fc = String::new();
+        let mut first_holdout_fc = String::new();
         for index in 0..8usize {
             let seed = PUBLIC_SEED
                 .wrapping_add((family_index as u64) * 0x1000)
                 .wrapping_add(index as u64 * 0x11);
-            public_total += 1;
             match probe(seed, false) {
-                Ok(()) => public_pass += 1,
-                Err(error) => failures.push(format!("public {family}[{index}]: {error}")),
+                ProbeOutcome::Ok => public_ok += 1,
+                ProbeOutcome::FailClosed(reason) => {
+                    public_fc += 1;
+                    if first_public_fc.is_empty() {
+                        first_public_fc = reason;
+                    }
+                }
+                ProbeOutcome::Bug(error) => {
+                    public_bug += 1;
+                    failures.push(format!("public {family}[{index}]: {error}"));
+                }
             }
             let seed = HOLDOUT_SEED_V2
                 .wrapping_add((family_index as u64) * 0x1000)
                 .wrapping_add(index as u64 * 0x13);
-            holdout_total += 1;
             match probe(seed, true) {
-                Ok(()) => holdout_pass += 1,
-                Err(error) => failures.push(format!("holdout {family}[{index}]: {error}")),
+                ProbeOutcome::Ok => holdout_ok += 1,
+                ProbeOutcome::FailClosed(reason) => {
+                    holdout_fc += 1;
+                    if first_holdout_fc.is_empty() {
+                        first_holdout_fc = reason;
+                    }
+                }
+                ProbeOutcome::Bug(error) => {
+                    holdout_bug += 1;
+                    failures.push(format!("holdout {family}[{index}]: {error}"));
+                }
             }
         }
+        details.push(GeneralizationCounter {
+            name: format!("{family}/public"),
+            ok: public_ok,
+            fail_closed: public_fc,
+            bug: public_bug,
+            peak_rss_mb: None,
+            detail: first_public_fc,
+        });
+        details.push(GeneralizationCounter {
+            name: format!("{family}/holdout"),
+            ok: holdout_ok,
+            fail_closed: holdout_fc,
+            bug: holdout_bug,
+            peak_rss_mb: None,
+            detail: first_holdout_fc,
+        });
+        public_ok_total += public_ok;
+        public_fc_total += public_fc;
+        public_bug_total += public_bug;
+        holdout_ok_total += holdout_ok;
+        holdout_fc_total += holdout_fc;
+        holdout_bug_total += holdout_bug;
     }
+    let public_total = public_ok_total + public_fc_total + public_bug_total;
+    let holdout_total = holdout_ok_total + holdout_fc_total + holdout_bug_total;
     let split = GeneralizationSplit {
-        public_pass,
+        public_pass: public_ok_total,
         public_total,
-        holdout_pass,
+        holdout_pass: holdout_ok_total,
         holdout_total,
+        ok: public_ok_total + holdout_ok_total,
+        fail_closed: public_fc_total + holdout_fc_total,
+        bug: public_bug_total + holdout_bug_total,
+        details,
     };
     crate::check::record_generalization_split(split);
+    let marker = format!(
+        "PUBLIC_OK={public_ok_total} PUBLIC_FAIL_CLOSED={public_fc_total} PUBLIC_BUG={public_bug_total} PUBLIC_PASS={public_ok_total}/{public_total} HOLDOUT_OK={holdout_ok_total} HOLDOUT_FAIL_CLOSED={holdout_fc_total} HOLDOUT_BUG={holdout_bug_total} HOLDOUT_PASS={holdout_ok_total}/{holdout_total}"
+    );
     if !failures.is_empty() {
-        let marker = format!(
-            "PUBLIC_PASS={public_pass}/{public_total} HOLDOUT_PASS={holdout_pass}/{holdout_total}"
-        );
         return Err(format!(
             "[SILENT_WRONG_BOUNDARY] gen holdout parameter sweeps: {marker}; {}",
             failures.join("; ")
         ));
     }
-    let public_rate = f64::from(public_pass) / f64::from(public_total.max(1));
-    let holdout_rate = f64::from(holdout_pass) / f64::from(holdout_total.max(1));
+    let public_rate = f64::from(public_ok_total) / f64::from(public_total.max(1));
+    let holdout_rate = f64::from(holdout_ok_total) / f64::from(holdout_total.max(1));
     if public_rate - holdout_rate > 0.20 {
         return Err(format!(
-            "[NON_GENERAL_HARDCODE] gen holdout parameter sweeps: Public - Holdout = {:.1}% > 20% (PUBLIC_PASS={public_pass}/{public_total} HOLDOUT_PASS={holdout_pass}/{holdout_total})",
+            "[NON_GENERAL_HARDCODE] gen holdout parameter sweeps: Public - Holdout = {:.1}% > 20% ({marker})",
             (public_rate - holdout_rate) * 100.0
+        ));
+    }
+    let fail_closed_total = public_fc_total + holdout_fc_total;
+    if fail_closed_total > 0 {
+        return Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED gen holdout parameter sweeps: OK={} FAIL_CLOSED={fail_closed_total} BUG=0 ({marker})",
+            public_ok_total + holdout_ok_total
         ));
     }
     Ok(())
@@ -2031,6 +2553,10 @@ fn step_fidelity_and_facet_guard() -> Result<(), String> {
             public_total: 6,
             holdout_pass: 6,
             holdout_total: 6,
+            ok: 6,
+            fail_closed: 0,
+            bug: 0,
+            details: Vec::new(),
         });
     }
     result

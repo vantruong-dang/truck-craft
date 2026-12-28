@@ -44,25 +44,58 @@ pub use diff::{DiffReport, SeverePerfRegression, diff_files, diff_files_report};
 pub use scorecard::{
     GeneralizationAxis, GeneralizationScorecardRow, Paper, ScorecardCase, ScorecardRow, Stage2Axis,
     Stage2ScorecardRow, detail_si_positive, generalization_scorecard_rows, generalization_tags,
-    is_ram_bloat_case, paper_tags, render_generalization_scorecard, render_ram_bloat_warnings,
-    render_scorecard, render_stage2_scorecard, scorecard_cases, scorecard_rows,
-    stage2_scorecard_rows, stage2_tags,
+    is_ram_bloat_case, paper_tags, render_generalization_details, render_generalization_scorecard,
+    render_ram_bloat_warnings, render_scorecard, render_stage2_scorecard, scorecard_cases,
+    scorecard_rows, stage2_scorecard_rows, stage2_tags,
 };
 
 /// Single-case peak RSS threshold above which `RAM_BLOAT` warnings are emitted.
 pub const RAM_BLOAT_THRESHOLD_MB: f64 = 150.0;
 
-/// Public vs holdout pass counts recorded by the generalization matrices.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+/// One named breakdown row inside a generalization matrix, such as a holdout
+/// family or an individual metamorphic operator / chain stage.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct GeneralizationCounter {
+    /// Stable row or probe-family label.
+    pub name: String,
+    /// Probes verified as `Ok` (accepted and analytically sound).
+    pub ok: u32,
+    /// Probes that failed closed with an explicit clean `Err`.
+    pub fail_closed: u32,
+    /// Probes that returned `Ok` but violated a contract, or a hardcode bug.
+    pub bug: u32,
+    /// Optional per-row peak RSS in MiB, for isolated operator measurements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_mb: Option<f64>,
+    /// Human-readable stage/outcome trace.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// Public vs holdout pass counts and Ok/Fail-Closed/Bug breakdown recorded by
+/// the generalization matrices.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct GeneralizationSplit {
-    /// Public-seed probes that passed.
+    /// Public-seed probes verified as `Ok` (fail-closed refusals excluded).
     pub public_pass: u32,
     /// Public-seed probes attempted.
     pub public_total: u32,
-    /// Holdout-seed probes that passed.
+    /// Holdout-seed probes verified as `Ok` (fail-closed refusals excluded).
     pub holdout_pass: u32,
     /// Holdout-seed probes attempted.
     pub holdout_total: u32,
+    /// Matrix-level verified `Ok` count.
+    #[serde(default)]
+    pub ok: u32,
+    /// Matrix-level clean fail-closed `Err` count.
+    #[serde(default)]
+    pub fail_closed: u32,
+    /// Matrix-level bug count (accepted invalid result or non-general hardcode).
+    #[serde(default)]
+    pub bug: u32,
+    /// Named per-family / per-operator / per-chain breakdown rows.
+    #[serde(default)]
+    pub details: Vec<GeneralizationCounter>,
 }
 
 use serde::Serialize;
@@ -976,6 +1009,10 @@ pub fn markdown_report_with_ssi(records: &[CaseRecord], ssi_corpus: &[SsiCaseRec
     report.push_str(&render_generalization_scorecard(
         &generalization_scorecard_rows(&cases, None),
     ));
+    if let Some(details) = render_generalization_details(&cases) {
+        report.push('\n');
+        report.push_str(&details);
+    }
     if let Some(warnings) = scorecard::render_ram_bloat_warnings(&cases) {
         report.push('\n');
         report.push_str(&warnings);

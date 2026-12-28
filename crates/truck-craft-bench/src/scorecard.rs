@@ -250,7 +250,7 @@ pub fn scorecard_cases(records: &[CaseRecord], ssi_corpus: &[SsiCaseRecord]) -> 
             Some(record.duration.as_secs_f64() * 1_000.0),
             record.peak_rss_mb,
         );
-        case.generalization = record.generalization;
+        case.generalization = record.generalization.clone();
         case.has_minimized_repro = record.minimized_repro.is_some();
         case
     });
@@ -811,8 +811,8 @@ fn parse_ratio_after(text: &str, marker: &str) -> Option<(u32, u32)> {
 }
 
 fn scorecard_generalization_split(case: &ScorecardCase) -> GeneralizationSplit {
-    if let Some(split) = case.generalization {
-        return split;
+    if let Some(split) = &case.generalization {
+        return split.clone();
     }
     let public = parse_ratio_after(&case.detail, "PUBLIC_PASS=");
     let holdout = parse_ratio_after(&case.detail, "HOLDOUT_PASS=");
@@ -824,6 +824,10 @@ fn scorecard_generalization_split(case: &ScorecardCase) -> GeneralizationSplit {
             public_total,
             holdout_pass,
             holdout_total,
+            ok: public_pass + holdout_pass,
+            fail_closed: 0,
+            bug: 0,
+            details: Vec::new(),
         };
     }
     let pass = u32::from(case.outcome == "pass");
@@ -832,6 +836,10 @@ fn scorecard_generalization_split(case: &ScorecardCase) -> GeneralizationSplit {
         public_total: 1,
         holdout_pass: pass,
         holdout_total: 1,
+        ok: pass,
+        fail_closed: 0,
+        bug: u32::from(case.outcome == "fail"),
+        details: Vec::new(),
     }
 }
 
@@ -852,6 +860,12 @@ pub struct GeneralizationScorecardRow {
     pub holdout_pass: u32,
     /// Holdout-seed attempted probes.
     pub holdout_total: u32,
+    /// Matrix-level verified `Ok` count.
+    pub ok: u32,
+    /// Matrix-level clean fail-closed `Err` count.
+    pub fail_closed: u32,
+    /// Matrix-level bug count.
+    pub bug: u32,
     /// True when `public_pass_rate - holdout_pass_rate > 20%`.
     pub gap_warning: bool,
     /// Failed cases carrying a silent-wrong signature.
@@ -878,6 +892,16 @@ pub struct GeneralizationScorecardRow {
 pub fn is_ram_bloat_case(peak_rss_mb: Option<f64>, detail: &str) -> bool {
     peak_rss_mb.is_some_and(|value| value.is_finite() && value >= RAM_BLOAT_THRESHOLD_MB)
         || detail.to_ascii_uppercase().contains("RAM_BLOAT")
+}
+
+fn case_is_ram_bloat(case: &ScorecardCase) -> bool {
+    is_ram_bloat_case(case.peak_rss_mb, &case.detail)
+        || case.generalization.as_ref().is_some_and(|split| {
+            split
+                .details
+                .iter()
+                .any(|detail| is_ram_bloat_case(detail.peak_rss_mb, &detail.detail))
+        })
 }
 
 /// Computes the six Generalization scorecard rows from head cases.
@@ -909,12 +933,22 @@ pub fn generalization_scorecard_rows(
             let mut public_total = 0u32;
             let mut holdout_pass = 0u32;
             let mut holdout_total = 0u32;
+            let mut ok = 0u32;
+            let mut fail_closed = 0u32;
+            let mut bug = 0u32;
             for case in &tagged {
                 let split = scorecard_generalization_split(case);
                 public_pass += split.public_pass;
                 public_total += split.public_total;
                 holdout_pass += split.holdout_pass;
                 holdout_total += split.holdout_total;
+                ok += split.ok;
+                fail_closed += split.fail_closed;
+                bug += split.bug;
+            }
+            if ok == 0 && fail_closed == 0 && bug == 0 {
+                ok = pass as u32;
+                bug = failed.len() as u32;
             }
             let public_rate = if public_total > 0 {
                 f64::from(public_pass) / f64::from(public_total)
@@ -926,6 +960,19 @@ pub fn generalization_scorecard_rows(
             } else {
                 0.0
             };
+            let detail_peak_rss = tagged
+                .iter()
+                .filter_map(|case| case.generalization.as_ref())
+                .flat_map(|split| split.details.iter())
+                .filter_map(|detail| detail.peak_rss_mb)
+                .filter(|value| value.is_finite())
+                .reduce(f64::max);
+            let peak_rss_mb = match (peak_rss(&tagged), detail_peak_rss) {
+                (Some(case_peak), Some(detail_peak)) => Some(case_peak.max(detail_peak)),
+                (Some(case_peak), None) => Some(case_peak),
+                (None, Some(detail_peak)) => Some(detail_peak),
+                (None, None) => None,
+            };
             GeneralizationScorecardRow {
                 axis,
                 pass,
@@ -934,7 +981,12 @@ pub fn generalization_scorecard_rows(
                 public_total,
                 holdout_pass,
                 holdout_total,
-                gap_warning: public_rate - holdout_rate > 0.20,
+                ok,
+                fail_closed,
+                bug,
+                gap_warning: public_total > 0
+                    && holdout_total > 0
+                    && public_rate - holdout_rate > 0.20,
                 silent_wrong: code_count("SILENT_WRONG_BOUNDARY")
                     + code_count("STEP_INVERTED")
                     + code_count("INVERTED_SHELL")
@@ -942,17 +994,14 @@ pub fn generalization_scorecard_rows(
                     + code_count("WINDING_JUMP_BROKEN"),
                 non_general_hardcode: code_count("NON_GENERAL_HARDCODE"),
                 step_entity_loss: code_count("STEP_ENTITY_LOSS"),
-                ram_bloat: tagged
-                    .iter()
-                    .filter(|case| is_ram_bloat_case(case.peak_rss_mb, &case.detail))
-                    .count(),
+                ram_bloat: tagged.iter().filter(|case| case_is_ram_bloat(case)).count(),
                 over_faceted: code_count("OVER_FACETED"),
                 si_positive: tagged
                     .iter()
                     .filter(|case| detail_si_positive(&case.detail))
                     .count(),
                 median_ms: median_ms(&tagged),
-                peak_rss_mb: peak_rss(&tagged),
+                peak_rss_mb,
                 minimized_repros: tagged
                     .iter()
                     .filter(|case| case.has_minimized_repro)
@@ -965,7 +1014,7 @@ pub fn generalization_scorecard_rows(
 /// Renders the six-row `## Generalization Scorecard` Markdown table.
 pub fn render_generalization_scorecard(rows: &[GeneralizationScorecardRow]) -> String {
     let mut output = String::from(
-        "## Generalization Scorecard\n\n| Matrix | Cases (Pass/Total) | Public Pass | Holdout Pass | Gap >20% | Silent-Wrong | Non-General | Step-Loss | Ram-Bloat | Over-Faceted | SI>0 | Median ms | Peak RSS | Repro |\n| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+        "## Generalization Scorecard\n\n| Matrix | Cases (Pass/Total) | Ok | Fail-Closed | Bug | Public Pass | Holdout Pass | Gap >20% | Silent-Wrong | Non-General | Step-Loss | Ram-Bloat | Over-Faceted | SI>0 | Median ms | Peak RSS | Repro |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
     );
     for row in rows {
         let median = row
@@ -976,10 +1025,13 @@ pub fn render_generalization_scorecard(rows: &[GeneralizationScorecardRow]) -> S
             .map_or_else(|| "N/A".to_owned(), |value| format!("{value:.1} MiB"));
         let gap = if row.gap_warning { "WARN" } else { "ok" };
         output.push_str(&format!(
-            "| {} | {}/{} | {}/{} | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {}/{} | {} | {} | {} | {}/{} | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             row.axis.label(),
             row.pass,
             row.total,
+            row.ok,
+            row.fail_closed,
+            row.bug,
             row.public_pass,
             row.public_total,
             row.holdout_pass,
@@ -999,28 +1051,92 @@ pub fn render_generalization_scorecard(rows: &[GeneralizationScorecardRow]) -> S
     output
 }
 
-/// Renders a `## RAM_BLOAT Warnings` section for scorecards when needed.
-pub fn render_ram_bloat_warnings(cases: &[ScorecardCase]) -> Option<String> {
-    let mut rows: Vec<&ScorecardCase> = cases
-        .iter()
-        .filter(|case| is_ram_bloat_case(case.peak_rss_mb, &case.detail))
-        .collect();
+/// Renders the named per-family / per-operator / per-chain breakdown table.
+pub fn render_generalization_details(cases: &[ScorecardCase]) -> Option<String> {
+    let mut rows: Vec<(&str, &crate::GeneralizationCounter)> = Vec::new();
+    for case in cases {
+        if let Some(split) = &case.generalization {
+            for detail in &split.details {
+                rows.push((case.id.as_str(), detail));
+            }
+        }
+    }
     if rows.is_empty() {
         return None;
     }
-    rows.sort_by(|left, right| left.id.cmp(&right.id));
-    let mut output = format!(
-        "## RAM_BLOAT Warnings\n\nSingle-case peak RSS threshold: {RAM_BLOAT_THRESHOLD_MB:.0} MiB.\n\n| Case | Peak RSS | Detail |\n| --- | ---: | --- |\n"
+    rows.sort_by(|left, right| {
+        left.0
+            .cmp(right.0)
+            .then_with(|| left.1.name.cmp(&right.1.name))
+    });
+    let mut output = String::from(
+        "## Generalization Details\n\n| Case | Probe / Operator / Chain | Ok | Fail-Closed | Bug | Peak RSS | Detail |\n| --- | --- | ---: | ---: | ---: | ---: | --- |\n",
     );
-    for case in rows {
-        let rss = case
+    for (case_id, detail) in rows {
+        let rss = detail
             .peak_rss_mb
             .map_or_else(|| "N/A".to_owned(), |value| format!("{value:.1} MiB"));
+        let clean = detail.detail.replace('|', "\\|");
         output.push_str(&format!(
-            "| `{}` | {} | {} |\n",
-            case.id,
+            "| `{case_id}` | {} | {} | {} | {} | {} | {} |\n",
+            detail.name, detail.ok, detail.fail_closed, detail.bug, rss, clean
+        ));
+    }
+    Some(output)
+}
+
+/// Renders a `## RAM_BLOAT Warnings` section for scorecards when needed.
+pub fn render_ram_bloat_warnings(cases: &[ScorecardCase]) -> Option<String> {
+    struct WarningRow<'a> {
+        case_id: &'a str,
+        probe: &'a str,
+        rss_mb: Option<f64>,
+        detail: &'a str,
+    }
+    let mut rows = Vec::new();
+    for case in cases {
+        if is_ram_bloat_case(case.peak_rss_mb, &case.detail) {
+            rows.push(WarningRow {
+                case_id: case.id.as_str(),
+                probe: "case",
+                rss_mb: case.peak_rss_mb,
+                detail: case.detail.as_str(),
+            });
+        }
+        if let Some(split) = &case.generalization {
+            for detail in &split.details {
+                if is_ram_bloat_case(detail.peak_rss_mb, &detail.detail) {
+                    rows.push(WarningRow {
+                        case_id: case.id.as_str(),
+                        probe: detail.name.as_str(),
+                        rss_mb: detail.peak_rss_mb,
+                        detail: detail.detail.as_str(),
+                    });
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by(|left, right| {
+        left.case_id
+            .cmp(right.case_id)
+            .then_with(|| left.probe.cmp(right.probe))
+    });
+    let mut output = format!(
+        "## RAM_BLOAT Warnings\n\nSingle-case peak RSS threshold: {RAM_BLOAT_THRESHOLD_MB:.0} MiB.\n\n| Case | Probe | Peak RSS | Detail |\n| --- | --- | ---: | --- |\n"
+    );
+    for row in rows {
+        let rss = row
+            .rss_mb
+            .map_or_else(|| "N/A".to_owned(), |value| format!("{value:.1} MiB"));
+        output.push_str(&format!(
+            "| `{}` | {} | {} | {} |\n",
+            row.case_id,
+            row.probe,
             rss,
-            case.detail.replace('|', "\\|")
+            row.detail.replace('|', "\\|")
         ));
     }
     Some(output)
