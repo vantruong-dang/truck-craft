@@ -7,8 +7,8 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use itertools::Itertools;
 use truck_craft_fillet::{
-    ChamferSpec, FilletIntersectionCurve, FilletOptions, ParameterCurveLinear, chamfer_edges,
-    fillet_edges_with_options,
+    ChamferSpec, FilletError, FilletIntersectionCurve, FilletOptions, ParameterCurveLinear,
+    RadiusSpec, chamfer_edges, fillet_edges_with_options,
 };
 use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
@@ -1021,5 +1021,465 @@ fn chained_fillet_consistency_matrix() {
             );
             prev_vol = vol;
         }
+    }
+}
+
+/// Builds a closed twisted square tower (`side x side x height`, top twisted
+/// by `twist_rad`) whose 4 side faces are non-planar bilinear ruled surfaces
+/// (hyperbolic paraboloids), matching `Chain B`.
+fn build_twisted_tower_se3(
+    side: f64,
+    height: f64,
+    twist_rad: f64,
+    pose: Matrix4,
+) -> (Shell, Vec<Edge>) {
+    let half = 0.5 * side;
+    let base_local = [
+        Point3::new(-half, -half, 0.0),
+        Point3::new(half, -half, 0.0),
+        Point3::new(half, half, 0.0),
+        Point3::new(-half, half, 0.0),
+    ];
+    let (s, c) = twist_rad.sin_cos();
+    let top_local: [Point3; 4] = std::array::from_fn(|i| {
+        let p = base_local[i];
+        Point3::new(p.x * c - p.y * s, p.x * s + p.y * c, height)
+    });
+    let bot_p: [Point3; 4] = std::array::from_fn(|i| transform_point(pose, base_local[i]));
+    let top_p: [Point3; 4] = std::array::from_fn(|i| transform_point(pose, top_local[i]));
+    let vb: [Vertex; 4] = std::array::from_fn(|i| Vertex::new(bot_p[i]));
+    let vt: [Vertex; 4] = std::array::from_fn(|i| Vertex::new(top_p[i]));
+    let line = |a: &Vertex, b: &Vertex| {
+        let bsp = BsplineCurve::new(KnotVector::bezier_knot(1), vec![a.point(), b.point()]);
+        Edge::new(a, b, TestCurve::Nurbs(NurbsCurve::from(bsp)))
+    };
+    let bot_edges: [Edge; 4] = std::array::from_fn(|i| line(&vb[i], &vb[(i + 1) % 4]));
+    let top_edges: [Edge; 4] = std::array::from_fn(|i| line(&vt[i], &vt[(i + 1) % 4]));
+    let side_edges: [Edge; 4] = std::array::from_fn(|i| line(&vb[i], &vt[i]));
+
+    let mut faces = Vec::with_capacity(6);
+    // Bottom face (outward normal -Z -> CW wire).
+    let bot_wire = Wire::from(vec![
+        bot_edges[3].inverse(),
+        bot_edges[2].inverse(),
+        bot_edges[1].inverse(),
+        bot_edges[0].inverse(),
+    ]);
+    faces.push(Face::new(
+        vec![bot_wire],
+        TestSurface::Plane(Plane::new(bot_p[0], bot_p[3], bot_p[1])),
+    ));
+    // Top face (outward normal +Z -> CCW wire).
+    let top_wire = Wire::from(vec![
+        top_edges[0].clone(),
+        top_edges[1].clone(),
+        top_edges[2].clone(),
+        top_edges[3].clone(),
+    ]);
+    faces.push(Face::new(
+        vec![top_wire],
+        TestSurface::Plane(Plane::new(top_p[0], top_p[1], top_p[3])),
+    ));
+    // 4 bilinear ruled hyperbolic paraboloid side faces.
+    let kv = KnotVector::bezier_knot(1);
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        // u: bot_p[i] -> bot_p[j] (CCW), v: bot -> top (+Z) -> du x dv points OUTWARD!
+        let bsp = BsplineSurface::new(
+            (kv.clone(), kv.clone()),
+            vec![vec![bot_p[i], top_p[i]], vec![bot_p[j], top_p[j]]],
+        );
+        let wire = Wire::from(vec![
+            bot_edges[i].clone(),
+            side_edges[j].clone(),
+            top_edges[i].inverse(),
+            side_edges[i].inverse(),
+        ]);
+        faces.push(Face::new(
+            vec![wire],
+            TestSurface::Nurbs(NurbsSurface::from(bsp)),
+        ));
+    }
+    let shell = Shell::from(faces);
+    assert_eq!(shell.shell_condition(), ShellCondition::Closed);
+    assert!(shell.is_geometric_consistent());
+    (shell, side_edges.to_vec())
+}
+
+/// WHY: Prevents `Three or more filleted edges meet at a vertex; vertex blends are
+/// not supported` on single straight edges between non-planar ruled faces (`Chain B`).
+///
+/// ROOT CAUSE: `fillet_edges` unconditionally rejected any edge without a planar
+/// adjacent face with `VertexBlendUnsupported`, even on closed shells whose
+/// straight/ruled edges are directly supported by the NURBS rolling-ball solver.
+///
+/// INVARIANT: Closed shells with non-planar ruled faces route through the NURBS
+/// rolling-ball solver while verifying `ShellCondition::Closed`,
+/// `is_geometric_consistent() == true`, and `(0, 0, 0)` watertight meshes; open
+/// non-planar curved intersections (`curved_nonplanar_intersection_fails_closed`)
+/// remain fail-closed.
+///
+/// GENERALIZATION: Tested across twist angles (`15 deg`, `30 deg`, `45 deg`),
+/// off-axis SE(3) rotation around `(1, 2, 3)`, and multiscale (`0.01x`, `1x`, `100x`).
+#[test]
+fn twisted_loft_nonplanar_edge_fillet_matrix() {
+    let cases: &[(&str, f64, f64, f64, Matrix4)] = &[
+        ("twist_15deg_1x", 1.0, 15.0, 1.5, Matrix4::identity()),
+        ("twist_30deg_1x", 1.0, 30.0, 1.5, Matrix4::identity()),
+        ("twist_45deg_chain_b", 1.0, 45.0, 1.5, Matrix4::identity()),
+        (
+            "se3_offaxis_123_rot",
+            1.0,
+            45.0,
+            1.5,
+            off_axis_se3(0.79, Vector3::new(-14.0, 9.0, 6.0)),
+        ),
+        (
+            "multiscale_0_01x",
+            0.01,
+            30.0,
+            1.5,
+            off_axis_se3(0.51, Vector3::new(0.15, -0.2, 0.1)),
+        ),
+        (
+            "multiscale_100x",
+            100.0,
+            45.0,
+            1.5,
+            off_axis_se3(1.03, Vector3::new(100.0, -200.0, 50.0)),
+        ),
+    ];
+
+    for &(label, scale, deg, r_unit, pose) in cases {
+        let (mut shell, side_edges) =
+            build_twisted_tower_se3(40.0 * scale, 100.0 * scale, deg.to_radians(), pose);
+        let vol_before = shell
+            .robust_triangulation(0.1 * scale)
+            .to_polygon()
+            .volume();
+        let opts = FilletOptions::constant(r_unit * scale).with_allow_curve_approximation(true);
+        fillet_edges_with_options(&mut shell, &[side_edges[0].clone()], &opts)
+            .unwrap_or_else(|err| panic!("{label}: twisted loft fillet failed: {err}"));
+        assert_eq!(
+            shell.shell_condition(),
+            ShellCondition::Closed,
+            "{label}: shell not closed"
+        );
+        assert!(
+            shell.is_geometric_consistent(),
+            "{label}: twisted loft fillet not geometrically consistent"
+        );
+        let poly = shell.robust_triangulation(0.1 * scale).to_polygon();
+        let counts = watertight_counts(&poly, 1.0e4 / scale);
+        assert_eq!(counts, (0, 0, 0), "{label}: mesh counts={counts:?}");
+        let vol_after = poly.volume();
+        assert!(
+            vol_after > 0.0 && vol_after < vol_before,
+            "{label}: vol_after={vol_after:.6} vs vol_before={vol_before:.6}"
+        );
+    }
+}
+
+/// Builds a closed regular `n`-sided pyramid (valence-`n` apex) in SE(3) pose `pose`.
+fn build_ngon_pyramid_se3(
+    n: usize,
+    base_radius: f64,
+    height: f64,
+    pose: Matrix4,
+) -> (Shell, Vec<Edge>) {
+    let base_pts: Vec<Point3> = (0..n)
+        .map(|i| {
+            let ang = TAU * (i as f64 / n as f64);
+            transform_point(
+                pose,
+                Point3::new(base_radius * ang.cos(), base_radius * ang.sin(), 0.0),
+            )
+        })
+        .collect();
+    let apex_pt = transform_point(pose, Point3::new(0.0, 0.0, height));
+    let v_base: Vec<Vertex> = base_pts.iter().map(|&p| Vertex::new(p)).collect();
+    let v_apex = Vertex::new(apex_pt);
+    let line = |a: &Vertex, b: &Vertex| {
+        let bsp = BsplineCurve::new(KnotVector::bezier_knot(1), vec![a.point(), b.point()]);
+        Edge::new(a, b, TestCurve::Nurbs(NurbsCurve::from(bsp)))
+    };
+    let base_edges: Vec<Edge> = (0..n)
+        .map(|i| line(&v_base[i], &v_base[(i + 1) % n]))
+        .collect();
+    let apex_edges: Vec<Edge> = (0..n).map(|i| line(&v_base[i], &v_apex)).collect();
+
+    let mut faces = Vec::with_capacity(n + 1);
+    // Base face (normal -Z -> CW).
+    let base_wire: Wire = base_edges.iter().rev().map(Edge::inverse).collect();
+    faces.push(Face::new(
+        vec![base_wire],
+        TestSurface::Plane(Plane::new(base_pts[0], base_pts[n - 1], base_pts[1])),
+    ));
+    // Lateral triangular faces (CCW outward).
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let wire = Wire::from(vec![
+            base_edges[i].clone(),
+            apex_edges[j].clone(),
+            apex_edges[i].inverse(),
+        ]);
+        faces.push(Face::new(
+            vec![wire],
+            TestSurface::Plane(Plane::new(base_pts[i], base_pts[j], apex_pt)),
+        ));
+    }
+    let shell = Shell::from(faces);
+    assert_eq!(shell.shell_condition(), ShellCondition::Closed);
+    assert!(shell.is_geometric_consistent());
+    (shell, apex_edges)
+}
+
+/// WHY: Verifies unified `fillet_edges_with_options` dispatch routes valence `N >= 4`
+/// vertices to `fillet_valence_n_vertex` ONLY when `allow_vertex_blends == true`,
+/// keeping default `fillet_edges` fail-closed (`acid-9` st.4).
+///
+/// ROOT CAUSE: Callers needed separate low-level entry points (`fillet_valence_n_vertex`)
+/// and `PerEdge` uniform radii or multi-cluster selections were rejected with
+/// `VertexBlendUnsupported`.
+///
+/// INVARIANT: With `allow_vertex_blends == false`, valence `N >= 4` fails closed
+/// with `FilletError::VertexBlendUnsupported` leaving the shell untouched. With
+/// `allow_vertex_blends == true`, `Constant` and uniform `PerEdge` radii succeed
+/// watertight `(0, 0, 0)` with `is_geometric_consistent() == true`.
+///
+/// GENERALIZATION: Tested across valence `4` and `5`, multiple radii, `Constant`
+/// and `PerEdge` specs, off-axis SE(3) rotation around `(1, 2, 3)`, and multiscale
+/// (`0.01x`, `1x`, `100x`).
+#[test]
+fn unified_vertex_blend_dispatch_matrix() {
+    let cases: &[(&str, usize, f64, f64, bool, Matrix4)] = &[
+        ("valence4_const_1x", 4, 1.0, 0.8, false, Matrix4::identity()),
+        (
+            "valence4_per_edge_1x",
+            4,
+            1.0,
+            0.6,
+            true,
+            Matrix4::identity(),
+        ),
+        ("valence5_const_1x", 5, 1.0, 0.5, false, Matrix4::identity()),
+        (
+            "valence4_se3_offaxis_123",
+            4,
+            1.0,
+            0.8,
+            false,
+            off_axis_se3(0.92, Vector3::new(6.0, -8.0, 4.0)),
+        ),
+        (
+            "valence4_multiscale_0_01x",
+            4,
+            0.01,
+            0.8,
+            false,
+            off_axis_se3(0.33, Vector3::new(-0.1, 0.12, 0.08)),
+        ),
+        (
+            "valence4_multiscale_100x",
+            4,
+            100.0,
+            0.8,
+            false,
+            off_axis_se3(1.18, Vector3::new(-90.0, 140.0, -70.0)),
+        ),
+    ];
+
+    for &(label, valence, scale, r_unit, use_per_edge, pose) in cases {
+        let (mut shell, apex_edges) =
+            build_ngon_pyramid_se3(valence, 7.0 * scale, 10.0 * scale, pose);
+        let r = r_unit * scale;
+
+        // Default options (`allow_vertex_blends == false`) MUST stay fail-closed.
+        let mut fail_closed_shell = shell.clone();
+        let err = fillet_edges_with_options(
+            &mut fail_closed_shell,
+            &apex_edges,
+            &FilletOptions::constant(r),
+        );
+        assert!(
+            matches!(err, Err(FilletError::VertexBlendUnsupported)),
+            "{label}: default options must stay fail-closed, got {err:?}"
+        );
+        assert_eq!(fail_closed_shell.len(), shell.len());
+
+        // Opt-in `allow_vertex_blends == true` succeeds watertight and consistent.
+        let radius_spec = if use_per_edge {
+            RadiusSpec::PerEdge(vec![r; valence])
+        } else {
+            RadiusSpec::Constant(r)
+        };
+        let opts = FilletOptions {
+            radius: radius_spec,
+            allow_vertex_blends: true,
+            allow_curve_approximation: true,
+            ..Default::default()
+        };
+        fillet_edges_with_options(&mut shell, &apex_edges, &opts)
+            .unwrap_or_else(|e| panic!("{label}: vertex blend dispatch failed: {e}"));
+        assert_eq!(
+            shell.shell_condition(),
+            ShellCondition::Closed,
+            "{label}: shell not closed"
+        );
+        assert!(
+            shell.is_geometric_consistent(),
+            "{label}: vertex blend result not geometrically consistent"
+        );
+        let poly = shell.robust_triangulation(0.05 * scale).to_polygon();
+        let counts = watertight_counts(&poly, 1.0e4 / scale);
+        assert_eq!(counts, (0, 0, 0), "{label}: mesh counts={counts:?}");
+    }
+}
+
+/// WHY: Prevents false `Edge too short for fillet radius` refusals on closed
+/// solids with short edges (`acid-1` st.4) and wires opt-in `allow_edge_consumption`
+/// into `fillet_edges_with_options`.
+///
+/// ROOT CAUSE: `fillet_edges` rejected every edge with `length < 2r` up front
+/// even when the rolling-ball setback only trimmed long adjacent edges, and never
+/// routed exact adjacent-edge consumption (`adj_len == r`) to
+/// `fillet_with_edge_consumption_internal` (whose fillet face also lacked an
+/// outward normal check and proper vertex-matching orientation).
+///
+/// INVARIANT: On closed shells, short edges with room on adjacent faces succeed
+/// watertight `(0, 0, 0)` with `is_geometric_consistent() == true`; exact
+/// adjacent-edge consumption succeeds when `allow_edge_consumption == true`,
+/// stays fail-closed when `allow_edge_consumption == false`, and strict overflow
+/// (`r > adj_len`) fails closed with `FilletError::DegenerateEdge`.
+///
+/// GENERALIZATION: Tested across multi-parameter `(edge_len, radius)`, off-axis
+/// SE(3) rotation around `(1, 2, 3)`, and multiscale (`0.01x`, `1x`, `100x`).
+#[test]
+fn edge_consumption_short_edge_matrix() {
+    // Part A: short selected edge (`length < 2r`) on a thin plate (`1.2 x 10 x 10`, `r = 0.8`).
+    let short_cases: &[(&str, f64, f64, f64, Matrix4)] = &[
+        ("short_1_2_r0_8_1x", 1.0, 1.2, 0.8, Matrix4::identity()),
+        ("short_0_9_r0_8_1x", 1.0, 0.9, 0.8, Matrix4::identity()),
+        (
+            "short_se3_offaxis_123",
+            1.0,
+            1.2,
+            0.8,
+            off_axis_se3(0.61, Vector3::new(-4.0, 7.0, 3.0)),
+        ),
+        (
+            "short_multiscale_0_01x",
+            0.01,
+            1.2,
+            0.8,
+            off_axis_se3(0.45, Vector3::new(0.05, -0.08, 0.04)),
+        ),
+        (
+            "short_multiscale_100x",
+            100.0,
+            1.2,
+            0.8,
+            off_axis_se3(1.15, Vector3::new(80.0, -50.0, 30.0)),
+        ),
+    ];
+    for &(label, scale, short_len, r_unit, pose) in short_cases {
+        // Box has thickness `lz = short_len * scale` along Z, width 10*scale along X, Y.
+        // Upright edge `edges[5]` has length `short_len * scale < 2 * r`, while its
+        // adjacent edges on X and Y faces have length `10 * scale >> r`.
+        let (mut shell, edges) =
+            build_box_test_shell_se3(10.0 * scale, 10.0 * scale, short_len * scale, pose);
+        let r = r_unit * scale;
+        let opts = FilletOptions::constant(r).with_allow_curve_approximation(true);
+        fillet_edges_with_options(&mut shell, &[edges[5].clone()], &opts)
+            .unwrap_or_else(|err| panic!("{label}: short-edge fillet failed: {err}"));
+        assert_eq!(shell.shell_condition(), ShellCondition::Closed);
+        assert!(
+            shell.is_geometric_consistent(),
+            "{label}: short-edge fillet not geometrically consistent"
+        );
+        let poly = shell.robust_triangulation(0.05 * scale).to_polygon();
+        let counts = watertight_counts(&poly, 1.0e4 / scale);
+        assert_eq!(counts, (0, 0, 0), "{label}: mesh counts={counts:?}");
+        let expected_vol =
+            (100.0 * short_len - short_len * r_unit * r_unit * (1.0 - PI / 4.0)) * scale.powi(3);
+        assert!(
+            (poly.volume() - expected_vol).abs() / expected_vol < 1.0e-2,
+            "{label}: vol={:.6} vs expected={expected_vol:.6}",
+            poly.volume()
+        );
+    }
+
+    // Part B: exact adjacent-edge consumption (`adj_len == r`) via `allow_edge_consumption`.
+    let cons_cases: &[(&str, f64, f64, Matrix4)] = &[
+        ("consume_h2_r2_1x", 1.0, 2.0, Matrix4::identity()),
+        (
+            "consume_se3_offaxis_123",
+            1.0,
+            2.0,
+            off_axis_se3(0.77, Vector3::new(3.0, -5.0, 9.0)),
+        ),
+        (
+            "consume_multiscale_0_01x",
+            0.01,
+            2.0,
+            off_axis_se3(0.29, Vector3::new(0.02, 0.03, -0.04)),
+        ),
+        (
+            "consume_multiscale_100x",
+            100.0,
+            2.0,
+            off_axis_se3(1.09, Vector3::new(-70.0, 60.0, 40.0)),
+        ),
+    ];
+    for &(label, scale, h_unit, pose) in cons_cases {
+        let (mut shell, edges) =
+            build_box_test_shell_se3(10.0 * scale, 10.0 * scale, h_unit * scale, pose);
+        let r = h_unit * scale;
+
+        // Default `allow_edge_consumption == false` stays fail-closed.
+        let mut default_shell = shell.clone();
+        let default_res = fillet_edges_with_options(
+            &mut default_shell,
+            &[edges[0].clone()],
+            &FilletOptions::constant(r),
+        );
+        assert!(
+            default_res.is_err(),
+            "{label}: exact consumption must fail closed when allow_edge_consumption is false"
+        );
+
+        // Strict overflow `r > h` fails closed with `DegenerateEdge` even with consumption enabled.
+        let mut overflow_shell = shell.clone();
+        let overflow_res = fillet_edges_with_options(
+            &mut overflow_shell,
+            &[edges[0].clone()],
+            &FilletOptions::constant(r * 1.25).with_allow_edge_consumption(true),
+        );
+        assert!(
+            matches!(overflow_res, Err(FilletError::DegenerateEdge)),
+            "{label}: overflow must fail closed with DegenerateEdge, got {overflow_res:?}"
+        );
+
+        // Opt-in `allow_edge_consumption == true` consumes the height-`h` side face cleanly.
+        let opts = FilletOptions::constant(r)
+            .with_allow_edge_consumption(true)
+            .with_allow_curve_approximation(true);
+        fillet_edges_with_options(&mut shell, &[edges[0].clone()], &opts)
+            .unwrap_or_else(|err| panic!("{label}: edge consumption failed: {err}"));
+        assert_eq!(shell.shell_condition(), ShellCondition::Closed);
+        assert!(
+            shell.is_geometric_consistent(),
+            "{label}: edge consumption result not geometrically consistent"
+        );
+        let poly = shell.robust_triangulation(0.05 * scale).to_polygon();
+        let counts = watertight_counts(&poly, 1.0e4 / scale);
+        assert_eq!(counts, (0, 0, 0), "{label}: mesh counts={counts:?}");
+        let expected_vol =
+            (100.0 * h_unit - 10.0 * h_unit * h_unit * (1.0 - PI / 4.0)) * scale.powi(3);
+        assert!(
+            (poly.volume() - expected_vol).abs() / expected_vol < 1.0e-2,
+            "{label}: vol={:.6} vs expected={expected_vol:.6}",
+            poly.volume()
+        );
     }
 }

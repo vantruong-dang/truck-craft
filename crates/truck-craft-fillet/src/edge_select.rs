@@ -513,13 +513,28 @@ pub fn fillet_edges(
         }
     }
 
-    // Refuse non-analytic / open non-planar curved intersections up front.
+    // Refuse open non-planar curved intersections up front (`curved_nonplanar_intersection_fails_closed`).
+    // Closed shells with non-planar ruled/curved faces (such as twisted loft lateral edges in
+    // `Chain B`) proceed through the NURBS rolling-ball engine and stay fail-closed via post-fillet
+    // watertightness and geometric-consistency guards.
+    // INVARIANT (WHY): Open two-face curved intersections have no closed boundary to validate
+    // against and must keep failing closed with `VertexBlendUnsupported`, while closed shells with
+    // ruled/curved faces should use the general rolling-ball NURBS solver. Guarded by
+    // `curved_nonplanar_intersection_fails_closed` and
+    // `stage2g_2b_fillet_chamfer_roots::twisted_loft_nonplanar_edge_fillet_matrix`.
+    let shell_is_closed = shell.shell_condition() == ShellCondition::Closed;
     {
         let edge_face_map = build_edge_face_map(shell);
         for &eid in edge_ids {
             let faces = edge_face_map.get(&eid).ok_or(FilletError::EdgeNotFound)?;
             if !faces.iter().any(|&index| face_is_planar(&shell[index])) {
-                return Err(FilletError::VertexBlendUnsupported);
+                let is_straight = shell
+                    .edge_iter()
+                    .find(|e| e.id() == eid)
+                    .is_some_and(|e| edge_is_straight(&e));
+                if !shell_is_closed || (!is_straight && !options.allow_curve_approximation) {
+                    return Err(FilletError::VertexBlendUnsupported);
+                }
             }
         }
     }
@@ -562,27 +577,94 @@ pub fn fillet_edges(
             match super::vertex_blend::try_fillet_vertex_blend(shell, &entries, options) {
                 Ok(true) => return Ok(()),
                 Ok(false) | Err(FilletError::VertexBlendUnsupported) => {
+                    // INVARIANT (WHY): Valence >= 4 and mixed convex-concave vertex blends are
+                    // routed ONLY when `options.allow_vertex_blends == true` so default
+                    // `fillet_edges` calls stay fail-closed (`degree_four_vertex_stays_fail_closed`
+                    // and `fillet_lshape_mixed_convex_concave`). Guarded by
+                    // `stage2g_2b_fillet_chamfer_roots::unified_vertex_blend_dispatch_matrix`.
+                    let uniform_radius = match &options.radius {
+                        RadiusSpec::Constant(radius) => Some(*radius),
+                        RadiusSpec::PerEdge(radii) if !radii.is_empty() => {
+                            let first = radii[0];
+                            radii
+                                .iter()
+                                .all(|&r| {
+                                    (r - first).abs() <= truck_craft_geometry::prelude::TOLERANCE
+                                })
+                                .then_some(first)
+                        }
+                        _ => None,
+                    };
                     if options.allow_vertex_blends
-                        && let RadiusSpec::Constant(radius) = options.radius
+                        && let Some(radius) = uniform_radius
                     {
-                        if edge_ids.len() >= 4 {
-                            match super::vertex_blend::valence_n::fillet_valence_n_vertex_internal(
-                                shell, edge_ids, radius,
-                            ) {
-                                Ok(()) => return Ok(()),
-                                Err(FilletError::VertexBlendUnsupported) => {}
-                                Err(err) => return Err(err),
+                        // Collect deterministic per-vertex incident edge clusters sorted by vertex coordinates.
+                        let mut vertex_clusters: Vec<([u64; 3], VertexId, Vec<EdgeId>)> =
+                            Vec::new();
+                        for (&vid, &count) in &selected_per_vertex {
+                            if count < 3 {
+                                continue;
+                            }
+                            let mut cluster_edges: Vec<EdgeId> = Vec::new();
+                            let mut v_pt = Point3::new(0.0, 0.0, 0.0);
+                            for &eid in edge_ids {
+                                if let Some(edge) = shell.edge_iter().find(|e| e.id() == eid) {
+                                    let (f, b) = edge.ends();
+                                    if f.id() == vid {
+                                        v_pt = f.point();
+                                        if !cluster_edges.contains(&eid) {
+                                            cluster_edges.push(eid);
+                                        }
+                                    } else if b.id() == vid {
+                                        v_pt = b.point();
+                                        if !cluster_edges.contains(&eid) {
+                                            cluster_edges.push(eid);
+                                        }
+                                    }
+                                }
+                            }
+                            vertex_clusters.push((
+                                [v_pt.x.to_bits(), v_pt.y.to_bits(), v_pt.z.to_bits()],
+                                vid,
+                                cluster_edges,
+                            ));
+                        }
+                        vertex_clusters.sort_by_key(|(key, _, _)| *key);
+
+                        let checkpoint = shell.clone();
+                        let mut handled_edges: HashSet<EdgeId> = HashSet::default();
+                        let mut all_clusters_ok = !vertex_clusters.is_empty();
+                        for (_, _, cluster) in &vertex_clusters {
+                            let res = if cluster.len() >= 4 {
+                                super::vertex_blend::valence_n::fillet_valence_n_vertex_internal(
+                                    shell, cluster, radius,
+                                )
+                            } else {
+                                super::vertex_blend::mixed::fillet_mixed_convex_concave_corner_internal(
+                                    shell, cluster, radius,
+                                )
+                            };
+                            match res {
+                                Ok(()) => {
+                                    handled_edges.extend(cluster.iter().copied());
+                                }
+                                Err(FilletError::VertexBlendUnsupported) => {
+                                    all_clusters_ok = false;
+                                    break;
+                                }
+                                Err(err) => {
+                                    *shell = checkpoint;
+                                    return Err(err);
+                                }
                             }
                         }
-                        if edge_ids.len() == 3 {
-                            match super::vertex_blend::mixed::fillet_mixed_convex_concave_corner_internal(
-                                shell, edge_ids, radius,
-                            ) {
-                                Ok(()) => return Ok(()),
-                                Err(FilletError::VertexBlendUnsupported) => {}
-                                Err(err) => return Err(err),
-                            }
+                        if all_clusters_ok
+                            && handled_edges.len() == selected.len()
+                            && shell.edge_iter().all(|e| e.is_geometric_consistent())
+                        {
+                            return Ok(());
                         }
+                        *shell = checkpoint;
                     }
                     return Err(FilletError::VertexBlendUnsupported);
                 }
@@ -591,9 +673,14 @@ pub fn fillet_edges(
         }
     }
 
-    // Reject edges too short for the requested fillet radius. Straight edges
-    // need the full 2r setback span; curved edges can connect through their
-    // tangential chain while still requiring enough arc to place the contact.
+    // Reject edges too short for the requested fillet radius.
+    // On open shells (without `allow_edge_consumption`), preserve the strict
+    // `length < factor * r` contract (`fillet_rejects_degenerate_edge`,
+    // `per_edge_radius_degenerate`). On closed shells, the rolling-ball setback
+    // trims adjacent edges rather than the selected edge itself, so allow short
+    // edges (`length > TOLERANCE`) to proceed to geometric trimming and
+    // edge-consumption checks (`acid-1` st.4) while still failing closed on
+    // true geometric overflow.
     {
         let variable_radius_upper_bound = if let RadiusSpec::Variable(f) = &options.radius {
             sampled_variable_radius_upper_bound(f.as_ref(), 32)
@@ -611,9 +698,14 @@ pub fn fillet_edges(
                 .find(|e| e.id() == eid)
                 .ok_or(FilletError::EdgeNotFound)?;
             let length = approximate_edge_length(&edge, 16);
-            let factor = if edge_is_straight(&edge) { 2.0 } else { 1.5 };
-            if length < factor * effective_radius {
+            if length <= truck_craft_geometry::prelude::TOLERANCE {
                 return Err(FilletError::DegenerateEdge);
+            }
+            if !shell_is_closed && !options.allow_edge_consumption {
+                let factor = if edge_is_straight(&edge) { 2.0 } else { 1.5 };
+                if length < factor * effective_radius {
+                    return Err(FilletError::DegenerateEdge);
+                }
             }
         }
     }
@@ -726,6 +818,7 @@ pub fn fillet_edges(
                     profile: options.profile.clone(),
                     allow_vertex_blends: options.allow_vertex_blends,
                     allow_curve_approximation: options.allow_curve_approximation,
+                    allow_edge_consumption: options.allow_edge_consumption,
                 };
                 &chain_opts
             } else {
@@ -735,8 +828,25 @@ pub fn fillet_edges(
             match apply_single_edge_fillet(shell, first_eid, Some(face_a_idx), opts) {
                 Ok(()) => {}
                 Err(error) => {
-                    *shell = shell_checkpoint;
-                    return Err(error);
+                    *shell = shell_checkpoint.clone();
+                    if opts.allow_edge_consumption
+                        && let RadiusSpec::Constant(radius) = opts.radius
+                    {
+                        match super::edge_consumption::fillet_with_edge_consumption_internal(
+                            shell,
+                            first_eid,
+                            radius,
+                            Some(opts),
+                        ) {
+                            Ok(()) => {}
+                            Err(cons_err) => {
+                                *shell = shell_checkpoint;
+                                return Err(cons_err);
+                            }
+                        }
+                    } else {
+                        return Err(error);
+                    }
                 }
             }
         } else {
@@ -800,6 +910,7 @@ pub fn fillet_edges(
                     profile: options.profile.clone(),
                     allow_vertex_blends: options.allow_vertex_blends,
                     allow_curve_approximation: options.allow_curve_approximation,
+                    allow_edge_consumption: options.allow_edge_consumption,
                 };
                 &chain_opts
             } else {
@@ -864,6 +975,7 @@ pub fn fillet_edges(
                             profile: options.profile.clone(),
                             allow_vertex_blends: options.allow_vertex_blends,
                             allow_curve_approximation: options.allow_curve_approximation,
+                            allow_edge_consumption: options.allow_edge_consumption,
                         };
                         &single_edge_opts
                     } else {
