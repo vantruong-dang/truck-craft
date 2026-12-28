@@ -14,6 +14,7 @@ use rustc_hash::FxHashSet as HashSet;
 use truck_craft_core::cgmath64::*;
 use truck_craft_geometry::analytic_ssi::CanonicalSurface;
 use truck_craft_geometry::prelude::*;
+use truck_craft_geometry::spine::{ComputeBudget, ScratchVec};
 use truck_craft_meshing::prelude::*;
 use truck_craft_topology::{Vertex, *};
 
@@ -173,14 +174,28 @@ enum ParameterKind {
 }
 
 impl ParameterKind {
-    fn try_new(t: f64, (t0, t1): (f64, f64)) -> Option<ParameterKind> {
-        if t0.near(&t) {
+    // INVARIANT (WHY): Classify boundary attachment endpoints by world-space
+    // distance to `curve.subs(t0)` / `curve.subs(t1)` rather than normalized
+    // parameter distance `|t - t0| <= TOLERANCE`, because on a long edge
+    // (`L >= 50`), a `2e-5` micro-offset has `t = 4e-7 < TOLERANCE` yet is
+    // `20 * TOLERANCE` away from the corner in 3D. Guarded by
+    // `stage2g_2a_ram_and_transversal::micro_offset_2e5_union_closes_cleanly`.
+    fn try_new_world<P: Tolerance, C: BoundedCurve<Point = P>>(
+        curve: &C,
+        pt: P,
+        t: f64,
+    ) -> Option<ParameterKind> {
+        let (t0, t1) = curve.range_tuple();
+        let span = t1 - t0;
+        if span.so_small() {
+            return None;
+        }
+        if curve.subs(t0).near(&pt) || (t - t0).abs() <= span * 1.0e-12 {
             Some(ParameterKind::Front)
-        } else if t1.near(&t) {
+        } else if curve.subs(t1).near(&pt) || (t1 - t).abs() <= span * 1.0e-12 {
             Some(ParameterKind::Back)
         } else if t0 < t && t < t1 {
-            let span = t1 - t0;
-            (!span.so_small()).then_some(ParameterKind::Inner((t - t0) / span))
+            Some(ParameterKind::Inner((t - t0) / span))
         } else {
             None
         }
@@ -194,6 +209,42 @@ impl ParameterKind {
             (t - t0) / span
         }
     }
+}
+
+/// Splits `edge` at parameter `t`, falling back to direct curve cutting when
+/// `t` lies strictly inside `(t0, t1)` with world-space distinct endpoints
+/// even if `t - t0 < TOLERANCE` in normalized parameter units.
+// INVARIANT (WHY): `Edge::cut_with_parameter` rejects `t < t0 + TOLERANCE` in
+// normalized parameter space, which breaks `2e-5` micro-offsets on long edges
+// (`L >= 50`). Cutting the underlying curve directly preserves exact endpoint
+// consistency without collapsing micro-steps. Guarded by
+// `stage2g_2a_ram_and_transversal::micro_offset_2e5_union_closes_cleanly`.
+fn cut_edge_at_parameter<P, C>(
+    edge: &Edge<P, C>,
+    vertex: &Vertex<P>,
+    t: f64,
+) -> Option<(Edge<P, C>, Edge<P, C>)>
+where
+    P: Copy + Tolerance,
+    C: Clone + BoundedCurve<Point = P> + Cut<Point = P>,
+{
+    if let Some(pair) = edge.cut_with_parameter(vertex, t) {
+        return Some(pair);
+    }
+    let mut head = edge.curve();
+    let (t0, t1) = head.range_tuple();
+    let span = t1 - t0;
+    if !(t > t0 + span * 1.0e-12 && t < t1 - span * 1.0e-12) {
+        return None;
+    }
+    let pt = vertex.point();
+    if !head.subs(t).near(&pt) || head.subs(t0).near(&pt) || head.subs(t1).near(&pt) {
+        return None;
+    }
+    let tail = head.cut(t);
+    let edge0 = Edge::try_new(edge.absolute_front(), vertex, head).ok()?;
+    let edge1 = Edge::try_new(vertex, edge.absolute_back(), tail).ok()?;
+    Some((edge0, edge1))
 }
 
 impl<C: Clone> Loops<Point3, C> {
@@ -303,7 +354,7 @@ impl<C: Clone> Loops<Point3, C> {
                             let t = 0.5 * (a + b);
                             curve.subs(t).near(&pt).then_some(t)
                         })?;
-                    let kind = ParameterKind::try_new(t, curve.range_tuple())?;
+                    let kind = ParameterKind::try_new_world(curve, pt, t)?;
                     Some((wire_index, edge_index, kind))
                 })
             })
@@ -482,7 +533,7 @@ impl<P: Copy, C: Clone> Loops<P, C> {
                         let t = curve.search_nearest_parameter(pt, None, 20)?;
                         curve.subs(t).near(&pt).then_some(t)
                     })?;
-                    let kind = ParameterKind::try_new(t, curve.range_tuple())?;
+                    let kind = ParameterKind::try_new_world(curve, pt, t)?;
                     Some((wire_index, edge_index, kind))
                 })
             })
@@ -713,7 +764,7 @@ impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
                 let edge_id = edge.id();
                 let (t0, t1) = edge.curve().range_tuple();
                 let t = t0 + (t1 - t0) * fraction;
-                let (edge0, edge1) = edge.cut_with_parameter(v, t)?;
+                let (edge0, edge1) = cut_edge_at_parameter(&edge, v, t)?;
                 let new_wire: Wire<_, _> = vec![edge0, edge1].into();
                 self.swap_edge_into_wire(edge_id, &new_wire);
             }
@@ -884,7 +935,7 @@ impl<C: Clone> LoopsStore<Point3, C> {
                 } else {
                     v.set_point(pt);
                     let edge_id = edge.id();
-                    let (edge0, edge1) = edge.cut_with_parameter(v, t)?;
+                    let (edge0, edge1) = cut_edge_at_parameter(&edge, v, t)?;
                     let new_wire: Wire<_, _> = vec![edge0, edge1].into();
                     self.swap_edge_into_wire(edge_id, &new_wire);
                     Some(v.clone())
@@ -1545,6 +1596,19 @@ where
     let (Some(faces0), Some(faces1)) = (classify(shell0), classify(shell1)) else {
         return false;
     };
+    let has_curved = faces0
+        .iter()
+        .chain(faces1.iter())
+        .any(|(_, canonical)| !matches!(canonical, CanonicalSurface::Plane(_)));
+    // INVARIANT (WHY): Whenever curved analytic faces are present,
+    // `analytic_plane_plane` is enabled in `create_loops_stores` so touching
+    // plane-plane pairs are clipped analytically without marching polygon
+    // shells. Skipping upfront polygon tessellation here eliminates the
+    // 387 MiB RAM blowup on multi-hole curved Booleans. Guarded by
+    // `stage2g_2a_ram_and_transversal::cross_holes_4_then_boolean_bounded_and_closed`.
+    if has_curved {
+        return true;
+    }
     for (bounds0, canonical0) in &faces0 {
         if !matches!(canonical0, CanonicalSurface::Plane(_)) {
             continue;
@@ -1712,8 +1776,13 @@ where
     let broad_margin = 2.0 * max_diameter * 1.0e-6 + TOLERANCE;
     let broad0 = super::broad_phase::BroadPhase::from_bounds(&bounds0);
     let broad1 = super::broad_phase::BroadPhase::from_bounds(&bounds1);
-    let mut pairs: Vec<(usize, usize)> = broad0
-        .overlapping_pairs(&broad1, broad_margin)
+    let mut broad_budget = ComputeBudget::meshing_default();
+    let mut raw_pairs: ScratchVec<(usize, usize)> = ScratchVec::new();
+    broad0
+        .overlapping_pairs_into(&broad1, broad_margin, &mut raw_pairs, &mut broad_budget)
+        .ok()?;
+    let mut pairs: Vec<(usize, usize)> = raw_pairs
+        .into_vec()
         .into_iter()
         .filter(|&(i, j)| match (&bounds0[i], &bounds1[j]) {
             (Some(a), Some(b)) => {
@@ -2280,7 +2349,7 @@ where
             let find_existing_vertex =
                 |loops: &Loops<Point3, C>, target: &Vertex<Point3>| -> Option<Vertex<Point3>> {
                     let pt = target.point();
-                    let weld_tol = (boundary_tol * 1.0e-3).max(TOLERANCE * 10.0);
+                    let weld_tol = (boundary_tol * 1.0e-4).min(TOLERANCE * 4.0).max(TOLERANCE);
                     loops.iter().find_map(|wire| {
                         wire.iter().find_map(|edge| {
                             let v = edge.front();

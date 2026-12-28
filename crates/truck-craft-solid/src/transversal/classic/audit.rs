@@ -88,7 +88,7 @@ fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
     tol: f64,
     weld_tol: f64,
-) -> (Vec<Point3>, Vec<[usize; 3]>, WindingMesh) {
+) -> (Box<[Point3]>, Box<[[usize; 3]]>, WindingMesh) {
     let triangulated = solid.triangulation_with_options(TessellationOptions {
         tolerance: tol,
         repair_collapsed_poles: false,
@@ -96,7 +96,12 @@ fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     });
     let (vertices, triangles, winding, _) =
         build_winding_mesh_from_triangulated(&triangulated, false, weld_tol, 0.0, 0.0);
-    (vertices, triangles, winding)
+    // Compact audit triangle buffers in place via `Vec::into_boxed_slice`.
+    (
+        vertices.into_boxed_slice(),
+        triangles.into_boxed_slice(),
+        winding,
+    )
 }
 
 /// Probes whether `solid0` and `solid1` share at least one strictly interior point.

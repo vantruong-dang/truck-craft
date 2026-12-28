@@ -10,6 +10,7 @@ use rustc_hash::FxHashMap as HashMap;
 use thiserror::Error as ThisError;
 use truck_craft_core::tolerance::TOLERANCE;
 use truck_craft_geometry::prelude::*;
+use truck_craft_geometry::spine::{ComputeBudget, ScratchVec};
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::{Curve as ModelCurve, Surface as ModelSurface};
 use truck_craft_topology::{shell::ShellCondition, *};
@@ -1196,6 +1197,8 @@ fn build_layer(
         mapped_vertices.insert(vertex.id(), Vertex::new(point));
     }
     let mut mapped_edges: HashMap<EdgeId<ModelCurve>, (bool, MEdge)> = HashMap::default();
+    let mut curve_scratch: ScratchVec<Point3> = ScratchVec::new();
+    let mut budget = ComputeBudget::meshing_default();
     for record in &edge_records {
         let active = gather_constraints(&record.faces, &constraints, &optional, true);
         let reduced = gather_constraints(&record.faces, &constraints, &optional, false);
@@ -1209,20 +1212,24 @@ fn build_layer(
             .ok_or(OffsetError::InvalidOutput("mapped edge vertex missing"))?
             .clone();
         let ordered_curve = edge.oriented_curve();
-        let mapped_curve = match map_edge_curve(
+        let mapped_curve = match map_edge_curve_with_scratch(
             &ordered_curve,
             &active,
             start_vertex.point(),
             back_vertex.point(),
             scale,
+            &mut curve_scratch,
+            &mut budget,
         ) {
             Ok(curve) => curve,
-            Err(error) => map_edge_curve(
+            Err(error) => map_edge_curve_with_scratch(
                 &ordered_curve,
                 &reduced,
                 start_vertex.point(),
                 back_vertex.point(),
                 scale,
+                &mut curve_scratch,
+                &mut budget,
             )
             .map_err(|_| error)?,
         };
@@ -1240,6 +1247,20 @@ fn map_edge_curve(
     start: Point3,
     end: Point3,
     scale: f64,
+) -> OffsetResult<ModelCurve> {
+    let mut scratch = ScratchVec::new();
+    let mut budget = ComputeBudget::meshing_default();
+    map_edge_curve_with_scratch(curve, active, start, end, scale, &mut scratch, &mut budget)
+}
+
+fn map_edge_curve_with_scratch(
+    curve: &ModelCurve,
+    active: &[&Constraint],
+    start: Point3,
+    end: Point3,
+    scale: f64,
+    points: &mut ScratchVec<Point3>,
+    budget: &mut ComputeBudget,
 ) -> OffsetResult<ModelCurve> {
     const SAMPLES: usize = 65;
     let line = if let ModelCurve::Line(line) = curve {
@@ -1294,13 +1315,17 @@ fn map_edge_curve(
         }
         return Ok(ModelCurve::Line(Line(start, end)));
     }
-    let mut points = Vec::with_capacity(SAMPLES);
+    points.clear();
+    points
+        .try_reserve(SAMPLES, budget)
+        .map_err(|_| OffsetError::InvalidOutput("edge sampling exceeded memory budget"))?;
     points.push(start);
     for sample in 1..SAMPLES - 1 {
         let fraction = sample as f64 / (SAMPLES - 1) as f64;
         let original = evaluate(fraction);
         let point = solve_point(active, original, scale)?;
         if points
+            .as_slice()
             .last()
             .is_none_or(|last| last.distance(point) > 1.0e-12 * scale.max(1.0))
         {
@@ -1308,25 +1333,27 @@ fn map_edge_curve(
         }
     }
     if points
+        .as_slice()
         .last()
         .is_none_or(|last| last.distance(end) > 1.0e-12 * scale.max(1.0))
     {
         points.push(end);
-    } else if let Some(last) = points.last_mut() {
+    } else if let Some(last) = points.as_mut_slice().last_mut() {
         *last = end;
     }
-    if points.len() == 2 || points_are_collinear(&points, scale) {
+    let slice = points.as_slice();
+    if slice.len() == 2 || points_are_collinear(slice, scale) {
         return Ok(ModelCurve::Line(Line(
-            points[0],
-            *points
+            slice[0],
+            *slice
                 .last()
                 .ok_or(OffsetError::InvalidOutput("empty mapped edge"))?,
         )));
     }
-    if let Some(circle) = exact_circle_arc_from_samples(&points, scale) {
+    if let Some(circle) = exact_circle_arc_from_samples(slice, scale) {
         return Ok(circle);
     }
-    let curve = interpolate_points(&points)?;
+    let curve = interpolate_points(slice)?;
     Ok(ModelCurve::NurbsCurve(curve))
 }
 
@@ -1790,8 +1817,15 @@ fn validate_output_solid(solid: &MSolid, scale: f64, max_volume: Option<f64>) ->
             return Err(OffsetError::InvalidOutput("shell is not closed"));
         }
     }
+    // INVARIANT (WHY): Scaling the validation tessellation tolerance directly
+    // with `scale` without a hard `1e-2` upper clamp prevents quadratic
+    // triangle and RAM blowups (`157 MiB` on `scale = 100x` spherical
+    // thickening) while maintaining uniform relative accuracy across scales.
+    // Guarded by
+    // `stage2g_2a_ram_and_transversal::thicken_surface_multiscale_and_rotated_bounded`.
+    let validate_tol = (scale * 2.0e-3).max(1.0e-5);
     let triangulated = solid.triangulation_with_options(TessellationOptions {
-        tolerance: (scale * 1.0e-3).clamp(1.0e-5, 1.0e-2),
+        tolerance: validate_tol,
         repair_collapsed_poles: false,
         ..Default::default()
     });
@@ -2990,7 +3024,7 @@ fn shell_solid_offset_impl(
     }
     let original_volume = if matches!(side, OffsetSide::Inward) {
         let tri = solid.triangulation_with_options(TessellationOptions {
-            tolerance: (scale * 1.0e-3).clamp(1.0e-5, 1.0e-2),
+            tolerance: (scale * 2.0e-3).max(1.0e-5),
             repair_collapsed_poles: false,
             ..Default::default()
         });
