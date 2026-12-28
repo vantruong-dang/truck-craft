@@ -120,8 +120,8 @@ fn detect_cylinder_about_axis(
 ) -> Option<AnalyticCylinder> {
     let surf = face.oriented_surface();
     let ((u0, u1), (v0, v1)) = surf.range_tuple();
-    let mut z_min = f64::INFINITY;
-    let mut z_max = f64::NEG_INFINITY;
+    let mut surf_z_min = f64::INFINITY;
+    let mut surf_z_max = f64::NEG_INFINITY;
     let mut sign_sum = 0.0_f64;
     for iu in 0..=4 {
         let u = u0 + (u1 - u0) * iu as f64 / 4.0;
@@ -135,8 +135,8 @@ fn detect_cylinder_about_axis(
             if (r - expected_radius).abs() > 1.0e-4 * expected_radius.max(1.0) {
                 return None;
             }
-            z_min = z_min.min(z);
-            z_max = z_max.max(z);
+            surf_z_min = surf_z_min.min(z);
+            surf_z_max = surf_z_max.max(z);
             let n = surf.derivative_u(u, v).cross(surf.derivative_v(u, v));
             let n_len = n.magnitude();
             if n_len > 1.0e-9 && r > 1.0e-9 {
@@ -149,6 +149,32 @@ fn detect_cylinder_about_axis(
             }
         }
     }
+    // INVARIANT (WHY): Boolean-trimmed cylindrical faces retain their original
+    // untrimmed tool surface parameter domain (e.g. drill height extending past
+    // the plate). Measuring `[z_min, z_max]` from the face's trimmed boundary
+    // edges rather than `surf.range_tuple()` keeps rebuilt cylinder rings seated
+    // on the actual top/bottom planar faces so `is_geometric_consistent()` holds.
+    // Guarded by `stage2g_2b_fillet_chamfer_roots::boolean_hole_rim_fillet_matrix`.
+    let mut edge_z_min = f64::INFINITY;
+    let mut edge_z_max = f64::NEG_INFINITY;
+    for edge in face.edge_iter() {
+        let curve = edge.oriented_curve();
+        let (t0, t1) = curve.range_tuple();
+        for frac in [0.0, 0.5, 1.0] {
+            let p = curve.evaluate(t0 + (t1 - t0) * frac);
+            let z = (p - origin).dot(axis);
+            edge_z_min = edge_z_min.min(z);
+            edge_z_max = edge_z_max.max(z);
+        }
+    }
+    let (z_min, z_max) = if edge_z_min.is_finite()
+        && edge_z_max.is_finite()
+        && edge_z_max > edge_z_min + TOLERANCE
+    {
+        (edge_z_min, edge_z_max)
+    } else {
+        (surf_z_min, surf_z_max)
+    };
     if !z_max.is_finite()
         || !z_min.is_finite()
         || z_max <= z_min + TOLERANCE
@@ -291,7 +317,12 @@ fn build_exact_planar_disk_patch(
         }
         rows = transposed;
     }
-    let kv = KnotVector::bezier_knot(2);
+    let s_knot = if r < 1.0e-2 {
+        (2.0 * r).clamp(1.0e-6, 1.0)
+    } else {
+        1.0
+    };
+    let kv = KnotVector::from(vec![0.0, 0.0, 0.0, s_knot, s_knot, s_knot]);
     NurbsSurface::new(BsplineSurface::new((kv.clone(), kv), rows))
 }
 
@@ -346,7 +377,14 @@ fn build_exact_spherical_cap_patch(
         }
         rows = transposed;
     }
-    let kv = KnotVector::bezier_knot(4);
+    let s_knot = if r_cap < 1.0e-2 {
+        (2.0 * r_cap).clamp(1.0e-6, 1.0)
+    } else {
+        1.0
+    };
+    let kv = KnotVector::from(vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, s_knot, s_knot, s_knot, s_knot, s_knot,
+    ]);
     NurbsSurface::new(BsplineSurface::new((kv.clone(), kv), rows))
 }
 
@@ -483,13 +521,20 @@ pub(crate) fn try_fillet_coaxial_circular_rim(
     let plane = detect_plane(&shell[plane_idx]).ok_or(FilletError::GeometryFailed {
         context: "circular rim planar face",
     })?;
-    // Align axis with the planar face's outward normal so the plane is at z = 0
-    // and the cylinder extends into z < 0.
+    // Align axis with the planar face's outward normal and seat `center`
+    // directly on `plane` so rebuilt top rings lie on `plane` to machine epsilon.
     let _ = raw_axis;
     let axis = plane.normal;
+    let center = center - axis * (center - plane.origin).dot(axis);
 
-    let cyl = detect_cylinder_about_axis(&shell[cyl_faces[0]], center, axis, r_rim)
+    let mut cyl = detect_cylinder_about_axis(&shell[cyl_faces[0]], center, axis, r_rim)
         .ok_or(FilletError::VertexBlendUnsupported)?;
+    for &ci in cyl_faces.iter().skip(1) {
+        if let Some(other) = detect_cylinder_about_axis(&shell[ci], center, axis, r_rim) {
+            cyl.z_min = cyl.z_min.min(other.z_min);
+            cyl.z_max = cyl.z_max.max(other.z_max);
+        }
+    }
     let cyl_height = cyl.z_max - cyl.z_min;
     if radius >= cyl_height - TOLERANCE {
         return Err(FilletError::DegenerateEdge);
@@ -779,7 +824,7 @@ fn fillet_planar_hole_rim(
     cyl: AnalyticCylinder,
     radius: f64,
 ) -> Result<bool> {
-    let z_bot = cyl.z_min;
+    let _z_bot_initial = cyl.z_min;
     let z_cut = -radius;
     let r_top = r_hole + radius;
 
@@ -849,6 +894,13 @@ fn fillet_planar_hole_rim(
     let Some(bot_plane_idx) = bottom_plane_idx else {
         return Ok(false);
     };
+    let bot_plane = detect_plane(&shell[bot_plane_idx]).ok_or(FilletError::GeometryFailed {
+        context: "hole rim bottom planar face",
+    })?;
+    let z_bot = (bot_plane.origin - center).dot(axis);
+    if !z_bot.is_finite() || z_bot >= -radius - TOLERANCE {
+        return Err(FilletError::DegenerateEdge);
+    }
 
     let (e1, e2) = ortho_frame(axis);
     let ring_vertices = |r: f64, z: f64| -> [Vertex; 4] {

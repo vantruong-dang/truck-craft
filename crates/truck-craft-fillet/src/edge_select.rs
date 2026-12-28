@@ -400,6 +400,16 @@ fn apply_single_edge_fillet(
         }
     };
 
+    if side0_idx.is_some() && new_side0.is_none() {
+        return Err(FilletError::GeometryFailed {
+            context: "update side0 face",
+        });
+    }
+    if side1_idx.is_some() && new_side1.is_none() {
+        return Err(FilletError::GeometryFailed {
+            context: "update side1 face",
+        });
+    }
     shell[face_a_idx] = new_face_a;
     shell[face_b_idx] = new_face_b;
     if let Some(new_side) = new_side0
@@ -882,6 +892,12 @@ pub fn fillet_edges(
         if input_was_closed && shell.shell_condition() != ShellCondition::Closed {
             *shell = original_shell;
             return Err(FilletError::VertexBlendUnsupported);
+        }
+        if input_was_closed && !shell.edge_iter().all(|edge| edge.is_geometric_consistent()) {
+            *shell = original_shell;
+            return Err(FilletError::GeometryFailed {
+                context: "fillet produced geometrically inconsistent edge",
+            });
         }
     }
     Ok(())
