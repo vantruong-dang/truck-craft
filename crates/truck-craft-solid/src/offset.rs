@@ -15,10 +15,49 @@ use truck_craft_modeling::{Curve as ModelCurve, Surface as ModelSurface};
 use truck_craft_topology::{shell::ShellCondition, *};
 
 use crate::post_audit::{
-    signed_volume_from_triangulated, surface_area_from_triangulated,
-    winding_field_defect_from_triangulated,
+    AuditFailure, AuditPolicy, UnauditedSolid, signed_volume_from_triangulated,
+    surface_area_from_triangulated, winding_field_defect_from_triangulated,
 };
 use crate::{ShellError, shelling};
+
+// INVARIANT (WHY): Every offset/thickening result must be sealed with the
+// strict kernel-spine audit so open boundaries, non-manifold edges,
+// T-junctions, geometric inconsistency, or non-positive volume can never leak
+// to callers as a silent wrong solid. Guarded by
+// `stage2g_1b_audit_and_draft::*` and `post_audit_seal::*`.
+fn seal_offset_solid(solid: MSolid) -> OffsetResult<MSolid> {
+    UnauditedSolid::new(solid)
+        .audit_and_seal(&AuditPolicy::strict())
+        .map_err(|failure| {
+            OffsetError::InvalidOutput(match failure {
+                AuditFailure::OpenBoundary(_) => "offset output has open boundary edges",
+                AuditFailure::NonManifold(_) => "offset output has non-manifold edges",
+                AuditFailure::TJunction(_) => "offset output has T-junction defects",
+                AuditFailure::GeometricInconsistent => {
+                    "offset output is not geometrically consistent"
+                }
+                AuditFailure::NonPositiveVolume(_) => {
+                    "offset output has non-positive signed volume"
+                }
+            })
+        })
+}
+
+fn seal_shell_solid(solid: MSolid) -> ShellResult<MSolid> {
+    UnauditedSolid::new(solid)
+        .audit_and_seal(&AuditPolicy::strict())
+        .map_err(|failure| {
+            ShellError::InvalidOutput(match failure {
+                AuditFailure::OpenBoundary(_) => "shell output has open boundary edges",
+                AuditFailure::NonManifold(_) => "shell output has non-manifold edges",
+                AuditFailure::TJunction(_) => "shell output has T-junction defects",
+                AuditFailure::GeometricInconsistent => {
+                    "shell output is not geometrically consistent"
+                }
+                AuditFailure::NonPositiveVolume(_) => "shell output has non-positive signed volume",
+            })
+        })
+}
 use truck_craft_modeling::builder;
 
 type MSolid = Solid<Point3, ModelCurve, ModelSurface>;
@@ -1613,6 +1652,15 @@ pub fn thicken_surface<P: ThickenInput + ?Sized>(
     thickness: f64,
     side: OffsetSide,
 ) -> OffsetResult<MSolid> {
+    let solid = thicken_surface_impl(profile, thickness, side)?;
+    seal_offset_solid(solid)
+}
+
+fn thicken_surface_impl<P: ThickenInput + ?Sized>(
+    profile: &P,
+    thickness: f64,
+    side: OffsetSide,
+) -> OffsetResult<MSolid> {
     if !thickness.is_finite() || thickness <= TOLERANCE {
         return Err(OffsetError::InvalidDistance);
     }
@@ -1789,6 +1837,11 @@ fn validate_output_solid(solid: &MSolid, scale: f64, max_volume: Option<f64>) ->
 /// vanishing face is fail-closed [`OffsetError::TopologyCollapsed`] when the
 /// remaining faces cannot form a valid shell.
 pub fn offset_solid(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
+    let result = offset_solid_impl(solid, distance)?;
+    seal_offset_solid(result)
+}
+
+fn offset_solid_impl(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
     if !distance.is_finite() {
         return Err(OffsetError::InvalidDistance);
     }
@@ -2871,6 +2924,17 @@ fn merge_spherical_sector_faces(faces: Vec<MFace>) -> Vec<MFace> {
 }
 
 fn shell_solid_offset(
+    solid: &MSolid,
+    open_faces: &[FaceId<ModelSurface>],
+    thickness: f64,
+    side: ShellSide,
+    allow_closed_void: bool,
+) -> ShellResult<MSolid> {
+    let result = shell_solid_offset_impl(solid, open_faces, thickness, side, allow_closed_void)?;
+    seal_shell_solid(result)
+}
+
+fn shell_solid_offset_impl(
     solid: &MSolid,
     open_faces: &[FaceId<ModelSurface>],
     thickness: f64,

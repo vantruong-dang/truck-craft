@@ -111,6 +111,7 @@ pub fn chamfer_shell(
 
     let original_shell = shell.clone();
     let input_was_closed = shell.shell_condition() == ShellCondition::Closed;
+    let (input_open, _) = shell_edge_incidence(shell);
 
     // Validate edges exist and are manifold.
     let edge_face_map = build_edge_face_map(shell);
@@ -155,13 +156,45 @@ pub fn chamfer_shell(
         }
     }
 
-    if input_was_closed && shell.shell_condition() != ShellCondition::Closed {
+    // INVARIANT (WHY): A chamfer result must never leak open boundaries or
+    // non-manifold edges as a silent wrong shell; this mirrors the kernel-spine
+    // strict audit inside `truck-craft-fillet` without a circular dependency.
+    // Guarded by `stage2b_fillet_chamfer` and `stage2e_curved_fillet`.
+    let (result_open, result_non_manifold) = shell_edge_incidence(shell);
+    if result_non_manifold > 0
+        || (result_open > 0 && (input_was_closed || result_open > input_open))
+        || (input_was_closed && shell.shell_condition() != ShellCondition::Closed)
+    {
         *shell = original_shell;
         return Err(FilletError::GeometryFailed {
-            context: "chamfer produced a non-closed shell",
+            context: "chamfer produced an open or non-manifold shell",
         });
     }
     Ok(())
+}
+
+fn shell_edge_incidence(shell: &Shell) -> (usize, usize) {
+    let mut incidences: rustc_hash::FxHashMap<EdgeId, (usize, usize)> =
+        rustc_hash::FxHashMap::default();
+    for edge in shell.edge_iter() {
+        let slot = incidences.entry(edge.id()).or_default();
+        if edge.orientation() {
+            slot.0 += 1;
+        } else {
+            slot.1 += 1;
+        }
+    }
+    let mut open = 0_usize;
+    let mut non_manifold = 0_usize;
+    for &(forward, backward) in incidences.values() {
+        let total = forward + backward;
+        if total == 1 {
+            open += 1;
+        } else if total > 2 || (total == 2 && (forward == 0 || backward == 0)) {
+            non_manifold += 1;
+        }
+    }
+    (open, non_manifold)
 }
 
 /// Chamfers the specified edges of a generic [`truck_craft_topology::Solid`].
