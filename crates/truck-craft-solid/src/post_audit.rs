@@ -83,8 +83,34 @@ struct EdgeIncidence {
     backward: usize,
 }
 
+// INVARIANT (WHY): Closed 0-vertex analytic carriers such as Sphere, Torus,
+// and Ellipsoid have no boundary vertices, yet they are valid non-empty
+// solids. Sampling each face's parameter domain deterministically keeps
+// `extent > 0.0` for those carriers without hardcoding shapes or face counts.
+// Guarded by `stage2f_1a_draft_void::closed_void_shell_box_sphere_and_overflow`.
 fn solid_vertex_extent(solid: &Solid) -> f64 {
-    let bounds: BoundingBox<Point3> = solid.vertex_iter().map(|vertex| vertex.point()).collect();
+    let mut bounds = BoundingBox::<Point3>::new();
+    for vertex in solid.vertex_iter() {
+        bounds.push(vertex.point());
+    }
+    for shell in solid.boundaries() {
+        for face in shell.face_iter() {
+            let surface = face.oriented_surface();
+            let (u_range, v_range) = surface.try_range_tuple();
+            let u_range = u_range.unwrap_or((0.0, 1.0));
+            let v_range = v_range.unwrap_or((0.0, 1.0));
+            for iu in 0..5 {
+                let u = u_range.0 + (u_range.1 - u_range.0) * (iu as f64 / 4.0);
+                for iv in 0..5 {
+                    let v = v_range.0 + (v_range.1 - v_range.0) * (iv as f64 / 4.0);
+                    let point = surface.evaluate(u, v);
+                    if point.x.is_finite() && point.y.is_finite() && point.z.is_finite() {
+                        bounds.push(point);
+                    }
+                }
+            }
+        }
+    }
     if bounds.is_empty() {
         0.0
     } else {
