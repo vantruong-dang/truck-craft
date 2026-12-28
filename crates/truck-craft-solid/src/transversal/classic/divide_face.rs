@@ -640,14 +640,7 @@ where
         Some(())
     })?;
     if periodic && raw_chunks.iter().any(|(_, _, wu, wv)| *wu != 0 || *wv != 0) {
-        return divide_periodic_band_face(
-            face,
-            raw_chunks,
-            period_u,
-            period_v,
-            tol,
-            area_tolerance,
-        );
+        return divide_periodic_band_face(face, raw_chunks, period_u, period_v, area_tolerance);
     }
     for (poly, wire, _, _) in raw_chunks {
         let area = poly.area();
@@ -732,7 +725,6 @@ fn divide_periodic_band_face<C, S>(
     raw_chunks: Vec<RawLoopChunk<'_, C>>,
     period_u: Option<f64>,
     period_v: Option<f64>,
-    tol: f64,
     area_tolerance: f64,
 ) -> Option<Vec<FaceWithShapesOpStatus<C, S>>>
 where
@@ -817,7 +809,7 @@ where
         high: f64,
         wires: Vec<&'a BoundaryWire<Point3, C>>,
     }
-    let level_tol = tol.max(TOLERANCE) * 1.0e-3;
+    let level_tol = TOLERANCE;
     let mut bands: Vec<Band<'_, C>> = Vec::with_capacity(lowers.len());
     for ((low_level, _, low_wire), (high_level, _, high_wire)) in lowers.into_iter().zip(uppers) {
         if high_level < low_level - level_tol {

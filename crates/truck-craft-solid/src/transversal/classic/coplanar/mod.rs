@@ -378,7 +378,8 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                     continue;
                 }
                 let theirs: Vec<&Face<Point3, C, S>> = mine.iter().map(|&j| &others[j]).collect();
-                for (piece, over) in divide(face, &theirs, tol)? {
+                let divided = divide(face, &theirs, tol)?;
+                for (piece, over) in divided {
                     if let Some(k) = over {
                         let same = match (planes[i], other_planes[mine[k]]) {
                             (Some(a), Some(b)) => a.normal.dot(b.normal) > 0.0,
