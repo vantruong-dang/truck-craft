@@ -599,12 +599,22 @@ pub fn fillet_edges(
                         && let Some(radius) = uniform_radius
                     {
                         // Collect deterministic per-vertex incident edge clusters sorted by vertex coordinates.
+                        let mut seen_vids: Vec<VertexId> = Vec::new();
+                        for &eid in edge_ids {
+                            if let Some(edge) = shell.edge_iter().find(|e| e.id() == eid) {
+                                let (f, b) = edge.ends();
+                                for vid in [f.id(), b.id()] {
+                                    if selected_per_vertex.get(&vid).copied().unwrap_or(0) >= 3
+                                        && !seen_vids.contains(&vid)
+                                    {
+                                        seen_vids.push(vid);
+                                    }
+                                }
+                            }
+                        }
                         let mut vertex_clusters: Vec<([u64; 3], VertexId, Vec<EdgeId>)> =
                             Vec::new();
-                        for (&vid, &count) in &selected_per_vertex {
-                            if count < 3 {
-                                continue;
-                            }
+                        for vid in seen_vids {
                             let mut cluster_edges: Vec<EdgeId> = Vec::new();
                             let mut v_pt = Point3::new(0.0, 0.0, 0.0);
                             for &eid in edge_ids {
