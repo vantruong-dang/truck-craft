@@ -10,7 +10,8 @@
 //! keeping the exact boundary curves and the shared edge identities.
 
 use super::super::integrate::{ShapeOpsCurve, ShapeOpsError, ShapeOpsSurface};
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::FxHashSet as HashSet;
 use truck_craft_geometry::prelude::*;
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_topology::*;
@@ -1160,9 +1161,9 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         return Ok(shell);
     }
     let vertices: HashSet<_> = shell.vertex_iter().map(|vertex| vertex.id()).collect();
-    let edges: HashSet<_> = shell.edge_iter().map(|edge| edge.id()).collect();
+    let edge_ids: HashSet<_> = shell.edge_iter().map(|edge| edge.id()).collect();
     let faces = shell.face_iter().count();
-    let euler = vertices.len() as i128 - edges.len() as i128 + faces as i128;
+    let euler = vertices.len() as i128 - edge_ids.len() as i128 + faces as i128;
     // A closed oriented shell has even `V - E + F <= 2`; a larger count means
     // planar faces with holes still need to be split into disk-like cells.
     if euler <= 2 && euler.rem_euclid(2) == 0 {

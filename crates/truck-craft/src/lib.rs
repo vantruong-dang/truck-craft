@@ -168,6 +168,7 @@ pub use truck_craft_solid as solid;
 #[cfg(feature = "solid")]
 pub use truck_craft_solid::{
     ShellError, delete_faces, draft_faces, move_faces, push_pull_face, shell_solid,
+    shell_solid_closed_void,
 };
 
 #[cfg(feature = "solid")]

@@ -2313,6 +2313,22 @@ fn collapse_general_vanished_solid(
     Ok(result)
 }
 
+/// Hollows a closed solid into a sealed shell with an internal cavity.
+///
+/// Every face of `solid` is kept: the outer shell remains unchanged and the
+/// cavity is a second nested shell offset inward by `thickness` with reversed
+/// orientation. No face is removed, so the result is a closed hollow body.
+///
+/// # Errors
+///
+/// Returns [`ShellError::InvalidThickness`] when `thickness` is not finite or
+/// not above the kernel tolerance, [`ShellError::WallTooThick`] when the wall
+/// consumes the interior and no cavity remains, or another [`ShellError`] when
+/// the input is not a closed single-shell solid or the result fails post-audit.
+pub fn shell_solid_closed_void(solid: &MSolid, thickness: f64) -> ShellResult<MSolid> {
+    shell_solid_offset(solid, &[], thickness, ShellSide::Inward, true)
+}
+
 /// Hollows a closed solid with an explicit wall side.
 pub fn shell_solid_with_side(
     solid: &MSolid,
@@ -2331,7 +2347,7 @@ pub fn shell_solid_side(
     side: ShellSide,
 ) -> ShellResult<MSolid> {
     let _ = side;
-    shell_solid_offset(solid, open_faces, thickness, side)
+    shell_solid_offset(solid, open_faces, thickness, side, false)
 }
 
 fn build_shell_layer(
@@ -2859,6 +2875,7 @@ fn shell_solid_offset(
     open_faces: &[FaceId<ModelSurface>],
     thickness: f64,
     side: ShellSide,
+    allow_closed_void: bool,
 ) -> ShellResult<MSolid> {
     if !thickness.is_finite() || thickness <= TOLERANCE {
         return Err(ShellError::InvalidThickness);
@@ -2870,9 +2887,10 @@ fn shell_solid_offset(
     if shell.shell_condition() != ShellCondition::Closed {
         return Err(ShellError::NotClosed);
     }
-    if open_faces.is_empty() {
+    if open_faces.is_empty() && !allow_closed_void {
         return Err(ShellError::InvalidOpenFaces);
     }
+    let closed_void = open_faces.is_empty();
     let faces: Vec<MFace> = shell.face_iter().cloned().collect();
     if faces.is_empty() {
         return Err(ShellError::NotClosed);
@@ -2889,7 +2907,7 @@ fn shell_solid_offset(
             return Err(ShellError::InvalidOpenFaces);
         }
     }
-    if open_faces.len() >= faces.len() {
+    if !closed_void && open_faces.len() >= faces.len() {
         return Err(ShellError::InvalidOpenFaces);
     }
     let (s_outer, s_inner) = match side {
@@ -2929,6 +2947,9 @@ fn shell_solid_offset(
     let (inner_layer, inner_targets, inner_vanished) =
         build_shell_layer(&faces, &open_set, s_inner, scale)?;
     if inner_vanished.iter().any(|flag| *flag) {
+        if closed_void {
+            return Err(ShellError::WallTooThick);
+        }
         return shell_solid_with_vanished(
             &faces,
             &open_set,
@@ -2938,6 +2959,46 @@ fn shell_solid_offset(
             &inner_vanished,
             scale,
         );
+    }
+    if closed_void {
+        let mut outer_faces: Vec<MFace> = Vec::with_capacity(faces.len());
+        let mut inner_faces: Vec<MFace> = Vec::with_capacity(faces.len());
+        for (face_idx, face) in faces.iter().enumerate() {
+            let outer_surface = outer_targets
+                .get(face_idx)
+                .and_then(|surface| surface.as_ref())
+                .ok_or(ShellError::WallTooThick)?;
+            outer_faces.push(
+                build_layer_face(face, outer_surface, &outer_layer, face.orientation())
+                    .map_err(|_| ShellError::WallTooThick)?,
+            );
+            let inner_surface = inner_targets
+                .get(face_idx)
+                .and_then(|surface| surface.as_ref())
+                .ok_or(ShellError::WallTooThick)?;
+            inner_faces.push(
+                build_layer_face(face, inner_surface, &inner_layer, !face.orientation())
+                    .map_err(|_| ShellError::WallTooThick)?,
+            );
+        }
+        let outer_faces = merge_spherical_sector_faces(outer_faces);
+        let inner_faces = merge_spherical_sector_faces(inner_faces);
+        let outer_shell = MShell::from(outer_faces);
+        let inner_shell = MShell::from(inner_faces);
+        if outer_shell.shell_condition() != ShellCondition::Closed
+            || inner_shell.shell_condition() != ShellCondition::Closed
+        {
+            return Err(ShellError::InvalidOutput(
+                "closed void shells are not closed",
+            ));
+        }
+        let result = MSolid::try_new(vec![outer_shell, inner_shell])
+            .map_err(|_| ShellError::InvalidOutput("closed void solid is invalid"))?;
+        validate_output_solid(&result, scale, original_volume).map_err(|error| match error {
+            OffsetError::InvalidOutput(reason) => ShellError::InvalidOutput(reason),
+            _ => ShellError::WallTooThick,
+        })?;
+        return Ok(result);
     }
     let mut new_faces: Vec<MFace> = Vec::new();
     // External shell faces keep the original face orientation.

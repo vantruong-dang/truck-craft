@@ -636,12 +636,21 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         };
         let shift0 = poly_shell0.as_ref().map_or(0, inverted);
         let shift1 = poly_shell1.as_ref().map_or(0, inverted);
-        let winding0 = use_hybrid
-            .then(|| poly_shell0.as_ref().and_then(winding_mesh_of))
-            .flatten();
-        let winding1 = use_hybrid
-            .then(|| poly_shell1.as_ref().and_then(winding_mesh_of))
-            .flatten();
+        let (winding0, winding1) = match (poly_shell0.as_ref(), poly_shell1.as_ref()) {
+            (Some(poly_shell0), Some(poly_shell1)) => (
+                use_hybrid.then(|| winding_mesh_of(poly_shell0)).flatten(),
+                use_hybrid.then(|| winding_mesh_of(poly_shell1)).flatten(),
+            ),
+            (Some(poly_shell0), None) => (
+                use_hybrid.then(|| winding_mesh_of(poly_shell0)).flatten(),
+                None,
+            ),
+            (None, Some(poly_shell1)) => (
+                None,
+                use_hybrid.then(|| winding_mesh_of(poly_shell1)).flatten(),
+            ),
+            (None, None) => (None, None),
+        };
         let classifier_extent = bounds0
             .as_ref()
             .map(|bounds| bounds.diameter())

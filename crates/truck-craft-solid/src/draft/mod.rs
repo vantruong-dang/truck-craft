@@ -1,11 +1,17 @@
 //! General B-rep face drafting (`draft_faces`).
 //!
-//! Tilts selected planar and coaxial cylindrical faces around their
-//! intersection with a neutral plane along a pull direction by `angle_rad`.
-//! Planar normals rotate analytically around `L = F ∩ neutral_plane` to
-//! machine precision (`~1e-15`). Coaxial cylindrical faces are replaced by
+//! Tilts selected planar, coaxial cylindrical, and pull-parallel ruled faces
+//! around their intersection with a neutral plane along a pull direction by
+//! `angle_rad`. Planar normals rotate analytically around `L = F ∩ neutral_plane`
+//! to machine precision (`~1e-15`). Coaxial cylindrical faces are replaced by
 //! exact [`RevolutionSurface`](truck_craft_geometry::prelude::RevolutionSurface)
-//! cones passing through the intersection circle on `neutral_plane`.
+//! cones passing through the intersection circle on `neutral_plane`. Ruled
+//! spline/extruded faces whose rulings are parallel to `pull_dir` are replaced
+//! by ruled B-spline surfaces pivoted where each ruling meets `neutral_plane`.
+
+mod extrusion;
+
+pub use crate::offset::shell_solid_closed_void;
 
 use std::f64::consts::FRAC_PI_2;
 
@@ -123,9 +129,17 @@ fn draft_single_face(
     scale: f64,
 ) -> SolidResult<(ModelSurface, SurfaceConstraint)> {
     let Some(carrier) = face_analytic_carrier(face) else {
-        return Err(SolidError::UnsupportedSurface(
-            "draft_faces supports planar and coaxial cylindrical faces",
-        ));
+        let surface = face.surface();
+        return match &surface {
+            ModelSurface::BsplineSurface(_) | ModelSurface::NurbsSurface(_) => {
+                extrusion::draft_extrusion_face(
+                    face, pull_unit, np_origin, np_normal, angle_rad, scale,
+                )
+            }
+            _ => Err(SolidError::UnsupportedSurface(
+                "draft_faces supports planar, coaxial cylindrical and pull-parallel ruled faces",
+            )),
+        };
     };
     match carrier {
         AnalyticSurfaceKind::Plane(plane) => {
@@ -134,8 +148,11 @@ fn draft_single_face(
         AnalyticSurfaceKind::Cylindrical(cyl) => draft_cylinder_face(
             face, &cyl, pull_unit, np_origin, np_normal, angle_rad, scale,
         ),
+        AnalyticSurfaceKind::HomogeneousExtrusion(_) => {
+            extrusion::draft_extrusion_face(face, pull_unit, np_origin, np_normal, angle_rad, scale)
+        }
         _ => Err(SolidError::UnsupportedSurface(
-            "draft_faces supports planar and coaxial cylindrical faces",
+            "draft_faces supports planar, coaxial cylindrical and pull-parallel ruled faces",
         )),
     }
 }
