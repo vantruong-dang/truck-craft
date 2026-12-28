@@ -1065,6 +1065,35 @@ impl StepSurface for Processor<Sphere, Matrix4> {
     fn same_sense(&self) -> bool {
         self.orientation()
     }
+
+    fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
+        let sphere = *self.entity();
+        let transform = self.transform();
+        let r0 = transform[0].truncate().magnitude();
+        let r1 = transform[1].truncate().magnitude();
+        let r2 = transform[2].truncate().magnitude();
+        if !r0.is_finite() || r0 <= 0.0 || !r0.near(&r1) || !r0.near(&r2) {
+            return None;
+        }
+        let axis = transform[2].truncate().normalize();
+        let ref_direction = transform[0].truncate() / r0;
+        let center = transform[3].to_point() + sphere.center().to_vec();
+        let radius = r0 * sphere.radius();
+        if !(radius.is_finite() && radius > 0.0)
+            || !(axis.x.is_finite() && axis.y.is_finite() && axis.z.is_finite())
+            || !(ref_direction.x.is_finite()
+                && ref_direction.y.is_finite()
+                && ref_direction.z.is_finite())
+        {
+            return None;
+        }
+        Some(StepPeriodicSurface::Sphere {
+            center,
+            axis,
+            ref_direction,
+            radius,
+        })
+    }
 }
 
 impl StepFormat for Sphere {
@@ -1073,7 +1102,11 @@ impl StepFormat for Sphere {
     }
 }
 impl_const_step_length!(Sphere, 5);
-impl StepSurface for Sphere {}
+impl StepSurface for Sphere {
+    fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
+        Processor::new(*self).periodic_surface()
+    }
+}
 
 impl StepFormat for Processor<Torus, Matrix4> {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
@@ -1110,6 +1143,38 @@ impl StepSurface for Processor<Torus, Matrix4> {
     fn same_sense(&self) -> bool {
         self.orientation()
     }
+
+    fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
+        let torus = *self.entity();
+        let transform = self.transform();
+        let r0 = transform[0].truncate().magnitude();
+        let r1 = transform[1].truncate().magnitude();
+        let r2 = transform[2].truncate().magnitude();
+        if !r0.is_finite() || r0 <= 0.0 || !r0.near(&r1) || !r0.near(&r2) {
+            return None;
+        }
+        let axis = transform[2].truncate().normalize();
+        let ref_direction = transform[0].truncate() / r0;
+        let center = transform[3].to_point() + torus.center().to_vec();
+        let major_radius = r0 * torus.large_radius();
+        let minor_radius = r0 * torus.small_radius();
+        if !(major_radius.is_finite() && major_radius > 0.0)
+            || !(minor_radius.is_finite() && minor_radius > 0.0)
+            || !(axis.x.is_finite() && axis.y.is_finite() && axis.z.is_finite())
+            || !(ref_direction.x.is_finite()
+                && ref_direction.y.is_finite()
+                && ref_direction.z.is_finite())
+        {
+            return None;
+        }
+        Some(StepPeriodicSurface::Torus {
+            center,
+            axis,
+            ref_direction,
+            major_radius,
+            minor_radius,
+        })
+    }
 }
 
 impl StepFormat for Torus {
@@ -1118,7 +1183,11 @@ impl StepFormat for Torus {
     }
 }
 impl_const_step_length!(Torus, 5);
-impl StepSurface for Torus {}
+impl StepSurface for Torus {
+    fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
+        Processor::new(*self).periodic_surface()
+    }
+}
 
 impl<P> StepFormat for BsplineSurface<P>
 where
@@ -1739,6 +1808,14 @@ impl StepSurface for ModelingSurface {
             ModelingSurface::SphericalSurface(surface) => StepSurface::same_sense(surface),
             ModelingSurface::ToroidalSurface(surface) => StepSurface::same_sense(surface),
             _ => true,
+        }
+    }
+
+    fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
+        match self {
+            ModelingSurface::SphericalSurface(surface) => surface.periodic_surface(),
+            ModelingSurface::ToroidalSurface(surface) => surface.periodic_surface(),
+            _ => None,
         }
     }
 }
