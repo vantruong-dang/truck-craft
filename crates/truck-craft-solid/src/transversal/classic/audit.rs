@@ -84,11 +84,13 @@ fn bounds_disjoint(a: &BoundingBox<Point3>, b: &BoundingBox<Point3>) -> bool {
     (0..3).any(|axis| a.max()[axis] < b.min()[axis] || b.max()[axis] < a.min()[axis])
 }
 
+type WindingAuditMesh = (Box<[Point3]>, Box<[[usize; 3]]>, WindingMesh);
+
 fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
     tol: f64,
     weld_tol: f64,
-) -> (Box<[Point3]>, Box<[[usize; 3]]>, WindingMesh) {
+) -> WindingAuditMesh {
     let triangulated = solid.triangulation_with_options(TessellationOptions {
         tolerance: tol,
         repair_collapsed_poles: false,

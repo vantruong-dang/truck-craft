@@ -1963,13 +1963,11 @@ fn validate_layer_non_inversion(
         if let (Some(orig_area), Some(mapped_area)) = (
             planar_face_twice_signed_area(orig_face),
             planar_face_twice_signed_area(mapped_face),
-        ) {
-            if !mapped_area.is_finite()
-                || mapped_area.abs() <= area_tol
-                || orig_area * mapped_area <= 0.0
-            {
-                return Err(OffsetError::TopologyCollapsed);
-            }
+        ) && (!mapped_area.is_finite()
+            || mapped_area.abs() <= area_tol
+            || orig_area * mapped_area <= 0.0)
+        {
+            return Err(OffsetError::TopologyCollapsed);
         }
     }
     Ok(())

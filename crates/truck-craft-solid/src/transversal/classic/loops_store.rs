@@ -2349,7 +2349,7 @@ where
             let find_existing_vertex =
                 |loops: &Loops<Point3, C>, target: &Vertex<Point3>| -> Option<Vertex<Point3>> {
                     let pt = target.point();
-                    let weld_tol = (boundary_tol * 1.0e-4).min(TOLERANCE * 4.0).max(TOLERANCE);
+                    let weld_tol = (boundary_tol * 1.0e-4).clamp(TOLERANCE, TOLERANCE * 4.0);
                     loops.iter().find_map(|wire| {
                         wire.iter().find_map(|edge| {
                             let v = edge.front();
