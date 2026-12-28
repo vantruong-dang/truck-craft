@@ -793,7 +793,6 @@ enum CoaxialCarrier {
 struct CoaxialProfile {
     center: Point3,
     radius: f64,
-    slope: f64,
 }
 
 fn coaxial_profile(carrier: CoaxialCarrier, frame: &CanonicalFrame) -> SolidResult<CoaxialProfile> {
@@ -817,7 +816,6 @@ fn coaxial_profile(carrier: CoaxialCarrier, frame: &CanonicalFrame) -> SolidResu
             Ok(CoaxialProfile {
                 center: Point3::new(origin_local.x, origin_local.y, 0.0),
                 radius,
-                slope: 0.0,
             })
         }
         CoaxialCarrier::Cone(cone) => {
@@ -849,7 +847,6 @@ fn coaxial_profile(carrier: CoaxialCarrier, frame: &CanonicalFrame) -> SolidResu
             Ok(CoaxialProfile {
                 center: Point3::new(apex_local.x, apex_local.y, 0.0),
                 radius,
-                slope: axis_sign * tan_alpha,
             })
         }
     }
@@ -861,6 +858,28 @@ fn coaxial_profile(carrier: CoaxialCarrier, frame: &CanonicalFrame) -> SolidResu
 // from the outward radial normal, then rebuild an exact revolution cone and
 // matching analytic cone constraint. Guarded by the parameter, SE(3), and
 // scale tests in `stage2g_1b_audit_and_draft`.
+fn coaxial_local_z_range(face: &ModelFace, frame: &CanonicalFrame) -> SolidResult<(f64, f64)> {
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for wire in face.boundaries() {
+        for edge in wire.edge_iter() {
+            let curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
+            for parameter in [t0, 0.5 * (t0 + t1), t1] {
+                let point = frame.to_local_point(curve.subs(parameter)).0;
+                z_min = z_min.min(point.z);
+                z_max = z_max.max(point.z);
+            }
+        }
+    }
+    if !z_min.is_finite() || !z_max.is_finite() {
+        return Err(SolidError::InvalidParameter(
+            "coaxial face has an empty axial range",
+        ));
+    }
+    Ok((z_min, z_max))
+}
+
 fn draft_coaxial_face(
     face: &ModelFace,
     carrier: CoaxialCarrier,
@@ -868,6 +887,18 @@ fn draft_coaxial_face(
     frame: &CanonicalFrame,
 ) -> SolidResult<(ModelSurface, SurfaceConstraint)> {
     let local_tol = local_tolerance(frame);
+    let (z_min, z_max) = coaxial_local_z_range(face, frame)?;
+    if z_min > local_tol || z_max < -local_tol {
+        // INVARIANT (WHY): A coaxial face whose finite axial span does not
+        // reach the neutral plane has no hinge section in that plane; keeping
+        // its original carrier prevents extrapolated draft radii from
+        // exploding offset holes that sit wholly on one side of the neutral
+        // plane. Guarded by `stage2g_1b_audit_and_draft::draft_cone_frustum_generalized_3axis`
+        // and the acid-7 hole-breakout draft chain.
+        let surface = face.surface();
+        let constraint = SurfaceConstraint::from_surface(&surface);
+        return Ok((surface, constraint));
+    }
     let profile = coaxial_profile(carrier, frame)?;
     let sample_pt = face
         .boundaries()
@@ -940,7 +971,14 @@ fn draft_coaxial_face(
         -1.0
     };
 
-    let generator_angle = profile.slope.atan() - outward_sign * angle_rad;
+    // INVARIANT (WHY): The draft angle is the face's absolute inclination from
+    // the pull direction, not an increment added to the cone's existing taper;
+    // `outward_sign` flips the lean for inner coaxial faces so outer walls
+    // taper inward upward while holes expand upward for core withdrawal.
+    // Finite axial bounds `[z_min, z_max]` then reject only real apex collapse
+    // inside the face span. Guarded by
+    // `stage2g_1b_audit_and_draft::draft_cone_frustum_generalized_3axis`.
+    let generator_angle = -outward_sign * angle_rad;
     if !generator_angle.is_finite() || generator_angle.abs() >= FRAC_PI_2 - CONE_ANGLE_MARGIN {
         return Err(SolidError::InvalidParameter(
             "draft angle tilts coaxial face past horizontal",
@@ -953,24 +991,6 @@ fn draft_coaxial_face(
         ));
     }
 
-    let mut z_min = f64::INFINITY;
-    let mut z_max = f64::NEG_INFINITY;
-    for wire in face.boundaries() {
-        for edge in wire.edge_iter() {
-            let curve = edge.curve();
-            let (t0, t1) = curve.range_tuple();
-            for parameter in [t0, 0.5 * (t0 + t1), t1] {
-                let point = frame.to_local_point(curve.subs(parameter)).0;
-                z_min = z_min.min(point.z);
-                z_max = z_max.max(point.z);
-            }
-        }
-    }
-    if !z_min.is_finite() || !z_max.is_finite() {
-        return Err(SolidError::InvalidParameter(
-            "coaxial face has an empty axial range",
-        ));
-    }
     let radius_at_min = profile.radius + new_slope * z_min;
     let radius_at_max = profile.radius + new_slope * z_max;
     if radius_at_min.min(radius_at_max) <= local_tol {
