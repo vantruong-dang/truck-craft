@@ -5,9 +5,9 @@ use truck_craft_topology::{Edge, Face, Shell, Vertex, wire};
 use truck_craft_verify::{
     BoundaryCandidate, FailureTriage, METAMORPHIC_EULER_DEGREES, MeasurementReference,
     MetamorphicTransform, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, antipodal_winding_report,
-    audit_fail_closed_sweep, audit_fillet_c1_tangency, audit_measurements, audit_winding_purity,
-    measure_triangle_mesh, shared_edge_watertightness, unmatched_triangle_edge_count,
-    zero_area_face_count,
+    audit_fail_closed_sweep, audit_fillet_c1_tangency, audit_measurements,
+    audit_step_independent_orientation, audit_winding_purity, measure_triangle_mesh,
+    shared_edge_watertightness, unmatched_triangle_edge_count, zero_area_face_count,
 };
 
 fn cube_mesh() -> TriangleMesh {
@@ -301,4 +301,72 @@ fn mutation_10_unwelded_periodic_seam_is_caught() {
         "seam must expose open boundary edges: {report:?}"
     );
     assert!(unmatched_triangle_edge_count(&mutant) > 0);
+}
+
+const CUBE_STEP_TEXT: &str = include_str!("cube_step_fixture.txt");
+
+fn flip_step_entity_boolean(
+    step_text: &str,
+    entity_kind: &str,
+    from: &str,
+    to: &str,
+) -> (String, usize) {
+    let marker = format!("= {entity_kind}(");
+    let mut changed = 0usize;
+    let rewritten = step_text
+        .lines()
+        .map(|line| {
+            if line.contains(&marker) && line.contains(from) {
+                changed += 1;
+                line.replace(from, to)
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (rewritten, changed)
+}
+
+#[test]
+fn mutation_11_flipped_step_orientation_is_caught_independently() {
+    let clean = audit_step_independent_orientation(CUBE_STEP_TEXT)
+        .expect("clean exported cube STEP must pass independent orientation audit");
+    assert!(
+        (clean.signed_volume - 1.0).abs() < 1.0e-9,
+        "clean cube signed volume must be 1, got {}",
+        clean.signed_volume
+    );
+    assert_eq!(clean.faces, 6);
+    assert_eq!(clean.shells, 1);
+
+    let (flipped_same_sense, same_sense_flips) =
+        flip_step_entity_boolean(CUBE_STEP_TEXT, "ADVANCED_FACE", ".T.", ".F.");
+    assert_eq!(same_sense_flips, 6);
+    let error = audit_step_independent_orientation(&flipped_same_sense)
+        .expect_err("flipped ADVANCED_FACE same_sense flags must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("STEP_INVERTED") || message.contains("inside-out"),
+        "flipped same_sense error must carry an inverted signature: {message}"
+    );
+    assert_eq!(
+        FailureTriage::classify(&message, None),
+        FailureTriage::StepInverted
+    );
+
+    let (flipped_bounds, bound_flips) =
+        flip_step_entity_boolean(CUBE_STEP_TEXT, "FACE_BOUND", ".T.", ".F.");
+    assert_eq!(bound_flips, 6);
+    let error = audit_step_independent_orientation(&flipped_bounds)
+        .expect_err("flipped FACE_BOUND orientation flags must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("STEP_INVERTED") || message.contains("inside-out"),
+        "flipped FACE_BOUND error must carry an inverted signature: {message}"
+    );
+    assert_eq!(
+        FailureTriage::classify(&message, None),
+        FailureTriage::StepInverted
+    );
 }

@@ -17,18 +17,19 @@ use std::f64::consts::{PI, TAU};
 use std::result::Result;
 use truck_craft_fillet::{
     ChamferSpec, ConsumptionStatus, EdgeConvexity, FilletError, FilletOptions, chamfer_edges,
-    classify_consumption, classify_shell_edge_convexity, fillet_mixed_convex_concave_corner,
-    fillet_valence_n_vertex, fillet_with_edge_consumption,
+    classify_consumption, classify_shell_edge_convexity, fillet_edges_with_options,
+    fillet_mixed_convex_concave_corner, fillet_valence_n_vertex, fillet_with_edge_consumption,
 };
 use truck_craft_geometry::prelude::TryIntoAnalyticSurfaceKind;
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::{
-    OffsetError, OffsetSide, ShellError, ShellSide, delete_faces, draft_faces, move_faces,
-    offset_solid, push_pull_face, shell_solid_with_side, thicken_surface,
+    OffsetError, OffsetSide, OffsetSurface, ShellError, ShellSide, delete_faces, draft_faces,
+    move_faces, offset_solid, offset_surface, push_pull_face, shell_solid_closed_void,
+    shell_solid_with_side, thicken_surface,
 };
 use truck_craft_topology::shell::ShellCondition;
-use truck_craft_verify::MeasurementReference;
+use truck_craft_verify::{MeasurementReference, audit_step_independent_orientation};
 
 macro_rules! case {
     ($name:literal, $description:literal, $run:expr) => {
@@ -53,6 +54,26 @@ pub fn cases() -> Vec<BenchCase> {
             "periodic_boolean_ring_and_torus",
             "2A.1: ring_of_balls (12 1-face spheres) and torus_1face_boolean_cut across periodic seams",
             periodic_boolean_ring_and_torus
+        ),
+        case!(
+            "primitives_two_balls_common_independent_step",
+            "2A.1/2E holdout: two-balls-common probe locked with independent STEP orientation audit",
+            primitives_two_balls_common_independent_step
+        ),
+        case!(
+            "shell_closed_void_box_sphere_overflow",
+            "2A.2/2F-1a: shell_solid_closed_void closed cavity shells and overflow refusal",
+            shell_closed_void_box_sphere_overflow
+        ),
+        case!(
+            "offset_engine_surface_and_vanished_fillet",
+            "2A.2/2E: UnifiedOffsetEngine offset_surface vanishing and vanished-fillet offset_solid",
+            offset_engine_surface_and_vanished_fillet
+        ),
+        case!(
+            "draft_spline_faces_contract",
+            "2F-1a: pull-parallel ruled spline extrusion drafted 3 degrees with SI=0 and pure GWN",
+            draft_spline_faces_contract
         ),
         case!(
             "offset_adjacent_open_faces",
@@ -103,6 +124,31 @@ pub fn cases() -> Vec<BenchCase> {
             "fillet_edge_consumption_contract",
             "2B: edge consumption classification and full-face consumed fillet",
             fillet_edge_consumption_contract
+        ),
+        case!(
+            "fillet_chained_two_stage_contract",
+            "2B/2F-2: chained fillet R=1.3 then adjacent top loop R=1.29 via fillet_edges_with_options",
+            fillet_chained_two_stage_contract
+        ),
+        case!(
+            "loft_twisted_tower_contract",
+            "2C/2F-3: twisted square tower and multi-section twist loft with SI=0 and pure GWN",
+            loft_twisted_tower_contract
+        ),
+        case!(
+            "sweep_twisted_scale_contract",
+            "2C/2F-3: twisted scaled multi-profile sweep along a line with SI=0 and pure GWN",
+            sweep_twisted_scale_contract
+        ),
+        case!(
+            "direct_symmetric_hole_array",
+            "2E: symmetric 4x3 through-hole array Boolean difference under 400 MiB peak RSS",
+            direct_symmetric_hole_array
+        ),
+        case!(
+            "direct_symmetric_groove_pattern",
+            "2E: symmetric parallel groove pattern Boolean difference under 400 MiB peak RSS",
+            direct_symmetric_groove_pattern
         ),
         case!(
             "sweep_helix_and_corners",
@@ -661,6 +707,779 @@ fn periodic_boolean_ring_and_torus() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn stage2_peak_rss_budget(label: &str, limit_mb: f64) -> Result<(), String> {
+    if let Some(peak) = crate::peak_rss_mb()
+        && !(peak.is_finite() && peak < limit_mb)
+    {
+        return Err(format!(
+            "[PERF_BLOAT] {label}: peak RSS {peak:.1} MiB exceeds {limit_mb:.0} MiB budget"
+        ));
+    }
+    Ok(())
+}
+
+fn require_si_and_pure_gwn(
+    label: &str,
+    solid: &Solid,
+    mesh_tolerance: f64,
+) -> Result<(f64, f64), String> {
+    if solid.boundaries().is_empty()
+        || solid
+            .boundaries()
+            .iter()
+            .any(|shell| shell.shell_condition() != ShellCondition::Closed)
+    {
+        return Err(stage2_silent(label, "solid has no closed boundary shells"));
+    }
+    if !solid.is_geometric_consistent() {
+        return Err(stage2_silent(
+            label,
+            "solid is not geometrically consistent",
+        ));
+    }
+    require_watertight_and_si(label, solid, mesh_tolerance)
+        .map_err(|error| stage2_silent(label, format!("watertight/SI audit failed: {error}")))?;
+    if !antipodal_is_clean(solid) {
+        return Err(stage2_silent(label, "GWN field is not pure"));
+    }
+    let (volume, area) =
+        mesh_volume_area(solid, mesh_tolerance).map_err(|error| stage2_silent(label, error))?;
+    if !(volume.is_finite() && volume > 0.0 && area.is_finite() && area > 0.0) {
+        return Err(stage2_silent(
+            label,
+            format!("non-positive measures volume={volume:.9} area={area:.9}"),
+        ));
+    }
+    Ok((volume, area))
+}
+
+fn two_balls_common_expected_measures(probe: Point3) -> (f64, f64) {
+    let outer_radius = 5.511_f64;
+    let inner_radius = 3.317_f64;
+    let distance = (probe.x * probe.x + probe.y * probe.y + probe.z * probe.z).sqrt();
+    let t = (distance * distance + outer_radius * outer_radius - inner_radius * inner_radius)
+        / (2.0 * distance.max(1.0e-12));
+    let h1 = (outer_radius - t).clamp(0.0, 2.0 * outer_radius);
+    let h2 = (inner_radius - (distance - t)).clamp(0.0, 2.0 * inner_radius);
+    let volume = PI * h1 * h1 * (3.0 * outer_radius - h1) / 3.0
+        + PI * h2 * h2 * (3.0 * inner_radius - h2) / 3.0;
+    let area = 2.0 * PI * outer_radius * h1 + 2.0 * PI * inner_radius * h2;
+    (volume, area)
+}
+
+fn primitives_two_balls_common_independent_step() -> Result<(), String> {
+    let label = "stage2 primitives_two_balls_common_independent_step";
+    let probe = Point3::new(-8.810344, 0.249710436_1, 0.191082142_2);
+    let outer: Solid = primitive::sphere(Point3::origin(), 5.511);
+    let inner: Solid = primitive::sphere(probe, 3.317);
+    let common = truck_craft_solid::and(&outer, &inner, 1.0e-4).map_err(|error| {
+        stage2_fail_closed(
+            label,
+            format!("two-balls Boolean and failed: {}", describe_error(&error)),
+        )
+    })?;
+    let (expected_volume, expected_area) = two_balls_common_expected_measures(probe);
+    let step_name = "stage2_two_balls_common_probe";
+    let (volume, area) = require_structural_solid(label, step_name, &common, 0.001)?;
+    if (volume - expected_volume).abs() > 0.02 * expected_volume
+        || (area - expected_area).abs() > 0.02 * expected_area
+    {
+        return Err(stage2_silent(
+            label,
+            format!(
+                "lens measures volume={volume:.12} area={area:.12} against analytic volume={expected_volume:.12} area={expected_area:.12}"
+            ),
+        ));
+    }
+    let step_path = std::path::Path::new("target").join(format!("roundtrip_{step_name}.step"));
+    let step_text = std::fs::read_to_string(&step_path).map_err(|error| {
+        stage2_fail_closed(
+            label,
+            format!(
+                "could not read exported STEP {}: {error}",
+                step_path.display()
+            ),
+        )
+    })?;
+    match audit_step_independent_orientation(&step_text) {
+        Ok(report) => {
+            if report.signed_volume <= 0.0 {
+                return Err(stage2_silent(
+                    label,
+                    format!(
+                        "independent STEP orientation audit returned non-positive volume {:.12}",
+                        report.signed_volume
+                    ),
+                ));
+            }
+            if (report.signed_volume - expected_volume).abs() > 0.02 * expected_volume {
+                return Err(stage2_silent(
+                    label,
+                    format!(
+                        "independent STEP volume {:.12} disagrees with analytic {expected_volume:.12}",
+                        report.signed_volume
+                    ),
+                ));
+            }
+        }
+        Err(error) if error.is_unsupported() => {
+            return Err(stage2_fail_closed(
+                label,
+                format!("independent STEP audit could not decode analytic lens: {error}"),
+            ));
+        }
+        Err(error) => {
+            return Err(stage2_silent(
+                label,
+                format!("independent STEP orientation audit rejected export: {error}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_closed_void_output(
+    label: &str,
+    step_name: &str,
+    solid: &Solid,
+    expected_volume: f64,
+    volume_tolerance: f64,
+    mesh_tolerance: f64,
+) -> Result<(), String> {
+    if solid.boundaries().len() != 2
+        || solid
+            .boundaries()
+            .iter()
+            .any(|shell| shell.shell_condition() != ShellCondition::Closed)
+    {
+        return Err(stage2_silent(
+            label,
+            format!(
+                "expected two closed shells, got {}",
+                solid.boundaries().len()
+            ),
+        ));
+    }
+    let (volume, _) = require_si_and_pure_gwn(label, solid, mesh_tolerance)?;
+    if (volume - expected_volume).abs() > volume_tolerance * expected_volume.abs().max(1.0) {
+        return Err(stage2_silent(
+            label,
+            format!("closed-void volume {volume:.9} against {expected_volume:.9}"),
+        ));
+    }
+    let reloaded = step_roundtrip_clean(step_name, solid)
+        .map_err(|error| stage2_silent(label, format!("STEP round-trip failed: {error}")))?;
+    if reloaded.boundaries().len() != 2 {
+        return Err(stage2_silent(
+            label,
+            format!(
+                "STEP reload produced {} shells, expected 2",
+                reloaded.boundaries().len()
+            ),
+        ));
+    }
+    let (reloaded_volume, reloaded_area) =
+        require_si_and_pure_gwn(&format!("{label} (STEP)"), &reloaded, mesh_tolerance)?;
+    if (reloaded_volume - volume).abs() > 0.02 * volume.abs().max(1.0) || reloaded_area <= 0.0 {
+        return Err(stage2_silent(
+            label,
+            format!("STEP reload measures differ: volume {reloaded_volume:.9} vs {volume:.9}"),
+        ));
+    }
+    Ok(())
+}
+
+fn shell_closed_void_box_sphere_overflow() -> Result<(), String> {
+    let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
+    let label = "stage2 shell_closed_void_box";
+    let hollow = match shell_solid_closed_void(&block, 1.0) {
+        Ok(solid) => solid,
+        Err(error) => {
+            return Err(stage2_fail_closed(
+                label,
+                format!("shell_solid_closed_void failed closed: {error}"),
+            ));
+        }
+    };
+    verify_closed_void_output(
+        label,
+        "stage2_shell_closed_void_box",
+        &hollow,
+        288.0,
+        5.0e-3,
+        0.02,
+    )?;
+
+    let sphere: Solid = primitive::sphere(Point3::origin(), 10.0);
+    let sphere_wall = 2.0_f64;
+    let label = "stage2 shell_closed_void_sphere";
+    let hollow_sphere = match shell_solid_closed_void(&sphere, sphere_wall) {
+        Ok(solid) => solid,
+        Err(error) => {
+            return Err(stage2_fail_closed(
+                label,
+                format!("shell_solid_closed_void failed closed: {error}"),
+            ));
+        }
+    };
+    let expected_sphere = 4.0 / 3.0 * PI * (10.0_f64.powi(3) - (10.0 - sphere_wall).powi(3));
+    verify_closed_void_output(
+        label,
+        "stage2_shell_closed_void_sphere",
+        &hollow_sphere,
+        expected_sphere,
+        1.0e-2,
+        0.02,
+    )?;
+
+    let box_overflow = match shell_solid_closed_void(&block, 3.5) {
+        Err(ShellError::WallTooThick) => Ok(()),
+        Err(error) => Err(stage2_fail_closed(
+            "stage2 shell_closed_void_box_overflow",
+            format!("unexpected error {error}"),
+        )),
+        Ok(_) => Err(stage2_silent(
+            "stage2 shell_closed_void_box_overflow",
+            "overflowing wall thickness was accepted",
+        )),
+    };
+    box_overflow?;
+    match shell_solid_closed_void(&block, 0.0) {
+        Err(ShellError::InvalidThickness) => Ok(()),
+        Err(error) => Err(stage2_fail_closed(
+            "stage2 shell_closed_void_zero_wall",
+            format!("unexpected error {error}"),
+        )),
+        Ok(_) => Err(stage2_silent(
+            "stage2 shell_closed_void_zero_wall",
+            "zero wall thickness was accepted",
+        )),
+    }
+}
+
+fn fillet_corner_cube_corner_at_100() -> Result<Solid, String> {
+    let solid = cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
+    let corner = Point3::new(100.0, 100.0, 100.0);
+    let mut shell = solid.boundaries()[0].clone();
+    let edges: Vec<Edge> = unique_shell_edges(&shell)
+        .into_iter()
+        .filter(|edge| {
+            let (front, back) = edge.ends();
+            front.point().distance(corner) < 1.0e-9 || back.point().distance(corner) < 1.0e-9
+        })
+        .collect();
+    if edges.len() != 3 {
+        return Err(stage2_fail_closed(
+            "stage2 offset_engine_filleted_corner",
+            format!("expected 3 corner edges, found {}", edges.len()),
+        ));
+    }
+    let options = FilletOptions::constant(5.0);
+    fillet_edges_with_options(&mut shell, &edges, &options).map_err(|error| {
+        stage2_fail_closed(
+            "stage2 offset_engine_filleted_corner",
+            format!("corner fillet failed: {error}"),
+        )
+    })?;
+    Solid::try_new(vec![shell]).map_err(|error| {
+        stage2_silent(
+            "stage2 offset_engine_filleted_corner",
+            format!("filleted cube is invalid: {error:?}"),
+        )
+    })
+}
+
+fn offset_engine_surface_and_vanished_fillet() -> Result<(), String> {
+    let plane = Surface::Plane(Plane::new(
+        Point3::origin(),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+    ));
+    match offset_surface(&plane, 2.0) {
+        Ok(OffsetSurface::Analytic(Surface::Plane(shifted))) => {
+            if (shifted.origin().z - 2.0).abs() > 1.0e-9 {
+                return Err(stage2_silent(
+                    "stage2 offset_surface_plane",
+                    format!("offset plane origin z={} expected 2", shifted.origin().z),
+                ));
+            }
+        }
+        Ok(other) => {
+            return Err(stage2_silent(
+                "stage2 offset_surface_plane",
+                format!("expected analytic plane offset, got {other:?}"),
+            ));
+        }
+        Err(error) => {
+            return Err(stage2_fail_closed(
+                "stage2 offset_surface_plane",
+                format!("plane offset failed: {error}"),
+            ));
+        }
+    }
+    let sphere_surface =
+        Surface::SphericalSurface(Processor::new(Sphere::new(Point3::origin(), 2.0)));
+    if !matches!(
+        offset_surface(&sphere_surface, -3.0),
+        Ok(OffsetSurface::Vanished)
+    ) {
+        return Err(stage2_silent(
+            "stage2 offset_surface_sphere_vanished",
+            "sphere offset past its center did not vanish",
+        ));
+    }
+    let cylinder_surface =
+        Surface::RevolutionSurface(Processor::new(RevolutionSurface::by_revolution(
+            Curve::Line(Line(Point3::new(2.0, 0.0, 1.0), Point3::new(2.0, 0.0, 0.0))),
+            Point3::origin(),
+            Vector3::unit_z(),
+        )));
+    if !matches!(
+        offset_surface(&cylinder_surface, -1.0),
+        Ok(OffsetSurface::Analytic(Surface::RevolutionSurface(_)))
+    ) || !matches!(
+        offset_surface(&cylinder_surface, -2.0),
+        Ok(OffsetSurface::Vanished)
+    ) {
+        return Err(stage2_silent(
+            "stage2 offset_surface_cylinder_variants",
+            "cylinder offset analytic/vanishing contract failed",
+        ));
+    }
+
+    let block = cuboid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    let top = planar_face_on_plane(&block, "stage2 three-open top", 2, 10.0)?;
+    let front = planar_face_on_plane(&block, "stage2 three-open front", 1, 0.0)?;
+    let left = planar_face_on_plane(&block, "stage2 three-open left", 0, 0.0)?;
+    let three_open =
+        match shell_solid_with_side(&block, &[top, front, left], 1.0, ShellSide::Inward) {
+            Ok(solid) => solid,
+            Err(error) => {
+                return Err(stage2_fail_closed(
+                    "stage2 offset_three_open_faces",
+                    format!("three open faces shell failed: {error}"),
+                ));
+            }
+        };
+    verify_offset_output(
+        "stage2 offset_three_open_faces",
+        &three_open,
+        20.0 * 20.0 * 10.0 - 19.0 * 19.0 * 9.0,
+        1.0e-3,
+        0.02,
+    )?;
+
+    let filleted = fillet_corner_cube_corner_at_100()?;
+    let label = "stage2 offset_vanished_fillet_face";
+    let offset = match offset_solid(&filleted, -6.0) {
+        Ok(solid) => solid,
+        Err(error) => {
+            return Err(stage2_fail_closed(
+                label,
+                format!("vanished-fillet offset failed closed: {error}"),
+            ));
+        }
+    };
+    if offset.face_iter().count() != 6
+        || !offset
+            .face_iter()
+            .all(|face| matches!(face.surface(), Surface::Plane(_)))
+    {
+        return Err(stage2_silent(
+            label,
+            format!(
+                "vanished-fillet offset expected 6 planar faces, got {}",
+                offset.face_iter().count()
+            ),
+        ));
+    }
+    verify_offset_output(label, &offset, 88.0_f64.powi(3), 5.0e-3, 0.05)
+}
+
+const SPLINE_BEZIER: [[[f64; 2]; 4]; 8] = [
+    [
+        [60.0, 0.0],
+        [60.2990388147, 11.5622806966],
+        [51.9793578748, 23.0940512294],
+        [42.0, 30.0],
+    ],
+    [
+        [42.0, 30.0],
+        [29.684987912, 38.5222760477],
+        [14.842493956, 40.0],
+        [0.0, 40.0],
+    ],
+    [
+        [0.0, 40.0],
+        [-14.842493956, 40.0],
+        [-29.684987912, 38.5222760477],
+        [-42.0, 30.0],
+    ],
+    [
+        [-42.0, 30.0],
+        [-51.9793578748, 23.0940512294],
+        [-60.2990388147, 11.5622806966],
+        [-60.0, 0.0],
+    ],
+    [
+        [-60.0, 0.0],
+        [-59.715483974, -11.0007597434],
+        [-51.6290549675, -22.0291381645],
+        [-42.0, -28.0],
+    ],
+    [
+        [-42.0, -28.0],
+        [-29.6827803053, -35.6377606362],
+        [-14.8413901526, -35.0],
+        [0.0, -35.0],
+    ],
+    [
+        [0.0, -35.0],
+        [14.8413901526, -35.0],
+        [29.6827803053, -35.6377606362],
+        [42.0, -28.0],
+    ],
+    [
+        [42.0, -28.0],
+        [51.6290549675, -22.0291381645],
+        [59.715483974, -11.0007597434],
+        [60.0, 0.0],
+    ],
+];
+
+fn spline_outline_solid(height: f64) -> Solid {
+    let vertices: Vec<Vertex> = SPLINE_BEZIER
+        .iter()
+        .map(|segment| builder::vertex(Point3::new(segment[0][0], segment[0][1], 0.0)))
+        .collect();
+    let edges: Vec<Edge> = SPLINE_BEZIER
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| {
+            let v0 = &vertices[index];
+            let v1 = &vertices[(index + 1) % SPLINE_BEZIER.len()];
+            let p1 = Point3::new(segment[1][0], segment[1][1], 0.0);
+            let p2 = Point3::new(segment[2][0], segment[2][1], 0.0);
+            builder::bezier(v0, v1, vec![p1, p2])
+        })
+        .collect();
+    let wire: Wire = Wire::from(edges);
+    profile::solid_from_planar_profile::<Curve, Surface>(vec![wire], Vector3::new(0.0, 0.0, height))
+        .expect("spline outline extrusion")
+}
+
+fn draft_spline_faces_contract() -> Result<(), String> {
+    let label = "stage2 draft_spline_faces";
+    let height = 25.0_f64;
+    let body = spline_outline_solid(height);
+    let side_faces: Vec<_> = body
+        .face_iter()
+        .filter(|face| !matches!(face.surface(), Surface::Plane(_)))
+        .map(|face| face.id())
+        .collect();
+    if side_faces.len() != 8 {
+        return Err(stage2_fail_closed(
+            label,
+            format!("expected 8 spline side faces, found {}", side_faces.len()),
+        ));
+    }
+    let neutral = Plane::new(
+        Point3::origin(),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+    );
+    let angle = -3.0_f64.to_radians();
+    let drafted = draft_faces(&body, &side_faces, Vector3::unit_z(), neutral, angle)
+        .map_err(|error| stage2_fail_closed(label, format!("spline draft failed: {error}")))?;
+    let (drafted_volume, area) = require_si_and_pure_gwn(label, &drafted, 0.05)?;
+    let (original_volume, _) =
+        mesh_volume_area(&body, 0.05).map_err(|error| stage2_silent(label, error))?;
+    if !(drafted_volume > original_volume * 1.02
+        && drafted_volume < original_volume * 1.2
+        && area > 0.0)
+    {
+        return Err(stage2_silent(
+            label,
+            format!(
+                "outward drafted volume {drafted_volume:.6} outside (1.02..1.2) x original {original_volume:.6}"
+            ),
+        ));
+    }
+    require_structural_solid(label, "stage2_draft_spline_faces", &drafted, 0.05)?;
+    Ok(())
+}
+
+fn fillet_chained_two_stage_contract() -> Result<(), String> {
+    let label = "stage2 fillet_chained_two_stage";
+    let (lx, ly, lz) = (10.0_f64, 10.0_f64, 10.0_f64);
+    let solid = cuboid([0.0, 0.0, 0.0], [lx, ly, lz]);
+    let mut shell = solid.boundaries()[0].clone();
+    let upright_edges: Vec<Edge> = unique_shell_edges(&shell)
+        .into_iter()
+        .filter(|edge| {
+            let (front, back) = edge.ends();
+            let a = front.point();
+            let b = back.point();
+            (a.x - lx).abs() < 1.0e-9
+                && (b.x - lx).abs() < 1.0e-9
+                && (a.y - ly).abs() < 1.0e-9
+                && (b.y - ly).abs() < 1.0e-9
+        })
+        .collect();
+    if upright_edges.len() != 1 {
+        return Err(stage2_fail_closed(
+            label,
+            format!("expected one upright edge, found {}", upright_edges.len()),
+        ));
+    }
+    let first_options = FilletOptions::constant(1.3).with_allow_curve_approximation(true);
+    fillet_edges_with_options(&mut shell, &upright_edges, &first_options).map_err(|error| {
+        stage2_fail_closed(label, format!("first fillet stage failed: {error}"))
+    })?;
+    if shell.shell_condition() != ShellCondition::Closed {
+        return Err(stage2_silent(
+            label,
+            "first fillet stage returned an open shell",
+        ));
+    }
+    let top_edges: Vec<Edge> = unique_shell_edges(&shell)
+        .into_iter()
+        .filter(|edge| {
+            let (front, back) = edge.ends();
+            (front.point().z - lz).abs() < 1.0e-5 && (back.point().z - lz).abs() < 1.0e-5
+        })
+        .collect();
+    if top_edges.len() < 4 {
+        return Err(stage2_fail_closed(
+            label,
+            format!(
+                "expected at least 4 top-loop edges, found {}",
+                top_edges.len()
+            ),
+        ));
+    }
+    let second_options = FilletOptions::constant(1.29)
+        .with_allow_curve_approximation(true)
+        .with_allow_vertex_blends(true);
+    match fillet_edges_with_options(&mut shell, &top_edges, &second_options) {
+        Ok(()) => {}
+        Err(FilletError::UnsupportedGeometry { context, .. }) => {
+            return Err(stage2_fail_closed(
+                label,
+                format!("chained top-loop fillet unsupported at {context}"),
+            ));
+        }
+        Err(error) => {
+            return Err(stage2_fail_closed(
+                label,
+                format!("chained top-loop fillet failed: {error}"),
+            ));
+        }
+    }
+    if shell.shell_condition() != ShellCondition::Closed {
+        return Err(stage2_silent(
+            label,
+            "chained fillet returned an open shell",
+        ));
+    }
+    let chained = Solid::try_new(vec![shell]).map_err(|error| {
+        stage2_silent(
+            label,
+            format!("chained fillet is not a valid solid: {error:?}"),
+        )
+    })?;
+    let (volume, _) =
+        require_structural_solid(label, "stage2_fillet_chained_two_stage", &chained, 0.05)?;
+    if !(volume > 0.0 && volume < lx * ly * lz) {
+        return Err(stage2_silent(
+            label,
+            format!(
+                "chained fillet volume {volume:.9} outside (0, {})",
+                lx * ly * lz
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn rotated_square_wire(side: f64, z: f64, angle_rad: f64) -> Wire {
+    let half = side * 0.5;
+    let (sin, cos) = angle_rad.sin_cos();
+    let base = [(-half, -half), (half, -half), (half, half), (-half, half)];
+    let vertices: Vec<_> = base
+        .into_iter()
+        .map(|(x, y)| builder::vertex((x * cos - y * sin, x * sin + y * cos, z)))
+        .collect();
+    (0..4)
+        .map(|index| builder::line(&vertices[index], &vertices[(index + 1) % 4]))
+        .collect()
+}
+
+fn loft_twisted_tower_contract() -> Result<(), String> {
+    let side = 40.0_f64;
+    let height = 100.0_f64;
+    let twist = 45.0_f64.to_radians();
+    let label = "stage2 loft_twisted_tower";
+    let tower = loft_sections(
+        &[
+            LoftSection::Wire(rotated_square_wire(side, 0.0, 0.0)),
+            LoftSection::Wire(rotated_square_wire(side, height, twist)),
+        ],
+        LoftOptions::default(),
+    )
+    .map_err(|error| stage2_fail_closed(label, format!("twisted loft failed: {error}")))?;
+    if tower.face_iter().count() != 6 {
+        return Err(stage2_silent(
+            label,
+            format!(
+                "expected 6 faces on twisted tower, got {}",
+                tower.face_iter().count()
+            ),
+        ));
+    }
+    let (volume, _) = require_si_and_pure_gwn(label, &tower, 0.02)?;
+    let expected = height * side * side * (2.0 + twist.cos()) / 3.0;
+    if (volume - expected).abs() > 0.02 * expected {
+        return Err(stage2_silent(
+            label,
+            format!("twisted tower volume {volume:.6} against analytic {expected:.6}"),
+        ));
+    }
+
+    let angles = [0.0_f64, 22.5, 45.0, 90.0];
+    let heights = [0.0_f64, 30.0, 60.0, 100.0];
+    let sections: Vec<LoftSection> = angles
+        .iter()
+        .zip(heights.iter())
+        .map(|(&degrees, &z)| LoftSection::Wire(rotated_square_wire(side, z, degrees.to_radians())))
+        .collect();
+    let multi_label = "stage2 loft_multisection_twist";
+    let multi = loft_sections(&sections, LoftOptions::default()).map_err(|error| {
+        stage2_fail_closed(
+            multi_label,
+            format!("multi-section twist loft failed: {error}"),
+        )
+    })?;
+    let (multi_volume, _) = require_si_and_pure_gwn(multi_label, &multi, 0.02)?;
+    let expected_multi: f64 = angles
+        .windows(2)
+        .zip(heights.windows(2))
+        .map(|(angle_pair, height_pair)| {
+            let delta = (angle_pair[1] - angle_pair[0]).to_radians();
+            let dz = height_pair[1] - height_pair[0];
+            dz * side * side * (2.0 + delta.cos()) / 3.0
+        })
+        .sum();
+    if (multi_volume - expected_multi).abs() > 0.02 * expected_multi {
+        return Err(stage2_silent(
+            multi_label,
+            format!(
+                "multi-section twist volume {multi_volume:.6} against analytic {expected_multi:.6}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn sweep_twisted_scale_contract() -> Result<(), String> {
+    let label = "stage2 sweep_twisted_scale";
+    let profile = rect_wire_xy(2.0, 1.0);
+    let vertices = builder::vertices([(0.0, 0.0, 0.0), (0.0, 0.0, 8.0)]);
+    let path = Wire::from(vec![builder::line(&vertices[0], &vertices[1])]);
+    let swept = sweep_profile_along_path(
+        &profile,
+        &path,
+        SweepOptions {
+            divisions: 24,
+            twist: PI * 0.5,
+            scale: 0.75,
+            preserve_analytic: false,
+            ..SweepOptions::default()
+        },
+    )
+    .map_err(|error| stage2_fail_closed(label, format!("twisted scaled sweep failed: {error}")))?;
+    let (volume, _) = require_si_and_pure_gwn(label, &swept, 0.05)?;
+    let initial_area = 2.0 * 1.0;
+    let upper_bound = initial_area * 8.0;
+    if !(volume > 0.0 && volume < upper_bound) {
+        return Err(stage2_silent(
+            label,
+            format!("twisted scaled sweep volume {volume:.6} outside (0, {upper_bound:.6})"),
+        ));
+    }
+    Ok(())
+}
+
+fn direct_symmetric_hole_array() -> Result<(), String> {
+    let label = "stage2 direct_symmetric_hole_array";
+    let (length, width, thickness) = (40.0_f64, 24.0_f64, 4.0_f64);
+    let radius = 1.25_f64;
+    let x_centers = [8.0_f64, 16.0, 24.0, 32.0];
+    let y_centers = [6.0_f64, 12.0, 18.0];
+    let mut plate = cuboid([0.0, 0.0, 0.0], [length, width, thickness]);
+    let mut count = 0usize;
+    for x in x_centers {
+        for y in y_centers {
+            let hole = cylinder_along(
+                Point3::new(x, y, -1.0),
+                Vector3::unit_z(),
+                radius,
+                thickness + 2.0,
+            );
+            plate = truck_craft_solid::difference(&plate, &hole, 0.05)
+                .map_err(|error| stage2_fail_closed(label, describe_error(&error)))?;
+            count += 1;
+        }
+    }
+    let hole_count = count as f64;
+    let expected_volume =
+        length * width * thickness - hole_count * PI * radius * radius * thickness;
+    let expected_area = 2.0 * (length * width - hole_count * PI * radius * radius)
+        + 2.0 * (length + width) * thickness
+        + hole_count * 2.0 * PI * radius * thickness;
+    require_analytic_solid(
+        label,
+        "stage2_direct_symmetric_hole_array",
+        &plate,
+        expected_volume,
+        expected_area,
+        5.0e-3,
+        0.05,
+    )?;
+    stage2_peak_rss_budget(label, 400.0)
+}
+
+fn direct_symmetric_groove_pattern() -> Result<(), String> {
+    let label = "stage2 direct_symmetric_groove_pattern";
+    let (length, width, thickness) = (48.0_f64, 24.0_f64, 6.0_f64);
+    let groove_width = 4.0_f64;
+    let groove_depth = 2.0_f64;
+    let mut plate = cuboid([0.0, 0.0, 0.0], [length, width, thickness]);
+    for center in [9.0_f64, 19.0, 29.0, 39.0] {
+        let cutter = cuboid(
+            [center - 0.5 * groove_width, -0.5, thickness - groove_depth],
+            [center + 0.5 * groove_width, width + 0.5, thickness + 1.0],
+        );
+        plate = truck_craft_solid::difference(&plate, &cutter, 0.05)
+            .map_err(|error| stage2_fail_closed(label, describe_error(&error)))?;
+    }
+    let groove_count = 4.0_f64;
+    let expected_volume =
+        length * width * thickness - groove_count * groove_width * width * groove_depth;
+    let expected_area = 2.0 * (length * width + length * thickness + width * thickness)
+        + groove_count * 2.0 * groove_depth * (width - groove_width);
+    require_analytic_solid(
+        label,
+        "stage2_direct_symmetric_groove_pattern",
+        &plate,
+        expected_volume,
+        expected_area,
+        1.0e-4,
+        0.05,
+    )?;
+    stage2_peak_rss_budget(label, 400.0)
 }
 
 fn fillet_chamfer_valence_contract() -> Result<(), String> {

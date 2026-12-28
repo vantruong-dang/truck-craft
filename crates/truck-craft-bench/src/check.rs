@@ -598,6 +598,17 @@ where
 /// Writes one solid to STEP and re-imports it without the healing sweep.
 pub(crate) fn step_roundtrip_clean(name: &str, solid: &Solid) -> Result<Solid, String> {
     let path = crate::cases::suite_g::write_step(name, solid)?;
+    let step_text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("{name}: could not read exported STEP: {error}"))?;
+    match truck_craft_verify::audit_step_independent_orientation(&step_text) {
+        Ok(_) => {}
+        Err(error) if error.is_unsupported() => {}
+        Err(error) => {
+            return Err(format!(
+                "{name}: independent STEP orientation audit failed: {error}"
+            ));
+        }
+    }
     let bodies = crate::step_load::load_step_bodies_clean(&path)?;
     if bodies.len() != 1 {
         return Err(format!(

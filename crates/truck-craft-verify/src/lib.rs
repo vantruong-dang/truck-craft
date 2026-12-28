@@ -20,6 +20,10 @@ pub use measurement::{
 };
 mod triage;
 pub use triage::FailureTriage;
+mod step_orientation;
+pub use step_orientation::{
+    StepOrientationError, StepOrientationReport, audit_step_independent_orientation,
+};
 mod sweep;
 pub use sweep::{
     BoundaryCandidate, BoundarySweepOutcome, BoundarySweepReport, MinimizedRepro,
