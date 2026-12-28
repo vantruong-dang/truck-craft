@@ -66,3 +66,5 @@ pub mod direct_edit;
 pub use direct_edit::{SolidError, delete_faces, move_faces, push_pull_face};
 pub mod draft;
 pub use draft::draft_faces;
+pub mod feature;
+pub use feature::{drill_hole_to_next_face, extrude_up_to_face};
