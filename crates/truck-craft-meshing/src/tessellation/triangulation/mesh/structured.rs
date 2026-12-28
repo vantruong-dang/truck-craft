@@ -147,6 +147,63 @@ fn trim_collapsed_endpoint_division<S: PreMeshableSurface>(
     }
 }
 
+/// Returns whether the carrier has zero parametric curvature over the face
+/// parameter rectangle, which identifies a bilinear ruled surface.
+///
+/// Degree-one bilinear carriers evaluate zero `derivative_uu` and
+/// `derivative_vv` at every sample; curved surfaces have a nonzero second
+/// derivative effect over the face span. The tolerance is relative to the
+/// face extent so the test is translation-invariant and scales with the model.
+fn face_is_bilinear<S>(surface: &S, range: ((f64, f64), (f64, f64)), extent: f64) -> bool
+where
+    S: PreMeshableSurface,
+{
+    let ((u0, u1), (v0, v1)) = range;
+    let span_u = (u1 - u0).abs();
+    let span_v = (v1 - v0).abs();
+    if ![u0, u1, v0, v1, extent].into_iter().all(f64::is_finite)
+        || span_u <= 0.0
+        || span_v <= 0.0
+        || extent <= 0.0
+    {
+        return false;
+    }
+    let curvature_limit = extent * 1.0e-12;
+    const SAMPLES: [f64; 5] = [0.25, 0.75, 0.0, 0.5, 1.0];
+    SAMPLES.iter().all(|&fu| {
+        let u = u0 + (u1 - u0) * fu;
+        SAMPLES.iter().all(|&fv| {
+            let v = v0 + (v1 - v0) * fv;
+            let uu = surface.derivative_uu(u, v).magnitude() * span_u * span_u;
+            let vv = surface.derivative_vv(u, v).magnitude() * span_v * span_v;
+            uu.is_finite() && vv.is_finite() && uu + vv <= curvature_limit
+        })
+    })
+}
+
+/// Out-of-plane distance between the two diagonals of a quad cell.
+///
+/// The midpoint offset `0.5 * (P00 + P11 - P10 - P01)` measures the bilinear
+/// twist of the cell; its projection onto the diagonal normal removes in-plane
+/// shear of planar trapezoids so only truly non-planar cells report a warp.
+fn out_of_plane_quad_warp<S>(surface: &S, corners: [Point2; 4]) -> f64
+where
+    S: PreMeshableSurface,
+{
+    let points = corners.map(|uv| surface.evaluate(uv.x, uv.y));
+    let diagonal0 = points[2] - points[0];
+    let diagonal1 = points[3] - points[1];
+    let normal = diagonal0.cross(diagonal1);
+    let normal_magnitude = normal.magnitude();
+    let diagonal_scale = diagonal0.magnitude() * diagonal1.magnitude();
+    if !normal_magnitude.is_finite() || normal_magnitude <= 1.0e-12 * diagonal_scale {
+        return 0.0;
+    }
+    let midpoint_offset =
+        (points[0].to_vec() + points[2].to_vec() - points[1].to_vec() - points[3].to_vec()) * 0.5;
+    midpoint_offset.dot(normal).abs() / normal_magnitude
+}
+
 pub(super) fn try_structured_tessellation<S>(
     surface: &S,
     polyboundary: &PolyBoundary,
@@ -165,14 +222,6 @@ where
         (polyboundary.uv_min.x, polyboundary.uv_max.x),
         (polyboundary.uv_min.y, polyboundary.uv_max.y),
     );
-    let division_start = Instant::now();
-    let initial_divisions = if force_curvature {
-        algo::surface::parameter_division_rigid_invariant(surface, range, tolerance)
-    } else {
-        surface.parameter_division(range, tolerance)
-    };
-    let (mut udiv, mut vdiv) =
-        densify_surface_divisions(surface, range, initial_divisions, tolerance);
     let surface_extent = surface
         .evaluate(range.0.0, range.1.0)
         .distance(surface.evaluate(range.0.1, range.1.1))
@@ -181,6 +230,38 @@ where
                 .evaluate(range.0.1, range.1.0)
                 .distance(surface.evaluate(range.0.0, range.1.1)),
         );
+    let bilinear_twist_face = !surface_is_nearly_planar(surface, polyboundary)
+        && face_is_bilinear(surface, range, surface_extent);
+    let twist_tolerance = surface_extent * 1.0e-8;
+    let face_warp = if bilinear_twist_face {
+        out_of_plane_quad_warp(
+            surface,
+            [
+                Point2::new(range.0.0, range.1.0),
+                Point2::new(range.0.1, range.1.0),
+                Point2::new(range.0.1, range.1.1),
+                Point2::new(range.0.0, range.1.1),
+            ],
+        )
+    } else {
+        0.0
+    };
+    let twisted_bilinear_face = bilinear_twist_face && face_warp > twist_tolerance;
+    let division_start = Instant::now();
+    let initial_divisions = if force_curvature {
+        algo::surface::parameter_division_rigid_invariant(surface, range, tolerance)
+    } else {
+        surface.parameter_division(range, tolerance)
+    };
+    let (udiv, vdiv) = densify_surface_divisions(surface, range, initial_divisions, tolerance);
+    let (mut udiv, mut vdiv) = if twisted_bilinear_face {
+        (
+            densify_divisions(udiv, range.0, MAX_SURFACE_SPAN_INTERVALS),
+            densify_divisions(vdiv, range.1, MAX_SURFACE_SPAN_INTERVALS),
+        )
+    } else {
+        (udiv, vdiv)
+    };
     let u_start_collapsed = endpoint_line_collapsed(surface, 0, udiv[0], range.1);
     let u_end_collapsed = endpoint_line_collapsed(surface, 0, udiv[udiv.len() - 1], range.1);
     let v_start_collapsed = endpoint_line_collapsed(surface, 1, vdiv[0], range.0);
@@ -637,6 +718,19 @@ where
         ]);
     }
     let positive = orientation_sign.unwrap_or(1.0) > 0.0;
+    // INVARIANT (WHY): On a bilinear saddle S(u,v) the mixed derivative
+    // S_uv = P11 - P10 - P01 + P00 is the only nonzero second derivative, so
+    // every structured cell bows out of its diagonal plane in the same
+    // direction. Splitting each cell along one fixed diagonal therefore adds
+    // a same-sign volume bias that flips sign with the twist sign; splitting
+    // the cell symmetrically through the true surface centre P_c =
+    // S(u_mid, v_mid) into four triangles integrates the bilinear cell exactly
+    // for either sign and stays watertight because no shared grid edge gains a
+    // vertex. Guarded by `stage2g_1a_twisted_loft_general.rs` and the bit-exact
+    // `meshing_optimization_regression.rs` baseline hashes; non-bilinear or
+    // planar cells keep the legacy diagonal path. Twisted bilinear faces also
+    // densify to the maximal span grid so their residual boundary-band error is
+    // independent of absolute model scale.
     for i in 0..nu_cells {
         for j in 0..nv_cells {
             if !safe[cell_index(i, j)] {
@@ -646,6 +740,28 @@ where
             let b = grid_ids[grid_index(i + 1, j)];
             let c = grid_ids[grid_index(i + 1, j + 1)];
             let d = grid_ids[grid_index(i, j + 1)];
+            if bilinear_twist_face
+                && out_of_plane_quad_warp(surface, [uvs[a], uvs[b], uvs[c], uvs[d]])
+                    > twist_tolerance
+            {
+                let center_uv =
+                    Point2::new((uvs[a].x + uvs[c].x) * 0.5, (uvs[a].y + uvs[c].y) * 0.5);
+                let center = uvs.len();
+                uvs.push(center_uv);
+                boundary_positions.push(None);
+                if positive {
+                    triangles.push([a, b, center]);
+                    triangles.push([b, c, center]);
+                    triangles.push([c, d, center]);
+                    triangles.push([d, a, center]);
+                } else {
+                    triangles.push([a, center, b]);
+                    triangles.push([b, center, c]);
+                    triangles.push([c, center, d]);
+                    triangles.push([d, center, a]);
+                }
+                continue;
+            }
             // Use the lower-right to upper-left diagonal for each structured
             // cell, matching the tie choice of the constrained grid
             // triangulation so downstream Boolean meshes stay compatible.
