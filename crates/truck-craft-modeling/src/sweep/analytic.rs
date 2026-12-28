@@ -3,10 +3,10 @@
 use super::rmf::{PathSegmentKind, RmfFrame, double_reflection_step, initial_frame};
 use super::{CornerMode, ModelingError, SweepOptions};
 use crate::{
-    BoundedCurve, Curve, Edge, EuclideanSpace, Face, InnerSpace, Invertible, Line, Matrix3,
-    Matrix4, MetricSpace, ParametricCurve, ParametricSurface3D, Plane, Point3, Processor, Rad,
-    RevolutionSurface, SearchNearestParameter, Shell, Solid, Surface, Vector3, Vertex, Wire,
-    builder,
+    BoundedCurve, BoundedSurface, Curve, Edge, EuclideanSpace, Face, InnerSpace, Invertible, Line,
+    Matrix3, Matrix4, MetricSpace, ParametricCurve, ParametricSurface, ParametricSurface3D, Plane,
+    Point3, Processor, Rad, RevolutionSurface, SearchNearestParameter, Shell, Solid, Surface,
+    Vector3, Vertex, Wire, builder,
 };
 use std::f64::consts::PI;
 
@@ -156,11 +156,37 @@ pub(crate) fn ensure_positive_orientation(solid: Solid) -> Result<Solid, Modelin
     }
 }
 
-/// Fast signed volume estimate via face surface sampling (used for orientation check).
+/// Signed volume estimate via parametric surface divergence quadrature for
+/// `BsplineSurface` faces and boundary-wire fans for planar/analytic faces.
+///
+/// INVARIANT (WHY): Multi-turn helical B-spline strips wrap over 360 degrees,
+/// so fanning planar triangles across their boundary wire yields garbage signs
+/// and can falsely invert a valid helix. Parametric midpoint quadrature computes
+/// the true signed divergence `(1/3) * sum (p . (du x dv)) du dv` for any pose.
+/// Guarded by `stage2g_2b_helix_sweep_general::helix_sweep_se3_and_multiscale_matrix`.
 pub(crate) fn approximate_shell_signed_volume(shell: &Shell) -> f64 {
     shell
         .face_iter()
         .map(|face| {
+            let surf = face.oriented_surface();
+            if let Surface::BsplineSurface(bs) = surf {
+                let ((u0, u1), (v0, v1)) = bs.range_tuple();
+                let nu = bs.control_points().len().clamp(4, 16);
+                let nv = bs.control_points()[0].len().clamp(8, 64);
+                let du = (u1 - u0) / nu as f64;
+                let dv = (v1 - v0) / nv as f64;
+                let mut acc = 0.0;
+                for iu in 0..nu {
+                    let u = u0 + (iu as f64 + 0.5) * du;
+                    for iv in 0..nv {
+                        let v = v0 + (iv as f64 + 0.5) * dv;
+                        let p = bs.evaluate(u, v);
+                        let n_area = bs.uder(u, v).cross(bs.vder(u, v));
+                        acc += p.to_vec().dot(n_area);
+                    }
+                }
+                return acc * (du * dv) / 3.0;
+            }
             let mut sum = 0.0;
             for wire in face.boundaries() {
                 let edges: Vec<_> = wire.edge_iter().collect();

@@ -63,6 +63,12 @@ pub struct FilletOptions {
     /// open shells keep this `false` by default so non-exact curves fail closed
     /// with [`FilletError::UnsupportedGeometry`](super::FilletError::UnsupportedGeometry).
     pub allow_curve_approximation: bool,
+    /// Enables adjacent-edge consumption when a requested fillet radius equals
+    /// an adjacent face width or rim height.
+    ///
+    /// Defaults to `false` so exact-overflow callers on default `fillet_edges`
+    /// remain fail-closed.
+    pub allow_edge_consumption: bool,
 }
 
 impl Default for FilletOptions {
@@ -74,6 +80,7 @@ impl Default for FilletOptions {
             profile: FilletProfile::default(),
             allow_vertex_blends: false,
             allow_curve_approximation: false,
+            allow_edge_consumption: false,
         }
     }
 }
@@ -122,6 +129,12 @@ impl FilletOptions {
     /// Enables or disables accurate NURBS curve approximation for non-exact curves.
     pub fn with_allow_curve_approximation(mut self, allow: bool) -> Self {
         self.allow_curve_approximation = allow;
+        self
+    }
+
+    /// Enables or disables adjacent-edge consumption for short edges near the fillet radius.
+    pub fn with_allow_edge_consumption(mut self, allow: bool) -> Self {
+        self.allow_edge_consumption = allow;
         self
     }
 }

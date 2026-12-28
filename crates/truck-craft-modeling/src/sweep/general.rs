@@ -1,9 +1,10 @@
 //! General RMF sweep for arbitrary 3D curves, helices, scale, and twist.
 
+use truck_craft_geometry::spine::{CanonicalFrame, LocalPoint};
+
 use super::analytic::{ensure_positive_orientation, profile_plane_frame};
 use super::rmf::{RmfFrame, compute_double_reflection_frames};
 use super::{ModelingError, SweepOptions};
-use crate::fill::interpolate_points_cubic;
 use crate::{
     BoundedCurve, BsplineCurve, BsplineSurface, Curve, Edge, Face, InnerSpace, KnotVector,
     MetricSpace, ParametricCurve, Point3, Shell, Solid, Surface, Vector3, Vertex, Wire, builder,
@@ -11,6 +12,35 @@ use crate::{
 
 /// Sampled path positions, tangents, and cumulative arc lengths.
 type PathSamples = (Vec<Point3>, Vec<Vector3>, Vec<f64>);
+
+/// Local 2D samples `(x, y)` and normalized chord parameters along one profile edge.
+type ProfileEdgeSample = (Vec<(f64, f64)>, Vec<f64>);
+
+/// Estimates the total turning angle (radians) along `path` so multi-turn
+/// helices and high-curvature paths receive sufficient RMF stations.
+fn estimate_path_turning_angle(path: &Wire) -> f64 {
+    let mut total_angle = 0.0_f64;
+    let probe_steps = 32usize;
+    let mut prev_tan: Option<Vector3> = None;
+    for edge in path.edge_iter() {
+        let curve = edge.oriented_curve();
+        let (t0, t1) = curve.range_tuple();
+        for i in 0..=probe_steps {
+            let t = t0 + (t1 - t0) * (i as f64 / probe_steps as f64);
+            let d = curve.der(t);
+            let len = d.magnitude();
+            if len > 1.0e-12 {
+                let tan = d / len;
+                if let Some(prev) = prev_tan {
+                    let cos_a = prev.dot(tan).clamp(-1.0, 1.0);
+                    total_angle += cos_a.acos();
+                }
+                prev_tan = Some(tan);
+            }
+        }
+    }
+    total_angle
+}
 
 /// Samples `(points, tangents, arc_lengths)` uniformly along a `path` wire.
 fn sample_path_wire(path: &Wire, divisions_per_edge: usize) -> Result<PathSamples, ModelingError> {
@@ -56,91 +86,167 @@ fn sample_path_wire(path: &Wire, divisions_per_edge: usize) -> Result<PathSample
     Ok((points, tangents, arc_lengths))
 }
 
-/// Builds a clamped uniform knot vector for `n_ctrl` control points and `degree`.
-pub(crate) fn clamped_uniform_knots(n_ctrl: usize, degree: usize) -> KnotVector {
-    let interior = n_ctrl.saturating_sub(degree + 1);
-    let mut knots = Vec::with_capacity(n_ctrl + degree + 1);
-    knots.extend(std::iter::repeat_n(0.0, degree + 1));
-    for i in 1..=interior {
-        knots.push(i as f64 / (interior + 1) as f64);
+/// Builds a strictly increasing normalized parameter vector in `[0, 1]` from
+/// cumulative distances (falling back to uniform spacing if degenerate).
+fn normalized_params_from_cumulative(cum: &[f64]) -> Vec<f64> {
+    let n = cum.len();
+    if n < 2 {
+        return vec![0.0; n];
     }
-    knots.extend(std::iter::repeat_n(1.0, degree + 1));
-    KnotVector::from(knots)
+    let total = cum[n - 1] - cum[0];
+    if !(total.is_finite() && total > 1.0e-15) {
+        return (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+    }
+    let mut params: Vec<f64> = cum.iter().map(|&c| (c - cum[0]) / total).collect();
+    params[0] = 0.0;
+    params[n - 1] = 1.0;
+    // Enforce strict monotonicity so Piegl-Tiller knot averaging stays valid.
+    for i in 1..(n - 1) {
+        let lo = params[i - 1] + 1.0e-12;
+        let hi = 1.0 - (n - 1 - i) as f64 * 1.0e-12;
+        if params[i] < lo {
+            params[i] = lo.min(hi);
+        }
+    }
+    params
+}
+
+/// Builds a clamped cubic (or lower-degree when `pts.len() < 4`) B-spline curve
+/// interpolating `pts` at the exact caller-supplied parameter values `params`.
+fn interpolate_curve_with_params(
+    pts: &[Point3],
+    params: &[f64],
+    degree_cap: usize,
+) -> Result<BsplineCurve<Point3>, ModelingError> {
+    let n = pts.len();
+    if n < 2 || params.len() != n {
+        return Err(ModelingError::DegenerateProfile);
+    }
+    if degree_cap <= 1 || n == 2 {
+        let mut knots = Vec::with_capacity(n + 2);
+        knots.push(0.0);
+        knots.extend_from_slice(params);
+        knots.push(1.0);
+        let kv = KnotVector::try_from(knots)
+            .map_err(|e| ModelingError::InvalidTopology(e.to_string()))?;
+        return BsplineCurve::try_new(kv, pts.to_vec())
+            .map_err(|e| ModelingError::InvalidTopology(e.to_string()));
+    }
+    let p = degree_cap.min(3).min(n - 1);
+    let m = n - 1;
+    let mut knots = Vec::with_capacity(n + p + 1);
+    knots.extend(std::iter::repeat_n(0.0, p + 1));
+    for j in 1..=(m - p) {
+        let avg = params[j..(j + p)].iter().sum::<f64>() / (p as f64);
+        knots.push(avg);
+    }
+    knots.extend(std::iter::repeat_n(1.0, p + 1));
+    let kv =
+        KnotVector::try_from(knots).map_err(|e| ModelingError::InvalidTopology(e.to_string()))?;
+    let param_pts: Vec<(f64, Point3)> = params.iter().copied().zip(pts.iter().copied()).collect();
+    BsplineCurve::try_interpolate(kv, param_pts)
+        .map_err(|e| ModelingError::InvalidTopology(e.to_string()))
 }
 
 /// Builds an interpolating `BsplineSurface<Point3>` through a grid of data points
-/// `grid[u][v]` using chord-length cubic B-spline interpolation along both `u` and `v`.
-fn build_swept_bspline_surface(
-    grid: Vec<Vec<Point3>>,
+/// `grid[u][v]` using ONE shared `u_params` across all rows and ONE shared
+/// `v_params` across all columns.
+///
+/// INVARIANT (WHY): Sharing one `v_params` across every column and one
+/// `u_params` across every row guarantees that the clamped B-spline surface's
+/// `u = 0`, `u = 1`, `v = 0`, and `v = 1` boundary isocurves are bit-for-bit
+/// identical to `lon_edges[k]`, `lon_edges[kn]`, `e_start`, and `e_end`,
+/// preventing `is_geometric_consistent()` failures on curved helical sweeps.
+/// Guarded by `stage2g_2b_helix_sweep_general::helix_sweep_chain_d_and_multiparam_matrix`.
+fn build_swept_bspline_surface_shared(
+    grid: &[Vec<Point3>],
+    u_params: &[f64],
+    v_params: &[f64],
     u_degree_cap: usize,
     v_degree_cap: usize,
 ) -> Result<BsplineSurface<Point3>, ModelingError> {
     let nu = grid.len();
     let nv = grid.first().map(Vec::len).unwrap_or(0);
-    if nu < 2 || nv < 2 {
+    if nu < 2 || nv < 2 || u_params.len() != nu || v_params.len() != nv {
         return Err(ModelingError::DegenerateProfile);
     }
 
-    // Pass 1: interpolate each column `u = const` along `v`.
+    // Pass 1: interpolate every column `u = const` along `v` with the shared `v_params`.
     let mut v_knot: Option<KnotVector> = None;
     let mut col_ctrl: Vec<Vec<Point3>> = Vec::with_capacity(nu);
-    if v_degree_cap >= 3 && nv >= 4 {
-        for col in &grid {
-            let bs = interpolate_points_cubic(col)?;
-            if v_knot.is_none() {
-                v_knot = Some(bs.knot_vector().clone());
-            }
-            col_ctrl.push(bs.control_points().clone());
+    for col in grid {
+        let bs = interpolate_curve_with_params(col, v_params, v_degree_cap)?;
+        if v_knot.is_none() {
+            v_knot = Some(bs.knot_vector().clone());
         }
-    } else {
-        let v_deg = v_degree_cap.min(nv - 1).max(1);
-        v_knot = Some(clamped_uniform_knots(nv, v_deg));
-        col_ctrl = grid;
+        col_ctrl.push(bs.control_points().clone());
     }
 
-    // Pass 2: interpolate each row `v = const` along `u`.
-    let u_knot: KnotVector;
-    let final_ctrl: Vec<Vec<Point3>>;
-    if u_degree_cap >= 3 && nu >= 4 {
-        let mut row_ctrl: Vec<Vec<Point3>> = vec![Vec::with_capacity(nv); nu];
-        let mut saved_uk: Option<KnotVector> = None;
-        for j in 0..nv {
-            let row: Vec<Point3> = col_ctrl.iter().map(|col| col[j]).collect();
-            let bs = interpolate_points_cubic(&row)?;
-            if saved_uk.is_none() {
-                saved_uk = Some(bs.knot_vector().clone());
-            }
-            for (i, &p) in bs.control_points().iter().enumerate() {
-                row_ctrl[i].push(p);
-            }
+    // Pass 2: interpolate every row `v = const` along `u` with the shared `u_params`.
+    let mut u_knot: Option<KnotVector> = None;
+    let mut row_ctrl: Vec<Vec<Point3>> = vec![Vec::with_capacity(nv); nu];
+    for j in 0..nv {
+        let row: Vec<Point3> = col_ctrl.iter().map(|col| col[j]).collect();
+        let bs = interpolate_curve_with_params(&row, u_params, u_degree_cap)?;
+        if u_knot.is_none() {
+            u_knot = Some(bs.knot_vector().clone());
         }
-        u_knot = saved_uk.unwrap_or_else(|| clamped_uniform_knots(nu, u_degree_cap.min(nu - 1)));
-        final_ctrl = row_ctrl;
-    } else {
-        let u_deg = u_degree_cap.min(nu - 1).max(1);
-        u_knot = clamped_uniform_knots(nu, u_deg);
-        final_ctrl = col_ctrl;
+        for (i, &p) in bs.control_points().iter().enumerate() {
+            row_ctrl[i].push(p);
+        }
     }
 
-    let vk = v_knot.unwrap_or_else(|| clamped_uniform_knots(nv, v_degree_cap.min(nv - 1)));
-    BsplineSurface::try_new((u_knot, vk), final_ctrl)
+    let uk = u_knot.ok_or(ModelingError::DegenerateProfile)?;
+    let vk = v_knot.ok_or(ModelingError::DegeneratePath)?;
+    BsplineSurface::try_new((uk, vk), row_ctrl)
         .map_err(|e| ModelingError::InvalidTopology(e.to_string()))
 }
 
-/// Extracts a boundary curve interpolating `pts` as a `Curve`.
-fn bspline_curve_from_points(pts: Vec<Point3>, degree_cap: usize) -> Result<Curve, ModelingError> {
-    if pts.len() < 2 {
-        return Err(ModelingError::DegenerateProfile);
+/// Builds a [`CanonicalFrame`] normalizing the swept path and profile into
+/// unit-scale local coordinates (`[-1, 1]^3`) with local `+Z` aligned to the
+/// path's principal axis (end-to-start displacement or initial tangent).
+fn build_sweep_canonical_frame(
+    points: &[Point3],
+    tangents: &[Vector3],
+    profile: &Wire,
+) -> Option<CanonicalFrame> {
+    let mut min_pt = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut max_pt = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut extend = |p: Point3| {
+        min_pt.x = min_pt.x.min(p.x);
+        min_pt.y = min_pt.y.min(p.y);
+        min_pt.z = min_pt.z.min(p.z);
+        max_pt.x = max_pt.x.max(p.x);
+        max_pt.y = max_pt.y.max(p.y);
+        max_pt.z = max_pt.z.max(p.z);
+    };
+    for &p in points {
+        extend(p);
     }
-    if degree_cap >= 3 && pts.len() >= 4 {
-        let curve = interpolate_points_cubic(&pts)?;
-        return Ok(Curve::BsplineCurve(curve));
+    for edge in profile.edge_iter() {
+        let c = edge.oriented_curve();
+        let (t0, t1) = c.range_tuple();
+        for frac in [0.0, 0.5, 1.0] {
+            extend(c.evaluate(t0 + (t1 - t0) * frac));
+        }
     }
-    let deg = degree_cap.min(pts.len() - 1).max(1);
-    let kv = clamped_uniform_knots(pts.len(), deg);
-    let curve = BsplineCurve::try_new(kv, pts)
-        .map_err(|e| ModelingError::InvalidTopology(e.to_string()))?;
-    Ok(Curve::BsplineCurve(curve))
+    if !(min_pt.x.is_finite() && max_pt.x.is_finite()) {
+        return None;
+    }
+    let half = (max_pt - min_pt) * 0.5;
+    let scale = [half.x, half.y, half.z]
+        .into_iter()
+        .max_by(f64::total_cmp)?
+        .max(1.0e-12);
+    let origin = min_pt + half;
+    let span = points[points.len() - 1] - points[0];
+    let axis = if span.magnitude() > 1.0e-9 * scale {
+        span
+    } else {
+        tangents[0]
+    };
+    CanonicalFrame::from_axis_origin(origin, axis, scale)
+        .or_else(|| CanonicalFrame::from_bbox(min_pt, max_pt))
 }
 
 /// Sweeps a `profile` wire along a general 3D `path` wire using Double-Reflection RMF.
@@ -150,7 +256,12 @@ pub(crate) fn sweep_general_rmf(
     options: SweepOptions,
 ) -> Result<Solid, ModelingError> {
     let n_edges = path.len().max(1);
-    let div_per_edge = (options.divisions / n_edges).max(16);
+    let turn_angle = estimate_path_turning_angle(path);
+    // Guarantee at least 16 stations per full turn (2*pi) so multi-turn helices
+    // keep accurate RMF frames and reliable `search_parameter` convergence.
+    let curvature_min = ((turn_angle / (std::f64::consts::PI / 8.0)).ceil() as usize).max(16);
+    let total_divs = options.divisions.max(curvature_min);
+    let div_per_edge = total_divs.div_ceil(n_edges).max(16);
     let (points, tangents, arc_lengths) = sample_path_wire(path, div_per_edge)?;
     sweep_from_samples(profile, &points, &tangents, &arc_lengths, options)
 }
@@ -188,21 +299,54 @@ fn sweep_from_samples(
     arc_lengths: &[f64],
     options: SweepOptions,
 ) -> Result<Solid, ModelingError> {
-    let (profile_centroid, profile_normal) = profile_plane_frame(profile)?;
+    let (profile_centroid_world, profile_normal_world) = profile_plane_frame(profile)?;
     let total_len = *arc_lengths.last().unwrap_or(&1.0);
     let first_edge = profile
         .edge_iter()
         .next()
         .ok_or(ModelingError::EmptyProfile)?;
-    let t0 = tangents[0].normalize();
+
+    // INVARIANT (WHY): Normalizing the path and profile into a right-handed
+    // `CanonicalFrame` removes translation/rotation/scale conditioning bias
+    // before RMF propagation and cubic B-spline interpolation; affine invariance
+    // of B-spline bases guarantees exact world-space boundary consistency when
+    // control points map back via `to_world_point`. Guarded by
+    // `stage2g_2b_helix_sweep_general::helix_sweep_se3_and_multiscale_matrix`.
+    let canonical = build_sweep_canonical_frame(points, tangents, profile)
+        .ok_or(ModelingError::DegeneratePath)?;
+    let local_points: Vec<Point3> = points
+        .iter()
+        .map(|&p| canonical.to_local_point(p).0)
+        .collect();
+    let local_tangents: Vec<Vector3> = tangents
+        .iter()
+        .map(|&t| canonical.to_local_vec(t).0)
+        .collect();
+    let profile_centroid = canonical.to_local_point(profile_centroid_world).0;
+    let profile_normal = canonical.to_local_vec(profile_normal_world).0.normalize();
+
+    let t0 = local_tangents[0].normalize();
     let hint = {
-        let d = first_edge.front().point() - profile_centroid;
+        let d = canonical.to_local_point(first_edge.front().point()).0 - profile_centroid;
         let proj = d - t0 * d.dot(t0);
         (proj.magnitude() > 1.0e-9).then(|| proj.normalize())
     };
 
-    let base_frames = compute_double_reflection_frames(points, tangents, hint)?;
+    let base_frames = compute_double_reflection_frames(&local_points, &local_tangents, hint)?;
     let n_stations = base_frames.len();
+    // INVARIANT (WHY): Centripetal parameterization (`ds^0.5`, Lee 1989) shared
+    // across all longitudinal edges and surface columns avoids endpoint overshoot
+    // on clamped cubic B-spline paths (keeping exact volume `< 1e-6`) while
+    // keeping every boundary isocurve identical to its topological edge.
+    // Guarded by `stage2c_sweep_loft_swept::sweep_pipe_along_helix_exact_volume`
+    // and `stage2g_2b_helix_sweep_general::helix_sweep_chain_d_and_multiparam_matrix`.
+    let mut cent = Vec::with_capacity(n_stations);
+    cent.push(0.0_f64);
+    for w in arc_lengths.windows(2) {
+        let prev = cent[cent.len() - 1];
+        cent.push(prev + (w[1] - w[0]).max(0.0).sqrt());
+    }
+    let v_params = normalized_params_from_cumulative(&cent);
 
     // Apply linear twist and scale along normalized arc length.
     let frames: Vec<(RmfFrame, f64)> = base_frames
@@ -216,7 +360,7 @@ fn sweep_from_samples(
         })
         .collect();
 
-    // Ensure profile orientation aligns with the start tangent.
+    // Ensure profile orientation aligns with the start tangent so `du x dv` points outward.
     let edge_list: Vec<Edge> = if profile_normal.dot(t0) < 0.0 {
         profile.edge_iter().rev().map(Edge::inverse).collect()
     } else {
@@ -226,66 +370,106 @@ fn sweep_from_samples(
     let n_prof = edge_list.len();
     let first_frame = frames[0].0;
 
-    // Sample each profile edge into local `(x, y)` coordinates.
-    let profile_edge_samples: Vec<Vec<(f64, f64)>> = edge_list
+    // Sample each profile edge into local `(x, y)` coordinates and compute its shared `u_params`.
+    let profile_edge_samples: Vec<ProfileEdgeSample> = edge_list
         .iter()
         .map(|edge| {
             let curve = edge.oriented_curve();
             let (ct0, ct1) = curve.range_tuple();
             let u_steps = if matches!(curve, Curve::Line(_)) {
-                2
+                1
             } else {
                 24
             };
-            (0..=u_steps)
+            let samples: Vec<(f64, f64)> = (0..=u_steps)
                 .map(|j| {
                     let t = ct0 + (ct1 - ct0) * (j as f64 / u_steps as f64);
-                    let p = curve.evaluate(t);
+                    let p = canonical.to_local_point(curve.evaluate(t)).0;
                     let (x, y, _) = first_frame.world_to_local(p);
                     (x, y)
                 })
-                .collect()
+                .collect();
+            let mut cum = Vec::with_capacity(samples.len());
+            cum.push(0.0);
+            for w in samples.windows(2) {
+                let prev = cum[cum.len() - 1];
+                cum.push(prev + (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1));
+            }
+            let u_params = normalized_params_from_cumulative(&cum);
+            (samples, u_params)
         })
         .collect();
 
-    // Construct shared start and end ring vertices.
+    let to_world_curve = |local_curve: BsplineCurve<Point3>| -> Result<Curve, ModelingError> {
+        let kv = local_curve.knot_vector().clone();
+        let world_cps: Vec<Point3> = local_curve
+            .control_points()
+            .iter()
+            .map(|&p| canonical.to_world_point(LocalPoint(p)))
+            .collect();
+        let world_bs = BsplineCurve::try_new(kv, world_cps)
+            .map_err(|e| ModelingError::InvalidTopology(e.to_string()))?;
+        Ok(Curve::BsplineCurve(world_bs))
+    };
+
+    let to_world_surface =
+        |local_surf: BsplineSurface<Point3>| -> Result<BsplineSurface<Point3>, ModelingError> {
+            let (uk, vk) = local_surf.knot_vectors().clone();
+            let world_cps: Vec<Vec<Point3>> = local_surf
+                .control_points()
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&p| canonical.to_world_point(LocalPoint(p)))
+                        .collect()
+                })
+                .collect();
+            BsplineSurface::try_new((uk, vk), world_cps)
+                .map_err(|e| ModelingError::InvalidTopology(e.to_string()))
+        };
+
+    // Construct shared start and end ring vertices in world space.
     let start_verts: Vec<Vertex> = (0..n_prof)
         .map(|k| {
-            let (x, y) = profile_edge_samples[k][0];
-            Vertex::new(frames[0].0.local_to_world(x * frames[0].1, y * frames[0].1))
+            let (x, y) = profile_edge_samples[k].0[0];
+            let local_p = frames[0].0.local_to_world(x * frames[0].1, y * frames[0].1);
+            Vertex::new(canonical.to_world_point(LocalPoint(local_p)))
         })
         .collect();
     let end_frame = frames[n_stations - 1];
     let end_verts: Vec<Vertex> = (0..n_prof)
         .map(|k| {
-            let (x, y) = profile_edge_samples[k][0];
-            Vertex::new(end_frame.0.local_to_world(x * end_frame.1, y * end_frame.1))
+            let (x, y) = profile_edge_samples[k].0[0];
+            let local_p = end_frame.0.local_to_world(x * end_frame.1, y * end_frame.1);
+            Vertex::new(canonical.to_world_point(LocalPoint(local_p)))
         })
         .collect();
 
-    // Build shared longitudinal curves along each profile vertex.
+    let v_deg = 3.min(n_stations - 1);
+
+    // Build shared longitudinal curves along each profile vertex using the shared `v_params`.
     let lon_edges: Vec<Edge> = (0..n_prof)
         .map(|k| {
-            let (x, y) = profile_edge_samples[k][0];
+            let (x, y) = profile_edge_samples[k].0[0];
             let pts: Vec<Point3> = frames
                 .iter()
                 .map(|(f, s)| f.local_to_world(x * *s, y * *s))
                 .collect();
-            let curve = bspline_curve_from_points(pts, 3)?;
+            let local_curve = interpolate_curve_with_params(&pts, &v_params, v_deg)?;
+            let curve = to_world_curve(local_curve)?;
             Ok(Edge::new_unchecked(&start_verts[k], &end_verts[k], curve))
         })
         .collect::<Result<Vec<_>, ModelingError>>()?;
 
-    // Build side faces and shared start/end boundary edges.
+    // Build side faces and shared start/end boundary edges with matching knots.
     let mut start_edges = Vec::with_capacity(n_prof);
     let mut end_edges = Vec::with_capacity(n_prof);
     let mut shell = Shell::new();
 
     for k in 0..n_prof {
         let kn = (k + 1) % n_prof;
-        let samples_uv = &profile_edge_samples[k];
-        let u_deg = if samples_uv.len() <= 3 { 1 } else { 3 };
-        let v_deg = 3.min(n_stations - 1);
+        let (samples_uv, u_params) = &profile_edge_samples[k];
+        let u_deg = if samples_uv.len() <= 2 { 1 } else { 3 };
 
         let grid: Vec<Vec<Point3>> = samples_uv
             .iter()
@@ -297,19 +481,21 @@ fn sweep_from_samples(
             })
             .collect();
 
-        let surf = build_swept_bspline_surface(grid.clone(), u_deg, v_deg)?;
+        let local_surf =
+            build_swept_bspline_surface_shared(&grid, u_params, &v_params, u_deg, v_deg)?;
+        let surf = to_world_surface(local_surf)?;
 
         let start_pts: Vec<Point3> = grid.iter().map(|col| col[0]).collect();
         let end_pts: Vec<Point3> = grid.iter().map(|col| col[n_stations - 1]).collect();
         let e_start = Edge::new_unchecked(
             &start_verts[k],
             &start_verts[kn],
-            bspline_curve_from_points(start_pts, u_deg)?,
+            to_world_curve(interpolate_curve_with_params(&start_pts, u_params, u_deg)?)?,
         );
         let e_end = Edge::new_unchecked(
             &end_verts[k],
             &end_verts[kn],
-            bspline_curve_from_points(end_pts, u_deg)?,
+            to_world_curve(interpolate_curve_with_params(&end_pts, u_params, u_deg)?)?,
         );
 
         let wire = Wire::from(vec![

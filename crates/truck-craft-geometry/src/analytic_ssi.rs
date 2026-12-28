@@ -12,6 +12,7 @@
 //! clip them against their face domains.
 
 use crate::prelude::*;
+use crate::spine::{BudgetError, CanonicalFrame, ComputeBudget, LocalPoint, try_reserve_budgeted};
 use std::f64::consts::{PI, TAU};
 
 const SAMPLE_COUNT: usize = 256;
@@ -1043,12 +1044,22 @@ fn plane_cone(plane: Plane, cone: Cone) -> AnalyticIntersection {
             knots.push((end, evaluate(end).unwrap_or(Point3::origin())));
         }
         let mut points = Vec::new();
+        let mut budget = ComputeBudget::new(16_384, 65_536, 20, 16 * 1024 * 1024);
         if let Some((_, first)) = knots.first().copied() {
             points.push(first);
             for pair in knots.windows(2) {
                 let (a, pa) = pair[0];
                 let (b, pb) = pair[1];
-                refine_sagitta_interval(&evaluate, a, pa, b, pb, sag_tolerance, 0, &mut points);
+                let _ = refine_sagitta_interval(
+                    &evaluate,
+                    a,
+                    pa,
+                    b,
+                    pb,
+                    sag_tolerance,
+                    &mut budget,
+                    &mut points,
+                );
                 points.push(pb);
             }
         }
@@ -1095,6 +1106,11 @@ fn bisect_valid_angle(
 
 // WHAT: Recursively bisect a parameter interval until chord sagitta is bounded.
 // WHY: Shared adaptive sampling helper for sampled analytic intersection runs.
+// INVARIANT (WHY): Recursion depth, step count, and output buffer growth are
+// bounded by `ComputeBudget` / `BudgetGuard` / `try_reserve_budgeted` so
+// degenerate near-asymptote conics or toric sections cannot overflow the
+// 8 MiB stack or blow up RAM. Guarded by
+// `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
 #[allow(clippy::too_many_arguments)]
 fn refine_sagitta_interval(
     evaluate: &impl Fn(f64) -> Option<Point3>,
@@ -1103,16 +1119,17 @@ fn refine_sagitta_interval(
     b: f64,
     pb: Point3,
     tolerance: f64,
-    depth: usize,
+    budget: &mut ComputeBudget,
     out: &mut Vec<Point3>,
-) {
-    const MAX_DEPTH: usize = 20;
-    if depth >= MAX_DEPTH || b - a <= 1.0e-14 {
-        return;
+) -> std::result::Result<(), BudgetError> {
+    let mut depth_guard = budget.enter_depth()?;
+    depth_guard.charge_step()?;
+    if b - a <= 1.0e-14 {
+        return Ok(());
     }
     let middle = 0.5 * (a + b);
     let Some(pm) = evaluate(middle) else {
-        return;
+        return Ok(());
     };
     let ab = pb - pa;
     let length2 = ab.magnitude2();
@@ -1122,46 +1139,103 @@ fn refine_sagitta_interval(
         0.0
     };
     if (pm - (pa + ab * t)).magnitude() <= tolerance {
-        return;
+        return Ok(());
     }
-    refine_sagitta_interval(evaluate, a, pa, middle, pm, tolerance, depth + 1, out);
+    refine_sagitta_interval(
+        evaluate,
+        a,
+        pa,
+        middle,
+        pm,
+        tolerance,
+        &mut depth_guard,
+        out,
+    )?;
+    try_reserve_budgeted(out, 1, &mut depth_guard)?;
     out.push(pm);
-    refine_sagitta_interval(evaluate, middle, pm, b, pb, tolerance, depth + 1, out);
+    refine_sagitta_interval(
+        evaluate,
+        middle,
+        pm,
+        b,
+        pb,
+        tolerance,
+        &mut depth_guard,
+        out,
+    )
 }
 
-// WHAT: Closed-form plane/torus branches when the plane is parallel or
-// perpendicular to the torus axis.
-// WHY: General oblique or offset plane/torus quartics are not solved by this
-// analytic table and return empty.
+fn bisect_scalar_root(f: &impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
+    let mut f_lo = f(lo);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        let f_mid = f(mid);
+        if f_mid == 0.0 {
+            return mid;
+        }
+        if (f_lo <= 0.0 && f_mid <= 0.0) || (f_lo >= 0.0 && f_mid >= 0.0) {
+            lo = mid;
+            f_lo = f_mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+// WHAT: Closed-form SE(3)-invariant plane/torus intersection in the torus's
+// `CanonicalFrame` for horizontal, meridian, offset-vertical, and general
+// oblique planes.
+// WHY: Evaluating `cos(theta)` explicitly as a function of minor angle `phi`
+// avoids 4D NURBS subdivision and guarantees identical branches and bounded
+// memory under any 3D rotation, translation, or uniform scale.
+// INVARIANT (WHY): Solving plane/torus in `CanonicalFrame` with scale
+// `major + minor` keeps tolerances scale-invariant and eliminates the
+// 2087 MiB rotated-torus fallback blowup. Guarded by
+// `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
 fn plane_torus(plane: Plane, torus: Torus) -> AnalyticIntersection {
-    let normal = plane.normal();
-    let axis = torus.axis();
     let center = torus.center();
     let major = torus.major_radius();
     let minor = torus.minor_radius();
-    let tolerance = FIT_TOLERANCE
-        * (1.0 + major + minor + center.to_vec().magnitude() + plane.origin().to_vec().magnitude());
-    let axial_alignment = normal.dot(axis);
-    if axial_alignment.abs() >= 1.0 - 1.0e-9 {
-        let axial = axis.dot(plane.origin() - center);
-        let offset2 = minor * minor - axial * axial;
-        let tolerance2 = tolerance * (minor + axial.abs() + 1.0);
-        if offset2 < -tolerance2 {
+    let scale = major + minor;
+    let Some(frame) = CanonicalFrame::from_axis_origin(center, torus.axis(), scale) else {
+        return AnalyticIntersection::default();
+    };
+    let e_z = frame.axis_z();
+    let normal_raw = plane.normal();
+    let normal_len = normal_raw.magnitude();
+    if !(normal_len.is_finite() && normal_len > 1.0e-15) {
+        return AnalyticIntersection::default();
+    }
+    let normal = normal_raw / normal_len;
+    let r_maj = major * frame.inv_scale();
+    let r_min = minor * frame.inv_scale();
+    let d_loc = normal.dot(plane.origin() - center) * frame.inv_scale();
+    let n_z = normal.dot(e_z);
+    let n_xy_vec = normal - e_z * n_z;
+    let n_xy = n_xy_vec.magnitude();
+    let tol = FIT_TOLERANCE;
+
+    // Horizontal plane perpendicular to torus axis.
+    if n_xy <= 1.0e-9 {
+        let axial = if n_z >= 0.0 { d_loc } else { -d_loc };
+        let offset2 = r_min * r_min - axial * axial;
+        let tol2 = tol * (r_min + axial.abs() + 1.0);
+        if offset2 < -tol2 {
             return AnalyticIntersection::default();
         }
-        let base = center + axis * axial;
-        let (u, v) = orthonormal_basis(axis);
-        if offset2 <= tolerance2 {
+        let base = frame.to_world_point(LocalPoint(Point3::new(0.0, 0.0, axial)));
+        let (u, v) = (frame.axis_x(), frame.axis_y());
+        if offset2 <= tol2 {
             return AnalyticIntersection {
                 branches: vec![circle_points(base, u, v, major)],
                 singular_points: Vec::new(),
             };
         }
-        let offset = offset2.sqrt();
-        let radii = [major + offset, major - offset]
+        let offset = offset2.sqrt() * scale;
+        let branches = [major + offset, major - offset]
             .into_iter()
-            .filter(|radius| *radius > tolerance);
-        let branches = radii
+            .filter(|radius| *radius > tol * scale)
             .map(|radius| circle_points(base, u, v, radius))
             .collect();
         return AnalyticIntersection {
@@ -1169,24 +1243,262 @@ fn plane_torus(plane: Plane, torus: Torus) -> AnalyticIntersection {
             singular_points: Vec::new(),
         };
     }
-    if axial_alignment.abs() <= 1.0e-9 {
-        let horizontal = axis.cross(normal);
-        let offset = normal.dot(plane.origin() - center);
-        if offset.abs() <= tolerance && horizontal.magnitude() > 1.0e-12 {
-            let horizontal = horizontal.normalize();
-            let positive = center + horizontal * major;
-            let negative = center - horizontal * major;
-            return AnalyticIntersection {
-                branches: vec![
-                    circle_points(positive, horizontal, axis, minor),
-                    circle_points(negative, horizontal, axis, minor),
-                ],
-                singular_points: Vec::new(),
-            };
-        }
+
+    // Provably disjoint half-space bound: max |n . (p - c)| on torus is n_xy * R + r.
+    if d_loc.abs() > n_xy * r_maj + r_min + tol * 10.0 {
         return AnalyticIntersection::default();
     }
-    AnalyticIntersection::default()
+
+    let e_x = n_xy_vec / n_xy;
+    let e_y = e_z.cross(e_x);
+
+    // Exact meridian plane passing through the torus axis.
+    if n_z.abs() <= 1.0e-9 && d_loc.abs() <= tol {
+        let positive = center + e_y * major;
+        let negative = center - e_y * major;
+        return AnalyticIntersection {
+            branches: vec![
+                circle_points(positive, e_y, e_z, minor),
+                circle_points(negative, e_y, e_z, minor),
+            ],
+            singular_points: Vec::new(),
+        };
+    }
+
+    // General vertical-offset or oblique plane:
+    // For each minor angle phi, z = r_min sin(phi), rho = r_maj + r_min cos(phi),
+    // x = (d_loc - n_z * z) / n_xy, and y^2 = f(phi) = rho^2 - x^2.
+    let eval_f = |phi: f64| -> (f64, f64, f64, f64, f64) {
+        let (sp, cp) = phi.sin_cos();
+        let z = r_min * sp;
+        let rho = r_maj + r_min * cp;
+        let x = (d_loc - n_z * z) / n_xy;
+        let f = rho * rho - x * x;
+        let drho = -r_min * sp;
+        let dx = -(n_z / n_xy) * r_min * cp;
+        let df = 2.0 * (rho * drho - x * dx);
+        (f, df, x, z, rho)
+    };
+    let eval_point = |phi: f64, y_sign: f64| -> Point3 {
+        let (f, _, x, z, _) = eval_f(phi);
+        let y = y_sign * f.max(0.0).sqrt();
+        center + (e_x * x + e_y * y + e_z * z) * scale
+    };
+
+    const SCAN_STEPS: usize = 512;
+    let step = TAU / SCAN_STEPS as f64;
+    let mut vals = Vec::with_capacity(SCAN_STEPS + 1);
+    for k in 0..=SCAN_STEPS {
+        let phi = step * k as f64;
+        let (f, df, _, _, rho) = eval_f(phi);
+        vals.push((phi, f, df, rho));
+    }
+
+    let tol_f = 1.0e-7;
+    let mut singular_points = Vec::new();
+    let mut pinches = Vec::new();
+    let mut roots = Vec::new();
+
+    for k in 0..SCAN_STEPS {
+        let (p0, f0, df0, _) = vals[k];
+        let (p1, f1, df1, _) = vals[k + 1];
+        if (df0 <= 0.0 && df1 >= 0.0) || (df0 >= 0.0 && df1 <= 0.0) {
+            let ext = bisect_scalar_root(&|phi| eval_f(phi).1, p0, p1);
+            let (f_ext, _, _, _, rho_ext) = eval_f(ext);
+            if rho_ext >= -tol && f_ext.abs() <= tol_f * 10.0 {
+                let d2f = (eval_f(ext + 1.0e-6).1 - eval_f(ext - 1.0e-6).1) / 2.0e-6;
+                let pt = eval_point(ext, 0.0);
+                singular_points.push(pt);
+                if d2f > 0.0 {
+                    pinches.push(ext.rem_euclid(TAU));
+                }
+            }
+        }
+        if (f0 < 0.0 && f1 > 0.0) || (f0 > 0.0 && f1 < 0.0) {
+            let root = bisect_scalar_root(&|phi| eval_f(phi).0, p0, p1);
+            roots.push(root.rem_euclid(TAU));
+        }
+    }
+
+    roots.sort_by(f64::total_cmp);
+    roots.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-9);
+    if roots.len() >= 2
+        && let (Some(&first), Some(&last)) = (roots.first(), roots.last())
+        && (TAU - last + first).abs() <= 1.0e-9
+    {
+        roots.pop();
+    }
+    pinches.sort_by(f64::total_cmp);
+    pinches.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-6);
+    if pinches.len() >= 2
+        && let (Some(&first), Some(&last)) = (pinches.first(), pinches.last())
+        && (TAU - last + first).abs() <= 1.0e-6
+    {
+        pinches.pop();
+    }
+    // Discard any sign-change root that actually coincides with a pinch crossing.
+    roots.retain(|r| {
+        pinches.iter().all(|p| {
+            let d = (*r - *p).abs().min(TAU - (*r - *p).abs());
+            d > 1.0e-5
+        })
+    });
+
+    let sag_tolerance = (1.0e-6 * scale).max(1.0e-12);
+    let mut budget = ComputeBudget::new(16_384, 65_536, 16, 16 * 1024 * 1024);
+    let mut branches = Vec::new();
+
+    if roots.is_empty() {
+        let max_f = vals
+            .iter()
+            .map(|&(_, f, _, rho)| if rho > 0.0 { f } else { f64::NEG_INFINITY })
+            .fold(f64::NEG_INFINITY, f64::max);
+        if max_f <= tol_f {
+            return AnalyticIntersection {
+                branches,
+                singular_points: unique_points(singular_points, tol * scale * 100.0),
+            };
+        }
+        let sample_arc =
+            |lo: f64, hi: f64, y_sign: f64, budget: &mut ComputeBudget| -> Vec<Point3> {
+                const SEGMENTS: usize = 64;
+                let eval_opt = |phi: f64| Some(eval_point(phi, y_sign));
+                let mut pts = Vec::with_capacity(SEGMENTS + 1);
+                let mut prev_phi = lo;
+                let mut prev_pt = eval_point(lo, y_sign);
+                pts.push(prev_pt);
+                for idx in 1..=SEGMENTS {
+                    let phi = lo + (hi - lo) * (idx as f64 / SEGMENTS as f64);
+                    let pt = eval_point(phi, y_sign);
+                    let _ = refine_sagitta_interval(
+                        &eval_opt,
+                        prev_phi,
+                        prev_pt,
+                        phi,
+                        pt,
+                        sag_tolerance,
+                        budget,
+                        &mut pts,
+                    );
+                    pts.push(pt);
+                    prev_phi = phi;
+                    prev_pt = pt;
+                }
+                pts
+            };
+        if pinches.is_empty() {
+            for y_sign in [1.0, -1.0] {
+                let mut pts = sample_arc(0.0, TAU, y_sign, &mut budget);
+                pts.pop();
+                branches.push(IntersectionBranch {
+                    points: pts,
+                    closed: true,
+                });
+            }
+        } else if pinches.len() == 1 {
+            let p0 = pinches[0];
+            let mut pts = sample_arc(p0, p0 + TAU, 1.0, &mut budget);
+            pts.pop();
+            let mut second = sample_arc(p0, p0 + TAU, -1.0, &mut budget);
+            second.pop();
+            pts.extend(second);
+            branches.push(IntersectionBranch {
+                points: pts,
+                closed: true,
+            });
+        } else {
+            let (p0, p1) = (pinches[0], pinches[1]);
+            for first_sign in [1.0, -1.0] {
+                let mut pts = sample_arc(p0, p1, first_sign, &mut budget);
+                pts.pop();
+                let mut second = sample_arc(p1, p0 + TAU, -first_sign, &mut budget);
+                second.pop();
+                pts.extend(second);
+                branches.push(IntersectionBranch {
+                    points: pts,
+                    closed: true,
+                });
+            }
+        }
+        return AnalyticIntersection {
+            branches,
+            singular_points: unique_points(singular_points, tol * scale * 100.0),
+        };
+    }
+
+    // Partition [0, TAU) by the sign-change roots and emit one closed oval
+    // per positive interval using Chebyshev spacing to regularize sqrt(phi - a).
+    let root_count = roots.len();
+    for idx in 0..root_count {
+        let a = roots[idx];
+        let b = if idx + 1 < root_count {
+            roots[idx + 1]
+        } else {
+            roots[0] + TAU
+        };
+        if b - a <= 1.0e-10 {
+            continue;
+        }
+        let mid = 0.5 * (a + b);
+        let (f_mid, _, _, _, rho_mid) = eval_f(mid);
+        if rho_mid <= 0.0 || f_mid <= tol_f {
+            continue;
+        }
+        let half = 0.5 * (b - a);
+        let eval_cheb_plus = |t: f64| -> Option<Point3> {
+            let phi = mid - half * (PI * t).cos();
+            Some(eval_point(phi, 1.0))
+        };
+        const CHEB_SEGMENTS: usize = 64;
+        let mut upper = Vec::with_capacity(CHEB_SEGMENTS + 1);
+        let mut prev_t = 0.0;
+        let mut prev_pt = eval_point(a, 0.0);
+        upper.push(prev_pt);
+        for step_idx in 1..=CHEB_SEGMENTS {
+            let t = step_idx as f64 / CHEB_SEGMENTS as f64;
+            let pt = if step_idx == CHEB_SEGMENTS {
+                eval_point(b, 0.0)
+            } else {
+                eval_point(mid - half * (PI * t).cos(), 1.0)
+            };
+            let _ = refine_sagitta_interval(
+                &eval_cheb_plus,
+                prev_t,
+                prev_pt,
+                t,
+                pt,
+                sag_tolerance,
+                &mut budget,
+                &mut upper,
+            );
+            upper.push(pt);
+            prev_t = t;
+            prev_pt = pt;
+        }
+        let mut loop_pts = Vec::with_capacity(upper.len() * 2);
+        loop_pts.extend(upper.iter().copied());
+        // Mirror interior points across the y = 0 symmetry plane in reverse order.
+        for &pt in upper
+            .iter()
+            .rev()
+            .skip(1)
+            .take(upper.len().saturating_sub(2))
+        {
+            let mirrored = pt - e_y * (2.0 * (pt - center).dot(e_y));
+            loop_pts.push(mirrored);
+        }
+        if loop_pts.len() >= 3 {
+            branches.push(IntersectionBranch {
+                points: loop_pts,
+                closed: true,
+            });
+        }
+    }
+
+    AnalyticIntersection {
+        branches,
+        singular_points: unique_points(singular_points, tol * scale * 100.0),
+    }
 }
 
 // WHAT: Coincident-apex cone pairs intersect in shared generator lines.

@@ -1,10 +1,14 @@
 //! Analytic surface identity extracted from generic surface carriers.
 
 use crate::prelude::*;
+use crate::spine::CanonicalFrame;
 
 const EXTRUSION_IDENTITY_TOLERANCE: f64 = 1.0e-8;
 const PLANE_IDENTITY_TOLERANCE: f64 = 1.0e-6;
 const SPHERICAL_REVOLUTION_TOLERANCE: f64 = 1.0e-7;
+const SE3_SCALE_TOLERANCE: f64 = 1.0e-6;
+const SE3_ORTHO_TOLERANCE: f64 = 1.0e-6;
+const MIN_ANALYTIC_SCALE: f64 = 1.0e-12;
 
 /// Parameter axis used by an analytic surface identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,7 +335,7 @@ impl TryIntoAnalyticSurfaceKind for Sphere {
     #[inline]
     fn try_into_analytic_surface_kind(&self) -> Option<AnalyticSurfaceKind> {
         let radius = self.radius();
-        (radius.is_finite() && radius > TOLERANCE).then(|| {
+        (radius.is_finite() && radius > MIN_ANALYTIC_SCALE).then(|| {
             AnalyticSurfaceKind::SphericalRevolution(SphericalRevolutionSurface {
                 center: self.center(),
                 radius,
@@ -350,8 +354,8 @@ impl TryIntoAnalyticSurfaceKind for Torus {
         let (large_radius, small_radius) = (self.large_radius(), self.small_radius());
         (large_radius.is_finite()
             && small_radius.is_finite()
-            && large_radius > TOLERANCE
-            && small_radius > TOLERANCE
+            && large_radius > MIN_ANALYTIC_SCALE
+            && small_radius > MIN_ANALYTIC_SCALE
             && small_radius - large_radius
                 <= SPHERICAL_REVOLUTION_TOLERANCE * (large_radius + small_radius))
             .then(|| {
@@ -519,140 +523,134 @@ fn transform_homogeneous_extrusion(
     extrusion
 }
 
+/// Extracts a right-handed [`CanonicalFrame`] `(origin, axis, scale)` and the
+/// unitized transformed meridian direction when `transform` acts as a rigid
+/// SE(3) motion composed with uniform isotropic scaling (or reflection).
+// INVARIANT (WHY): Measuring orthogonality on unitized transformed basis
+// vectors and checking relative scale agreement keeps `Processor<Torus|Sphere|
+// Cone|Cylinder, Matrix4>` recognition exact across arbitrary 3D rotations,
+// translations, and multiscale factors (`0.01x..100x`). Guarded by
+// `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
+fn extract_se3_analytic_frame(
+    origin: Point3,
+    axis: Vector3,
+    meridian_hint: Option<Vector3>,
+    transform: Matrix4,
+) -> Option<(CanonicalFrame, Vector3)> {
+    let source_frame = CanonicalFrame::from_axis_origin(origin, axis, 1.0)?;
+    let z0 = source_frame.axis_z();
+    let x0 = meridian_hint
+        .and_then(|hint| {
+            let perp = hint - z0 * hint.dot(z0);
+            let len = perp.magnitude();
+            (len.is_finite() && len > MIN_ANALYTIC_SCALE).then(|| perp / len)
+        })
+        .unwrap_or_else(|| source_frame.axis_x());
+    let y0 = z0.cross(x0);
+    let y0_len = y0.magnitude();
+    if !(y0_len.is_finite() && y0_len > MIN_ANALYTIC_SCALE) {
+        return None;
+    }
+    let y0 = y0 / y0_len;
+
+    let tx = transform.transform_vector(x0);
+    let ty = transform.transform_vector(y0);
+    let tz = transform.transform_vector(z0);
+    let sx = tx.magnitude();
+    let sy = ty.magnitude();
+    let sz = tz.magnitude();
+    if !(sx.is_finite()
+        && sy.is_finite()
+        && sz.is_finite()
+        && sx > MIN_ANALYTIC_SCALE
+        && sy > MIN_ANALYTIC_SCALE
+        && sz > MIN_ANALYTIC_SCALE)
+    {
+        return None;
+    }
+    if (sy - sx).abs() > SE3_SCALE_TOLERANCE * sx.max(sy)
+        || (sz - sx).abs() > SE3_SCALE_TOLERANCE * sx.max(sz)
+    {
+        return None;
+    }
+    let ux = tx / sx;
+    let uy = ty / sy;
+    let uz = tz / sz;
+    if ux.dot(uy).abs() > SE3_ORTHO_TOLERANCE
+        || ux.dot(uz).abs() > SE3_ORTHO_TOLERANCE
+        || uy.dot(uz).abs() > SE3_ORTHO_TOLERANCE
+    {
+        return None;
+    }
+    let scale = (sx + sy + sz) / 3.0;
+    let new_origin = transform.transform_point(origin);
+    let frame = CanonicalFrame::from_axis_origin(new_origin, uz, scale)?;
+    Some((frame, ux))
+}
+
 fn transform_spherical_revolution(
     sphere: SphericalRevolutionSurface,
     transform: Matrix4,
 ) -> Option<SphericalRevolutionSurface> {
-    let transverse = sphere.axis.cross(sphere.meridian_direction).normalize();
-    let axis = transform.transform_vector(sphere.axis);
-    let meridian = transform.transform_vector(sphere.meridian_direction);
-    let transverse = transform.transform_vector(transverse);
-    let meridian_scale = meridian.magnitude();
-    let transverse_scale = transverse.magnitude();
-    let axis_scale = axis.magnitude();
-    let scale_tolerance = SPHERICAL_REVOLUTION_TOLERANCE * meridian_scale.max(1.0);
-    (meridian_scale > SPHERICAL_REVOLUTION_TOLERANCE
-        && axis_scale > SPHERICAL_REVOLUTION_TOLERANCE
-        && (transverse_scale - meridian_scale).abs() <= scale_tolerance
-        && axis.dot(meridian).abs() <= scale_tolerance
-        && axis.dot(transverse).abs() <= scale_tolerance
-        && meridian.dot(transverse).abs() <= scale_tolerance)
-        .then(|| SphericalRevolutionSurface {
-            center: transform.transform_point(sphere.center),
-            radius: sphere.radius * meridian_scale,
-            axis: axis.normalize(),
-            meridian_direction: meridian.normalize(),
-            profile_range: sphere.profile_range,
-            revolution_range: sphere.revolution_range,
-        })
+    let (frame, meridian) = extract_se3_analytic_frame(
+        sphere.center,
+        sphere.axis,
+        Some(sphere.meridian_direction),
+        transform,
+    )?;
+    Some(SphericalRevolutionSurface {
+        center: frame.origin(),
+        radius: sphere.radius * frame.scale(),
+        axis: frame.axis_z(),
+        meridian_direction: meridian,
+        profile_range: sphere.profile_range,
+        revolution_range: sphere.revolution_range,
+    })
 }
 
 fn transform_toroidal_surface(
     torus: ToroidalSurface,
     transform: Matrix4,
 ) -> Option<ToroidalSurface> {
-    let transverse = torus.axis.cross(torus.meridian_direction).normalize();
-    let axis = transform.transform_vector(torus.axis);
-    let meridian = transform.transform_vector(torus.meridian_direction);
-    let transverse = transform.transform_vector(transverse);
-    let meridian_scale = meridian.magnitude();
-    let transverse_scale = transverse.magnitude();
-    let axis_scale = axis.magnitude();
-    let scale_tolerance = SPHERICAL_REVOLUTION_TOLERANCE * meridian_scale.max(1.0);
-    (meridian_scale > SPHERICAL_REVOLUTION_TOLERANCE
-        && axis_scale > SPHERICAL_REVOLUTION_TOLERANCE
-        && (transverse_scale - meridian_scale).abs() <= scale_tolerance
-        && axis.dot(meridian).abs() <= scale_tolerance
-        && axis.dot(transverse).abs() <= scale_tolerance
-        && meridian.dot(transverse).abs() <= scale_tolerance)
-        .then(|| ToroidalSurface {
-            center: transform.transform_point(torus.center),
-            axis: axis.normalize(),
-            meridian_direction: meridian.normalize(),
-            major_radius: torus.major_radius * meridian_scale,
-            minor_radius: torus.minor_radius * meridian_scale,
-        })
+    let (frame, meridian) = extract_se3_analytic_frame(
+        torus.center,
+        torus.axis,
+        Some(torus.meridian_direction),
+        transform,
+    )?;
+    Some(ToroidalSurface {
+        center: frame.origin(),
+        axis: frame.axis_z(),
+        meridian_direction: meridian,
+        major_radius: torus.major_radius * frame.scale(),
+        minor_radius: torus.minor_radius * frame.scale(),
+    })
 }
 
 fn transform_cylinder(cylinder: Cylinder, transform: Matrix4) -> Option<Cylinder> {
-    let axis = cylinder.axis();
-    let origin = transform.transform_point(cylinder.origin());
-    let axis_vector = transform.transform_vector(axis);
-    let axis_scale = axis_vector.magnitude();
-    if !(axis_scale.is_finite() && axis_scale > SPHERICAL_REVOLUTION_TOLERANCE) {
-        return None;
-    }
-    let helper = if axis.x.abs() < 0.9 {
-        Vector3::unit_x()
-    } else {
-        Vector3::unit_y()
-    };
-    let radial = axis.cross(helper).normalize();
-    let radial_transformed = transform.transform_vector(radial);
-    let radial_scale = radial_transformed.magnitude();
-    if !(radial_scale.is_finite() && radial_scale > SPHERICAL_REVOLUTION_TOLERANCE) {
-        return None;
-    }
-    let scale_tolerance = SPHERICAL_REVOLUTION_TOLERANCE * radial_scale.max(1.0);
-    if (radial_scale - axis_scale).abs() > scale_tolerance
-        || radial_transformed.dot(axis_vector).abs() > scale_tolerance * axis_scale
-    {
-        return None;
-    }
-    Cylinder::new(origin, axis_vector, cylinder.radius() * radial_scale)
+    let (frame, _) =
+        extract_se3_analytic_frame(cylinder.origin(), cylinder.axis(), None, transform)?;
+    Cylinder::new(
+        frame.origin(),
+        frame.axis_z(),
+        cylinder.radius() * frame.scale(),
+    )
 }
 
 fn transform_cone(cone: Cone, transform: Matrix4) -> Option<Cone> {
-    let axis = cone.axis();
-    let apex = transform.transform_point(cone.apex());
-    let axis_vector = transform.transform_vector(axis);
-    let axis_scale = axis_vector.magnitude();
-    if !(axis_scale.is_finite() && axis_scale > SPHERICAL_REVOLUTION_TOLERANCE) {
-        return None;
-    }
-    let helper = if axis.x.abs() < 0.9 {
-        Vector3::unit_x()
-    } else {
-        Vector3::unit_y()
-    };
-    let radial = axis.cross(helper).normalize();
-    let radial_transformed = transform.transform_vector(radial);
-    let radial_scale = radial_transformed.magnitude();
-    if !(radial_scale.is_finite() && radial_scale > SPHERICAL_REVOLUTION_TOLERANCE) {
-        return None;
-    }
-    let scale_tolerance = SPHERICAL_REVOLUTION_TOLERANCE * radial_scale.max(1.0);
-    if (radial_scale - axis_scale).abs() > scale_tolerance
-        || radial_transformed.dot(axis_vector).abs() > scale_tolerance * axis_scale
-    {
-        return None;
-    }
-    let mut transformed = Cone::new(apex, axis_vector, cone.half_angle())?;
+    let (frame, _) = extract_se3_analytic_frame(cone.apex(), cone.axis(), None, transform)?;
+    let mut transformed = Cone::new(frame.origin(), frame.axis_z(), cone.half_angle())?;
     if let Some((low, high)) = cone.height_range() {
-        transformed = transformed.with_height_range((low * axis_scale, high * axis_scale));
+        let scale = frame.scale();
+        transformed = transformed.with_height_range((low * scale, high * scale));
     }
     Some(transformed)
 }
 
 fn transform_sphere(sphere: Sphere, transform: Matrix4) -> Option<Sphere> {
-    let center = transform.transform_point(sphere.center());
-    let x = transform.transform_vector(Vector3::unit_x());
-    let y = transform.transform_vector(Vector3::unit_y());
-    let z = transform.transform_vector(Vector3::unit_z());
-    let scale = x.magnitude();
-    let scale_y = y.magnitude();
-    let scale_z = z.magnitude();
-    let tolerance = SPHERICAL_REVOLUTION_TOLERANCE * scale.max(1.0);
-    if !(scale.is_finite() && scale > SPHERICAL_REVOLUTION_TOLERANCE)
-        || (scale_y - scale).abs() > tolerance
-        || (scale_z - scale).abs() > tolerance
-        || x.dot(y).abs() > tolerance * scale
-        || x.dot(z).abs() > tolerance * scale
-        || y.dot(z).abs() > tolerance * scale
-    {
-        return None;
-    }
-    Some(Sphere::new(center, sphere.radius() * scale))
+    let (frame, _) =
+        extract_se3_analytic_frame(sphere.center(), Vector3::unit_z(), None, transform)?;
+    Some(Sphere::new(frame.origin(), sphere.radius() * frame.scale()))
 }
 
 fn transform_analytic_surface_kind(
@@ -680,30 +678,32 @@ fn transform_analytic_surface_kind(
             }
             Some(AnalyticSurfaceKind::HomogeneousExtrusion(extrusion))
         }
-        AnalyticSurfaceKind::SphericalRevolution(sphere) => orientation
-            .then(|| transform_spherical_revolution(sphere, transform))
-            .flatten()
-            .map(AnalyticSurfaceKind::SphericalRevolution),
-        AnalyticSurfaceKind::Toroidal(torus) => orientation
-            .then(|| transform_toroidal_surface(torus, transform))
-            .flatten()
-            .map(AnalyticSurfaceKind::Toroidal),
+        // INVARIANT (WHY): Surface orientation flips the evaluated normal via
+        // `Processor::normal` but does not alter the geometric carrier locus,
+        // so inverted `Processor<Sphere|Torus, Matrix4>` faces (such as
+        // Boolean difference operands) must retain their analytic identity.
+        // Guarded by
+        // `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
+        AnalyticSurfaceKind::SphericalRevolution(sphere) => {
+            transform_spherical_revolution(sphere, transform)
+                .map(AnalyticSurfaceKind::SphericalRevolution)
+        }
+        AnalyticSurfaceKind::Toroidal(torus) => {
+            transform_toroidal_surface(torus, transform).map(AnalyticSurfaceKind::Toroidal)
+        }
         AnalyticSurfaceKind::ConicalRevolution(cone) => {
-            let axis = transform.transform_vector(cone.axis);
-            let axis_scale = axis.magnitude();
-            (axis_scale.is_finite() && axis_scale > SPHERICAL_REVOLUTION_TOLERANCE).then(|| {
-                AnalyticSurfaceKind::ConicalRevolution(ConicalRevolutionSurface {
-                    apex: transform.transform_point(cone.apex),
-                    axis: axis / axis_scale,
+            let (frame, _) = extract_se3_analytic_frame(cone.apex, cone.axis, None, transform)?;
+            let scale = frame.scale();
+            Some(AnalyticSurfaceKind::ConicalRevolution(
+                ConicalRevolutionSurface {
+                    apex: frame.origin(),
+                    axis: frame.axis_z(),
                     half_angle: cone.half_angle,
-                    height_range: (
-                        cone.height_range.0 * axis_scale,
-                        cone.height_range.1 * axis_scale,
-                    ),
+                    height_range: (cone.height_range.0 * scale, cone.height_range.1 * scale),
                     profile_range: cone.profile_range,
                     revolution_range: cone.revolution_range,
-                })
-            })
+                },
+            ))
         }
     }
 }

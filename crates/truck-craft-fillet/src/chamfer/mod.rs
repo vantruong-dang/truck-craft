@@ -156,18 +156,22 @@ pub fn chamfer_shell(
         }
     }
 
-    // INVARIANT (WHY): A chamfer result must never leak open boundaries or
-    // non-manifold edges as a silent wrong shell; this mirrors the kernel-spine
-    // strict audit inside `truck-craft-fillet` without a circular dependency.
-    // Guarded by `stage2b_fillet_chamfer` and `stage2e_curved_fillet`.
+    // INVARIANT (WHY): A chamfer result must never leak open boundaries,
+    // non-manifold edges, or geometrically inconsistent curves as a silent
+    // wrong shell; this mirrors the kernel-spine strict audit inside
+    // `truck-craft-fillet` without a circular dependency.
+    // Guarded by `stage2b_fillet_chamfer`, `stage2e_curved_fillet`,
+    // `stage2g_2b_fillet_chamfer_roots::chamfer_cone_sphere_rim_matrix`, and
+    // `stage2g_a2_fillet_perf_and_seal::chained_and_twisted_fillet_seals_silent_wrong`.
     let (result_open, result_non_manifold) = shell_edge_incidence(shell);
     if result_non_manifold > 0
         || (result_open > 0 && (input_was_closed || result_open > input_open))
         || (input_was_closed && shell.shell_condition() != ShellCondition::Closed)
+        || !crate::types::shell_is_geometrically_consistent(shell)
     {
         *shell = original_shell;
         return Err(FilletError::GeometryFailed {
-            context: "chamfer produced an open or non-manifold shell",
+            context: "chamfer produced an open, non-manifold, or inconsistent shell",
         });
     }
     Ok(())

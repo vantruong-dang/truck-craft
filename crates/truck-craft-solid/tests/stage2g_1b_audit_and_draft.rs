@@ -406,6 +406,124 @@ fn conical_draft_se3_and_scale_invariance() {
     }
 }
 
+/// WHAT: Drafts finite cone frustums in both taper directions at four positive
+/// and negative draft angles across canonical, rotated/translated SE(3), and
+/// `0.01x`/`1x`/`100x` scaled placements.
+/// WHY: Drafting a conical face must set its absolute draft inclination from
+/// the pull direction, preserve finite-span apex validity, and reject only
+/// angles that collapse the cone inside the real face height.
+/// ROOT CAUSE: `draft_coaxial_face` added the draft angle to the cone's
+/// existing generator angle, so an already-tapered frustum over-tilted and
+/// falsely reported apex collapse inside its finite axial span.
+/// INVARIANT: Outer conical faces satisfy `r(z) = r_n - (z - z_n) tan(theta)`
+/// with a closed, watertight `(0,0,0)` mesh, `SI == 0`, and volume matching the
+/// closed frustum formula within `1e-6`; scales match `V(s)/s^3` within `1e-5`;
+/// angles collapsing the radius inside `[z_min, z_max]` return `InvalidParameter`.
+/// GENERALIZATION: GENERAL (two taper directions, both angle signs, arbitrary
+/// SE(3) placement and uniform scale).
+#[test]
+fn draft_cone_frustum_generalized_3axis() {
+    let height = 20.0_f64;
+    let z_neutral = 4.0_f64;
+    let neutral = neutral_plane_at(z_neutral);
+    let pull = Vector3::unit_z();
+    let tapers = [
+        ("narrowing_up", 7.0_f64, 5.0_f64),
+        ("widening_up", 5.0, 7.0),
+    ];
+    let angles_deg = [-6.0_f64, -2.0, 3.0, 8.0];
+    let radius_at = |bottom: f64, top: f64, degrees: f64, z_local: f64| -> f64 {
+        let neutral_radius = bottom + (top - bottom) * (z_neutral / height);
+        neutral_radius - z_local * (degrees * DEG).tan()
+    };
+    let expected_volume = |bottom: f64, top: f64, degrees: f64| -> f64 {
+        let r_bottom = radius_at(bottom, top, degrees, -z_neutral);
+        let r_top = radius_at(bottom, top, degrees, height - z_neutral);
+        PI * height / 3.0 * (r_bottom * r_bottom + r_bottom * r_top + r_top * r_top)
+    };
+
+    for &(taper_label, bottom, top) in &tapers {
+        let body = primitive::cone(Point3::origin(), Vector3::unit_z(), bottom, top, height);
+        let faces = non_planar_faces(&body);
+        assert_eq!(faces.len(), 1, "{taper_label}: expected one conical face");
+
+        let mut canonical_volumes = Vec::new();
+        for &degrees in &angles_deg {
+            let label = format!("{taper_label} canonical {degrees} deg");
+            let drafted = draft_faces(&body, &faces, pull, neutral, degrees * DEG)
+                .unwrap_or_else(|error| panic!("{label} failed: {error}"));
+            assert_clean_solid(&drafted, 0.02, &label);
+            let measured = drafted.triangulation(2.0e-6).to_polygon().volume();
+            let expected = expected_volume(bottom, top, degrees);
+            let residual = (measured - expected).abs() / expected.abs().max(1.0e-12);
+            assert!(
+                residual < 1.0e-6,
+                "{label}: volume {measured} vs analytic {expected}, residual {residual:e}"
+            );
+            canonical_volumes.push((degrees, drafted));
+        }
+
+        let over_limit = draft_faces(&body, &faces, pull, neutral, 30.0 * DEG);
+        assert!(
+            matches!(over_limit, Err(SolidError::InvalidParameter(_))),
+            "{taper_label}: angle collapsing finite apex must fail closed, got {over_limit:?}"
+        );
+
+        let matrix = se3_matrix();
+        let moved_body = builder::transformed(&body, matrix);
+        let moved_faces = non_planar_faces(&moved_body);
+        let moved_neutral = transform_plane(neutral, matrix);
+        let moved_pull = matrix.transform_vector(pull);
+        for (degrees, canonical) in &canonical_volumes {
+            let label = format!("{taper_label} SE(3) {degrees} deg");
+            let moved = draft_faces(
+                &moved_body,
+                &moved_faces,
+                moved_pull,
+                moved_neutral,
+                degrees * DEG,
+            )
+            .unwrap_or_else(|error| panic!("{label} failed: {error}"));
+            assert_clean_solid(&moved, 0.02, &label);
+            let canonical_fine = drafted_volume(canonical, 2.0e-4);
+            let moved_fine = drafted_volume(&moved, 2.0e-4);
+            let residual = (moved_fine - canonical_fine).abs() / canonical_fine.abs().max(1.0e-12);
+            assert!(
+                residual <= 1.0e-6,
+                "{label}: volume {moved_fine} vs canonical {canonical_fine}, residual {residual:e}"
+            );
+        }
+
+        for scale in [0.01_f64, 1.0, 100.0] {
+            let matrix = scale_matrix(scale);
+            let scaled_body = builder::transformed(&body, matrix);
+            let scaled_faces = non_planar_faces(&scaled_body);
+            let scaled_neutral = transform_plane(neutral, matrix);
+            for (degrees, canonical) in &canonical_volumes {
+                let label = format!("{taper_label} scale {scale} {degrees} deg");
+                let scaled = draft_faces(
+                    &scaled_body,
+                    &scaled_faces,
+                    pull,
+                    scaled_neutral,
+                    degrees * DEG,
+                )
+                .unwrap_or_else(|error| panic!("{label} failed: {error}"));
+                let poly = assert_clean_solid(&scaled, 0.02 * scale, &label);
+                let canonical_poly = welded_polygon(canonical, 0.02);
+                let normalized = poly.volume() / scale.powi(3);
+                let residual = (normalized - canonical_poly.volume()).abs()
+                    / canonical_poly.volume().abs().max(1.0e-12);
+                assert!(
+                    residual <= 1.0e-5,
+                    "{label}: V/s^3 {normalized} vs canonical {}, residual {residual:e}",
+                    canonical_poly.volume()
+                );
+            }
+        }
+    }
+}
+
 // WHY: Pull-parallel ruled spline faces must draft analytically for negative
 // and positive angles and reject an over-limit angle cleanly.
 // ROOT CAUSE: Spline/extruded drafting previously used world-space checks and

@@ -80,6 +80,35 @@ fn fillet_on_side(
         })?
     };
 
+    // INVARIANT (WHY): A fillet surface's outward normal along `u = 0` and
+    // `u = 1` must agree with `surface0` and `surface1` (positive dot product).
+    // When `flip_side = true` places the rolling ball on the wrong side of an
+    // outward-oriented shell, the resulting fillet face is inverted and causes
+    // massive positive volume jumps in chained fillets. Guarded by
+    // `stage2g_2b_fillet_chamfer_roots::chained_fillet_consistency_matrix`.
+    let ((u0_f, u1_f), (v0_f, v1_f)) = fillet_surface.range_tuple();
+    let vm_f = 0.5 * (v0_f + v1_f);
+    let p_c0 = fillet_surface.subs(u0_f, vm_f);
+    let n_f0 = fillet_surface.normal(u0_f, vm_f);
+    if let Some((su0, sv0)) = surface0.search_nearest_parameter(p_c0, None, 50) {
+        let n_s0 = surface0.normal(su0, sv0);
+        if n_f0.dot(n_s0) < 0.0 {
+            return Err(FilletError::GeometryFailed {
+                context: "fillet surface normal disagrees with face0",
+            });
+        }
+    }
+    let p_c1 = fillet_surface.subs(u1_f, vm_f);
+    let n_f1 = fillet_surface.normal(u1_f, vm_f);
+    if let Some((su1, sv1)) = surface1.search_nearest_parameter(p_c1, None, 50) {
+        let n_s1 = surface1.normal(su1, sv1);
+        if n_f1.dot(n_s1) < 0.0 {
+            return Err(FilletError::GeometryFailed {
+                context: "fillet surface normal disagrees with face1",
+            });
+        }
+    }
+
     let (new_face0, fillet_edge0) = {
         let bezier = fillet_surface.curve_v(0);
         cut_face_by_bezier(face0, bezier, filleted_edge_id).ok_or(FilletError::GeometryFailed {

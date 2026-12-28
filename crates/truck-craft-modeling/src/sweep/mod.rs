@@ -185,6 +185,11 @@ pub fn sweep_profile_along_path(
                 "swept solid shell is not closed",
             ));
         }
+        if !solid.is_geometric_consistent() {
+            return Err(ModelingError::InconsistentShell(
+                "swept solid is not geometrically consistent",
+            ));
+        }
     } else {
         return Err(ModelingError::InconsistentShell("swept solid has no shell"));
     }
