@@ -93,6 +93,7 @@ pub(crate) fn fillet_with_edge_consumption_internal(
     let input_was_closed = shell.shell_condition() == ShellCondition::Closed;
 
     // Try standard fillet first when all trims are strictly interior.
+    // Keep `allow_edge_consumption = false` to avoid mutual recursion with `fillet_edges`.
     let opts = options
         .map(|o| FilletOptions {
             radius: crate::params::RadiusSpec::Constant(radius),
@@ -100,6 +101,7 @@ pub(crate) fn fillet_with_edge_consumption_internal(
             profile: o.profile.clone(),
             allow_vertex_blends: o.allow_vertex_blends,
             allow_curve_approximation: o.allow_curve_approximation,
+            allow_edge_consumption: false,
         })
         .unwrap_or_else(|| FilletOptions::constant(radius));
 
@@ -208,12 +210,13 @@ pub(crate) fn fillet_with_edge_consumption_internal(
         )
     };
 
-    // Build exact rational quarter-cylinder fillet surface.
+    // Build exact rational quarter-cylinder fillet surface and orient its
+    // outward normal to agree with `n_consumed + n_kept`.
     let center_f = v_c0_f.point() - n_consumed * radius;
     let center_b = v_c0_b.point() - n_consumed * radius;
     let arc_f = quarter_arc_cps(center_f, radius, n_consumed, n_kept);
     let arc_b = quarter_arc_cps(center_b, radius, n_consumed, n_kept);
-    let fillet_surface = NurbsSurface::new(BsplineSurface::new(
+    let mut fillet_surface = NurbsSurface::new(BsplineSurface::new(
         (KnotVector::bezier_knot(1), KnotVector::bezier_knot(2)),
         vec![arc_f.clone(), arc_b.clone()],
     ));
@@ -257,13 +260,28 @@ pub(crate) fn fillet_with_edge_consumption_internal(
         context: "consumed fillet back arc",
     })?;
 
-    // Build oriented fillet face.
-    let fillet_wire = Wire::from(vec![
-        c0_edge.clone(),
-        end_b_edge.clone(),
-        c1_edge.inverse(),
-        end_f_edge.inverse(),
-    ]);
+    // INVARIANT (WHY): The quarter-cylinder normal `du x dv` flips sign with
+    // edge traversal direction. Aligning `fillet_surface` and its boundary loop
+    // with `n_consumed + n_kept` ensures outward orientation and manifold edge
+    // parity with the kept face and side faces. Guarded by
+    // `stage2g_2b_fillet_chamfer_roots::edge_consumption_short_edge_matrix`.
+    let outward_hint = n_consumed + n_kept;
+    let fillet_wire = if fillet_surface.normal(0.5, 0.5).dot(outward_hint) >= 0.0 {
+        Wire::from(vec![
+            c0_edge.clone(),
+            end_b_edge.clone(),
+            c1_edge.inverse(),
+            end_f_edge.inverse(),
+        ])
+    } else {
+        fillet_surface.invert();
+        Wire::from(vec![
+            end_f_edge.clone(),
+            c1_edge.clone(),
+            end_b_edge.inverse(),
+            c0_edge.inverse(),
+        ])
+    };
     let fillet_face = Face::try_new(vec![fillet_wire], fillet_surface).map_err(|_| {
         FilletError::GeometryFailed {
             context: "build edge-consumption fillet face",
@@ -283,15 +301,29 @@ pub(crate) fn fillet_with_edge_consumption_internal(
                 let mut edges: Vec<Edge> = boundary.edge_iter().cloned().collect();
                 for e in &mut edges {
                     if e.id() == edge_id {
-                        *e = orient_edge_matching(&c1_edge, e.front().id());
+                        *e = if e.front().id() == v_front.id() {
+                            c1_edge.clone()
+                        } else {
+                            c1_edge.inverse()
+                        };
                     } else if let Some((old_id, ref replacement)) = keep_front_edge
                         && e.id() == old_id
                     {
-                        *e = orient_edge_matching(replacement, e.front().id());
+                        let start = if e.front().id() == v_front.id() {
+                            v_c1_f.id()
+                        } else {
+                            e.front().id()
+                        };
+                        *e = orient_edge_matching(replacement, start);
                     } else if let Some((old_id, ref replacement)) = keep_back_edge
                         && e.id() == old_id
                     {
-                        *e = orient_edge_matching(replacement, e.front().id());
+                        let start = if e.front().id() == v_back.id() {
+                            v_c1_b.id()
+                        } else {
+                            e.front().id()
+                        };
+                        *e = orient_edge_matching(replacement, start);
                     }
                 }
                 new_wires.push(Wire::from(edges));
@@ -306,7 +338,8 @@ pub(crate) fn fillet_with_edge_consumption_internal(
         }
 
         // For side faces adjacent to the vanished edge, drop the vanished edge
-        // and replace with the fillet arc.
+        // and replace with the fillet arc, and also update the opposite face
+        // sharing `c0_edge` when the consumed face disappears.
         let mut modified = false;
         let mut new_wires: Vec<Wire> = Vec::new();
         for boundary in face.boundaries() {
@@ -330,16 +363,31 @@ pub(crate) fn fillet_with_edge_consumption_internal(
                         e.front().id()
                     };
                     out.push(orient_edge_matching(arc, start));
+                } else if (e.front().id() == v_c0_f.id() && e.back().id() == v_c0_b.id())
+                    || (e.front().id() == v_c0_b.id() && e.back().id() == v_c0_f.id())
+                {
+                    modified = true;
+                    out.push(orient_edge_matching(&c0_edge, e.front().id()));
                 } else if let Some((old_id, ref replacement)) = keep_front_edge
                     && e.id() == old_id
                 {
                     modified = true;
-                    out.push(orient_edge_matching(replacement, e.front().id()));
+                    let start = if e.front().id() == v_front.id() {
+                        v_c1_f.id()
+                    } else {
+                        e.front().id()
+                    };
+                    out.push(orient_edge_matching(replacement, start));
                 } else if let Some((old_id, ref replacement)) = keep_back_edge
                     && e.id() == old_id
                 {
                     modified = true;
-                    out.push(orient_edge_matching(replacement, e.front().id()));
+                    let start = if e.front().id() == v_back.id() {
+                        v_c1_b.id()
+                    } else {
+                        e.front().id()
+                    };
+                    out.push(orient_edge_matching(replacement, start));
                 } else {
                     out.push(e.clone());
                 }
@@ -360,10 +408,12 @@ pub(crate) fn fillet_with_edge_consumption_internal(
     new_faces.push(fillet_face);
 
     let result: Shell = new_faces.into();
-    if input_was_closed && result.shell_condition() != ShellCondition::Closed {
+    if (input_was_closed && result.shell_condition() != ShellCondition::Closed)
+        || !result.edge_iter().all(|e| e.is_geometric_consistent())
+    {
         *shell = original_shell;
         return Err(FilletError::GeometryFailed {
-            context: "edge consumption produced non-closed shell",
+            context: "edge consumption produced non-closed or inconsistent shell",
         });
     }
     *shell = result;

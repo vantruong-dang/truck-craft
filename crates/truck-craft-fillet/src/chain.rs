@@ -573,16 +573,41 @@ pub(super) fn fillet_chain<R: Fn(f64) -> f64>(
         side_replacements.insert(&wire[k], side_edges[k].clone());
     });
 
+    let shared_surf = shell[shared_face].oriented_surface();
     let fillet_faces: Vec<Face> = (0..n)
         .map(|k| {
-            let boundary: Wire = vec![
-                shared_edges[k].inverse(),
-                junctions[k].edge.clone(),
-                side_edges[k].clone(),
-                junctions[following(k)].edge.inverse(),
-            ]
-            .into();
-            Face::new_unchecked(vec![boundary], surfaces[k].clone())
+            let mut surf = surfaces[k].clone();
+            let ((u0, _u1), (v0, v1)) = surf.range_tuple();
+            let vm = 0.5 * (v0 + v1);
+            let p_c0 = surf.subs(u0, vm);
+            let n_f0 = surf.normal(u0, vm);
+            // INVARIANT (WHY): Each chained fillet face must share the outward
+            // normal orientation of `shared_face` along the `u = 0` contact rail.
+            // An inverted blend face flips local mesh normals and causes large
+            // positive volume jumps during multi-stage chained fillets. Guarded
+            // by `stage2g_2b_fillet_chamfer_roots::chained_fillet_consistency_matrix`.
+            let inverted = shared_surf
+                .search_nearest_parameter(p_c0, None, 50)
+                .is_some_and(|(su, sv)| n_f0.dot(shared_surf.normal(su, sv)) < 0.0);
+            let boundary: Wire = if inverted {
+                surf.invert();
+                vec![
+                    shared_edges[k].clone(),
+                    junctions[following(k)].edge.clone(),
+                    side_edges[k].inverse(),
+                    junctions[k].edge.inverse(),
+                ]
+                .into()
+            } else {
+                vec![
+                    shared_edges[k].inverse(),
+                    junctions[k].edge.clone(),
+                    side_edges[k].clone(),
+                    junctions[following(k)].edge.inverse(),
+                ]
+                .into()
+            };
+            Face::new_unchecked(vec![boundary], surf)
         })
         .collect();
 

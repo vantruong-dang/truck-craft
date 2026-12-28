@@ -42,6 +42,19 @@ pub(super) fn cut_face_by_bezier(
         return None;
     };
 
+    let snap_bezier_start = |curve: &mut NurbsCurve<Vector4>, target: Point3| {
+        if let Some(first) = curve.control_points_mut().next() {
+            let w = first.w;
+            *first = Vector4::new(target.x * w, target.y * w, target.z * w, w);
+        }
+    };
+    let snap_bezier_end = |curve: &mut NurbsCurve<Vector4>, target: Point3| {
+        if let Some(last) = curve.control_points_mut().last() {
+            let w = last.w;
+            *last = Vector4::new(target.x * w, target.y * w, target.z * w, w);
+        }
+    };
+
     let new_front_edge = {
         let curve = front_edge.curve();
         let hint = algo::curve::presearch_closest_point(
@@ -54,8 +67,22 @@ pub(super) fn cut_face_by_bezier(
             cut_debug(|| format!("front closest-parameter search failed (hint={hint:?})"));
             return None;
         };
-        let v0 = Vertex::new(bezier.subs(t0));
+        let p_bez = bezier.subs(t0);
+        let p_cur = curve.subs(t1);
+        // INVARIANT (WHY): `search_closest_parameter` always returns a minimum
+        // even when a flipped-side fillet contact curve misses `front_edge` by
+        // millimeters. Rejecting gaps above `1e-3` and seating the vertex on
+        // `p_cur` prevents disconnected cuts and inverted chained-fillet faces.
+        // Guarded by `stage2g_2b_fillet_chamfer_roots::chained_fillet_consistency_matrix`.
+        if p_bez.distance(p_cur) > 1.0e-3 {
+            cut_debug(|| format!("front rail misses edge by {:.3e}", p_bez.distance(p_cur)));
+            return None;
+        }
+        let v0 = Vertex::new(p_cur);
         bezier = bezier.cut(t0);
+        if !p_bez.near(&p_cur) {
+            snap_bezier_start(&mut bezier, p_cur);
+        }
         let Some(cut) = front_edge.not_strictly_cut_with_parameter(&v0, t1) else {
             cut_debug(|| {
                 let (b0, b1) = bezier.range_tuple();
@@ -96,8 +123,17 @@ pub(super) fn cut_face_by_bezier(
             });
             return None;
         };
-        let v1 = Vertex::new(bezier.subs(t0));
+        let p_bez = bezier.subs(t0);
+        let p_cur = curve.subs(t1);
+        if p_bez.distance(p_cur) > 1.0e-3 {
+            cut_debug(|| format!("back rail misses edge by {:.3e}", p_bez.distance(p_cur)));
+            return None;
+        }
+        let v1 = Vertex::new(p_cur);
         bezier.cut(t0);
+        if !p_bez.near(&p_cur) {
+            snap_bezier_end(&mut bezier, p_cur);
+        }
         let Some(cut) = back_edge.not_strictly_cut_with_parameter(&v1, t1) else {
             cut_debug(|| {
                 format!(
