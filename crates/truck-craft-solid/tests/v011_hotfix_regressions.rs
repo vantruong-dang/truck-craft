@@ -144,6 +144,16 @@ fn assert_clean_solid(label: &str, solid: &TSolid, expected_volume: f64, volume_
     );
 }
 
+/// WHY: Prevent recurring `NotClosedShell` regression on a half-cylinder boss
+/// tangent to a planar cube face.
+/// ROOT CAUSE: `coplanar::arrangement::same_place` checked only one direction
+/// and omitted segment midpoints, misclassifying a straight edge and a curved
+/// arc sharing endpoints as coincident.
+/// INVARIANT: `same_place` requires symmetric polyline containment including
+/// segment midpoints, keeping tangent boss unions `Closed`, consistent, and
+/// GWN-clean.
+/// GENERALIZATION: GENERAL (applies to any coplanar arrangement containing
+/// straight and curved edges sharing endpoints).
 #[test]
 fn half_cylinder_boss_tangent_union() {
     let cube = block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
@@ -158,6 +168,14 @@ fn half_cylinder_boss_tangent_union() {
     );
 }
 
+/// WHY: Guard multi-pad coplanar union on a planar block top face (`acid-3`
+/// stage 2) against regressions in coplanar imprinting and arrangement.
+/// ROOT CAUSE: Historical coplanar splitting/classification drift dropped or
+/// misoriented pad boundary loops during sequential unions.
+/// INVARIANT: All 6 sequential coplanar pad unions remain `Closed`, consistent,
+/// GWN-clean, and match the exact analytical volume `144108.0`.
+/// GENERALIZATION: GENERAL (applies to any sequential disjoint coplanar pad
+/// union).
 #[test]
 fn acid3_stage2_union() {
     let mut part = block([0.0, 0.0, 0.0], [80.0, 60.0, 30.0]);

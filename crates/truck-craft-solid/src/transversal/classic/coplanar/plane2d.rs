@@ -32,6 +32,10 @@ impl Frame {
         Point2::new(d.dot(self.u), d.dot(self.v))
     }
 
+    pub(super) fn flat_vec(&self, v: Vector3) -> Vector2 {
+        Vector2::new(v.dot(self.u), v.dot(self.v))
+    }
+
     pub(super) fn lift(&self, p: Point2) -> Point3 {
         self.origin + self.u * p.x + self.v * p.y
     }

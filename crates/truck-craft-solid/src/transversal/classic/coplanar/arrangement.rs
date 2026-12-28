@@ -18,18 +18,29 @@ pub(super) struct HalfEdge<C> {
     flat: Vec<Point2>,
 }
 
+fn all_points_on_polyline(points: &[Point3], polyline: &[Point3], tol: f64) -> bool {
+    let on_polyline = |p: Point3| {
+        polyline.windows(2).any(|s| {
+            let ab = s[1] - s[0];
+            let t = ((p - s[0]).dot(ab) / ab.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
+            (s[0] + ab * t).distance(p) < tol
+        })
+    };
+    points.iter().all(|&p| on_polyline(p))
+        && points.windows(2).all(|s| on_polyline(s[0].midpoint(s[1])))
+}
+
+// INVARIANT (WHY): Check both directions and segment midpoints so a straight
+// edge and a curved arc sharing endpoints are never treated as coincident
+// during coplanar arrangement extraction. Guarded by
+// `v011_hotfix_regressions::half_cylinder_boss_tangent_union`.
 pub(super) fn same_place(a: &[Point3], b: &[Point3], tol: f64) -> bool {
     let (a0, a1) = (a[0], a[a.len() - 1]);
     let (b0, b1) = (b[0], b[b.len() - 1]);
     let ends = (a0.distance(b0) < tol && a1.distance(b1) < tol)
         || (a0.distance(b1) < tol && a1.distance(b0) < tol);
-    ends && a.iter().all(|p| {
-        b.windows(2).any(|s| {
-            let ab = s[1] - s[0];
-            let t = ((*p - s[0]).dot(ab) / ab.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
-            (s[0] + ab * t).distance(*p) < tol * 10.0
-        })
-    })
+    let band = tol * 10.0;
+    ends && all_points_on_polyline(a, b, band) && all_points_on_polyline(b, a, band)
 }
 
 /// The pieces of a face cut by the faces overlapping it, each with the index of the

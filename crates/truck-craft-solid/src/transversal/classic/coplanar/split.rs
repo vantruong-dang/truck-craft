@@ -54,6 +54,74 @@ pub(super) fn note_split<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn refine_curve_crossing<C>(
+    curve_a: &C,
+    curve_b: &C,
+    frame: &Frame,
+    u_seg: (f64, f64),
+    v_seg: (f64, f64),
+    mut u: f64,
+    mut v: f64,
+    raw_at: Point3,
+    max_shift: f64,
+    tol: f64,
+) -> Option<Point3>
+where
+    C: BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3, Vector = Vector3>,
+{
+    let (ua0, ua1) = curve_a.range_tuple();
+    let (ub0, ub1) = curve_b.range_tuple();
+    let (ua_lo, ua_hi) = if ua0 <= ua1 { (ua0, ua1) } else { (ua1, ua0) };
+    let (ub_lo, ub_hi) = if ub0 <= ub1 { (ub0, ub1) } else { (ub1, ub0) };
+    // INVARIANT (WHY): Clamp Newton refinement to the local crossing segment,
+    // reject non-transverse/tangent crossings, and reject steps far from the
+    // polyline crossing `raw_at`. Unclamped or near-tangent refinement can
+    // jump to another branch or fabricate spurious splits along shared curved
+    // cap arcs (breaking `tangent_sphere_cylinder_inclusion_exclusion`), while
+    // skipping transverse refinement leaves coarse circle-circle splits
+    // imprecise (breaking `acid-1/11` axial seam notch). Guarded by
+    // `hybrid_boolean_1a4::tangent_sphere_cylinder_inclusion_exclusion` and
+    // `stage2f_1b_boolean_seam::root_a_acid1_acid11_revolve_ring_seam_notch`.
+    let seg_u_lo = u_seg.0.min(u_seg.1).max(ua_lo);
+    let seg_u_hi = u_seg.0.max(u_seg.1).min(ua_hi);
+    let seg_v_lo = v_seg.0.min(v_seg.1).max(ub_lo);
+    let seg_v_hi = v_seg.0.max(v_seg.1).min(ub_hi);
+    if seg_u_lo > seg_u_hi || seg_v_lo > seg_v_hi {
+        return None;
+    }
+    u = u.clamp(seg_u_lo, seg_u_hi);
+    v = v.clamp(seg_v_lo, seg_v_hi);
+    for _ in 0..16 {
+        let pa = frame.flat(curve_a.evaluate(u));
+        let pb = frame.flat(curve_b.evaluate(v));
+        let da = frame.flat_vec(curve_a.derivative(u));
+        let db = frame.flat_vec(curve_b.derivative(v));
+        let det = db.x * da.y - da.x * db.y;
+        if det.abs() <= 2.0e-2 * da.magnitude() * db.magnitude() {
+            return None;
+        }
+        let diff = pb - pa;
+        if diff.magnitude2() <= 1.0e-28 {
+            break;
+        }
+        let du = (db.x * diff.y - diff.x * db.y) / det;
+        let dv = (da.x * diff.y - diff.x * da.y) / det;
+        let next_u = (u + du).clamp(seg_u_lo, seg_u_hi);
+        let next_v = (v + dv).clamp(seg_v_lo, seg_v_hi);
+        let step = (next_u - u).abs().max((next_v - v).abs());
+        u = next_u;
+        v = next_v;
+        if step <= 1.0e-14 {
+            break;
+        }
+    }
+    let pa = curve_a.evaluate(u);
+    let pb = curve_b.evaluate(v);
+    let mid = pa.midpoint(pb);
+    (pa.distance(pb) <= tol.max(1.0e-9) && mid.distance(raw_at) <= max_shift).then_some(mid)
+}
+
 pub(super) fn split_points<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     edges0: &[Edge<Point3, C>],
     edges1: &[Edge<Point3, C>],
@@ -85,14 +153,38 @@ pub(super) fn split_points<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         };
         let a = own(&faces0[i], edges0);
         let b = own(&faces1[j], edges1);
-        for (ia, _, fa) in &a {
-            for (ib, _, fb) in &b {
-                for sa in fa.windows(2) {
-                    for sb in fb.windows(2) {
-                        if let Some((s, _)) = crossing(sa[0], sa[1], sb[0], sb[1]) {
-                            let at = frame.lift(sa[0] + (sa[1] - sa[0]) * s);
-                            note_split(&mut splits0, *ia, &edges0[*ia], at, tol);
-                            note_split(&mut splits1, *ib, &edges1[*ib], at, tol);
+        for (ia, pa, fa) in &a {
+            let curve_a = edges0[*ia].curve();
+            for (ib, pb, fb) in &b {
+                let curve_b = edges1[*ib].curve();
+                for (ka, sa) in fa.windows(2).enumerate() {
+                    for (kb, sb) in fb.windows(2).enumerate() {
+                        if let Some((s, t)) = crossing(sa[0], sa[1], sb[0], sb[1]) {
+                            let u_seg = (pa[ka].0, pa[ka + 1].0);
+                            let v_seg = (pb[kb].0, pb[kb + 1].0);
+                            let u_guess = u_seg.0 + (u_seg.1 - u_seg.0) * s;
+                            let v_guess = v_seg.0 + (v_seg.1 - v_seg.0) * t;
+                            let raw_at = frame.lift(sa[0] + (sa[1] - sa[0]) * s);
+                            // INVARIANT (WHY): Only widen `split_tol` to `1e-9`
+                            // for verified transverse curve crossings. Widening
+                            // `split_tol` on rejected coincident/tangent chords
+                            // shatters shared curved cap arcs into micro-edges
+                            // (breaking `tangent_sphere_cylinder_inclusion_exclusion`),
+                            // while keeping `tol` alone drops exact circle-circle
+                            // splits (breaking `acid-1/11` axial seam notch).
+                            // Guarded by
+                            // `hybrid_boolean_1a4::tangent_sphere_cylinder_inclusion_exclusion`
+                            // and `stage2f_1b_boolean_seam::root_a_acid1_acid11_revolve_ring_seam_notch`.
+                            let max_shift = sa[0].distance(sa[1]).max(sb[0].distance(sb[1]));
+                            let (at, split_tol) = match refine_curve_crossing(
+                                &curve_a, &curve_b, &frame, u_seg, v_seg, u_guess, v_guess, raw_at,
+                                max_shift, tol,
+                            ) {
+                                Some(refined) => (refined, tol.max(1.0e-9)),
+                                None => (raw_at, tol),
+                            };
+                            note_split(&mut splits0, *ia, &edges0[*ia], at, split_tol);
+                            note_split(&mut splits1, *ib, &edges1[*ib], at, split_tol);
                         }
                     }
                 }
