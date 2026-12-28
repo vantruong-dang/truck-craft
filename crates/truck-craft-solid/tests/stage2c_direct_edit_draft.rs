@@ -397,6 +397,19 @@ fn edit_delete_subset_of_hole_row() {
     );
 }
 
+/// WHAT: Pushes a planar windowed face and moves a cylindrical through-bore
+/// across the +X rim of a `10 x 8 x 5` block, producing a closed half-cylinder
+/// notch with exact analytic work-material volume.
+/// WHY: Moving a bore through a planar rim must convert the hole to a notch
+/// while preserving a closed, oriented, geometrically consistent shell whose
+/// mesh is watertight with zero self-intersections.
+/// ROOT CAUSE: The 2G-2a endpoint refinement ranked within-band candidates by
+/// raw `point` proximity alone, retaining an unsnapped point just outside a
+/// planar rim tolerance band instead of the boundary-projected candidate.
+/// INVARIANT: A within-band endpoint candidate must minimize total geometric
+/// correction (distance from the raw SSI point plus world-space trim-boundary
+/// violation), with lower trim violation breaking equal-correction ties.
+/// GENERALIZATION: GENERAL (applies to all hole-to-notch Boolean conversions).
 #[test]
 fn edit_push_pull_and_move_bore_through_rim() {
     // Part 1: push-pull planar face that contains the internal rectangular window hole.
@@ -442,6 +455,82 @@ fn edit_push_pull_and_move_bore_through_rim() {
         (notch_vol - expected_notch_vol).abs() < 0.2,
         "notch volume {notch_vol} differs too much from {expected_notch_vol}"
     );
+}
+
+/// WHAT: Moves a cylindrical through-bore across a planar rim for three
+/// penetration depths (`25%`, `50%`, `75%` of radius), two SE(3) placements
+/// (canonical and rotated about `(1, 2, 3)` with an offset translation), and
+/// three scales (`0.01x`, `1x`, `100x`), producing closed notched blocks.
+/// WHY: Guards the hole-to-notch conversion invariant against regressions in
+/// endpoint trim ranking across arbitrary rigid motion and model scale.
+/// ROOT CAUSE: Ranking within-tolerance endpoint candidates by raw proximity
+/// ignored trim-boundary violation, leaving the shell open on a planar rim.
+/// INVARIANT: The notched solid is closed, geometrically consistent, has a
+/// `0/0/0` watertight mesh with `SI == 0`, and its volume matches the analytic
+/// block-minus-circular-segment volume to better than `1e-6` relative error.
+/// GENERALIZATION: GENERAL (parameter depth, SE(3) pose, and scale invariant).
+#[test]
+fn move_bore_through_rim_generalized_3axis() {
+    let placements = [
+        ("canonical", Matrix4::identity()),
+        (
+            "se3_rotated_translated",
+            Matrix4::from_translation(Vector3::new(3.5, -2.25, 1.75))
+                * Matrix4::from_axis_angle(Vector3::new(1.0, 2.0, 3.0).normalize(), Rad(0.73)),
+        ),
+    ];
+    for (placement_label, rotation) in placements {
+        for scale in [0.01_f64, 1.0, 100.0] {
+            for penetration_fraction in [0.25_f64, 0.5, 0.75] {
+                let matrix = rotation * Matrix4::from_scale(scale);
+                let label =
+                    format!("{placement_label}_scale{scale}_penetration{penetration_fraction}");
+                let radius = 1.5;
+                let penetration = penetration_fraction * radius;
+                let block_local = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 5.0]);
+                let cylinder_local =
+                    cylinder_along(Point3::new(5.0, 4.0, -1.0), Vector3::unit_z(), radius, 7.0);
+                let with_bore_local =
+                    difference(&block_local, &cylinder_local, 0.05).expect("cut bore");
+                let with_bore = builder::transformed(&with_bore_local, matrix);
+                let bore_faces: Vec<TFaceId> = with_bore.boundaries()[0]
+                    .face_iter()
+                    .filter(|face| {
+                        matches!(
+                            face_analytic_carrier(face),
+                            Some(AnalyticSurfaceKind::Cylindrical(_))
+                        )
+                    })
+                    .map(|face| face.id())
+                    .collect();
+                assert!(!bore_faces.is_empty(), "{label}: no cylindrical bore faces");
+                let local_delta = Vector3::new(5.0 + radius - penetration, 0.0, 0.0);
+                let delta = matrix.transform_vector(local_delta);
+                let notched = move_faces(&with_bore, &bore_faces, delta)
+                    .unwrap_or_else(|error| panic!("{label}: move bore failed: {error}"));
+                assert_watertight_zero_si(&notched, 0.05 * scale);
+                let chord_distance = radius - penetration;
+                let segment_area = radius * radius * (chord_distance / radius).acos()
+                    - chord_distance * (radius * radius - chord_distance * chord_distance).sqrt();
+                let expected_local_volume = 10.0 * 8.0 * 5.0 - segment_area * 5.0;
+                let inverse = matrix
+                    .invert()
+                    .unwrap_or_else(|| panic!("{label}: placement matrix must be invertible"));
+                let normalized_notched = builder::transformed(&notched, inverse);
+                let measured_volume = normalized_notched
+                    .triangulation(1.0e-5)
+                    .to_polygon()
+                    .volume();
+                let relative_error = (measured_volume - expected_local_volume).abs()
+                    / expected_local_volume.max(1.0e-12);
+                assert!(
+                    relative_error < 1.0e-6,
+                    "{label}: volume {measured_volume} vs analytic {expected_local_volume} \
+                     (relative error {relative_error:e})"
+                );
+            }
+        }
+    }
 }
 
 #[test]

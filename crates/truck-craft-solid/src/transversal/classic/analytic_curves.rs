@@ -1459,6 +1459,89 @@ where
         .fold(f64::INFINITY, f64::min)
 }
 
+/// World-space distance from `point` to the nearest trim boundary segment when
+/// `point` lies outside the face trim, or `0.0` when it is inside/full.
+fn trim_boundary_world_violation<S>(surface: &S, trim: &FaceTrim, point: Point3) -> f64
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    if trim.full {
+        return 0.0;
+    }
+    let Some(parameter) =
+        point_parameter_fast(surface, trim.fast.as_ref(), point, None, TOLERANCE * 1000.0)
+    else {
+        return f64::INFINITY;
+    };
+    let tight = Point2::new(1.0e-9, 1.0e-9);
+    let inside = point_in_polygon(
+        &trim.loops,
+        &trim.loop_bounds,
+        parameter,
+        tight,
+        trim.period_u,
+        trim.period_v,
+    );
+    let inside = if trim.complement { !inside } else { inside };
+    if inside {
+        return 0.0;
+    }
+    trim.loops
+        .iter()
+        .zip(trim.loop_bounds.iter())
+        .flat_map(|(polygon, (min, max))| {
+            let center = Point2::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5);
+            let shifted = shift_to_near(parameter, center, trim.period_u, trim.period_v);
+            let n = polygon.len();
+            (0..n).map(move |index| {
+                let a = polygon[index];
+                let b = polygon[(index + 1) % n];
+                let along = b - a;
+                let t =
+                    ((shifted - a).dot(along) / along.magnitude2().max(1.0e-300)).clamp(0.0, 1.0);
+                let boundary = a + along * t;
+                let boundary_parameter =
+                    shift_to_near(boundary, parameter, trim.period_u, trim.period_v);
+                surface
+                    .evaluate(boundary_parameter.x, boundary_parameter.y)
+                    .distance(point)
+            })
+        })
+        .filter(|distance| distance.is_finite())
+        .fold(f64::INFINITY, f64::min)
+}
+
+#[derive(Clone, Copy)]
+struct EndpointCandidateRank {
+    excess: f64,
+    correction: f64,
+    violation_sum: f64,
+    distance: f64,
+}
+
+impl EndpointCandidateRank {
+    fn is_better_than(&self, known: &Self) -> bool {
+        known
+            .excess
+            .total_cmp(&self.excess)
+            .then_with(|| {
+                let tie =
+                    32.0 * f64::EPSILON * (1.0 + known.correction.abs().max(self.correction.abs()));
+                if (known.correction - self.correction).abs() > tie {
+                    known.correction.total_cmp(&self.correction)
+                } else {
+                    known
+                        .violation_sum
+                        .total_cmp(&self.violation_sum)
+                        .then_with(|| known.distance.total_cmp(&self.distance))
+                }
+            })
+            .is_gt()
+    }
+}
+
 fn refine_endpoint<C, S>(
     point: Point3,
     face0: &Face<Point3, C, S>,
@@ -1477,26 +1560,41 @@ where
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
-    let mut best: Option<((f64, f64, f64), Point3)> = None;
-    // INVARIANT (WHY): Any boundary candidate within `param_tol` of both face
-    // trims (`violation <= 1.0`) is valid (inscribed chord polygons of curved
-    // rims have non-zero sagitta violation `< 1.0` at exact rim points). Rank
-    // valid candidates by proximity to `point` instead of raw violation so an
-    // endpoint on a curved rim is never snapped to a distant interior seam.
+    let mut best: Option<(EndpointCandidateRank, Point3)> = None;
+    // INVARIANT (WHY): An endpoint inside the trim tolerance band must minimize
+    // total geometric correction -- displacement from the raw SSI endpoint plus
+    // world-space distance outside either face trim -- rather than either raw
+    // parameter violation alone (which snaps curved rims to distant interior
+    // seams) or raw point proximity alone (which keeps an unsnapped point just
+    // outside a planar rim and leaves the shell open). Tied corrections prefer
+    // the candidate with smaller trim violation so exact boundary snaps win.
     // Guarded by
-    // `stage2g_2a_ram_and_transversal::cross_holes_4_then_boolean_bounded_and_closed`.
+    // `stage2g_2a_ram_and_transversal::cross_holes_4_then_boolean_bounded_and_closed`
+    // and `stage2c_direct_edit_draft::edit_push_pull_and_move_bore_through_rim`.
     let mut consider = |candidate: Point3| {
         let violation0 = trim_violation(surface0, trim0, candidate);
         let violation1 = trim_violation(surface1, trim1, candidate);
         if !violation0.is_finite() || !violation1.is_finite() {
             return;
         }
-        let excess = (violation0 - 1.0).max(0.0) + (violation1 - 1.0).max(0.0);
-        let key = (excess, candidate.distance(point), violation0 + violation1);
-        if best.is_none_or(|(known, _)| {
-            key.0 < known.0
-                || (key.0 == known.0 && (key.1 < known.1 || (key.1 == known.1 && key.2 < known.2)))
-        }) {
+        let world0 = if violation0 > 0.0 {
+            trim_boundary_world_violation(surface0, trim0, candidate)
+        } else {
+            0.0
+        };
+        let world1 = if violation1 > 0.0 {
+            trim_boundary_world_violation(surface1, trim1, candidate)
+        } else {
+            0.0
+        };
+        let distance = candidate.distance(point);
+        let key = EndpointCandidateRank {
+            excess: (violation0 - 1.0).max(0.0) + (violation1 - 1.0).max(0.0),
+            correction: distance + world0 + world1,
+            violation_sum: violation0 + violation1,
+            distance,
+        };
+        if best.is_none_or(|(known, _)| key.is_better_than(&known)) {
             best = Some((key, candidate));
         }
     };
@@ -1529,8 +1627,8 @@ where
             (None, None) => point,
         };
     }
-    if let Some(((excess, _, violation), candidate)) = best
-        && excess > 0.0
+    if let Some((rank, candidate)) = best
+        && rank.excess > 0.0
     {
         // Fallback for a boundary-touching curve clipped inside the tolerance
         // band: snap in the carrier's own parameter space to the trim edge and
@@ -1567,7 +1665,7 @@ where
             consider_snap(snapped);
         }
         if let Some(((_, _, snap_violation), snapped)) = best_snap
-            && snap_violation < violation
+            && snap_violation < rank.violation_sum
         {
             return snapped;
         }
