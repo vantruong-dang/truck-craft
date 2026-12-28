@@ -376,6 +376,10 @@ where
 
 /// Bounds of the solid's vertices plus the exact extent of every closed
 /// analytic face without boundary wires (such faces own no vertices).
+// INVARIANT (WHY): Boundary-free closed analytic faces (1-face spheres and
+// tori) own no vertices; include their exact center +/- radius bounds so
+// half-space clipping never computes an empty bounding box. Guarded by
+// `stage2f_1b_boolean_seam::root_b_acid6_sphere_1000_micro_cap_clip`.
 fn solid_bounds<C, S: TryIntoAnalyticSurfaceKind + Clone>(
     solid: &Solid<Point3, C, S>,
 ) -> BoundingBox<Point3> {
@@ -601,8 +605,10 @@ where
     if half_space_contains_bounds(bounds, keep_positive_z, tol) {
         return Ok(solid.clone());
     }
-    // A kept slab thinner than the caller tolerance (micro cap) needs a local
-    // tolerance proportional to the slab thickness, or the cut circle collapses.
+    // INVARIANT (WHY): A kept slab thinner than the caller tolerance (micro
+    // cap) needs a local tolerance proportional to the slab thickness, or the
+    // cut circle collapses and returns an empty shell. Guarded by
+    // `stage2f_1b_boolean_seam::root_b_acid6_sphere_1000_micro_cap_clip`.
     let kept_thickness = if keep_positive_z {
         bounds.max().z
     } else {
@@ -859,6 +865,10 @@ const MICRO_FEATURE_TOLERANCE_FLOOR: f64 = 1.0e-5;
 /// output validation, retries with progressively tighter tolerances so that
 /// micro-penetrations and micro-caps below `tol` are resolved instead of being
 /// merged by tolerance. Every retry result is still fully validated.
+// INVARIANT (WHY): Retry once at a tighter tolerance floor when the first
+// Boolean pass fails output validation so micro-penetrations below the caller
+// tolerance are resolved instead of merged away. Guarded by
+// `stage2f_1b_boolean_seam::root_b_acid10_micro_penetration_2e5_union`.
 fn boolean_scale_invariant<C, S>(
     kind: BooleanKind,
     solid0: &Solid<Point3, C, S>,

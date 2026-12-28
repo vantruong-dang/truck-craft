@@ -30,6 +30,10 @@ fn all_points_on_polyline(points: &[Point3], polyline: &[Point3], tol: f64) -> b
         && points.windows(2).all(|s| on_polyline(s[0].midpoint(s[1])))
 }
 
+// INVARIANT (WHY): Check both directions and segment midpoints so a straight
+// edge and a curved arc sharing endpoints are never treated as coincident
+// during coplanar arrangement extraction. Guarded by
+// `v011_hotfix_regressions::half_cylinder_boss_tangent_union`.
 pub(super) fn same_place(a: &[Point3], b: &[Point3], tol: f64) -> bool {
     let (a0, a1) = (a[0], a[a.len() - 1]);
     let (b0, b1) = (b[0], b[b.len() - 1]);

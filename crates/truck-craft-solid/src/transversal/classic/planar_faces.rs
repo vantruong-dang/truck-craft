@@ -627,6 +627,11 @@ fn split_periodic_tube_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                         }
                     }
                 }
+                // INVARIANT (WHY): Avoid placing meridian seam cuts through
+                // repeated-periodic-coordinate vertices of a notched ring so
+                // the split creates clean disk cells instead of degenerate
+                // zero-span seams. Guarded by
+                // `stage2f_1b_boolean_seam::root_a_acid1_acid11_revolve_ring_seam_notch`.
                 if !notch_spans.is_empty() {
                     free_periodic_seam_angles(&notch_spans, period)
                 } else {
@@ -1479,7 +1484,13 @@ fn split_curved_disk_region<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             continue;
         };
         // Reject this hole if either vertical meridian seam intersects any
-        // other hole polygon in unwrapped UV space.
+        // other hole polygon, the outer boundary, or this hole's interior.
+        let seam_crosses_cycle = |a: Point2, b: Point2, poly: &[Point2]| -> bool {
+            poly.len() >= 2
+                && (0..poly.len()).any(|k| {
+                    segments_cross_clearance(a, b, poly[k], poly[(k + 1) % poly.len()], TOLERANCE)
+                })
+        };
         let seam_hits_other_hole = |a: Point2, b: Point2| -> bool {
             hole_unwrapped.iter().enumerate().any(|(idx, (poly, _))| {
                 if idx == hole_idx || poly.len() < 3 {
@@ -1493,7 +1504,23 @@ fn split_curved_disk_region<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 hits_edge || hits_interior
             })
         };
-        if seam_hits_other_hole(uv_o_lo, uv_h_lo) || seam_hits_other_hole(uv_h_hi, uv_o_hi) {
+        let (hole_poly, _) = &hole_unwrapped[hole_idx];
+        // INVARIANT (WHY): Vertical meridian seams must stay strictly inside
+        // the region without crossing `outer`, `hole`, or other holes; otherwise
+        // splitting produces self-crossing loops and non-closed shells.
+        // Guarded by `hybrid_boolean_1a4::tangent_sphere_cylinder_inclusion_exclusion`.
+        if seam_hits_other_hole(uv_o_lo, uv_h_lo)
+            || seam_hits_other_hole(uv_h_hi, uv_o_hi)
+            || seam_crosses_cycle(uv_o_lo, uv_h_lo, &outer_poly)
+            || seam_crosses_cycle(uv_h_hi, uv_o_hi, &outer_poly)
+            || seam_crosses_cycle(uv_o_lo, uv_h_lo, hole_poly)
+            || seam_crosses_cycle(uv_h_hi, uv_o_hi, hole_poly)
+            || (hole_poly.len() >= 3
+                && [0.25, 0.5, 0.75].into_iter().any(|t| {
+                    point_in_polygon(hole_poly, uv_o_lo + (uv_h_lo - uv_o_lo) * t)
+                        || point_in_polygon(hole_poly, uv_h_hi + (uv_o_hi - uv_h_hi) * t)
+                }))
+        {
             continue;
         }
         // Apply any edge splits needed on `outer` (at most two edges).
@@ -1566,6 +1593,9 @@ fn split_curved_disk_region<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         }) else {
             continue;
         };
+        if new_outer[o_lo].front().point().distance(p_o_lo) > TOLERANCE * 100.0 {
+            continue;
+        }
         let Some((o_hi, _)) = new_outer
             .iter()
             .enumerate()
@@ -1579,6 +1609,9 @@ fn split_curved_disk_region<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         else {
             continue;
         };
+        if new_outer[o_hi].front().point().distance(p_o_hi) > TOLERANCE * 100.0 {
+            continue;
+        }
         let Some(seam_lo) = surface_seam_edge::<C, S>(
             surface,
             new_outer[o_lo].front(),
@@ -1690,6 +1723,24 @@ fn split_curved_disk_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     edge_splits: &mut HashMap<EdgeId<C>, Vec<Edge<Point3, C>>>,
 ) -> Option<Vec<Face<Point3, C, S>>> {
     if wires.len() < 2 {
+        return None;
+    }
+    // INVARIANT (WHY): Restrict curved-disk meridian hole splitting to ruled
+    // periodic surfaces where a constant-angle meridian is a straight ruling
+    // line. Splitting doubly-curved spherical/toroidal patches introduces
+    // synthetic `ParameterCurve` seams near tangent contacts and can produce
+    // duplicate/irregular edges or empty Boolean partitions. Guarded by
+    // `hybrid_boolean_1a4::tangent_sphere_cylinder_inclusion_exclusion`.
+    let is_ruled_periodic = matches!(
+        surface.try_into_analytic_surface_kind(),
+        Some(
+            AnalyticSurfaceKind::Cylindrical(_)
+                | AnalyticSurfaceKind::Conical(_)
+                | AnalyticSurfaceKind::ConicalRevolution(_)
+                | AnalyticSurfaceKind::HomogeneousExtrusion(_)
+        )
+    );
+    if !is_ruled_periodic {
         return None;
     }
     let (periodic_u, period) = surface
@@ -1836,20 +1887,39 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         if splits.is_empty() {
             return wires;
         }
+        // INVARIANT (WHY): Recursive curved-disk splits can split an edge that
+        // was itself produced by an earlier split; flatten chains recursively so
+        // adjacent faces never keep stale intermediate edges (T-junctions /
+        // non-closed shells).
+        // Guarded by `hybrid_boolean_1a4::tangent_sphere_cylinder_inclusion_exclusion`.
+        fn expand_edge<C: Clone>(
+            edge: &Edge<Point3, C>,
+            splits: &HashMap<EdgeId<C>, Vec<Edge<Point3, C>>>,
+            out: &mut Vec<Edge<Point3, C>>,
+            depth: usize,
+        ) {
+            if depth < 16
+                && let Some(pieces) = splits.get(&edge.id())
+            {
+                if edge.orientation() {
+                    for piece in pieces {
+                        expand_edge(piece, splits, out, depth + 1);
+                    }
+                } else {
+                    for piece in pieces.iter().rev() {
+                        expand_edge(&piece.inverse(), splits, out, depth + 1);
+                    }
+                }
+            } else {
+                out.push(edge.clone());
+            }
+        }
         wires
             .into_iter()
             .map(|wire| {
                 let mut edges: Vec<Edge<Point3, C>> = Vec::with_capacity(wire.len());
                 for edge in wire.iter() {
-                    if let Some(pieces) = splits.get(&edge.id()) {
-                        if edge.orientation() {
-                            edges.extend(pieces.iter().cloned());
-                        } else {
-                            edges.extend(pieces.iter().rev().map(|e| e.inverse()));
-                        }
-                    } else {
-                        edges.push(edge.clone());
-                    }
+                    expand_edge(edge, splits, &mut edges, 0);
                 }
                 Wire::from(edges)
             })
@@ -1947,25 +2017,7 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 synced.push(face);
                 continue;
             }
-            let wires: Vec<Wire<Point3, C>> = face
-                .absolute_boundaries()
-                .iter()
-                .map(|wire| {
-                    let mut edges: Vec<Edge<Point3, C>> = Vec::with_capacity(wire.len());
-                    for edge in wire.iter() {
-                        if let Some(pieces) = edge_splits.get(&edge.id()) {
-                            if edge.orientation() {
-                                edges.extend(pieces.iter().cloned());
-                            } else {
-                                edges.extend(pieces.iter().rev().map(|e| e.inverse()));
-                            }
-                        } else {
-                            edges.push(edge.clone());
-                        }
-                    }
-                    Wire::from(edges)
-                })
-                .collect();
+            let wires = apply_splits_to_wires(face.absolute_boundaries().clone(), &edge_splits);
             let mut new_face = Face::new_unchecked(wires, face.surface());
             if !face.orientation() {
                 new_face.invert();

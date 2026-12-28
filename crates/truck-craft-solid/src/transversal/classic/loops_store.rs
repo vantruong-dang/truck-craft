@@ -215,6 +215,11 @@ impl<C: Clone> Loops<Point3, C> {
                     .enumerate()
                     .map(move |(edge_index, edge)| (wire_index, edge_index, edge))
             })
+            // INVARIANT (WHY): Exclude already-inserted intersection edges from
+            // boundary vertex lookup so subsequent intersection curves attach
+            // to original carrier boundaries rather than chaining arbitrarily
+            // onto sibling cut segments. Guarded by
+            // `stage2f_1b_boolean_seam::root_a_acid4_four_oblique_cross_holes`.
             .filter(|(_, _, edge)| !skip_edges.contains(&edge.id()))
             .find_map(|(wire_index, edge_index, edge)| {
                 edge.with_curve(|curve| {
@@ -303,6 +308,11 @@ impl<C: Clone> Loops<Point3, C> {
                 })
             })
     }
+    // INVARIANT (WHY): When multiple split wires share both endpoints of
+    // `edge0`, select the wire whose unwrapped UV polygon encloses the edge
+    // midpoint so multi-hole curved faces never stitch unrelated loops.
+    // Guarded by
+    // `stage2f_1b_boolean_seam::root_a_acid8_cylinder_24_radial_holes`.
     fn add_edge_on_surface<S>(
         &mut self,
         edge0: Edge<Point3, C>,
@@ -1728,6 +1738,10 @@ where
         matches!(canonical0[i], Some(CanonicalSurface::Plane(_)))
             && matches!(canonical1[j], Some(CanonicalSurface::Plane(_)))
     };
+    // INVARIANT (WHY): Use exact analytic plane-plane intersection clipping
+    // whenever curved faces are present so planar caps of curved solids align
+    // with analytic curved SSI curves without marching drift. Guarded by
+    // `stage2f_1b_boolean_seam::root_a_acid1_acid11_revolve_ring_seam_notch`.
     let analytic_plane_plane = flat_imprint || has_curved_faces;
     let exact_pair = |pair: &(usize, usize)| {
         if plane_plane_pair(pair) && !analytic_plane_plane {

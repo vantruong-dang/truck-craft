@@ -46,6 +46,11 @@ fn wrapping_period(
 /// Re-cuts a periodic boundary polyline `poly` (which winds by `delta` with
 /// `|delta| ≈ period` along `axis`) at `start_coord` so the returned polyline
 /// begins at `axis == start_coord` and ends at `axis == start_coord + delta`.
+// INVARIANT (WHY): Periodic band polygons must re-cut the second boundary at
+// `start_coord` over a tiled copy so seam-crossing holes never invert or fold
+// the band wrap interval. Guarded by
+// `stage2f_1b_boolean_seam::root_a_acid7_cone_6_radial_holes` and
+// `stage2f_1b_boolean_seam::root_a_acid8_cylinder_24_radial_holes`.
 fn align_periodic_boundary(
     poly: &[Point2],
     axis: usize,
@@ -345,6 +350,10 @@ fn fast_extrusion_parameter(
     let first = u_hint.unwrap_or((t0 + t1) * 0.5);
     let mut u = solve(first);
     let tolerance = 1.0e-8 * (1.0 + length2.sqrt());
+    // INVARIANT (WHY): Closed circular extrusions have a stationary antipode at
+    // `0.5` for points near `t0`/`t1`; re-seed Newton from an 8-point ring so
+    // parameter inversion never gets trapped on the wrong side of the seam.
+    // Guarded by `stage2f_1b_boolean_seam::root_a_acid8_cylinder_24_radial_holes`.
     if curve_residual(u) > tolerance {
         // Closed circular extrusions have a stationary antipode at `0.5` for
         // points at `t0`/`t1`; seed Newton from the nearest of an 8-point ring
@@ -1808,8 +1817,47 @@ where
     if points.len() < 2 {
         return None;
     }
-    points = densify_coarse_intersection_points(&surface0, &surface1, points);
-    points = decimate_by_chord_length(&points, MAX_INTERPOLATION_SAMPLES);
+    let fit_smooth = |pts: &[Point3]| {
+        let parameters = chord_length_parameters(pts)?;
+        let degree = pts.len().saturating_sub(1).min(3);
+        let knots = interpolation_knot_vector(&parameters, degree)?;
+        let curve = interpolating_bspline(pts, &parameters, &knots, degree)?;
+        Some((parameters, knots, curve))
+    };
+    let fits_both_surfaces = |params: &[f64], curve: &BsplineCurve<Point3>| -> bool {
+        let on_surface = |surface: &S, p: Point3| {
+            surface
+                .search_nearest_parameter(p, None, 20)
+                .is_some_and(|(u, v)| surface.evaluate(u, v).distance(p) <= TOLERANCE)
+        };
+        params.windows(2).all(|w| {
+            let p = curve.subs(0.5 * (w[0] + w[1]));
+            on_surface(&surface0, p) && on_surface(&surface1, p)
+        })
+    };
+    let mut points = decimate_by_chord_length(&points, MAX_INTERPOLATION_SAMPLES);
+    // INVARIANT (WHY): Fit the original SSI polyline first and only densify
+    // coarse polylines when the fitted B-spline actually bows off either
+    // carrier surface beyond `TOLERANCE`. Unconditional densification perturbs
+    // already-consistent NURBS intersection curves and shifts downstream mesh
+    // volume, while skipping densification leaves coarse oblique curves
+    // inconsistent. Guarded by
+    // `meshing_optimization_regression::five_representative_solids_keep_meshing_invariants`
+    // and `stage2f_1b_boolean_seam::root_a_acid4_four_oblique_cross_holes`.
+    let mut smooth = fit_smooth(&points);
+    if points.len() >= 4
+        && points.len() < 64
+        && smooth
+            .as_ref()
+            .is_some_and(|(params, _, curve)| !fits_both_surfaces(params, curve))
+    {
+        let densified = densify_coarse_intersection_points(&surface0, &surface1, points.clone());
+        if densified.len() > points.len() {
+            points = decimate_by_chord_length(&densified, MAX_INTERPOLATION_SAMPLES);
+            smooth = fit_smooth(&points);
+        }
+    }
+    let degree = points.len().saturating_sub(1).min(3);
     let closed_loop = points
         .first()
         .zip(points.last())
@@ -1837,13 +1885,6 @@ where
     // The traced points lie on both carrier surfaces; interpolating them with
     // a smooth cubic spline keeps the trace's surface accuracy instead of the
     // polyline's chord error.
-    let parameters = chord_length_parameters(&points);
-    let degree = points.len().saturating_sub(1).min(3);
-    let smooth = parameters.as_ref().and_then(|parameters| {
-        let knots = interpolation_knot_vector(parameters, degree)?;
-        let curve = interpolating_bspline(&points, parameters, &knots, degree)?;
-        Some((parameters.clone(), knots, curve))
-    });
     let bspline = match &smooth {
         Some((_, _, curve)) => curve.clone(),
         None => {
@@ -2182,6 +2223,11 @@ where
                         run = cleaned;
                     }
                 }
+                // INVARIANT (WHY): Test candidate intersection runs directly
+                // against actual face edges instead of coarse trim polygons so
+                // curved seam/boundary contacts are not misclassified as
+                // interior cuts or dropped. Guarded by
+                // `stage2f_1b_boolean_seam::root_a_acid1_acid11_revolve_ring_seam_notch`.
                 let all_on_boundary = |face: &Face<Point3, C, S>, trim: &FaceTrim| {
                     if trim.full {
                         return false;
@@ -2480,6 +2526,9 @@ where
 /// Resamples a grazing `Cylinder x Plane` ellipse densely inside the overlap
 /// bounding box when the uniform 256-point closed ellipse step is too coarse
 /// to resolve short arcs on a trimmed face.
+// INVARIANT (WHY): Uniform sampling of a tall grazing ellipse can skip short
+// intersection arcs across a trimmed face and drop closing wires. Guarded by
+// `stage2f_1b_boolean_seam::root_a_acid4_four_oblique_cross_holes`.
 fn refine_grazing_cylinder_plane_branches(
     canonical0: CanonicalSurface,
     canonical1: CanonicalSurface,
@@ -2765,6 +2814,10 @@ where
 /// homogeneous B-spline patches, so callers can keep the marching fallback.
 /// Truncates a redundant second lap when a closed NURBS SSI trace marches
 /// around the same loop twice (returning near `points[0]` halfway through).
+// INVARIANT (WHY): Only truncate when the tail midpoint retraces the first lap
+// so genuine figure-eight two-lobe curves (such as tangent sphere-cylinder
+// Viviani curves) are never cut in half. Guarded by
+// `hybrid_boolean_1a4::tangent_sphere_cylinder_inclusion_exclusion`.
 fn trim_repeated_closed_lap(mut points: Vec<Point3>) -> Vec<Point3> {
     let n = points.len();
     if n < 16 {

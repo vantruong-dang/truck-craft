@@ -165,6 +165,16 @@ fn assert_valid_solid(label: &str, solid: &TSolid, mesh_tol: f64) -> PolygonMesh
     mesh
 }
 
+/// WHY: Prevent `no boundary shells` when clipping an ultra-thin spherical cap
+/// (`thickness = 2.5e-4`, ratio `2.5e-7`) from a boundary-free 1-face sphere.
+/// ROOT CAUSE: `solid_bounds` previously ignored vertex-less closed analytic
+/// faces, and `clip_half_space_z` used the caller tolerance (`0.05`) which
+/// collapsed the tiny cap circle.
+/// INVARIANT: Closed analytic faces contribute exact center +/- radius bounds,
+/// and slabs thinner than the caller tolerance use a local thickness-scaled
+/// tolerance while remaining `Closed`, consistent, and volume-accurate.
+/// GENERALIZATION: GENERAL (applies to any closed 1-face sphere/torus and any
+/// micro-slab half-space clip).
 #[test]
 fn root_b_acid6_sphere_1000_micro_cap_clip() {
     let sphere: TSolid = primitive::sphere(Point3::origin(), 500.0);
@@ -189,6 +199,15 @@ fn root_b_acid6_sphere_1000_micro_cap_clip() {
     );
 }
 
+/// WHY: Prevent `no boundary shells` when uniting a solid with a cylinder
+/// penetrating only `2e-5` below a planar face at caller tolerance `0.05`.
+/// ROOT CAUSE: The coarse caller tolerance merged the shallow intersection
+/// curve into the top plane and discarded the cut loop.
+/// INVARIANT: When the initial Boolean pass fails output validation, retrying
+/// at a tighter tolerance floor resolves valid micro-penetrations while still
+/// enforcing full closed/watertight/GWN validation.
+/// GENERALIZATION: GENERAL (retry ladder applies to any Boolean failing output
+/// validation due to features smaller than the caller tolerance).
 #[test]
 fn root_b_acid10_micro_penetration_2e5_union() {
     let slab = primitive::cuboid(BoundingBox::from_iter([
@@ -211,6 +230,16 @@ fn root_b_acid10_micro_penetration_2e5_union() {
     );
 }
 
+/// WHY: Prevent `NotClosedShell` when subtracting a radial or axial notch
+/// crossing the periodic `u = 0 / 2pi` seam of an analytically revolved ring.
+/// ROOT CAUSE: Coplanar circle-circle splits missed transverse crossings,
+/// boundary-edge checks misclassified seam contacts, and ring splitting placed
+/// meridian seams through repeated-periodic-coordinate notch vertices.
+/// INVARIANT: Seam-crossing notches produce `Closed`, `(0, 0, 0)` watertight,
+/// GWN-clean solids with positive volume, while coincident curved cap arcs are
+/// not shattered by widened coplanar split tolerances.
+/// GENERALIZATION: GENERAL (handles arbitrary transverse curve-curve crossings
+/// and notched periodic rings).
 #[test]
 fn root_a_acid1_acid11_revolve_ring_seam_notch() {
     let ring = revolved_ring(10.0, 15.0, 8.0);
@@ -227,6 +256,13 @@ fn root_a_acid1_acid11_revolve_ring_seam_notch() {
     assert!(mesh_top.volume() > 0.0);
 }
 
+/// WHY: Prevent `NotClosedShell` when sequentially subtracting 6 radial holes
+/// through a periodic frustum cone (`acid-7`).
+/// ROOT CAUSE: Periodic band polygons misaligned the second boundary across the
+/// seam, causing wrap-interval inversion during face trimming.
+/// INVARIANT: Re-cutting the tiled periodic band boundary at `start_coord`
+/// preserves exact wrap orientation across sequential radial cuts on cones.
+/// GENERALIZATION: GENERAL (applies to any periodic band boundary polygon).
 #[test]
 fn root_a_acid7_cone_6_radial_holes() {
     let cone = primitive::cone(Point3::origin(), Vector3::unit_z(), 60.0, 30.0, 80.0);
@@ -239,6 +275,15 @@ fn root_a_acid7_cone_6_radial_holes() {
     assert!(mesh.volume() > 0.0);
 }
 
+/// WHY: Prevent `NotClosedShell` or wrong loop stitching when sequentially
+/// subtracting 24 radial holes around a periodic cylinder (`acid-8`).
+/// ROOT CAUSE: Parameter inversion stalled near the closed-extrusion antipode,
+/// and `add_edge_inner` picked arbitrarily when multiple split wires shared
+/// both endpoints of an inserted intersection edge.
+/// INVARIANT: Closed-extrusion inversion re-seeds Newton from an 8-point ring,
+/// and `add_edge_on_surface` selects the wire enclosing the edge midpoint in
+/// unwrapped UV space.
+/// GENERALIZATION: GENERAL (applies to any multi-hole ruled periodic face).
 #[test]
 fn root_a_acid8_cylinder_24_radial_holes() {
     let drum = cylinder_along(Point3::origin(), Vector3::unit_z(), 30.0, 60.0);
@@ -251,6 +296,16 @@ fn root_a_acid8_cylinder_24_radial_holes() {
     assert!(mesh.volume() > 0.0);
 }
 
+/// WHY: Prevent geometric inconsistency and `NotClosedShell` when subtracting
+/// 4 oblique near-axis holes through a cylinder (`acid-4`).
+/// ROOT CAUSE: Grazing cylinder-plane ellipses were sampled too coarsely,
+/// boundary lookup chained onto sibling intersection edges, and coarse curved
+/// SSI B-spline interpolants bowed off carrier surfaces beyond `TOLERANCE`.
+/// INVARIANT: Grazing ellipses are resampled inside the overlap bounds,
+/// boundary lookup skips already-inserted intersection edges, and coarse
+/// B-splines are densified only when they deviate beyond `TOLERANCE`.
+/// GENERALIZATION: GENERAL (preserves already-consistent NURBS curves such as
+/// `curved_grid_nurbs` without perturbation).
 #[test]
 fn root_a_acid4_four_oblique_cross_holes() {
     let body = cylinder_along(Point3::origin(), Vector3::unit_z(), 25.0, 60.0);
