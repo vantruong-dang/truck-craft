@@ -3,7 +3,8 @@
 use truck_craft_geometry::prelude::{Line, Plane, Point3};
 use truck_craft_topology::{Edge, Face, Shell, Vertex, wire};
 use truck_craft_verify::trimmed_oracle::{
-    Bezier2D, Containment2D, Loop2D, Point2, bao_winding_number, detect_pcurve_self_intersection,
+    Bezier2D, Containment2D, Loop2D, PeriodicDomain, Point2, TrimOracleError,
+    audit_trim_mesh_agreement, bao_winding_number, detect_pcurve_self_intersection,
 };
 use truck_craft_verify::{
     BoundaryCandidate, FailureTriage, METAMORPHIC_EULER_DEGREES, MeasurementReference,
@@ -944,4 +945,86 @@ fn mutation_22_pcurve_self_intersect_figure8() {
         bao_winding_number(point(0.0, 2.0), &loop2d, 1.0e-9),
         Ok(Containment2D::Outside)
     );
+}
+
+/// WHAT: A cylindrical UV mesh around a seam-crossing hole with one triangle
+/// leaking into the hole is caught by `audit_trim_mesh_agreement`.
+/// WHY: A mesh that fills part of a trim hole must be rejected even when the
+/// hole boundary and triangle wrap across the periodic seam.
+/// ROOT CAUSE: A verifier that checks only the outer periodic loop or evaluates
+/// triangles in unwrapped coordinates alone accepts the leaked triangle.
+/// INVARIANT: `audit_trim_mesh_agreement` returns
+/// `Err(TrimOracleError::TrimMeshDisagreement { leaked_triangles, .. })` with
+/// `leaked_triangles >= 1` and `first_leaked_index == 20`.
+/// GENERALIZATION: GENERAL: applies to every periodic UV mesh whose triangles
+/// leak into a seam-crossing hole or outside the trimmed domain.
+#[test]
+fn mutation_23_trim_mesh_leak_is_caught() {
+    // mutant_trim_mesh_seam_hole_leak: one triangle inside a cylindrical hole
+    // whose boundary crosses the u = 2*pi seam.
+    let tau = std::f64::consts::TAU;
+    let point = Point2::new;
+    let line = |start: Point2, end: Point2| Bezier2D {
+        ctrl: vec![start, end],
+        weights: None,
+    };
+    let outer = Loop2D {
+        segments: vec![
+            line(point(tau - 1.0, 0.0), point(tau, 0.0)),
+            line(point(0.0, 0.0), point(1.0, 0.0)),
+            line(point(1.0, 0.0), point(1.0, 1.0)),
+            line(point(1.0, 1.0), point(0.0, 1.0)),
+            line(point(tau, 1.0), point(tau - 1.0, 1.0)),
+            line(point(tau - 1.0, 1.0), point(tau - 1.0, 0.0)),
+        ],
+    };
+    let hole = Loop2D {
+        segments: vec![
+            line(point(tau - 0.4, 0.3), point(tau - 0.4, 0.7)),
+            line(point(tau - 0.4, 0.7), point(tau, 0.7)),
+            line(point(0.0, 0.7), point(0.4, 0.7)),
+            line(point(0.4, 0.7), point(0.4, 0.3)),
+            line(point(0.4, 0.3), point(0.0, 0.3)),
+            line(point(tau, 0.3), point(tau - 0.4, 0.3)),
+        ],
+    };
+    let left_u = [tau - 1.0, tau - 0.4, tau];
+    let right_u = [0.0, 0.4, 1.0];
+    let v_lines = [0.0, 0.3, 0.7, 1.0];
+    let mut triangles = Vec::new();
+    for (side, u_lines) in [left_u, right_u].iter().enumerate() {
+        for i in 0..2 {
+            for j in 0..3 {
+                let in_hole = (side == 0 && i == 1 && j == 1) || (side == 1 && i == 0 && j == 1);
+                if in_hole {
+                    continue;
+                }
+                let x0 = u_lines[i];
+                let x1 = u_lines[i + 1];
+                let y0 = v_lines[j];
+                let y1 = v_lines[j + 1];
+                triangles.push([point(x0, y0), point(x1, y0), point(x1, y1)]);
+                triangles.push([point(x0, y0), point(x1, y1), point(x0, y1)]);
+            }
+        }
+    }
+    assert_eq!(triangles.len(), 20);
+    triangles.push([
+        point(tau - 0.35, 0.35),
+        point(tau - 0.1, 0.35),
+        point(tau - 0.35, 0.6),
+    ]);
+    let domain = PeriodicDomain::Cylindrical { u_period: tau };
+    let loops = vec![outer, hole];
+    let result = audit_trim_mesh_agreement(&domain, &loops, &triangles, 1.0e-9);
+    match result {
+        Err(TrimOracleError::TrimMeshDisagreement {
+            leaked_triangles,
+            first_leaked_index,
+        }) => {
+            assert!(leaked_triangles >= 1, "{leaked_triangles}");
+            assert_eq!(first_leaked_index, 20);
+        }
+        other => panic!("trim-mesh leak must be caught, got {other:?}"),
+    }
 }

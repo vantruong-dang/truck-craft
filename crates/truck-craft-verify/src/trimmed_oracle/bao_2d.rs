@@ -118,6 +118,22 @@ pub enum TrimOracleError {
     NonIntegerWinding(f64),
     /// An intermediate distance, bound, or angle was non-finite.
     NonFiniteWinding,
+    /// The loop winding is incompatible with the periodic domain topology.
+    PeriodicWindingMismatch {
+        /// Rounded periodic winding along `u`.
+        wu: i32,
+        /// Rounded periodic winding along `v`.
+        wv: i32,
+        /// Human-readable diagnosis of the violated invariant.
+        detail: String,
+    },
+    /// Mesh triangles leaked outside the trimmed parameter region.
+    TrimMeshDisagreement {
+        /// Number of triangles whose centroids were outside the trim region.
+        leaked_triangles: usize,
+        /// Zero-based index of the first leaked triangle.
+        first_leaked_index: usize,
+    },
 }
 
 impl fmt::Display for TrimOracleError {
@@ -137,6 +153,38 @@ impl fmt::Display for TrimOracleError {
             TrimOracleError::NonFiniteWinding => {
                 formatter.write_str("winding evaluation produced a non-finite value")
             }
+            TrimOracleError::PeriodicWindingMismatch { wu, wv, detail } => {
+                write!(
+                    formatter,
+                    "PERIODIC_WINDING_MISMATCH: (wu={wu}, wv={wv}) {detail}"
+                )
+            }
+            TrimOracleError::TrimMeshDisagreement {
+                leaked_triangles,
+                first_leaked_index,
+            } => write!(
+                formatter,
+                "TRIM_MESH_DISAGREEMENT: {leaked_triangles} leaked triangles (first index {first_leaked_index})"
+            ),
+        }
+    }
+}
+
+impl TrimOracleError {
+    /// Returns the stable machine-readable diagnostic code for this error.
+    // INVARIANT (WHY): Callers must be able to branch on periodic winding and
+    // trim-mesh disagreement codes without parsing free-form detail text.
+    // Guarded by wrong_cylinder_winding_and_open_loops_fail_closed.
+    pub fn code(&self) -> &'static str {
+        match self {
+            TrimOracleError::EmptyLoop => "EMPTY_LOOP",
+            TrimOracleError::OpenLoop => "OPEN_LOOP",
+            TrimOracleError::InvalidBezier => "INVALID_BEZIER",
+            TrimOracleError::InvalidTolerance => "INVALID_TOLERANCE",
+            TrimOracleError::NonIntegerWinding(_) => "NON_INTEGER_WINDING",
+            TrimOracleError::NonFiniteWinding => "NON_FINITE_WINDING",
+            TrimOracleError::PeriodicWindingMismatch { .. } => "PERIODIC_WINDING_MISMATCH",
+            TrimOracleError::TrimMeshDisagreement { .. } => "TRIM_MESH_DISAGREEMENT",
         }
     }
 }
@@ -484,13 +532,14 @@ fn segment_contribution(
     query: Point2,
     tolerance: f64,
     depth: usize,
+    check_boundary: bool,
     stats: &mut BaoWindingStats,
 ) -> Result<Option<f64>, TrimOracleError> {
     let start = segment_start(bezier)?;
     let end = segment_end(bezier)?;
     let start_distance = distance(query, start);
     let end_distance = distance(query, end);
-    if start_distance <= tolerance || end_distance <= tolerance {
+    if check_boundary && (start_distance <= tolerance || end_distance <= tolerance) {
         stats.boundary_hits += 1;
         return Ok(None);
     }
@@ -508,11 +557,11 @@ fn segment_contribution(
     let chord_distance = point_segment_distance(query, start, end);
     let flat_stop = tolerance * FLATNESS_STOP_FACTOR;
     if flatness <= flat_stop || depth >= MAX_WINDING_DEPTH {
-        if chord_distance <= tolerance {
+        if check_boundary && chord_distance <= tolerance {
             stats.boundary_hits += 1;
             return Ok(None);
         }
-        if depth >= MAX_WINDING_DEPTH {
+        if check_boundary && depth >= MAX_WINDING_DEPTH {
             let near_control = bezier
                 .ctrl
                 .iter()
@@ -526,10 +575,13 @@ fn segment_contribution(
     }
     let (left, right) = subdivide_half(bezier)?;
     stats.de_casteljau_splits += 1;
-    let Some(left_angle) = segment_contribution(&left, query, tolerance, depth + 1, stats)? else {
+    let Some(left_angle) =
+        segment_contribution(&left, query, tolerance, depth + 1, check_boundary, stats)?
+    else {
         return Ok(None);
     };
-    let Some(right_angle) = segment_contribution(&right, query, tolerance, depth + 1, stats)?
+    let Some(right_angle) =
+        segment_contribution(&right, query, tolerance, depth + 1, check_boundary, stats)?
     else {
         return Ok(None);
     };
@@ -566,7 +618,27 @@ pub fn bao_winding_number_with_stats(
     loop2d: &Loop2D,
     tolerance: f64,
 ) -> Result<(Containment2D, BaoWindingStats), TrimOracleError> {
+    evaluate_winding_masked(query, loop2d, tolerance, None)
+}
+
+/// Evaluates winding while optionally disabling boundary classification for
+/// artificial closure segments introduced by periodic covering-space lifting.
+// INVARIANT (WHY): Artificial seam or pole closure segments must contribute
+// winding angle without turning an interior query into `OnBoundary`; real trim
+// segments still retain full boundary tolerance classification.
+// Guarded by spherical_polar_caps_and_band_classify_correctly.
+pub(crate) fn evaluate_winding_masked(
+    query: Point2,
+    loop2d: &Loop2D,
+    tolerance: f64,
+    boundary_mask: Option<&[bool]>,
+) -> Result<(Containment2D, BaoWindingStats), TrimOracleError> {
     validate_loop(loop2d, tolerance)?;
+    if let Some(mask) = boundary_mask
+        && mask.len() != loop2d.segments.len()
+    {
+        return Err(TrimOracleError::InvalidBezier);
+    }
     if !(query.u.is_finite() && query.v.is_finite()) {
         return Err(TrimOracleError::NonFiniteWinding);
     }
@@ -574,8 +646,12 @@ pub fn bao_winding_number_with_stats(
     let mut sum = 0.0_f64;
     let mut compensation = 0.0_f64;
     let mut on_boundary = false;
-    for segment in &loop2d.segments {
-        let contribution = segment_contribution(segment, query, tolerance, 0, &mut stats)?;
+    for (index, segment) in loop2d.segments.iter().enumerate() {
+        let check_boundary = boundary_mask
+            .and_then(|mask| mask.get(index).copied())
+            .unwrap_or(true);
+        let contribution =
+            segment_contribution(segment, query, tolerance, 0, check_boundary, &mut stats)?;
         let Some(angle) = contribution else {
             on_boundary = true;
             break;
