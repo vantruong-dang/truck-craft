@@ -160,13 +160,14 @@ pub fn chamfer_shell(
     // non-manifold edges, or geometrically inconsistent curves as a silent
     // wrong shell; this mirrors the kernel-spine strict audit inside
     // `truck-craft-fillet` without a circular dependency.
-    // Guarded by `stage2b_fillet_chamfer`, `stage2e_curved_fillet`, and
-    // `stage2g_2b_fillet_chamfer_roots::chamfer_cone_sphere_rim_matrix`.
+    // Guarded by `stage2b_fillet_chamfer`, `stage2e_curved_fillet`,
+    // `stage2g_2b_fillet_chamfer_roots::chamfer_cone_sphere_rim_matrix`, and
+    // `stage2g_a2_fillet_perf_and_seal::chained_and_twisted_fillet_seals_silent_wrong`.
     let (result_open, result_non_manifold) = shell_edge_incidence(shell);
     if result_non_manifold > 0
         || (result_open > 0 && (input_was_closed || result_open > input_open))
         || (input_was_closed && shell.shell_condition() != ShellCondition::Closed)
-        || !shell.edge_iter().all(|edge| edge.is_geometric_consistent())
+        || !crate::types::shell_is_geometrically_consistent(shell)
     {
         *shell = original_shell;
         return Err(FilletError::GeometryFailed {
