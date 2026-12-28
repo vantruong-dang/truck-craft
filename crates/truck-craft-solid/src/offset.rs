@@ -1875,6 +1875,106 @@ pub fn offset_solid(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
     seal_offset_solid(result)
 }
 
+fn planar_face_twice_signed_area(face: &MFace) -> Option<f64> {
+    let ModelSurface::Plane(plane) = face.oriented_surface() else {
+        return None;
+    };
+    let normal = plane.normal();
+    let norm_len = normal.magnitude();
+    if !norm_len.is_finite() || norm_len <= 1.0e-12 {
+        return None;
+    }
+    let unit = normal / norm_len;
+    let origin = plane.origin();
+    let mut twice_area = 0.0_f64;
+    for wire in face.boundaries() {
+        for edge in wire.edge_iter() {
+            let curve = edge.oriented_curve();
+            match curve {
+                ModelCurve::Line(line) => {
+                    twice_area += (line.0 - origin).cross(line.1 - origin).dot(unit);
+                }
+                _ => {
+                    let (t0, t1) = curve.range_tuple();
+                    if !(t0.is_finite() && t1.is_finite()) {
+                        return None;
+                    }
+                    const SAMPLES: usize = 16;
+                    let mut prev = curve.evaluate(t0);
+                    for step in 1..=SAMPLES {
+                        let t = t0 + (t1 - t0) * (step as f64 / SAMPLES as f64);
+                        let curr = curve.evaluate(t);
+                        twice_area += (prev - origin).cross(curr - origin).dot(unit);
+                        prev = curr;
+                    }
+                }
+            }
+        }
+    }
+    Some(twice_area)
+}
+
+/// Rejects topology-preserving offsets that collapsed or reversed any linear
+/// edge or inverted any planar face past the medial axis.
+// INVARIANT (WHY): Double-axis inward inversion (e.g. `4 < |d| < 5` on a
+// `10x8x6` cuboid, or an over-offset triangular prism with no opposing
+// parallel walls) preserves positive 3D signed volume (`(+)(-)(-) > 0`) while
+// inverting individual face wires and normals (`WINDING_JUMP_BROKEN`). Every
+// surviving linear edge must keep positive forward projection and every
+// surviving planar face must keep strictly positive signed 2D area along its
+// outward normal. Guarded by
+// `stage2g_2a_ram_and_transversal::offset_vanished_inward_sweep_never_inverts_winding`.
+fn validate_layer_non_inversion(
+    original_faces: &[MFace],
+    mapped_faces: &[MFace],
+    layer: &MappedLayer,
+    scale: f64,
+) -> OffsetResult<()> {
+    let edge_tol = (scale * 1.0e-7).max(TOLERANCE);
+    let area_tol = edge_tol * edge_tol;
+    let (records, _) = collect_edge_records(original_faces);
+    for record in &records {
+        let orig = &record.canonical;
+        let orig_chord = orig.back().point() - orig.front().point();
+        let orig_len = orig_chord.magnitude();
+        if !orig_len.is_finite() || orig_len <= edge_tol {
+            continue;
+        }
+        let Some((first_orientation, mapped)) = layer.edges.get(&orig.id()) else {
+            return Err(OffsetError::InvalidOutput("mapped edge missing"));
+        };
+        let mapped_aligned = if orig.orientation() == *first_orientation {
+            mapped.clone()
+        } else {
+            mapped.inverse()
+        };
+        let mapped_chord = mapped_aligned.back().point() - mapped_aligned.front().point();
+        let mapped_len = mapped_chord.magnitude();
+        if !mapped_len.is_finite() || mapped_len <= edge_tol {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+        let is_linear = matches!(orig.oriented_curve(), ModelCurve::Line(_))
+            || matches!(mapped_aligned.oriented_curve(), ModelCurve::Line(_));
+        if is_linear && orig_chord.dot(mapped_chord) <= 0.0 {
+            return Err(OffsetError::TopologyCollapsed);
+        }
+    }
+    for (orig_face, mapped_face) in original_faces.iter().zip(mapped_faces.iter()) {
+        if let (Some(orig_area), Some(mapped_area)) = (
+            planar_face_twice_signed_area(orig_face),
+            planar_face_twice_signed_area(mapped_face),
+        ) {
+            if !mapped_area.is_finite()
+                || mapped_area.abs() <= area_tol
+                || orig_area * mapped_area <= 0.0
+            {
+                return Err(OffsetError::TopologyCollapsed);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn offset_solid_impl(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
     if !distance.is_finite() {
         return Err(OffsetError::InvalidDistance);
@@ -1891,6 +1991,10 @@ fn offset_solid_impl(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
         return Err(OffsetError::UnsupportedSurface);
     }
     let scale = solid_scale(shell);
+    if distance < 0.0 {
+        check_opposing_closed_planes(&faces, &HashMap::default(), -distance, scale)
+            .map_err(|_| OffsetError::TopologyCollapsed)?;
+    }
     let mut constraints = Vec::with_capacity(faces.len());
     let mut targets = Vec::with_capacity(faces.len());
     let mut vanished = Vec::with_capacity(faces.len());
@@ -1931,6 +2035,7 @@ fn offset_solid_impl(solid: &MSolid, distance: f64) -> OffsetResult<MSolid> {
             .ok_or(OffsetError::TopologyCollapsed)?;
         new_faces.push(build_layer_face(face, surface, &layer, face.orientation())?);
     }
+    validate_layer_non_inversion(&faces, &new_faces, &layer, scale)?;
     let new_shell = MShell::from(new_faces);
     if new_shell.shell_condition() != ShellCondition::Closed {
         return Err(OffsetError::InvalidOutput("offset shell is not closed"));
