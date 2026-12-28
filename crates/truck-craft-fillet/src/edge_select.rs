@@ -20,6 +20,20 @@ use super::types::*;
 
 type Result<T> = std::result::Result<T, FilletError>;
 
+fn validate_closed_fillet_result(shell: &Shell, input_was_closed: bool) -> Result<()> {
+    if input_was_closed {
+        let edge_face_map = build_edge_face_map(shell);
+        let closed_manifold = shell.shell_condition() == ShellCondition::Closed
+            && edge_face_map.values().all(|faces| faces.len() == 2);
+        if !closed_manifold || !shell_is_geometrically_consistent(shell) {
+            return Err(FilletError::GeometryFailed {
+                context: "fillet produced non-closed or geometrically inconsistent shell",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Face list for an edge. Manifold edges always have exactly 2 faces,
 /// so `SmallVec<[usize; 2]>` avoids heap allocation.
 type FaceList = SmallVec<[usize; 2]>;
@@ -575,7 +589,10 @@ pub fn fillet_edges(
                 })
                 .collect::<Result<Vec<_>>>()?;
             match super::vertex_blend::try_fillet_vertex_blend(shell, &entries, options) {
-                Ok(true) => return Ok(()),
+                Ok(true) => {
+                    validate_closed_fillet_result(shell, shell_is_closed)?;
+                    return Ok(());
+                }
                 Ok(false) | Err(FilletError::VertexBlendUnsupported) => {
                     // INVARIANT (WHY): Valence >= 4 and mixed convex-concave vertex blends are
                     // routed ONLY when `options.allow_vertex_blends == true` so default
@@ -670,7 +687,7 @@ pub fn fillet_edges(
                         }
                         if all_clusters_ok
                             && handled_edges.len() == selected.len()
-                            && shell.edge_iter().all(|e| e.is_geometric_consistent())
+                            && validate_closed_fillet_result(shell, shell_is_closed).is_ok()
                         {
                             return Ok(());
                         }
@@ -1015,11 +1032,9 @@ pub fn fillet_edges(
             *shell = original_shell;
             return Err(FilletError::VertexBlendUnsupported);
         }
-        if input_was_closed && !shell.edge_iter().all(|edge| edge.is_geometric_consistent()) {
+        if let Err(error) = validate_closed_fillet_result(shell, input_was_closed) {
             *shell = original_shell;
-            return Err(FilletError::GeometryFailed {
-                context: "fillet produced geometrically inconsistent edge",
-            });
+            return Err(error);
         }
     }
     Ok(())
@@ -1062,18 +1077,7 @@ where
 {
     let (mut internal_shell, internal_edge_ids, originals) =
         convert_shell_in_with_options(shell, edges, options.allow_curve_approximation)?;
-    let original_shell = internal_shell.clone();
     fillet_edges(&mut internal_shell, &internal_edge_ids, Some(options))?;
-    if internal_shell.shell_condition() != ShellCondition::Closed
-        && env::var_os("MT_FILLET_STRICT_CLOSED").is_some()
-    {
-        if env::var_os("MT_FILLET_DEBUG").is_some() {
-            eprintln!(
-                "debug fillet generic: rollback to original shell (non-closed result, strict mode)."
-            );
-        }
-        internal_shell = original_shell;
-    }
     *shell = convert_shell_out(&internal_shell, &originals)?;
     Ok(())
 }

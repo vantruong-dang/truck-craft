@@ -31,6 +31,64 @@ pub(crate) enum Curve {
 
 truck_craft_topology::prelude!(Point3, Curve, NurbsSurface<Vector4>, pub(super));
 
+fn same_nurbs_surface(lhs: &NurbsSurface<Vector4>, rhs: &NurbsSurface<Vector4>) -> bool {
+    let ((lu0, lu1), (lv0, lv1)) = lhs.range_tuple();
+    let ((ru0, ru1), (rv0, rv1)) = rhs.range_tuple();
+    [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)]
+        .into_iter()
+        .all(|(s, t)| {
+            let lp = lhs.evaluate(lu0 + (lu1 - lu0) * s, lv0 + (lv1 - lv0) * t);
+            let rp = rhs.evaluate(ru0 + (ru1 - ru0) * s, rv0 + (rv1 - rv0) * t);
+            lp.near(&rp)
+        })
+}
+
+fn sampled_nurbs_include<C>(surface: &NurbsSurface<Vector4>, curve: &C) -> bool
+where
+    C: ParametricCurve<Point = Point3> + BoundedCurve,
+{
+    let (t0, t1) = curve.range_tuple();
+    let mut hint = None;
+    (0..=32).all(|index| {
+        let t = t0 + (t1 - t0) * (index as f64 / 32.0);
+        let point = curve.evaluate(t);
+        let Some((u, v)) = surface.search_nearest_parameter(point, hint, 64) else {
+            return false;
+        };
+        hint = Some((u, v));
+        surface.evaluate(u, v).near(&point)
+    })
+}
+
+/// Checks full face-wire consistency for the private internal shell types.
+///
+/// The exact NURBS `IncludeCurve` test can reject curves that external callers
+/// restore through their original plane/line carriers; complementing it with a
+/// sampled geometric fallback keeps valid restored faces passing while still
+/// rejecting detached curves from invalid fillet/chamfer outputs.
+pub(super) fn shell_is_geometrically_consistent(shell: &Shell) -> bool {
+    shell.iter().all(|face| {
+        let surface = face.surface();
+        face.edge_iter().all(|edge| {
+            edge.is_geometric_consistent()
+                && match edge.curve() {
+                    Curve::NurbsCurve(curve) => {
+                        surface.include(&curve) || sampled_nurbs_include(&surface, &curve)
+                    }
+                    Curve::ParameterCurve(parameter) => {
+                        same_nurbs_surface(parameter.surface(), &surface)
+                            || sampled_nurbs_include(&surface, &parameter)
+                    }
+                    Curve::IntersectionCurve(intersection) => {
+                        same_nurbs_surface(intersection.surface0().as_ref(), &surface)
+                            || same_nurbs_surface(intersection.surface1().as_ref(), &surface)
+                            || sampled_nurbs_include(&surface, intersection.leader())
+                    }
+                }
+        })
+    })
+}
+
 pub(super) fn squared_distance(a: Point3, b: Point3) -> f64 {
     let d = a - b;
     d.x * d.x + d.y * d.y + d.z * d.z
