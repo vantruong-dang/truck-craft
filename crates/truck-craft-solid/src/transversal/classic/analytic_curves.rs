@@ -2685,31 +2685,11 @@ where
             singular_points: Vec::new(),
         });
     }
-    let plane_torus_general = match (canonical0, canonical1) {
-        (CanonicalSurface::Plane(plane), CanonicalSurface::Torus(torus))
-        | (CanonicalSurface::Torus(torus), CanonicalSurface::Plane(plane)) => {
-            let alignment = plane.normal().dot(torus.axis()).abs();
-            if alignment >= 1.0 - 1.0e-9 {
-                false
-            } else if alignment <= 1.0e-9 {
-                let offset = plane.normal().dot(plane.origin() - torus.center());
-                let scale = 1.0
-                    + torus.major_radius()
-                    + torus.minor_radius()
-                    + torus.center().to_vec().magnitude()
-                    + plane.origin().to_vec().magnitude();
-                offset.abs() > 1.0e-7 * scale
-            } else {
-                true
-            }
-        }
-        _ => false,
-    };
-    if plane_torus_general {
-        // Only axis-aligned planes have a closed-form plane/torus section;
-        // let the general NURBS or marching paths intersect oblique ones.
-        return None;
-    }
+    // INVARIANT (WHY): `intersect_canonical` solves all `Plane x Torus`
+    // orientations (horizontal, meridian, offset-vertical, and oblique)
+    // analytically in the torus `CanonicalFrame`, so rotated tori never fall
+    // back to 4D NURBS subdivision. Guarded by
+    // `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
     let result = intersect_canonical(canonical0, canonical1)?;
     if result.branches.is_empty() && result.singular_points.is_empty() {
         return Some(ClippedSsiResult {

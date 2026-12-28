@@ -888,17 +888,26 @@ where
         + ExactTrimBoundary2D
         + Parallelizable,
 {
-    let first = boolean_scale_invariant_once(kind, solid0, solid1, tol);
+    let first = boolean_scale_invariant_once(kind, solid0, solid1, tol, false);
     match first {
-        Err(ShapeOpsError::InvalidOutputShell { .. } | ShapeOpsError::EmptyOutputShell { .. })
-            if tol > MICRO_FEATURE_TOLERANCE_FLOOR =>
-        {
-            let retry = (tol * 1.0e-2).max(MICRO_FEATURE_TOLERANCE_FLOOR);
-            if retry < tol {
-                boolean_scale_invariant_once(kind, solid0, solid1, retry).or(first)
-            } else {
-                first
+        Err(ShapeOpsError::InvalidOutputShell { .. } | ShapeOpsError::EmptyOutputShell { .. }) => {
+            // INVARIANT (WHY): Small-scale solids (`extent in [0.1, 1.0)`)
+            // stay on the bit-identical raw path when it succeeds, but recover
+            // via `CanonicalFrame`-scale normalization when raw absolute
+            // `TOLERANCE` loses precision. Guarded by
+            // `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
+            let normalized = boolean_scale_invariant_once(kind, solid0, solid1, tol, true);
+            if normalized.is_ok() {
+                return normalized;
             }
+            if tol > MICRO_FEATURE_TOLERANCE_FLOOR {
+                let retry = (tol * 1.0e-2).max(MICRO_FEATURE_TOLERANCE_FLOOR);
+                if retry < tol {
+                    return boolean_scale_invariant_once(kind, solid0, solid1, retry, false)
+                        .or(first);
+                }
+            }
+            first
         }
         other => other,
     }
@@ -909,6 +918,7 @@ fn boolean_scale_invariant_once<C, S>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
+    force_normalize_small: bool,
 ) -> ShapeOpsResult<Solid<Point3, C, S>>
 where
     C: CuttableTrimAwareShapeOpsCurve<S> + Transformed<Matrix4>,
@@ -947,8 +957,14 @@ where
     let needs_normalization = !extent.is_finite()
         || extent <= 0.0
         || extent < 0.1
+        || (force_normalize_small && extent < 1.0)
         || extent > 1.0e3
         || center_norm > 8.0 * extent;
+    if force_normalize_small && !needs_normalization {
+        return Err(ShapeOpsError::EmptyOutputShell {
+            operation: "scale normalization skipped",
+        });
+    }
     if !needs_normalization {
         return match kind {
             BooleanKind::And => and_raw(solid0, solid1, tol),

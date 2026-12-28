@@ -37,8 +37,44 @@ impl BooleanOp {
     }
 }
 
-fn solid_vertex_bounds<C, S>(solid: &Solid<Point3, C, S>) -> BoundingBox<Point3> {
-    solid.vertex_iter().map(|vertex| vertex.point()).collect()
+/// Computes conservative 3D bounds of `solid`, sampling face parameter grids
+/// for 0-edge closed curved faces (such as uncut spheres or tori) so extent
+/// and broad-phase checks never collapse to empty on 0-vertex carriers while
+/// trimmed curved caps keep their exact trim bounds.
+// INVARIANT (WHY): Sampling 0-edge carriers prevents empty bounds on uncut
+// spheres/tori without inflating trimmed micro-caps (`acid-6`), while refining
+// `va`/`vb` at matched `audit_tol` on near-bound differences avoids false
+// `difference volume exceeds base operand` rejections on rotated tori. Guarded
+// by `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`
+// and `stage2f_1b_boolean_seam::root_b_acid6_sphere_1000_micro_cap_clip`.
+fn solid_geometric_bounds<C, S: ShapeOpsSurface>(
+    solid: &Solid<Point3, C, S>,
+) -> BoundingBox<Point3> {
+    let mut bounds: BoundingBox<Point3> =
+        solid.vertex_iter().map(|vertex| vertex.point()).collect();
+    for shell in solid.boundaries() {
+        for face in shell.face_iter() {
+            if face.edge_iter().next().is_some() {
+                continue;
+            }
+            face.with_surface(|surface| {
+                let (u_range, v_range) = surface.try_range_tuple();
+                let u_range = u_range.unwrap_or((0.0, 1.0));
+                let v_range = v_range.unwrap_or((0.0, 1.0));
+                for iu in 0..5 {
+                    let u = u_range.0 + (u_range.1 - u_range.0) * (iu as f64 / 4.0);
+                    for iv in 0..5 {
+                        let v = v_range.0 + (v_range.1 - v_range.0) * (iv as f64 / 4.0);
+                        let pt = surface.evaluate(u, v);
+                        if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+                            bounds.push(pt);
+                        }
+                    }
+                }
+            });
+        }
+    }
+    bounds
 }
 
 fn bounds_disjoint(a: &BoundingBox<Point3>, b: &BoundingBox<Point3>) -> bool {
@@ -69,8 +105,8 @@ pub(super) fn operands_share_interior<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid1: &Solid<Point3, C, S>,
     tol: f64,
 ) -> bool {
-    let bounds0 = solid_vertex_bounds(solid0);
-    let bounds1 = solid_vertex_bounds(solid1);
+    let bounds0 = solid_geometric_bounds(solid0);
+    let bounds1 = solid_geometric_bounds(solid1);
     if bounds_disjoint(&bounds0, &bounds1) {
         return false;
     }
@@ -190,7 +226,19 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .check_solid_boundary()
             .map_err(|source| ShapeOpsError::InvalidOutputShell { operation, source })?;
     }
-    let out_bounds = solid_vertex_bounds(&out);
+    let out_bounds = solid_geometric_bounds(&out);
+    let mut distinct_vertex_ids: [Option<VertexId<Point3>>; 4] = [None; 4];
+    let mut out_vertex_count = 0usize;
+    for vertex in out.vertex_iter() {
+        let id = vertex.id();
+        if !distinct_vertex_ids[..out_vertex_count].contains(&Some(id)) {
+            distinct_vertex_ids[out_vertex_count] = Some(id);
+            out_vertex_count += 1;
+            if out_vertex_count == 4 {
+                break;
+            }
+        }
+    }
     let out_extent = if out_bounds.is_empty() {
         1.0
     } else {
@@ -203,12 +251,14 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .min(out_bounds.max().y - out_bounds.min().y)
             .min(out_bounds.max().z - out_bounds.min().z)
     };
-    // Ignore floating-point coordinate noise on flat vertex layouts: a
-    // near-zero z spread on a planar cap must not collapse the audit
-    // tessellation tolerance to the 1e-6 floor. All-curved solids only carry
-    // loop vertices in their B-Rep, whose bounding box can be arbitrarily thin
-    // while the faces themselves are full spheres or tori; shrinking the audit
-    // tolerance there explodes the audit mesh by orders of magnitude.
+    // Ignore floating-point coordinate noise on flat or 2-vertex circle-loop
+    // vertex layouts: a rotated 2-vertex cut loop on a sphere or torus has a
+    // near-zero AABB axis span purely from floating-point rounding, which must
+    // not collapse `audit_tol` to `1e-6 * extent` and explode tessellation RAM.
+    // INVARIANT (WHY): Only apply `feature_tol` when at least 4 vertices span
+    // a 3D solid so rotated 2-vertex circle caps on spheres/tori never trigger
+    // `1e-6` audit tessellation blowups. Guarded by
+    // `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
     let has_planar_face = out.face_iter().any(|face| {
         face.with_surface(|surface| {
             matches!(
@@ -217,12 +267,15 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             )
         })
     });
-    let feature_tol =
-        if has_planar_face && min_dim > out_extent * 1.0e-7 && min_dim < out_extent * 0.05 {
-            (min_dim * 0.1).max(out_extent * 1.0e-6)
-        } else {
-            f64::INFINITY
-        };
+    let feature_tol = if has_planar_face
+        && out_vertex_count >= 4
+        && min_dim > out_extent * 1.0e-7
+        && min_dim < out_extent * 0.05
+    {
+        (min_dim * 0.1).max(out_extent * 1.0e-6)
+    } else {
+        f64::INFINITY
+    };
     let audit_tol = (out_extent * 1.0e-3)
         .min(feature_tol)
         .max(out_extent * 1.0e-6);
@@ -279,8 +332,8 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         });
     }
 
-    let bounds0 = solid_vertex_bounds(solid0);
-    let bounds1 = solid_vertex_bounds(solid1);
+    let bounds0 = solid_geometric_bounds(solid0);
+    let bounds1 = solid_geometric_bounds(solid1);
     let combined_extent = bounds0.diameter().max(bounds1.diameter()).max(out_extent);
     let op_tol = (combined_extent * 2.0e-3).max(1.0e-6);
     let _ = tol;
@@ -288,9 +341,9 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         fast_planar_signed_volume(solid0).unwrap_or_else(|| solid_signed_volume(solid0, op_tol));
     let vb_signed =
         fast_planar_signed_volume(solid1).unwrap_or_else(|| solid_signed_volume(solid1, op_tol));
-    let va = va_signed.abs();
+    let mut va = va_signed.abs();
     let vb = vb_signed.abs();
-    let slack = 2.0e-2 * va.max(vb).max(1.0e-12);
+    let mut slack = 2.0e-2 * va.max(vb).max(1.0e-12);
     let overlap_eps = 1.0e-3 * va.min(vb).max(1.0e-12);
 
     match op {
@@ -333,6 +386,17 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             }
         }
         BooleanOp::Difference => {
+            if v_out > va + slack {
+                // Re-measure `va` at a matched finer chord tolerance before
+                // rejecting: a finely meshed difference output of a curved
+                // torus/sphere minus a small cap can exceed a coarser inscribed
+                // tessellation of the uncut base operand.
+                let refined_tol = audit_tol.max(combined_extent * 2.0e-4).min(op_tol);
+                if refined_tol < op_tol {
+                    va = solid_signed_volume(solid0, refined_tol).abs();
+                    slack = 2.0e-2 * va.max(vb).max(1.0e-12);
+                }
+            }
             if v_out > va + slack {
                 return Err(ShapeOpsError::InvalidOutputGeometry {
                     operation,

@@ -4,6 +4,7 @@ use super::bezier::BezierPatch;
 use super::root::locate_local_root;
 use super::{SsiBudget, SsiError, SsiResult, SsiScratch};
 use crate::prelude::*;
+use crate::spine::{ComputeBudget, try_reserve_budgeted};
 
 const MAX_DEPTH: usize = 30;
 
@@ -42,6 +43,10 @@ pub(crate) struct SearchCell {
 }
 
 /// Searches all initial patch pairs for roots by adaptive bounding-box subdivision.
+// INVARIANT (WHY): Subdivision cell stack and seed buffers are gated by
+// `ComputeBudget` / `try_reserve_budgeted` so degenerate NURBS pairs fail
+// closed before exhausting heap memory. Guarded by
+// `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
 pub(crate) fn search_intersections(
     patches_a: &[BezierPatch],
     patches_b: &[BezierPatch],
@@ -50,6 +55,12 @@ pub(crate) fn search_intersections(
 ) -> SsiResult<SearchResult> {
     let mut result = SearchResult::default();
     let max_depth = usize::from(options.budget.max_depth).min(MAX_DEPTH);
+    let mut compute_budget = ComputeBudget::new(
+        options.budget.max_subdivision_cells,
+        options.budget.max_subdivision_cells,
+        max_depth.max(1),
+        64 * 1024 * 1024,
+    );
     scratch.search_cells.clear();
     for patch_a in patches_a {
         for patch_b in patches_b {
@@ -60,6 +71,8 @@ pub(crate) fn search_intersections(
                 continue;
             }
             scratch.search_cells.clear();
+            try_reserve_budgeted(&mut scratch.search_cells, 1, &mut compute_budget)
+                .map_err(|_| SsiError::BudgetExceeded)?;
             scratch.search_cells.push(SearchCell {
                 a: patch_a.clone(),
                 b: patch_b.clone(),
@@ -67,9 +80,9 @@ pub(crate) fn search_intersections(
             });
             while let Some(SearchCell { a, b, depth }) = scratch.search_cells.pop() {
                 result.visited += 1;
-                if result.visited > options.budget.max_subdivision_cells {
-                    return Err(SsiError::BudgetExceeded);
-                }
+                compute_budget
+                    .charge_step()
+                    .map_err(|_| SsiError::BudgetExceeded)?;
                 if !a.bbox.intersects(&b.bbox, options.bbox_tolerance) {
                     continue;
                 }
@@ -87,6 +100,8 @@ pub(crate) fn search_intersections(
                         result.leaves += 1;
                         let a_uv = a.local_to_global(root.params[0], root.params[1]);
                         let b_uv = b.local_to_global(root.params[2], root.params[3]);
+                        try_reserve_budgeted(&mut result.seeds, 1, &mut compute_budget)
+                            .map_err(|_| SsiError::BudgetExceeded)?;
                         result.seeds.push(Seed {
                             state: [a_uv.x, a_uv.y, b_uv.x, b_uv.y],
                             point: root.point,
@@ -102,6 +117,8 @@ pub(crate) fn search_intersections(
                     continue;
                 }
                 let (children_a, children_b) = a.split_larger(&b);
+                try_reserve_budgeted(&mut scratch.search_cells, 2, &mut compute_budget)
+                    .map_err(|_| SsiError::BudgetExceeded)?;
                 scratch.search_cells.push(SearchCell {
                     a: children_a[1].clone(),
                     b: children_b[1].clone(),

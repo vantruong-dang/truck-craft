@@ -336,6 +336,46 @@ fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     process_one_pair_of_shells_classified(shell0, shell1, tol, keep_and, false)
 }
 
+fn shell_classification_tolerance<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    shell: &Shell<Point3, C, S>,
+    tol: f64,
+) -> f64 {
+    let mut bounds = BoundingBox::<Point3>::new();
+    for vertex in shell.vertex_iter() {
+        bounds.push(vertex.point());
+    }
+    if bounds.is_empty() {
+        for face in shell.face_iter() {
+            face.with_surface(|surface| {
+                let (u_range, v_range) = surface.try_range_tuple();
+                let u_range = u_range.unwrap_or((0.0, 1.0));
+                let v_range = v_range.unwrap_or((0.0, 1.0));
+                for iu in 0..5 {
+                    let u = u_range.0 + (u_range.1 - u_range.0) * (iu as f64 / 4.0);
+                    for iv in 0..5 {
+                        let v = v_range.0 + (v_range.1 - v_range.0) * (iv as f64 / 4.0);
+                        let pt = surface.evaluate(u, v);
+                        if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+                            bounds.push(pt);
+                        }
+                    }
+                }
+            });
+        }
+    }
+    // INVARIANT (WHY): Classification-only polygon shells (`!unknown.is_empty()`)
+    // never perform marching SSI; bounding their chord tolerance relative to
+    // shell extent prevents multi-million-triangle RAM blowups when callers
+    // supply `1e-4..1e-5` Boolean tolerances on large curved carriers. Guarded
+    // by `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
+    let extent = if bounds.is_empty() {
+        0.0
+    } else {
+        bounds.diameter()
+    };
+    tol.max(extent * 2.0e-4).max(TOLERANCE)
+}
+
 /// [`process_one_pair_of_shells`] with control over the loop-status hints.
 ///
 /// With `geometric_only`, the first operand's loops are reset to `Unknown`,
@@ -494,11 +534,12 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         let need_shell0_poly = !unknown1.is_empty();
         let need_shell1_poly = !unknown0.is_empty();
         if need_shell0_poly && poly_shell0.is_none() {
+            let class_tol0 = shell_classification_tolerance(shell0, tol);
             poly_shell0 = Some(
                 triangulate_with_spans_with_options(
                     shell0,
                     TessellationOptions {
-                        tolerance: tol,
+                        tolerance: class_tol0,
                         repair_collapsed_poles: false,
                         ..Default::default()
                     },
@@ -507,11 +548,12 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
             );
         }
         if need_shell1_poly && poly_shell1.is_none() {
+            let class_tol1 = shell_classification_tolerance(shell1, tol);
             poly_shell1 = Some(
                 triangulate_with_spans_with_options(
                     shell1,
                     TessellationOptions {
-                        tolerance: tol,
+                        tolerance: class_tol1,
                         repair_collapsed_poles: false,
                         ..Default::default()
                     },

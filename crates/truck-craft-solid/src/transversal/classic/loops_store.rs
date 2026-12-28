@@ -1527,8 +1527,17 @@ where
                     CanonicalSurface::Plane(_) => {
                         Some((Some(geometric_face_bounds(face, tol)?), canonical))
                     }
-                    CanonicalSurface::Cylinder(_) => Some((None, canonical)),
-                    _ => None,
+                    // INVARIANT (WHY): Analytic curved carriers (`Cylinder`,
+                    // `Sphere`, `Cone`, `Torus`) are solved directly by
+                    // `intersect_canonical` without needing upfront marching
+                    // polygon shells, avoiding multi-million-triangle RAM
+                    // blowups when callers pass tight tolerances (`1e-4..1e-5`).
+                    // Guarded by
+                    // `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
+                    CanonicalSurface::Cylinder(_)
+                    | CanonicalSurface::Sphere(_)
+                    | CanonicalSurface::Cone(_)
+                    | CanonicalSurface::Torus(_) => Some((None, canonical)),
                 }
             })
             .collect::<Option<Vec<_>>>()
