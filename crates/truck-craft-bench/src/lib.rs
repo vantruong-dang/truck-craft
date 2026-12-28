@@ -14,7 +14,7 @@
 //! - `M` -- MassingCraft architectural massing cases.
 //! - `K` -- multi-stage acid tests and tangent-contact probes across one body.
 //! - `paper` -- specification-driven Paper 1--4 red-team suites.
-//! - `gen` -- generalization torture matrices (seam, chaining, holdout, step fidelity).
+//! - `gen` -- generalization torture matrices (seam, chaining, metamorphic, holdout, STEP fidelity, compute budget).
 //!
 //! Every case returns `Ok(())` only after the `Ok` result has passed the
 //! invariant checks in [`check::assert_valid_solid`] and the expected volume
@@ -608,7 +608,7 @@ pub fn run_stage2_gate_isolated() -> Vec<CaseRecord> {
     )
 }
 
-/// Cases selected by `--generalization-gate`: the six `gen/*` matrices.
+/// Cases selected by `--generalization-gate`: the seven `gen/*` matrices plus stress cases.
 pub fn generalization_gate_cases() -> Vec<BenchCase> {
     let mut cases: Vec<BenchCase> = all_cases()
         .into_iter()

@@ -14,6 +14,7 @@ use truck_craft_geometry::prelude::{
 };
 use truck_craft_meshing::prelude::{MeshableShape, MeshedShape};
 use truck_craft_modeling::*;
+use truck_craft_verify::trimmed_oracle::{Bezier2D, Loop2D, PeriodicDomain, Point2};
 use truck_craft_verify::{
     MeasuredProperties, MeasurementAudit, MeasurementReference, audit_brep_measurements,
     zero_region_face_loops,
@@ -2053,6 +2054,246 @@ pub fn audit_solid_measurements(
         audit.passed = false;
     }
     audit
+}
+
+// INVARIANT (WHY): The trim oracle needs an explicit covering-space topology
+// before it can unwrap seam-crossing boundary loops or classify UV triangles.
+// Guarded by `gen/periodic_seam_torture` oracle cross-checks.
+/// Maps a periodic model surface onto the matching `PeriodicDomain`.
+pub(crate) fn periodic_domain_of(surface: &Surface) -> Option<PeriodicDomain> {
+    let u_period = surface.period_u();
+    let v_period = surface.period_v();
+    match surface {
+        Surface::SphericalSurface(_) => {
+            let (_, (v_min, v_max)) = surface_parameter_bounds(surface)?;
+            Some(PeriodicDomain::Spherical {
+                u_period: u_period?,
+                v_min,
+                v_max,
+            })
+        }
+        Surface::ToroidalSurface(_) => Some(PeriodicDomain::Toroidal {
+            u_period: u_period?,
+            v_period: v_period?,
+        }),
+        Surface::RevolutionSurface(_) => Some(PeriodicDomain::Cylindrical {
+            u_period: u_period?,
+        }),
+        _ => None,
+    }
+}
+
+fn uv_to_point(uv: (f64, f64)) -> Point2 {
+    Point2::new(uv.0, uv.1)
+}
+
+fn point_segment_distance_2d(point: Point2, start: Point2, end: Point2) -> f64 {
+    let du = end.u - start.u;
+    let dv = end.v - start.v;
+    let length2 = du * du + dv * dv;
+    if length2 <= 0.0 {
+        return (point.u - start.u).hypot(point.v - start.v);
+    }
+    let projection = ((point.u - start.u) * du + (point.v - start.v) * dv) / length2;
+    let ratio = projection.clamp(0.0, 1.0);
+    (point.u - (start.u + ratio * du)).hypot(point.v - (start.v + ratio * dv))
+}
+
+fn simplify_uv_chain(points: &[Point2], tolerance: f64) -> Vec<Point2> {
+    if points.len() <= 2 {
+        return points.to_vec();
+    }
+    let last_index = points.len() - 1;
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[last_index] = true;
+    let mut stack = vec![(0usize, last_index)];
+    while let Some((low, high)) = stack.pop() {
+        let start = points[low];
+        let end = points[high];
+        let mut farthest = 0.0_f64;
+        let mut farthest_index = low;
+        for (index, point) in points.iter().enumerate().take(high).skip(low + 1) {
+            let distance = point_segment_distance_2d(*point, start, end);
+            if distance > farthest {
+                farthest = distance;
+                farthest_index = index;
+            }
+        }
+        if farthest > tolerance && farthest_index > low && farthest_index < high {
+            keep[farthest_index] = true;
+            stack.push((low, farthest_index));
+            stack.push((farthest_index, high));
+        }
+    }
+    points
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| keep[*index])
+        .map(|(_, point)| *point)
+        .collect()
+}
+
+fn uv_loop_from_points(points: &[Point2], tolerance: f64) -> Option<Loop2D> {
+    let mut chain: Vec<Point2> = Vec::new();
+    for point in points {
+        if chain.last().is_some_and(|previous| {
+            (previous.u - point.u).abs() <= 1.0e-11 && (previous.v - point.v).abs() <= 1.0e-11
+        }) {
+            continue;
+        }
+        chain.push(*point);
+    }
+    if chain.len() >= 2
+        && chain.first().is_some_and(|first| {
+            (first.u - chain[chain.len() - 1].u).abs() <= 1.0e-10
+                && (first.v - chain[chain.len() - 1].v).abs() <= 1.0e-10
+        })
+    {
+        chain.pop();
+    }
+    if chain.len() < 3 {
+        return None;
+    }
+    let mut closed_chain = chain.clone();
+    if let Some(first) = chain.first().copied() {
+        closed_chain.push(first);
+    }
+    let simplified = simplify_uv_chain(&closed_chain, tolerance);
+    let mut simplified = simplified;
+    if simplified.len() >= 2
+        && simplified.first().is_some_and(|first| {
+            let last = simplified[simplified.len() - 1];
+            (first.u - last.u).abs() <= 1.0e-10 && (first.v - last.v).abs() <= 1.0e-10
+        })
+    {
+        simplified.pop();
+    }
+    if simplified.len() < 3 {
+        return None;
+    }
+    let count = simplified.len();
+    let segments = (0..count)
+        .map(|index| Bezier2D {
+            ctrl: vec![simplified[index], simplified[(index + 1) % count]],
+            weights: None,
+        })
+        .collect();
+    Some(Loop2D { segments })
+}
+
+// INVARIANT (WHY): The trim-oracle loops must be simplified uniformly from
+// the exact surface-parameter boundary samples so that winding and
+// self-intersection checks stay independent of the core mesher while keeping
+// the geometric deviation below the oracle tolerance.
+// Guarded by `gen/periodic_seam_torture` oracle cross-checks.
+/// Builds closed 2D Bezier loops from a face's parameter-space trim wires.
+pub(crate) fn face_oracle_loop2d(face: &Face, scale: f64) -> Option<Vec<Loop2D>> {
+    let surface = face.surface();
+    let wires = face_uv_wires(face, &surface, scale)?;
+    let mut loops = Vec::new();
+    for wire in wires {
+        let points: Vec<Point2> = wire
+            .edges
+            .iter()
+            .filter(|edge| !edge.collapsed)
+            .flat_map(|edge| edge.knots.iter())
+            .map(|knot| Point2::new(knot.u, knot.v))
+            .collect();
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        for point in &points {
+            u_min = u_min.min(point.u);
+            u_max = u_max.max(point.u);
+            v_min = v_min.min(point.v);
+            v_max = v_max.max(point.v);
+        }
+        let span = (u_max - u_min).max(v_max - v_min);
+        if !(span.is_finite() && span > 0.0) {
+            continue;
+        }
+        if let Some(loop2d) = uv_loop_from_points(&points, 2.0e-4 * span) {
+            loops.push(loop2d);
+        }
+    }
+    (!loops.is_empty()).then_some(loops)
+}
+
+fn project_surface_uv(
+    surface: &Surface,
+    point: Point3,
+    hint: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    surface
+        .search_parameter(point, hint, 256)
+        .or_else(|| surface.search_parameter(point, None, 256))
+        .or_else(|| surface.search_nearest_parameter(point, hint, 256))
+        .or_else(|| surface.search_nearest_parameter(point, None, 256))
+        .and_then(|uv| valid_surface_uv(surface, uv))
+}
+
+fn lift_periodic_uv(uv: (f64, f64), reference: (f64, f64), surface: &Surface) -> (f64, f64) {
+    let mut u = uv.0;
+    let mut v = uv.1;
+    if let Some(period) = surface.period_u() {
+        u -= period * ((u - reference.0) / period).round();
+    }
+    if let Some(period) = surface.period_v() {
+        v -= period * ((v - reference.1) / period).round();
+    }
+    (u, v)
+}
+
+// INVARIANT (WHY): A face's UV mesh triangles must be reconstructed by
+// projecting its independent tessellation back to the carrier surface and
+// lifting each vertex by integer periods relative to the first vertex, so
+// seam-crossing triangles remain coherent before oracle classification.
+// Guarded by `gen/periodic_seam_torture` oracle cross-checks.
+/// Projects one face's tessellation into coherent 2D parameter triangles.
+pub(crate) fn face_oracle_uv_triangles(
+    face: &Face,
+    tolerance: f64,
+    scale: f64,
+) -> Option<Vec<[Point2; 3]>> {
+    let surface = face.surface();
+    let single_shell = Shell::from(vec![face.clone()]);
+    let meshed = single_shell.triangulation(tolerance);
+    let mesh = meshed.face_iter().next()?.surface()?;
+    let positions = mesh.positions();
+    let mut triangles = Vec::new();
+    for triangle in mesh.faces().triangle_iter() {
+        let points = triangle.map(|vertex| positions[vertex.pos]);
+        let mut uv = [(0.0_f64, 0.0_f64); 3];
+        let mut valid = true;
+        for (index, point) in points.iter().enumerate() {
+            let hint = if index == 0 {
+                None
+            } else {
+                Some(uv[index - 1])
+            };
+            let Some(projected) = project_surface_uv(&surface, *point, hint) else {
+                valid = false;
+                break;
+            };
+            uv[index] = if index == 0 {
+                projected
+            } else {
+                lift_periodic_uv(projected, uv[0], &surface)
+            };
+        }
+        if !valid {
+            continue;
+        }
+        let double_area =
+            (uv[1].0 - uv[0].0) * (uv[2].1 - uv[0].1) - (uv[1].1 - uv[0].1) * (uv[2].0 - uv[0].0);
+        if double_area.abs() <= 1.0e-14 * scale.max(1.0) {
+            continue;
+        }
+        triangles.push([uv_to_point(uv[0]), uv_to_point(uv[1]), uv_to_point(uv[2])]);
+    }
+    (!triangles.is_empty()).then_some(triangles)
 }
 
 #[cfg(test)]

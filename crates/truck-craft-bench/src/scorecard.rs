@@ -313,12 +313,34 @@ fn priority_ram_bloat(case: &ScorecardCase) -> bool {
         })
 }
 
+/// Independent trim-oracle and compute-budget triage codes recognized by the
+/// benchmark scorecard, matching `TrimOracleError::code()` plus the budget
+/// determinism contract.
+pub const ORACLE_TRIAGE_CODES: [&str; 4] = [
+    "PCURVE_SELF_INTERSECTING",
+    "PERIODIC_WINDING_MISMATCH",
+    "TRIM_MESH_DISAGREEMENT",
+    "NON_DETERMINISTIC_BUDGET",
+];
+
+/// Classifies a failure detail using the bench-local oracle codes first and
+/// the shared `FailureTriage` labels as fallback.
+pub fn bench_triage_code(detail: &str) -> &'static str {
+    let upper = detail.to_ascii_uppercase();
+    for code in ORACLE_TRIAGE_CODES {
+        if upper.contains(code) {
+            return code;
+        }
+    }
+    FailureTriage::classify(detail, None).code()
+}
+
 fn priority_triages(case: &ScorecardCase) -> Vec<(u8, &'static str)> {
     if case.outcome == "skip" {
         return Vec::new();
     }
     let failed = case.outcome == "fail";
-    let code = FailureTriage::classify(&case.detail, None).code();
+    let code = bench_triage_code(&case.detail);
     let upper = case.detail.to_ascii_uppercase();
     let mut entries = Vec::new();
     if failed
@@ -328,7 +350,10 @@ fn priority_triages(case: &ScorecardCase) -> Vec<(u8, &'static str)> {
     {
         let triage = if upper.contains("STEP_INVERTED") {
             "STEP_INVERTED"
-        } else if upper.contains("SILENT_WRONG_BOUNDARY") || code == "UNCLASSIFIED" {
+        } else if upper.contains("SILENT_WRONG_BOUNDARY")
+            || code == "UNCLASSIFIED"
+            || code == "NON_DETERMINISTIC_BUDGET"
+        {
             "SILENT_WRONG_BOUNDARY"
         } else {
             code
@@ -487,7 +512,7 @@ pub struct ScorecardRow {
     pub delta: String,
 }
 
-const SILENT_WRONG_CODES: [&str; 7] = [
+const SILENT_WRONG_CODES: [&str; 11] = [
     "SILENT_WRONG_BOUNDARY",
     "DOUBLE_COVER_OVERLAP",
     "INVERTED_SHELL",
@@ -495,11 +520,14 @@ const SILENT_WRONG_CODES: [&str; 7] = [
     "OVER_FACETED",
     "STEP_INVERTED",
     "STEP_RT_ORIENTATION",
+    "PCURVE_SELF_INTERSECTING",
+    "PERIODIC_WINDING_MISMATCH",
+    "TRIM_MESH_DISAGREEMENT",
+    "NON_DETERMINISTIC_BUDGET",
 ];
 
 fn is_silent_wrong(detail: &str) -> bool {
-    let code = FailureTriage::classify(detail, None).code();
-    SILENT_WRONG_CODES.contains(&code)
+    SILENT_WRONG_CODES.contains(&bench_triage_code(detail))
 }
 
 fn parse_number_after(lower: &str, marker: &str) -> bool {
@@ -599,7 +627,7 @@ pub fn scorecard_rows(head: &[ScorecardCase], base: Option<&[ScorecardCase]>) ->
             let fail_closed = failed
                 .iter()
                 .filter(|case| {
-                    let code = FailureTriage::classify(&case.detail, None).code();
+                    let code = bench_triage_code(&case.detail);
                     !SILENT_WRONG_CODES.contains(&code) && code != "ORACLE_PANIC"
                 })
                 .count();
@@ -839,7 +867,7 @@ pub fn stage2_scorecard_rows(
             let fail_closed = failed
                 .iter()
                 .filter(|case| {
-                    let code = FailureTriage::classify(&case.detail, None).code();
+                    let code = bench_triage_code(&case.detail);
                     !SILENT_WRONG_CODES.contains(&code) && code != "ORACLE_PANIC"
                 })
                 .count();
@@ -946,17 +974,20 @@ pub enum GeneralizationAxis {
     HoldoutParameterSweeps,
     /// Analytic STEP entity fidelity and facet budgets.
     StepFidelityAndFacetGuard,
+    /// Deterministic fail-closed behavior under a tight `ComputeBudget`.
+    ComputeBudgetDeterminism,
 }
 
 impl GeneralizationAxis {
-    /// All six matrices in display order.
-    pub const ALL: [Self; 6] = [
+    /// All seven matrices in display order.
+    pub const ALL: [Self; 7] = [
         Self::PeriodicSeamTorture,
         Self::SubToleranceAndEdgeProbes,
         Self::OperatorChainingAcid,
         Self::Metamorphic3dAndMultiscale,
         Self::HoldoutParameterSweeps,
         Self::StepFidelityAndFacetGuard,
+        Self::ComputeBudgetDeterminism,
     ];
 
     /// Human-readable row label.
@@ -968,6 +999,7 @@ impl GeneralizationAxis {
             Self::Metamorphic3dAndMultiscale => "Metamorphic 3D & Multiscale",
             Self::HoldoutParameterSweeps => "Holdout Parameter Sweeps",
             Self::StepFidelityAndFacetGuard => "STEP Fidelity & Facet Guard",
+            Self::ComputeBudgetDeterminism => "ComputeBudget Determinism",
         }
     }
 }
@@ -990,6 +1022,8 @@ pub fn generalization_tags(case_id: &str) -> Vec<GeneralizationAxis> {
         Some(GeneralizationAxis::HoldoutParameterSweeps)
     } else if name.contains("step_fidelity") {
         Some(GeneralizationAxis::StepFidelityAndFacetGuard)
+    } else if name.contains("budget_determinism") {
+        Some(GeneralizationAxis::ComputeBudgetDeterminism)
     } else if name.contains("stress") && name.contains("subtol") {
         Some(GeneralizationAxis::SubToleranceAndEdgeProbes)
     } else if name.contains("stress") {
@@ -1106,7 +1140,7 @@ fn case_is_ram_bloat(case: &ScorecardCase) -> bool {
         })
 }
 
-/// Computes the six Generalization scorecard rows from head cases.
+/// Computes the seven Generalization scorecard rows from head cases.
 pub fn generalization_scorecard_rows(
     head: &[ScorecardCase],
     base: Option<&[ScorecardCase]>,
@@ -1128,7 +1162,7 @@ pub fn generalization_scorecard_rows(
             let code_count = |code: &str| {
                 failed
                     .iter()
-                    .filter(|case| FailureTriage::classify(&case.detail, None).code() == code)
+                    .filter(|case| bench_triage_code(&case.detail) == code)
                     .count()
             };
             let mut public_pass = 0u32;
@@ -1189,11 +1223,23 @@ pub fn generalization_scorecard_rows(
                 gap_warning: public_total > 0
                     && holdout_total > 0
                     && public_rate - holdout_rate > 0.20,
-                silent_wrong: code_count("SILENT_WRONG_BOUNDARY")
-                    + code_count("STEP_INVERTED")
-                    + code_count("INVERTED_SHELL")
-                    + code_count("DOUBLE_COVER_OVERLAP")
-                    + code_count("WINDING_JUMP_BROKEN"),
+                silent_wrong: failed
+                    .iter()
+                    .filter(|case| {
+                        matches!(
+                            bench_triage_code(&case.detail),
+                            "SILENT_WRONG_BOUNDARY"
+                                | "STEP_INVERTED"
+                                | "INVERTED_SHELL"
+                                | "DOUBLE_COVER_OVERLAP"
+                                | "WINDING_JUMP_BROKEN"
+                                | "PCURVE_SELF_INTERSECTING"
+                                | "PERIODIC_WINDING_MISMATCH"
+                                | "TRIM_MESH_DISAGREEMENT"
+                                | "NON_DETERMINISTIC_BUDGET"
+                        )
+                    })
+                    .count(),
                 non_general_hardcode: code_count("NON_GENERAL_HARDCODE"),
                 step_entity_loss: code_count("STEP_ENTITY_LOSS"),
                 ram_bloat: tagged.iter().filter(|case| case_is_ram_bloat(case)).count(),
@@ -1213,7 +1259,7 @@ pub fn generalization_scorecard_rows(
         .collect()
 }
 
-/// Renders the six-row `## Generalization Scorecard` Markdown table.
+/// Renders the seven-row `## Generalization Scorecard` Markdown table.
 pub fn render_generalization_scorecard(rows: &[GeneralizationScorecardRow]) -> String {
     let mut output = String::from(
         "## Generalization Scorecard\n\n| Matrix | Cases (Pass/Total) | Ok | Fail-Closed | Bug | Public Pass | Holdout Pass | Gap >20% | Silent-Wrong | Non-General | Step-Loss | Ram-Bloat | Over-Faceted | SI>0 | Median ms | Peak RSS | Repro |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",

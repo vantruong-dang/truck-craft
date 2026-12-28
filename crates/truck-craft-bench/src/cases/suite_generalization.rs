@@ -1,9 +1,10 @@
-//! Generalization torture matrices for the Stage 2 red-team v2 upgrade.
+//! Generalization torture matrices for the Stage 2 red-team v3 upgrade.
 //!
-//! The six `gen/*` cases deliberately move beyond canonical axis-aligned
-//! single-operator smoke tests: periodic seam crossings, sub-tolerance cuts,
-//! chained operators, rotated/scaled metamorphic checks, SplitMix64 public vs
-//! holdout sweeps, and analytic STEP entity/facet-budget fidelity.
+//! The `gen/*` cases deliberately move beyond canonical axis-aligned
+//! single-operator smoke tests: periodic seam crossings audited by the
+//! independent `trimmed_oracle`, sub-tolerance cuts, chained operators,
+//! rotated/scaled metamorphic checks, SplitMix64 public vs holdout sweeps,
+//! analytic STEP entity/facet-budget fidelity, and `ComputeBudget` determinism.
 
 use super::super::check::{
     cuboid, describe_error, record_minimized_repro, record_minimized_repro_if_absent,
@@ -18,7 +19,12 @@ use super::suite_stage2::{
     l_shape_solid, mesh_volume_area, rect_wire_xy, rotated_square_wire, spline_outline_solid,
     square_pyramid, unique_shell_edges,
 };
-use crate::brep_measure::measure_brep_solid;
+#[cfg(not(target_arch = "wasm32"))]
+use std::process::{Command, Stdio};
+
+use crate::brep_measure::{
+    face_oracle_loop2d, face_oracle_uv_triangles, measure_brep_solid, periodic_domain_of,
+};
 use crate::check::{boolean_and as and, boolean_difference as difference, boolean_or as or};
 use crate::{BenchCase, GeneralizationCounter, GeneralizationSplit, Suite};
 use std::f64::consts::{PI, TAU};
@@ -27,16 +33,26 @@ use truck_craft_fillet::{
     ChamferSpec, EdgeConvexity, FilletOptions, chamfer_edges, classify_shell_edge_convexity,
     fillet_edges_with_options, fillet_mixed_convex_concave_corner, fillet_valence_n_vertex,
 };
-use truck_craft_geometry::prelude::{
-    AnalyticSurfaceKind, Matrix4, Plane, Point3, Transform, Vector3,
+use truck_craft_geometry::nurbs_ssi::{
+    GeneralSurfacePatch, SsiBudget, SsiError, SsiScratch, SurfaceDomain,
+    intersect_surface_patches_with_budget,
 };
+use truck_craft_geometry::prelude::{
+    AnalyticSurfaceKind, BsplineSurface, Matrix4, Plane, Point3, Torus, Transform,
+    TryIntoHomogeneousBsplineSurface, Vector3, Vector4,
+};
+use truck_craft_geometry::spine::budget::{BudgetError, BudgetGuard, ComputeBudget, ScratchVec};
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::{
-    OffsetSide, ShellSide, delete_faces, draft_faces, move_faces, offset_solid,
-    shell_solid_closed_void, shell_solid_with_side, thicken_surface,
+    OffsetSide, ShellSide, delete_faces, draft_faces, drill_hole_to_next_face, extrude_up_to_face,
+    move_faces, offset_solid, shell_solid_closed_void, shell_solid_with_side, thicken_surface,
 };
 use truck_craft_topology::shell::ShellCondition;
+use truck_craft_verify::trimmed_oracle::{
+    Bezier2D, Containment2D, Loop2D, PeriodicDomain, Point2, audit_periodic_winding,
+    audit_trim_mesh_agreement, detect_pcurve_self_intersection, periodic_point_containment,
+};
 use truck_craft_verify::{
     FailureTriage, MetamorphicTransform, MinimizedRepro, VolumeOperation,
     audit_operation_volume_sign, audit_prismatoid_volume, audit_step_analytic_entities,
@@ -54,7 +70,7 @@ macro_rules! gen_case {
     };
 }
 
-/// Returns the six generalization torture matrices.
+/// Returns the generalization torture matrices and stress cases.
 pub fn cases() -> Vec<BenchCase> {
     vec![
         gen_case!(
@@ -74,7 +90,7 @@ pub fn cases() -> Vec<BenchCase> {
         ),
         gen_case!(
             "metamorphic_3d_and_multiscale",
-            "Stage 2 operators under canonical, SplitMix64 3D rotation and 0.01x/100x multiscale transforms",
+            "16 Stage 2/C1a operators under canonical, SE(3) axis-(1,2,3) rotation and 0.01x/1x/100x multiscale transforms with isolated Peak RSS",
             metamorphic_3d_and_multiscale
         ),
         gen_case!(
@@ -86,6 +102,11 @@ pub fn cases() -> Vec<BenchCase> {
             "step_fidelity_and_facet_guard",
             "Analytic STEP entity fidelity and strict B-Rep facet budgets for shafts, pulleys, balls, cone, sphere and torus",
             step_fidelity_and_facet_guard
+        ),
+        gen_case!(
+            "budget_determinism",
+            "ComputeBudget fail-closed determinism across RAYON_NUM_THREADS=1 vs 4 on torus seam and cross-holes SSI",
+            budget_determinism
         ),
         gen_case!(
             "stress/sphere_1000_subtol_clip",
@@ -108,13 +129,17 @@ pub fn cases() -> Vec<BenchCase> {
 const GEN_SEED: u64 = HOLDOUT_SEED ^ 0x4745_4e5f_5632_0001;
 const PUBLIC_SEED: u64 = HOLDOUT_SEED ^ 0x5055_424c_4943_0001;
 const HOLDOUT_SEED_V2: u64 = HOLDOUT_SEED ^ 0x484f_4c44_4f55_5402;
-const NON_SILENT_SIGNATURES: [&str; 6] = [
+const NON_SILENT_SIGNATURES: [&str; 10] = [
     "SILENT_WRONG_BOUNDARY",
     "NON_GENERAL_HARDCODE",
     "STEP_ENTITY_LOSS",
     "RAM_BLOAT",
     "OVER_FACETED",
     "STEP_INVERTED",
+    "PCURVE_SELF_INTERSECTING",
+    "PERIODIC_WINDING_MISMATCH",
+    "TRIM_MESH_DISAGREEMENT",
+    "NON_DETERMINISTIC_BUDGET",
 ];
 
 fn run_with_repro(
@@ -317,6 +342,23 @@ fn random_rotation_matrix(rng: &mut SplitMix64) -> Matrix4 {
         .unwrap_or_else(Matrix4::identity)
 }
 
+/// Hard SE(3) rotation about axis `(1, 2, 3)` with a rigid translation.
+fn se3_axis_123_matrix() -> Matrix4 {
+    let pivot = Point3::new(1.0, 2.0, 3.0);
+    let axis = Vector3::new(1.0, 2.0, 3.0).normalize();
+    Matrix4::from_translation(Vector3::new(3.0, -4.0, 5.0))
+        * Matrix4::from_translation(pivot.to_vec())
+        * Matrix4::from_axis_angle(axis, Rad(0.73))
+        * Matrix4::from_translation(-pivot.to_vec())
+}
+
+fn transform_plane(plane: &Plane, matrix: Matrix4) -> Plane {
+    let origin = transform_point(matrix, plane.origin());
+    let u = matrix.transform_vector(plane.axis_u());
+    let v = matrix.transform_vector(plane.axis_v());
+    Plane::new(origin, origin + u, origin + v)
+}
+
 fn transform_point(matrix: Matrix4, point: Point3) -> Point3 {
     matrix.transform_point(point)
 }
@@ -420,8 +462,261 @@ fn find_planar_face_at(solid: &Solid, axis: usize, value: f64) -> Option<(FaceId
     })
 }
 
+/// Per-face periodic oracle audit counters for one accepted solid.
+struct PeriodicOracleAudit {
+    faces: usize,
+    loops: usize,
+    triangles: usize,
+    self_intersections: usize,
+    winding_mismatches: usize,
+    mesh_disagreements: usize,
+    oracle_refusals: usize,
+    failures: Vec<String>,
+}
+
+impl PeriodicOracleAudit {
+    fn new() -> Self {
+        Self {
+            faces: 0,
+            loops: 0,
+            triangles: 0,
+            self_intersections: 0,
+            winding_mismatches: 0,
+            mesh_disagreements: 0,
+            oracle_refusals: 0,
+            failures: Vec::new(),
+        }
+    }
+
+    fn counter(&self, label: &str) -> GeneralizationCounter {
+        GeneralizationCounter {
+            name: label.to_owned(),
+            ok: u32::from(self.faces > 0 && self.failures.is_empty()),
+            fail_closed: 0,
+            bug: u32::from(!self.failures.is_empty()),
+            peak_rss_mb: None,
+            detail: format!(
+                "oracle faces={} loops={} triangles={} SI={} winding_mismatch={} mesh_disagreement={} scope_refusal={}",
+                self.faces,
+                self.loops,
+                self.triangles,
+                self.self_intersections,
+                self.winding_mismatches,
+                self.mesh_disagreements,
+                self.oracle_refusals
+            ),
+        }
+    }
+}
+
+fn face_scale(face: &Face) -> f64 {
+    let mut first = None;
+    let mut extent = 0.0_f64;
+    for vertex in face.vertex_iter() {
+        let point = vertex.point();
+        let reference = *first.get_or_insert(point);
+        extent = extent.max(point.distance(reference));
+    }
+    if extent.is_finite() && extent > 0.0 {
+        extent
+    } else {
+        1.0
+    }
+}
+
+fn loop_signed_area(loop2d: &Loop2D) -> f64 {
+    loop2d
+        .segments
+        .iter()
+        .filter_map(|segment| {
+            let first = segment.ctrl.first()?;
+            let last = segment.ctrl.last()?;
+            Some(0.5 * (first.u * last.v - last.u * first.v))
+        })
+        .sum()
+}
+
+fn reverse_loop(loop2d: &Loop2D) -> Loop2D {
+    Loop2D {
+        segments: loop2d
+            .segments
+            .iter()
+            .rev()
+            .map(|segment| Bezier2D {
+                ctrl: segment.ctrl.iter().rev().copied().collect(),
+                weights: segment
+                    .weights
+                    .clone()
+                    .map(|w| w.into_iter().rev().collect()),
+            })
+            .collect(),
+    }
+}
+
+fn fundamental_domain_loop(domain: &PeriodicDomain) -> Option<Loop2D> {
+    let (Some(u_period), Some(v_period)) = (domain.u_period(), domain.v_period()) else {
+        return None;
+    };
+    let corners = [
+        Point2::new(0.0, 0.0),
+        Point2::new(u_period, 0.0),
+        Point2::new(u_period, v_period),
+        Point2::new(0.0, v_period),
+        Point2::new(0.0, 0.0),
+    ];
+    Some(Loop2D {
+        segments: corners
+            .windows(2)
+            .map(|pair| Bezier2D {
+                ctrl: vec![pair[0], pair[1]],
+                weights: None,
+            })
+            .collect(),
+    })
+}
+
+// INVARIANT (WHY): A periodic face with contractible hole loops on a doubly
+// periodic domain covers the complement of those holes, so its trimmed region
+// is the fundamental domain minus the oriented hole interiors. Lifting the
+// hole loops into this representation keeps `audit_trim_mesh_agreement`
+// focused on the actual trimmed region instead of the complement.
+// Guarded by `gen/periodic_seam_torture` torus-patch oracle cross-checks.
+fn oracle_region_loops(
+    domain: &PeriodicDomain,
+    loops: &[Loop2D],
+    sample: &[[Point2; 3]],
+    tolerance: f64,
+) -> Vec<Loop2D> {
+    if domain.v_period().is_none()
+        || !loops.iter().all(|loop2d| {
+            matches!(
+                audit_periodic_winding(domain, loop2d, tolerance),
+                Ok(winding) if winding.wu == 0 && winding.wv == 0
+            )
+        })
+    {
+        return loops.to_vec();
+    }
+    let mut inside = 0usize;
+    let mut outside = 0usize;
+    for triangle in sample.iter().take(12) {
+        let centroid = Point2::new(
+            (triangle[0].u + triangle[1].u + triangle[2].u) / 3.0,
+            (triangle[0].v + triangle[1].v + triangle[2].v) / 3.0,
+        );
+        match periodic_point_containment(domain, loops, centroid, tolerance) {
+            Ok(Containment2D::Inside(_)) => inside += 1,
+            Ok(Containment2D::Outside | Containment2D::OnBoundary) => outside += 1,
+            Err(_) => return loops.to_vec(),
+        }
+    }
+    if outside <= inside {
+        return loops.to_vec();
+    }
+    let Some(mut region) = fundamental_domain_loop(domain).map(|outer| vec![outer]) else {
+        return loops.to_vec();
+    };
+    for loop2d in loops {
+        region.push(if loop_signed_area(loop2d) > 0.0 {
+            reverse_loop(loop2d)
+        } else {
+            loop2d.clone()
+        });
+    }
+    region
+}
+
+// INVARIANT (WHY): A periodic B-Rep face accepted by the core must also have
+// simple p-curve trim loops, domain-compatible covering-space winding, and UV
+// tessellation triangles that lie inside the trimmed parameter region.
+// Guarded by `gen/periodic_seam_torture` and `TrimOracleError::code()` triages.
+/// WHAT: Cross-checks every periodic face of an accepted solid with
+/// `detect_pcurve_self_intersection`, `audit_periodic_winding`, and
+/// `audit_trim_mesh_agreement` on independently reconstructed parameter loops
+/// and UV triangles.
+/// WHY: Core booleans on spherical, toroidal, and revolved periodic seams must
+/// not silently hide self-intersecting p-curves, invalid covering-space winding,
+/// or mesh triangles leaking outside the trim region.
+/// ROOT CAUSE: Seam unwrapping, periodic lattice shifts, and complement hole
+/// orientation can disagree between the core trim path and its tessellation.
+/// INVARIANT: `PCURVE_SELF_INTERSECTING`, `PERIODIC_WINDING_MISMATCH`, and
+/// `TRIM_MESH_DISAGREEMENT` are reported honestly with a minimized reproducer
+/// instead of patching the core; unsupported non-contractible containment is
+/// recorded as an oracle scope refusal.
+/// GENERALIZATION: Applies to arbitrary SE(3) placements and hole arrays on
+/// `Sphere`, `Torus`, and `RevolutionSurface` carriers.
+fn audit_periodic_face_oracle(
+    solid: &Solid,
+    label: &str,
+    mesh_tolerance: f64,
+    audit: &mut PeriodicOracleAudit,
+) {
+    for (face_index, face) in solid.face_iter().enumerate() {
+        let surface = face.surface();
+        let Some(domain) = periodic_domain_of(&surface) else {
+            continue;
+        };
+        audit.faces += 1;
+        let scale = face_scale(face);
+        let period_scale = domain
+            .u_period()
+            .into_iter()
+            .chain(domain.v_period())
+            .max_by(f64::total_cmp)
+            .unwrap_or(1.0)
+            .max(1.0e-12);
+        let flatness_tolerance = 1.0e-6 * period_scale;
+        let closure_tolerance = 1.0e-4 * period_scale;
+        let Some(loops) = face_oracle_loop2d(face, scale) else {
+            continue;
+        };
+        audit.loops += loops.len();
+        for (loop_index, loop2d) in loops.iter().enumerate() {
+            let report = detect_pcurve_self_intersection(loop2d, flatness_tolerance);
+            if report.has_self_intersection {
+                audit.self_intersections += 1;
+                audit.failures.push(format!(
+                    "[PCURVE_SELF_INTERSECTING] {label}: face {face_index} loop {loop_index} crossing_count={}",
+                    report.crossing_count
+                ));
+            }
+            if let Err(error) = audit_periodic_winding(&domain, loop2d, closure_tolerance) {
+                audit.winding_mismatches += 1;
+                audit.failures.push(format!(
+                    "[{}] {label}: face {face_index} loop {loop_index}: {error}",
+                    error.code()
+                ));
+            }
+        }
+        let Some(triangles) = face_oracle_uv_triangles(face, mesh_tolerance, scale) else {
+            continue;
+        };
+        let stride = (triangles.len() / 96).max(1);
+        let sample: Vec<[Point2; 3]> = triangles.iter().step_by(stride).copied().collect();
+        let region_loops = oracle_region_loops(&domain, &loops, &sample, closure_tolerance);
+        match audit_trim_mesh_agreement(&domain, &region_loops, &sample, closure_tolerance) {
+            Ok(report) => audit.triangles += report.checked_triangles,
+            Err(error) => {
+                let detail = error.to_string();
+                if error.code() == "PERIODIC_WINDING_MISMATCH"
+                    && detail.contains("non-contractible loop winding is not supported")
+                {
+                    audit.oracle_refusals += 1;
+                } else {
+                    audit.mesh_disagreements += 1;
+                    audit.failures.push(format!(
+                        "[{}] {label}: face {face_index}: {detail}",
+                        error.code()
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn periodic_seam_torture_inner() -> Result<(), String> {
     let mut rng = SplitMix64::new(GEN_SEED);
+    let mut oracle = PeriodicOracleAudit::new();
     let rotations: [Matrix4; 2] = [
         random_rotation_matrix(&mut rng),
         random_rotation_matrix(&mut rng),
@@ -465,6 +760,7 @@ fn periodic_seam_torture_inner() -> Result<(), String> {
             0.05,
             Some((expected_cap_volume, expected_cap_area, 1.5e-2)),
         )?;
+        audit_periodic_face_oracle(&solid, &label, 0.05, &mut oracle);
         validate_step_roundtrip(&label, &format!("gen_seam_sphere_{variant}"), &solid, 0.05)?;
     }
 
@@ -492,6 +788,7 @@ fn periodic_seam_torture_inner() -> Result<(), String> {
             Err(error) => return Err(fail_closed(&label, describe_error(&error))),
         };
         let (volume, _) = validate_solid(&label, &solid, 0.05, None)?;
+        audit_periodic_face_oracle(&solid, &label, 0.05, &mut oracle);
         if (volume - (torus_volume - cap_volume)).abs() > 3.0e-2 * torus_volume {
             return Err(silent(
                 &label,
@@ -555,6 +852,7 @@ fn periodic_seam_torture_inner() -> Result<(), String> {
             0.05,
             Some((expected_volume, expected_area, 8.0e-3)),
         )?;
+        audit_periodic_face_oracle(&ring, &label, 0.05, &mut oracle);
         validate_step_roundtrip(&label, &format!("gen_seam_ring_{hole_count}"), &ring, 0.05)?;
     }
 
@@ -603,6 +901,7 @@ fn periodic_seam_torture_inner() -> Result<(), String> {
             .map_err(|error| fail_closed(ring_label, describe_error(&error)))?;
     }
     validate_solid(ring_label, &ring, 0.05, None)?;
+    audit_periodic_face_oracle(&ring, ring_label, 0.05, &mut oracle);
     validate_step_roundtrip(ring_label, "gen_seam_ring_rotated", &ring, 0.05)?;
 
     // 5. Cone frustum seam-crossing cutter.
@@ -620,7 +919,22 @@ fn periodic_seam_torture_inner() -> Result<(), String> {
         ));
     }
     validate_step_roundtrip(label, "gen_seam_cone", &cone_cut, 0.05)?;
-    Ok(())
+    audit_periodic_face_oracle(&cone_cut, label, 0.05, &mut oracle);
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: u32::from(oracle.failures.is_empty()),
+        public_total: 1,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok: u32::from(oracle.failures.is_empty()),
+        fail_closed: 0,
+        bug: oracle.failures.len() as u32,
+        details: vec![oracle.counter("periodic/trimmed_oracle")],
+    });
+    if let Some(first) = oracle.failures.into_iter().next() {
+        Err(first)
+    } else {
+        Ok(())
+    }
 }
 
 fn periodic_seam_torture() -> Result<(), String> {
@@ -1825,53 +2139,305 @@ fn metamorphic_op_thicken_surface(matrix: Matrix4, scale: f64) -> Result<f64, St
     metamorphic_solid_volume(&solid, scale)
 }
 
+fn polygon_wire_3d(points: &[Point3]) -> Result<Wire, String> {
+    let vertices: Vec<Vertex> = points.iter().map(|&point| builder::vertex(point)).collect();
+    let edges: Vec<Edge> = (0..vertices.len())
+        .map(|index| builder::line(&vertices[index], &vertices[(index + 1) % vertices.len()]))
+        .collect();
+    Ok(Wire::from(edges))
+}
+
+fn planar_face_from_points(points: &[Point3]) -> Result<Face, String> {
+    let wire = polygon_wire_3d(points)?;
+    profile::attach_plane_normalized::<Curve, Surface>(vec![wire])
+        .map_err(|error| format!("planar face attach failed: {error:?}"))
+}
+
+fn non_planar_face_ids(solid: &Solid) -> Vec<FaceId> {
+    solid
+        .face_iter()
+        .filter(|face| !matches!(face.surface(), Surface::Plane(_)))
+        .map(Face::id)
+        .collect()
+}
+
+fn cylindrical_face_id(solid: &Solid) -> Option<FaceId> {
+    solid
+        .face_iter()
+        .find(|face| {
+            matches!(
+                face_analytic_carrier(face),
+                Some(AnalyticSurfaceKind::Cylindrical(_))
+            )
+        })
+        .map(Face::id)
+}
+
+fn u_bracket_solid(
+    width: f64,
+    back: f64,
+    lower: f64,
+    gap: f64,
+    upper: f64,
+    length: f64,
+) -> Result<Solid, String> {
+    let top = lower + gap + upper;
+    let points = [
+        Point3::new(0.0, -0.5 * length, 0.0),
+        Point3::new(width, -0.5 * length, 0.0),
+        Point3::new(width, -0.5 * length, lower),
+        Point3::new(back, -0.5 * length, lower),
+        Point3::new(back, -0.5 * length, lower + gap),
+        Point3::new(width, -0.5 * length, lower + gap),
+        Point3::new(width, -0.5 * length, top),
+        Point3::new(0.0, -0.5 * length, top),
+    ];
+    let face = planar_face_from_points(&points)?;
+    let mut solid = builder::extrude(&face, Vector3::new(0.0, length, 0.0));
+    let (volume, _) = mesh_volume_area(&solid, 0.05)?;
+    if volume < 0.0 {
+        solid.not();
+    }
+    Ok(solid)
+}
+
+fn metamorphic_op_draft_cone_frustum(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let base: Solid = primitive::cone(Point3::origin(), Vector3::unit_z(), 7.0, 5.0, 20.0);
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let solid = transform_solid(&base, full);
+    let faces = non_planar_face_ids(&solid);
+    if faces.len() != 1 {
+        return Err(format!("expected 1 conical face, got {}", faces.len()));
+    }
+    let neutral = transform_plane(
+        &Plane::new(
+            Point3::new(0.0, 0.0, 4.0),
+            Point3::new(1.0, 0.0, 4.0),
+            Point3::new(0.0, 1.0, 4.0),
+        ),
+        full,
+    );
+    let pull = full.transform_vector(Vector3::unit_z());
+    let drafted = draft_faces(&solid, &faces, pull, neutral, 3.0_f64.to_radians())
+        .map_err(|error| format!("draft_cone_frustum failed: {error}"))?;
+    metamorphic_solid_volume(&drafted, scale)
+}
+
+fn metamorphic_op_draft_spline_ruled(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let base = spline_outline_solid(10.0);
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let solid = transform_solid(&base, full);
+    let faces = non_planar_face_ids(&solid);
+    if faces.len() != 8 {
+        return Err(format!("expected 8 spline faces, got {}", faces.len()));
+    }
+    let neutral = transform_plane(
+        &Plane::new(
+            Point3::origin(),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ),
+        full,
+    );
+    let pull = full.transform_vector(Vector3::unit_z());
+    let drafted = draft_faces(&solid, &faces, pull, neutral, 3.0_f64.to_radians())
+        .map_err(|error| format!("draft_spline_ruled failed: {error}"))?;
+    let (volume, _) = mesh_volume_area(&drafted, 0.05 * scale.max(0.01))
+        .map_err(|error| format!("solid measure failed: {error}"))?;
+    if volume.is_finite() && volume > 0.0 {
+        Ok(volume)
+    } else {
+        Err(format!("non-positive volume {volume}"))
+    }
+}
+
+fn metamorphic_op_shell_solid_closed_void(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let base = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let solid = transform_solid(&base, full);
+    let hollow = shell_solid_closed_void(&solid, 1.0 * scale)
+        .map_err(|error| format!("shell_solid_closed_void failed: {error}"))?;
+    if hollow.boundaries().len() != 2 {
+        return Err(format!(
+            "closed void expected 2 shells, got {}",
+            hollow.boundaries().len()
+        ));
+    }
+    metamorphic_solid_volume(&hollow, scale)
+}
+
+fn metamorphic_op_helix_sweep_general(matrix: Matrix4, scale: f64) -> Result<f64, String> {
+    let (path_canonical, tangent_canonical, _) = build_helix_wire(4.0, 3.0, 1.25, 48);
+    let profile_canonical =
+        circle_profile_wire(Point3::new(4.0, 0.0, 0.0), tangent_canonical, 0.5, 4);
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let path = transform_wire(&path_canonical, full);
+    let profile = transform_wire(&profile_canonical, full);
+    let swept = sweep_profile_along_path(
+        &profile,
+        &path,
+        SweepOptions {
+            divisions: 16,
+            preserve_analytic: false,
+            ..SweepOptions::default()
+        },
+    )
+    .map_err(|error| format!("helix_sweep_general failed: {error}"))?;
+    metamorphic_solid_volume(&swept, scale)
+}
+
+fn metamorphic_op_feature_extrude_and_drill_to_face(
+    matrix: Matrix4,
+    scale: f64,
+) -> Result<f64, String> {
+    let full = matrix * Matrix4::from_nonuniform_scale(scale, scale, scale);
+    let profile = planar_face_from_points(&[
+        Point3::new(-3.0, -3.0, 15.0),
+        Point3::new(3.0, -3.0, 15.0),
+        Point3::new(3.0, 3.0, 15.0),
+        Point3::new(-3.0, 3.0, 15.0),
+    ])?;
+    let target: Solid = primitive::cone(
+        Point3::new(-20.0, 0.0, 0.0),
+        Vector3::unit_x(),
+        10.0,
+        10.0,
+        40.0,
+    );
+    let moved_target = builder::transformed(&target, full);
+    let target_face = cylindrical_face_id(&moved_target)
+        .ok_or_else(|| "cylindrical target face missing".to_owned())?;
+    let direction = full.transform_vector(-Vector3::unit_z());
+    let pad = extrude_up_to_face(
+        &builder::transformed(&profile, full),
+        direction,
+        &moved_target,
+        target_face,
+    )
+    .map_err(|error| format!("extrude_up_to_face failed: {error}"))?;
+
+    let bracket = u_bracket_solid(40.0, 6.0, 6.0, 18.0, 6.0, 20.0)?;
+    let drilled = drill_hole_to_next_face(
+        &builder::transformed(&bracket, full),
+        transform_point(full, Point3::new(28.0, 0.0, 30.0)),
+        full.transform_vector(-Vector3::unit_z()),
+        4.0 * scale,
+    )
+    .map_err(|error| format!("drill_hole_to_next_face failed: {error}"))?;
+    let pad_volume = metamorphic_solid_volume(&pad, scale)?;
+    let drilled_volume = metamorphic_solid_volume(&drilled, scale)?;
+    Ok(pad_volume + drilled_volume)
+}
+
 type MetamorphicOp = fn(Matrix4, f64) -> Result<f64, String>;
 
-fn metamorphic_operators() -> [(&'static str, u64, MetamorphicOp); 11] {
+fn metamorphic_operators() -> [(&'static str, u64, Matrix4, MetamorphicOp); 16] {
+    let mut rng = SplitMix64::new(GEN_SEED ^ 0x40);
     [
         (
             "chamfer_edges",
             GEN_SEED ^ 0x41,
+            random_rotation_matrix(&mut rng),
             metamorphic_op_chamfer_edges,
         ),
         (
             "fillet_valence_n_vertex",
             GEN_SEED ^ 0x42,
+            random_rotation_matrix(&mut rng),
             metamorphic_op_fillet_valence_n_vertex,
         ),
         (
             "fillet_mixed_convex_concave_corner",
             GEN_SEED ^ 0x43,
+            random_rotation_matrix(&mut rng),
             metamorphic_op_fillet_mixed_convex_concave_corner,
         ),
         (
             "sweep_profile_along_path",
             GEN_SEED ^ 0x44,
+            random_rotation_matrix(&mut rng),
             metamorphic_op_sweep_profile_along_path,
         ),
         (
             "loft_sections",
             GEN_SEED ^ 0x45,
+            random_rotation_matrix(&mut rng),
             metamorphic_op_loft_sections,
         ),
         (
             "sweep_solid_linear",
             GEN_SEED ^ 0x46,
+            random_rotation_matrix(&mut rng),
             metamorphic_op_sweep_solid_linear,
         ),
-        ("delete_faces", GEN_SEED ^ 0x47, metamorphic_op_delete_faces),
-        ("move_faces", GEN_SEED ^ 0x48, metamorphic_op_move_faces),
-        ("draft_faces", GEN_SEED ^ 0x49, metamorphic_op_draft_faces),
-        ("offset_solid", GEN_SEED ^ 0x4a, metamorphic_op_offset_solid),
+        (
+            "delete_faces",
+            GEN_SEED ^ 0x47,
+            random_rotation_matrix(&mut rng),
+            metamorphic_op_delete_faces,
+        ),
+        (
+            "move_faces",
+            GEN_SEED ^ 0x48,
+            random_rotation_matrix(&mut rng),
+            metamorphic_op_move_faces,
+        ),
+        (
+            "draft_faces",
+            GEN_SEED ^ 0x49,
+            random_rotation_matrix(&mut rng),
+            metamorphic_op_draft_faces,
+        ),
+        (
+            "offset_solid",
+            GEN_SEED ^ 0x4a,
+            random_rotation_matrix(&mut rng),
+            metamorphic_op_offset_solid,
+        ),
         (
             "thicken_surface",
             GEN_SEED ^ 0x4b,
+            random_rotation_matrix(&mut rng),
             metamorphic_op_thicken_surface,
+        ),
+        (
+            "draft_cone_frustum",
+            GEN_SEED ^ 0x4c,
+            se3_axis_123_matrix(),
+            metamorphic_op_draft_cone_frustum,
+        ),
+        (
+            "draft_spline_ruled",
+            GEN_SEED ^ 0x4d,
+            se3_axis_123_matrix(),
+            metamorphic_op_draft_spline_ruled,
+        ),
+        (
+            "shell_solid_closed_void",
+            GEN_SEED ^ 0x4e,
+            se3_axis_123_matrix(),
+            metamorphic_op_shell_solid_closed_void,
+        ),
+        (
+            "helix_sweep_general",
+            GEN_SEED ^ 0x4f,
+            se3_axis_123_matrix(),
+            metamorphic_op_helix_sweep_general,
+        ),
+        (
+            "feature_extrude_and_drill_to_face",
+            GEN_SEED ^ 0x50,
+            se3_axis_123_matrix(),
+            metamorphic_op_feature_extrude_and_drill_to_face,
         ),
     ]
 }
 
-fn run_metamorphic_operator(label: &str, seed: u64, evaluate: MetamorphicOp) -> ProbeOutcome {
+fn run_metamorphic_operator(
+    label: &str,
+    rotation: Matrix4,
+    evaluate: MetamorphicOp,
+) -> ProbeOutcome {
     let identity = Matrix4::identity();
     let canonical_volume = match evaluate(identity, 1.0) {
         Ok(volume) => volume,
@@ -1883,8 +2449,6 @@ fn run_metamorphic_operator(label: &str, seed: u64, evaluate: MetamorphicOp) -> 
             format!("canonical volume {canonical_volume:.9} is non-positive"),
         ));
     }
-    let mut rng = SplitMix64::new(seed);
-    let rotation = random_rotation_matrix(&mut rng);
     let rotated_volume = match evaluate(rotation, 1.0) {
         Ok(volume) => volume,
         Err(error) => {
@@ -1900,7 +2464,7 @@ fn run_metamorphic_operator(label: &str, seed: u64, evaluate: MetamorphicOp) -> 
             format!("canonical volume {canonical_volume:.9} vs rotated {rotated_volume:.9}"),
         ));
     }
-    for scale in [0.01_f64, 100.0] {
+    for scale in [0.01_f64, 1.0, 100.0] {
         let scaled_volume = match evaluate(identity, scale) {
             Ok(volume) => volume,
             Err(error) => {
@@ -1925,9 +2489,9 @@ fn run_metamorphic_operator(label: &str, seed: u64, evaluate: MetamorphicOp) -> 
 fn metamorphic_operator_named(name: &str) -> Option<ProbeOutcome> {
     metamorphic_operators()
         .into_iter()
-        .find(|(operator, _, _)| *operator == name)
-        .map(|(operator, seed, evaluate)| {
-            run_metamorphic_operator(&format!("metamorphic {operator}"), seed, evaluate)
+        .find(|(operator, _, _, _)| *operator == name)
+        .map(|(operator, _, rotation, evaluate)| {
+            run_metamorphic_operator(&format!("metamorphic {operator}"), rotation, evaluate)
         })
 }
 
@@ -1993,6 +2557,19 @@ fn run_metamorphic_operator_isolated(name: &str) -> MetamorphicChildResult {
     }
 }
 
+/// WHAT: Runs 16 metamorphic operators in isolated child processes with
+/// canonical, hard SE(3) axis-`(1, 2, 3)`, and `0.01x/1x/100x` evaluations,
+/// asserting per-operator Peak RSS `< 150 MiB`.
+/// WHY: Canonical-axis hardcodes or unbounded scratch memory must not pass as
+/// general Stage 2 and C1a operator coverage.
+/// ROOT CAUSE: World-space tolerances, fixed axes, or unbudgeted tessellation
+/// drift under rigid motion, uniform scaling, and repeated invocation.
+/// INVARIANT: A canonical `Err` is fail-closed and never paired with a rotated
+/// `Err` as `PASS`; rotated/scaled failure after canonical `Ok` emits
+/// `NON_GENERAL_HARDCODE`, and Peak RSS at or above 150 MiB emits `RAM_BLOAT`.
+/// GENERALIZATION: Covers all 16 operators including A1 conical draft,
+/// 2G-1b spline draft, 2F-1a closed void, 2G-2b helix sweep, and C1a
+/// extrude-up-to-face plus drill-to-next-face.
 fn metamorphic_3d_and_multiscale_inner() -> Result<(), String> {
     let only = std::env::var("TRUCK_CRAFT_METAMORPHIC_ONLY").ok();
     if let Some(name) = only {
@@ -2014,9 +2591,9 @@ fn metamorphic_3d_and_multiscale_inner() -> Result<(), String> {
     let mut bug_count = 0u32;
     let mut max_peak = 0.0_f64;
     let mut max_peak_operator = String::new();
-    for (operator, _, _) in metamorphic_operators() {
+    for (operator, _, _, _) in metamorphic_operators() {
         #[cfg(not(target_arch = "wasm32"))]
-        let (outcome, detail, peak_rss_mb) = {
+        let (mut outcome, mut detail, peak_rss_mb) = {
             let child = run_metamorphic_operator_isolated(operator);
             if child.outcome_pass {
                 (ProbeOutcome::Ok, String::new(), child.peak_rss_mb)
@@ -2035,7 +2612,7 @@ fn metamorphic_3d_and_multiscale_inner() -> Result<(), String> {
             }
         };
         #[cfg(target_arch = "wasm32")]
-        let (outcome, detail, peak_rss_mb) = {
+        let (mut outcome, mut detail, peak_rss_mb) = {
             let outcome = metamorphic_operator_named(operator)
                 .unwrap_or_else(|| ProbeOutcome::FailClosed("missing operator".to_owned()));
             (outcome.clone(), String::new(), None::<f64>)
@@ -2046,6 +2623,16 @@ fn metamorphic_3d_and_multiscale_inner() -> Result<(), String> {
         {
             max_peak = peak;
             max_peak_operator = operator.to_owned();
+        }
+        if let Some(peak) = peak_rss_mb
+            && peak.is_finite()
+            && peak >= crate::RAM_BLOAT_THRESHOLD_MB
+        {
+            detail = format!(
+                "[RAM_BLOAT] metamorphic {operator}: Peak RSS {peak:.1} MiB >= {:.0} MiB",
+                crate::RAM_BLOAT_THRESHOLD_MB
+            );
+            outcome = ProbeOutcome::Bug(detail.clone());
         }
         match &outcome {
             ProbeOutcome::Ok => ok_count += 1,
@@ -2079,7 +2666,7 @@ fn metamorphic_3d_and_multiscale_inner() -> Result<(), String> {
     }
     crate::check::record_generalization_split(GeneralizationSplit {
         public_pass: ok_count,
-        public_total: 11,
+        public_total: 16,
         holdout_pass: 0,
         holdout_total: 0,
         ok: ok_count,
@@ -2112,7 +2699,7 @@ fn metamorphic_3d_and_multiscale() -> Result<(), String> {
     run_with_repro(
         label,
         GEN_SEED ^ 0x40,
-        "11 operators isolated per-operator rotation/scale RSS",
+        "16 operators isolated per-operator SE(3)/multiscale RSS",
         metamorphic_3d_and_multiscale_inner,
     )
 }
@@ -2864,4 +3451,351 @@ fn step_fidelity_and_facet_guard() -> Result<(), String> {
         });
     }
     result
+}
+
+const BUDGET_DETERMINISM_RSS_LIMIT_MB: f64 = 64.0;
+const BUDGET_DETERMINISM_ENV: &str = "TRUCK_CRAFT_BUDGET_THREADS";
+
+fn budget_error_code(error: &BudgetError) -> &'static str {
+    match error {
+        BudgetError::StepsExceeded => "BUDGET_STEPS_EXCEEDED",
+        BudgetError::DepthExceeded => "BUDGET_DEPTH_EXCEEDED",
+        BudgetError::MemoryExceeded => "BUDGET_MEMORY_EXCEEDED",
+        BudgetError::AllocFailed => "BUDGET_ALLOC_FAILED",
+    }
+}
+
+fn ssi_error_code(error: &SsiError) -> &'static str {
+    match error {
+        SsiError::InvalidDomain => "SSI_INVALID_DOMAIN",
+        SsiError::InvalidTolerance => "SSI_INVALID_TOLERANCE",
+        SsiError::UnsupportedSurface => "SSI_UNSUPPORTED_SURFACE",
+        SsiError::BudgetExceeded => "SSI_BUDGET_EXCEEDED",
+    }
+}
+
+fn budget_torus_seam_patches() -> Result<(GeneralSurfacePatch, GeneralSurfacePatch), String> {
+    let torus = Torus::new(Point3::origin(), 10.0, 2.0);
+    let surface = torus
+        .try_into_homogeneous_bspline_surface()
+        .ok_or_else(|| "budget torus could not be converted to a homogeneous patch".to_owned())?;
+    let (ku, kv) = surface.knot_vectors();
+    let domain = SurfaceDomain::new(
+        *ku.first()
+            .ok_or_else(|| "torus u knots are empty".to_owned())?,
+        *ku.last()
+            .ok_or_else(|| "torus u knots are empty".to_owned())?,
+        *kv.first()
+            .ok_or_else(|| "torus v knots are empty".to_owned())?,
+        *kv.last()
+            .ok_or_else(|| "torus v knots are empty".to_owned())?,
+    )
+    .map_err(|error| format!("torus SSI domain invalid: {error:?}"))?;
+    let patch_a = GeneralSurfacePatch::new(surface.clone(), domain)
+        .map_err(|error| format!("torus patch A invalid: {error:?}"))?;
+    let matrix = se3_axis_123_matrix();
+    let rows = surface
+        .control_points()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|point| matrix * *point)
+                .collect::<Vec<Vector4>>()
+        })
+        .collect::<Vec<_>>();
+    let moved = BsplineSurface::try_new(surface.knot_vectors().clone(), rows)
+        .map_err(|error| format!("moved torus patch invalid: {error}"))?;
+    let patch_b = GeneralSurfacePatch::new(moved, domain)
+        .map_err(|error| format!("torus patch B invalid: {error:?}"))?;
+    Ok((patch_a, patch_b))
+}
+
+// INVARIANT (WHY): A tight compute budget must halt the torus 3D seam SSI
+// and the four-cross-hole scratch loop with one fixed fail-closed error
+// variant and leave `ComputeBudget` and every scratch buffer in an identical
+// deterministic state after each RAII `BudgetGuard` drop.
+// Guarded by `gen/budget_determinism` and `NON_DETERMINISTIC_BUDGET` triage.
+/// WHAT: Runs a tight-budget torus seam SSI and a four-cross-hole
+/// `ComputeBudget`/`ScratchVec` stress pass, hashing the exact fail-closed
+/// error variants, post-guard budget counters, and retained scratch state.
+/// WHY: Thread-count-dependent budget accounting or leaking RAII guards would
+/// make fail-closed behavior non-reproducible across `RAYON_NUM_THREADS=1` vs
+/// `RAYON_NUM_THREADS=4`.
+/// ROOT CAUSE: Scratch capacity reuse, `DropGuard` restoration, or unsorted
+/// parallel reductions can leak thread-local order into the reported budget
+/// state or error code.
+/// INVARIANT: Both thread settings produce the identical bit-exact digest of
+/// `Err(SsiError::BudgetExceeded)`, `Err(BudgetError::StepsExceeded)`,
+/// `Err(BudgetError::DepthExceeded)`, `Err(BudgetError::MemoryExceeded)`,
+/// post-guard `depth() == 0`, `used_steps()`/`used_bytes()`, and scratch
+/// length/capacity/retained capacity, with no panic and Peak RSS `< 64 MiB`.
+/// GENERALIZATION: Applies to every budgeted SSI/Boolean kernel pass under
+/// arbitrary `RAYON_NUM_THREADS` settings and repeated deterministic seeds.
+fn budget_determinism_probe() -> Result<String, String> {
+    let (patch_a, patch_b) = budget_torus_seam_patches()?;
+    let tight_ssi = SsiBudget {
+        max_subdivision_cells: 8,
+        max_depth: 4,
+        max_overlap_cells: 16,
+        max_boundary_steps: 16,
+    };
+    let mut ssi_scratch = SsiScratch::new();
+    let ssi_code = match intersect_surface_patches_with_budget(
+        &patch_a,
+        &patch_b,
+        1.0e-4,
+        tight_ssi,
+        &mut ssi_scratch,
+    ) {
+        Err(error) => ssi_error_code(&error).to_owned(),
+        Ok(_) => "SSI_OK".to_owned(),
+    };
+    let ssi_retained = ssi_scratch.retained_capacity();
+    let ssi_empty = u64::from(ssi_scratch.is_empty());
+    if ssi_code != "SSI_BUDGET_EXCEEDED" {
+        return Err(format!(
+            "[NON_DETERMINISTIC_BUDGET] torus seam tight budget did not fail closed with BudgetExceeded: {ssi_code}"
+        ));
+    }
+
+    let mut budget = ComputeBudget::new(32, 12, 3, 4096);
+    let mut scratch = ScratchVec::<u64>::new();
+    let mut step_code = "OK".to_owned();
+    for hole in 0..4_u64 {
+        for sample in 0..8_u64 {
+            if let Err(error) = budget.charge_step() {
+                step_code = budget_error_code(&error).to_owned();
+                break;
+            }
+            if let Err(error) = scratch.try_reserve(4, &mut budget) {
+                step_code = budget_error_code(&error).to_owned();
+                break;
+            }
+            scratch.push(hole.wrapping_mul(100).wrapping_add(sample));
+        }
+        if step_code != "OK" {
+            break;
+        }
+    }
+    if step_code != "BUDGET_STEPS_EXCEEDED" {
+        return Err(format!(
+            "[NON_DETERMINISTIC_BUDGET] cross-hole step budget did not fail closed with StepsExceeded: {step_code}"
+        ));
+    }
+
+    let depth_code = {
+        let nested = |budget: &mut ComputeBudget| -> Result<String, BudgetError> {
+            let mut guard0: BudgetGuard<'_> = budget.enter_depth()?;
+            let mut guard1: BudgetGuard<'_> = guard0.enter_depth()?;
+            let mut guard2: BudgetGuard<'_> = guard1.enter_depth()?;
+            let code = match guard2.enter_depth() {
+                Err(error) => budget_error_code(&error).to_owned(),
+                Ok(guard3) => {
+                    drop(guard3);
+                    "OK".to_owned()
+                }
+            };
+            drop(guard2);
+            Ok(code)
+        };
+        nested(&mut budget)
+            .map_err(|error| format!("[NON_DETERMINISTIC_BUDGET] depth guard: {error:?}"))?
+    };
+    if depth_code != "BUDGET_DEPTH_EXCEEDED" || budget.depth() != 0 {
+        return Err(format!(
+            "[NON_DETERMINISTIC_BUDGET] depth guard did not restore depth=0: code={depth_code} depth={}",
+            budget.depth()
+        ));
+    }
+
+    let memory_code = {
+        let mut tight = ComputeBudget::new(4, 64, 2, 32);
+        let error = tight.charge_bytes(64);
+        match error {
+            Err(error) => budget_error_code(&error).to_owned(),
+            Ok(()) => "OK".to_owned(),
+        }
+    };
+    if memory_code != "BUDGET_MEMORY_EXCEEDED" {
+        return Err(format!(
+            "[NON_DETERMINISTIC_BUDGET] memory budget did not fail closed: {memory_code}"
+        ));
+    }
+
+    let mut mix = GEN_SEED ^ 0xb0d6_0000;
+    let words = [
+        budget.used_steps() as u64,
+        budget.used_bytes() as u64,
+        budget.depth() as u64,
+        scratch.len() as u64,
+        scratch.capacity() as u64,
+        scratch.as_slice().first().copied().unwrap_or(0),
+        scratch.as_slice().last().copied().unwrap_or(0),
+        ssi_retained as u64,
+        ssi_empty,
+        budget.max_steps as u64,
+        budget.max_bytes as u64,
+    ];
+    for word in words {
+        mix = mix
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(word.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    }
+    let hash = SplitMix64::new(mix).next_u64();
+    Ok(format!(
+        "SSI={ssi_code} STEP={step_code} DEPTH={depth_code} MEMORY={memory_code} USED_STEPS={} USED_BYTES={} DEPTH_AFTER={} SCRATCH_LEN={} SCRATCH_CAP={} SSI_RETAINED={ssi_retained} HASH={hash:016x}",
+        budget.used_steps(),
+        budget.used_bytes(),
+        budget.depth(),
+        scratch.len(),
+        scratch.capacity()
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn budget_determinism_child(threads: &str) -> Result<crate::WorkerCaseResult, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("[NON_DETERMINISTIC_BUDGET] current_exe failed: {error}"))?;
+    let output = Command::new(executable)
+        .arg("--case-worker")
+        .arg("gen/budget_determinism")
+        .env(BUDGET_DETERMINISM_ENV, threads)
+        .env("RAYON_NUM_THREADS", threads)
+        .env("TRUCK_CRAFT_ISOLATE_RSS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|error| format!("[NON_DETERMINISTIC_BUDGET] child spawn failed: {error}"))?;
+    serde_json::from_slice::<crate::WorkerCaseResult>(&output.stdout)
+        .map_err(|error| format!("[NON_DETERMINISTIC_BUDGET] child JSON invalid: {error}"))
+}
+
+fn budget_determinism() -> Result<(), String> {
+    if let Ok(threads) = std::env::var(BUDGET_DETERMINISM_ENV) {
+        let digest = budget_determinism_probe()?;
+        crate::check::record_generalization_split(GeneralizationSplit {
+            public_pass: 1,
+            public_total: 1,
+            holdout_pass: 0,
+            holdout_total: 0,
+            ok: 1,
+            fail_closed: 1,
+            bug: 0,
+            details: vec![GeneralizationCounter {
+                name: format!("budget/rayon_{threads}"),
+                ok: 1,
+                fail_closed: 1,
+                bug: 0,
+                peak_rss_mb: crate::peak_rss_mb(),
+                detail: digest,
+            }],
+        });
+        return Ok(());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let single = budget_determinism_child("1")?;
+        let parallel = budget_determinism_child("4")?;
+        let detail_of =
+            |result: &crate::WorkerCaseResult| -> Result<(String, Option<f64>), String> {
+                if result.outcome != crate::Outcome::Pass {
+                    return Err(format!(
+                        "[NON_DETERMINISTIC_BUDGET] budget child failed: {}",
+                        result.detail
+                    ));
+                }
+                let digest = result
+                    .generalization
+                    .as_ref()
+                    .and_then(|split| split.details.first())
+                    .map(|counter| counter.detail.clone())
+                    .ok_or_else(|| {
+                        "[NON_DETERMINISTIC_BUDGET] budget child did not report a digest".to_owned()
+                    })?;
+                Ok((digest, result.peak_rss_mb))
+            };
+        let (digest_single, rss_single) = detail_of(&single)?;
+        let (digest_parallel, rss_parallel) = detail_of(&parallel)?;
+        let peak_rss = match (rss_single, rss_parallel) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        if digest_single != digest_parallel {
+            record_minimized_repro(MinimizedRepro {
+                parameter: format!(
+                    "gen/budget_determinism: RAYON_NUM_THREADS=1 [{digest_single}] vs 4 [{digest_parallel}]"
+                ),
+                seed: GEN_SEED ^ 0xb0d6,
+                signature: "NON_DETERMINISTIC_BUDGET".to_owned(),
+                steps: 1,
+            });
+            return Err(format!(
+                "[NON_DETERMINISTIC_BUDGET] [SILENT_WRONG_BOUNDARY] ComputeBudget digest differs between RAYON_NUM_THREADS=1 and 4: 1=[{digest_single}] 4=[{digest_parallel}]"
+            ));
+        }
+        if let Some(peak) = peak_rss
+            && peak >= BUDGET_DETERMINISM_RSS_LIMIT_MB
+        {
+            record_minimized_repro(MinimizedRepro {
+                parameter: "gen/budget_determinism: Peak RSS exceeded 64 MiB".to_owned(),
+                seed: GEN_SEED ^ 0xb0d6,
+                signature: "RAM_BLOAT".to_owned(),
+                steps: 1,
+            });
+            return Err(format!(
+                "[RAM_BLOAT] gen/budget_determinism: Peak RSS {peak:.1} MiB >= {BUDGET_DETERMINISM_RSS_LIMIT_MB:.0} MiB"
+            ));
+        }
+        crate::check::record_generalization_split(GeneralizationSplit {
+            public_pass: 2,
+            public_total: 2,
+            holdout_pass: 0,
+            holdout_total: 0,
+            ok: 2,
+            fail_closed: 2,
+            bug: 0,
+            details: vec![
+                GeneralizationCounter {
+                    name: "budget/rayon_1".to_owned(),
+                    ok: 1,
+                    fail_closed: 1,
+                    bug: 0,
+                    peak_rss_mb: rss_single,
+                    detail: digest_single.clone(),
+                },
+                GeneralizationCounter {
+                    name: "budget/rayon_4".to_owned(),
+                    ok: 1,
+                    fail_closed: 1,
+                    bug: 0,
+                    peak_rss_mb: rss_parallel,
+                    detail: digest_parallel,
+                },
+            ],
+        });
+        Ok(())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let digest = budget_determinism_probe()?;
+        crate::check::record_generalization_split(GeneralizationSplit {
+            public_pass: 1,
+            public_total: 1,
+            holdout_pass: 0,
+            holdout_total: 0,
+            ok: 1,
+            fail_closed: 1,
+            bug: 0,
+            details: vec![GeneralizationCounter {
+                name: "budget/wasm".to_owned(),
+                ok: 1,
+                fail_closed: 1,
+                bug: 0,
+                peak_rss_mb: None,
+                detail: digest,
+            }],
+        });
+        Ok(())
+    }
 }
