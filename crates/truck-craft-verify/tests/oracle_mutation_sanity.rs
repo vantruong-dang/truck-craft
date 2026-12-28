@@ -4,13 +4,14 @@ use truck_craft_geometry::prelude::{Line, Plane, Point3};
 use truck_craft_topology::{Edge, Face, Shell, Vertex, wire};
 use truck_craft_verify::{
     BoundaryCandidate, FailureTriage, METAMORPHIC_EULER_DEGREES, MeasurementReference,
-    MetamorphicTransform, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, VolumeOperation,
+    MetamorphicTransform, SI_EXACT, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, VolumeOperation,
     antipodal_winding_report, audit_fail_closed_sweep, audit_fillet_c1_tangency,
     audit_measurements, audit_operation_volume_sign, audit_prismatoid_volume,
     audit_step_analytic_entities, audit_step_independent_orientation, audit_winding_purity,
-    generalized_winding_number, measure_triangle_mesh, over_faceted_signature,
-    shared_edge_watertightness, twisted_prismatoid_volume, unmatched_triangle_edge_count,
-    zero_area_face_count,
+    boundary_solid_angle_residual, exact_ray_winding, generalized_winding_number,
+    measure_triangle_mesh, over_faceted_signature, self_intersection_count,
+    shared_edge_watertightness, topo_audit, twisted_prismatoid_volume,
+    unmatched_triangle_edge_count, winding_components, zero_area_face_count,
 };
 
 fn cube_mesh() -> TriangleMesh {
@@ -630,4 +631,252 @@ fn mutation_17_fillet_wrong_volume_sign_is_caught() {
     );
     let inconsistent = audit_operation_volume_sign(operation, 1000.0, 996.0, false);
     assert!(!inconsistent.passed, "inconsistent solid must fail closed");
+}
+
+/// WHY: Near-coplanar and grazing triangle pairs can be misclassified by a
+/// floating-point narrow phase, hiding a self-intersection that corrupts every
+/// downstream solid measure.
+/// ROOT CAUSE: The old triangle-intersection narrow phase used slack-based
+/// orientation tests that lose the exact sign when coordinates cancel.
+/// INVARIANT: `SI_EXACT` must be true and `self_intersection_count` must count
+/// coplanar overlap, grazing contact and straddling crossing exactly, while
+/// clean disjoint triangles stay at zero.
+/// GENERALIZATION: Applies to every non-adjacent triangle pair regardless of
+/// orientation, scale or coplanarity.
+#[test]
+fn mutation_19_si_exact_grazing_coplanar_is_caught() {
+    const {
+        assert!(
+            SI_EXACT,
+            "exact self-intersection narrow phase must be enabled"
+        )
+    };
+    let coplanar = TriangleMesh {
+        vertices: vec![
+            [0.1, 0.1, 0.0],
+            [0.7, 0.1, 0.0],
+            [0.1, 0.7, 0.0],
+            [0.2, 0.2, 0.0],
+            [0.8, 0.2, 0.0],
+            [0.2, 0.8, 0.0],
+        ],
+        triangles: vec![[0, 1, 2], [3, 4, 5]],
+    };
+    assert_eq!(
+        self_intersection_count(&coplanar, 1.0e-12),
+        1,
+        "coplanar overlap must be counted exactly"
+    );
+
+    let grazing = TriangleMesh {
+        vertices: vec![
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [3.0, 2.0, 0.0],
+        ],
+        triangles: vec![[0, 1, 2], [3, 4, 5]],
+    };
+    assert_eq!(
+        self_intersection_count(&grazing, 1.0e-12),
+        1,
+        "grazing point contact must be counted exactly"
+    );
+
+    let disjoint = TriangleMesh {
+        vertices: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+        ],
+        triangles: vec![[0, 1, 2], [3, 4, 5]],
+    };
+    assert_eq!(
+        self_intersection_count(&disjoint, 1.0e-12),
+        0,
+        "disjoint triangles must stay clean"
+    );
+}
+
+/// WHY: A ray through a vertex, edge or coplanar face is where naive
+/// generalized winding numbers return NaN or a wrong half-integer and fake an
+/// open shell, while an actual missing face must still be reported.
+/// ROOT CAUSE: A fixed ray hits shared mesh edges and vertices exactly; without
+/// symbolic perturbation and canonical welded keys, both hit tests and the
+/// boundary line integral are ambiguous.
+/// INVARIANT: `winding_components` must split every probe into an exact
+/// integer `exact_ray_winding` plus a boundary residual that is zero for a
+/// closed welded shell and nonzero when a face is removed.
+/// GENERALIZATION: Every closed or open triangle mesh and every probe on a
+/// face, edge, vertex or ray degeneracy is classified symbolically.
+#[test]
+fn mutation_20_exact_gwn_boundary_ray_degeneracy_is_caught() {
+    let clean = cube_mesh();
+
+    let interior = winding_components(&clean, [0.25, 0.25, 0.5]);
+    assert_eq!(interior.exact_ray_winding, 1);
+    assert!(
+        interior.boundary_solid_angle_residual.abs() < 1.0e-12,
+        "closed cube must have zero boundary residual: {interior:?}"
+    );
+    assert!((interior.winding() - 1.0).abs() < 1.0e-12);
+
+    let corner_inside = winding_components(&clean, [0.0, 0.0, 0.5]);
+    assert_eq!(corner_inside.exact_ray_winding, 1);
+    let outside_edge = winding_components(&clean, [1.0, 0.0, 0.5]);
+    assert_eq!(outside_edge.exact_ray_winding, 0);
+    let top_face = winding_components(&clean, [0.25, 0.25, 1.0]);
+    assert_eq!(
+        top_face.exact_ray_winding, 0,
+        "symbolic epsilon perturbs a top-face probe outside"
+    );
+    let bottom_face = winding_components(&clean, [0.25, 0.25, 0.0]);
+    assert_eq!(
+        bottom_face.exact_ray_winding, 1,
+        "symbolic epsilon perturbs a bottom-face probe inside"
+    );
+
+    let mut welded = clean.clone();
+    let seam_vertices = [
+        clean.vertices[1],
+        clean.vertices[2],
+        clean.vertices[6],
+        clean.vertices[5],
+    ];
+    welded.vertices.extend(seam_vertices);
+    let remap = [8, 9, 10, 11];
+    for triangle in welded.triangles.iter_mut().skip(6).take(2) {
+        for vertex in triangle.iter_mut() {
+            *vertex = match *vertex {
+                1 => remap[0],
+                2 => remap[1],
+                6 => remap[2],
+                5 => remap[3],
+                other => other,
+            };
+        }
+    }
+    let welded_probe = winding_components(&welded, [0.75, 0.25, 0.75]);
+    assert_eq!(welded_probe.exact_ray_winding, 1);
+    assert!(
+        welded_probe.boundary_solid_angle_residual.abs() < 1.0e-12,
+        "duplicate seam vertices must weld to zero boundary: {welded_probe:?}"
+    );
+
+    let mut open = clean.clone();
+    open.triangles.remove(2);
+    let open_probe = winding_components(&open, [0.75, 0.25, 0.75]);
+    assert_eq!(open_probe.exact_ray_winding, 0);
+    assert!(
+        open_probe.boundary_solid_angle_residual.is_finite()
+            && open_probe.boundary_solid_angle_residual.abs() > 1.0e-3,
+        "removed face must leave a detectable boundary residual: {open_probe:?}"
+    );
+    assert!(
+        (open_probe.winding() - open_probe.winding().round()).abs() > 0.05,
+        "open shell must not read as an exact integer: {open_probe:?}"
+    );
+    assert_eq!(exact_ray_winding(&open, [0.75, 0.25, 0.75]), 0);
+    assert_eq!(
+        boundary_solid_angle_residual(&open, [0.75, 0.25, 0.75]),
+        open_probe.boundary_solid_angle_residual
+    );
+}
+
+/// WHY: A shell with a dropped or extra handle can remain closed and oriented
+/// while representing the wrong solid; only Euler-Poincare genus exposes the
+/// topology error without meshing.
+/// ROOT CAUSE: Existing shell checks tested closedness and orientation but
+/// did not derive genus or compare it against an expected genus.
+/// INVARIANT: `topo_audit` must return `Some(1)` for a closed torus, reject it
+/// against `expected_genus = Some(0)` with `TOPO_GENUS_MISMATCH`, and report
+/// open edges for a removed face.
+/// GENERALIZATION: Every closed oriented manifold shell gets an exact
+/// `V - E + sum(2 - loops)` characteristic and derived total genus.
+#[test]
+fn mutation_21_topo_audit_genus_mismatch_is_caught() {
+    let rings_u = 4_usize;
+    let rings_v = 4_usize;
+    let vertices = Vertex::from_points(vec![(); rings_u * rings_v]);
+    let horizontal: Vec<Vec<Edge<(), ()>>> = (0..rings_v)
+        .map(|v| {
+            (0..rings_u)
+                .map(|u| {
+                    let next = (u + 1) % rings_u;
+                    Edge::new(
+                        &vertices[v * rings_u + u],
+                        &vertices[v * rings_u + next],
+                        (),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let vertical: Vec<Vec<Edge<(), ()>>> = (0..rings_v)
+        .map(|v| {
+            (0..rings_u)
+                .map(|u| {
+                    let next = (v + 1) % rings_v;
+                    Edge::new(
+                        &vertices[v * rings_u + u],
+                        &vertices[next * rings_u + u],
+                        (),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let faces: Vec<Face<(), (), ()>> = (0..rings_v)
+        .flat_map(|v| {
+            let next_v = (v + 1) % rings_v;
+            let horizontal = &horizontal;
+            let vertical = &vertical;
+            (0..rings_u).map(move |u| {
+                let next_u = (u + 1) % rings_u;
+                let boundary = wire![
+                    &horizontal[v][u],
+                    &vertical[v][next_u],
+                    &horizontal[next_v][u].inverse(),
+                    &vertical[v][u].inverse()
+                ];
+                Face::new(vec![boundary], ())
+            })
+        })
+        .collect();
+    let torus: Shell<(), (), ()> = faces.into();
+
+    let clean = topo_audit(std::slice::from_ref(&torus), Some(1));
+    assert!(clean.passed(1.0e-6), "genus-1 torus must pass: {clean:?}");
+    assert_eq!(clean.genus, Some(1));
+
+    let mismatch = topo_audit(std::slice::from_ref(&torus), Some(0));
+    assert!(mismatch.genus_mismatch);
+    assert!(!mismatch.passed(1.0e-6));
+    assert_eq!(mismatch.genus, Some(1));
+    assert_eq!(mismatch.euler_characteristic, 0);
+    assert_eq!(
+        mismatch.primary_signature(),
+        Some(FailureTriage::TopoGenusMismatch)
+    );
+    let message = match mismatch.failure_message("mutation_21_torus") {
+        Some(message) => message,
+        None => panic!("genus mismatch must produce a failure message"),
+    };
+    assert!(message.starts_with("[TOPO_GENUS_MISMATCH] "), "{message}");
+    assert_eq!(
+        FailureTriage::classify(&message, None),
+        FailureTriage::TopoGenusMismatch
+    );
+
+    let mut open_faces: Vec<Face<(), (), ()>> = torus.face_iter().cloned().collect();
+    open_faces.pop();
+    let open: Shell<(), (), ()> = open_faces.into();
+    let open_report = topo_audit(std::slice::from_ref(&open), None);
+    assert_eq!(open_report.open_edges, 4, "{open_report:?}");
+    assert!(!open_report.passed(1.0e-6));
 }

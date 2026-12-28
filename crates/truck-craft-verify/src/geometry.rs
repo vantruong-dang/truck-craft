@@ -1,11 +1,15 @@
 //! Deterministic geometric checks over sampled B-rep curves and triangle meshes.
 
+use crate::exact_predicates::{orient2d, orient3d};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use truck_craft_geometry::prelude::{
     BoundedCurve, InnerSpace, MetricSpace, ParametricCurve, ParametricSurface, Point3,
     SearchParameter, SurfaceParameter, Vector3,
 };
 use truck_craft_topology::{EdgeId, Shell};
+
+/// The narrow phase of [`self_intersection_count`] is exact.
+pub const SI_EXACT: bool = true;
 
 /// Position-indexed triangle mesh used by the self-intersection checker.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -607,6 +611,9 @@ type TriangleRecord = (usize, [usize; 3], [[f64; 3]; 3], [[f64; 3]; 2]);
 ///
 /// The candidate sweep is sorted by X bounds. Pairs sharing a vertex index or
 /// a geometrically coincident vertex within `tolerance` are treated as adjacent.
+// INVARIANT (WHY): Coplanar overlap, grazing contact and straddling crossings
+// must be counted from exact orientation signs regardless of coordinate scale.
+// Guarded by mutation_19_si_exact_grazing_coplanar_is_caught.
 pub fn self_intersection_count(mesh: &TriangleMesh, tolerance: f64) -> usize {
     if !tolerance.is_finite() || tolerance <= 0.0 {
         return 0;
@@ -835,106 +842,154 @@ fn shares_vertex(
         })
 }
 
-fn triangles_intersect(left: [[f64; 3]; 3], right: [[f64; 3]; 3]) -> bool {
-    (0..3).any(|index| segment_intersects_triangle(left[index], left[(index + 1) % 3], right))
-        || (0..3)
-            .any(|index| segment_intersects_triangle(right[index], right[(index + 1) % 3], left))
-        || coplanar_triangles_intersect(left, right, 1.0e-10)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectionAxis {
+    X,
+    Y,
+    Z,
 }
 
-fn segment_intersects_triangle(start: [f64; 3], end: [f64; 3], triangle: [[f64; 3]; 3]) -> bool {
-    let direction = subtract(end, start);
-    let edge1 = subtract(triangle[1], triangle[0]);
-    let edge2 = subtract(triangle[2], triangle[0]);
-    let p = cross(direction, edge2);
-    let determinant = dot(edge1, p);
-    let numeric_epsilon = 1.0e-10;
-    if determinant.abs() <= numeric_epsilon {
-        return false;
-    }
-    let inverse = determinant.recip();
-    let offset = subtract(start, triangle[0]);
-    let u = dot(offset, p) * inverse;
-    let q = cross(offset, edge1);
-    let v = dot(direction, q) * inverse;
-    let t = dot(edge2, q) * inverse;
-    u > numeric_epsilon
-        && v > numeric_epsilon
-        && u + v < 1.0 - numeric_epsilon
-        && t > numeric_epsilon
-        && t < 1.0 - numeric_epsilon
-}
-
-fn coplanar_triangles_intersect(left: [[f64; 3]; 3], right: [[f64; 3]; 3], tolerance: f64) -> bool {
-    let normal = cross(subtract(left[1], left[0]), subtract(left[2], left[0]));
-    if normal_magnitude(normal) <= tolerance
-        || (0..3).any(|index| dot(normal, subtract(right[index], left[0])).abs() > tolerance)
-    {
-        return false;
-    }
-    let axis = (0..3)
-        .max_by(|left_axis, right_axis| {
-            normal[*left_axis]
-                .abs()
-                .total_cmp(&normal[*right_axis].abs())
-        })
-        .unwrap_or(2);
-    let project = |point: [f64; 3]| match axis {
-        0 => [point[1], point[2]],
-        1 => [point[0], point[2]],
-        _ => [point[0], point[1]],
-    };
-    let a = left.map(project);
-    let b = right.map(project);
-    (0..3).any(|index| {
-        (0..3).any(|other| {
-            segments_intersect_2d(
-                a[index],
-                a[(index + 1) % 3],
-                b[other],
-                b[(other + 1) % 3],
-                tolerance,
-            )
-        })
-    }) || point_in_triangle_2d(a[0], b, tolerance)
-        || point_in_triangle_2d(b[0], a, tolerance)
-}
-
-fn segments_intersect_2d(
-    a: [f64; 2],
-    b: [f64; 2],
-    c: [f64; 2],
-    d: [f64; 2],
-    tolerance: f64,
-) -> bool {
-    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
-        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-    };
-    let (ab_c, ab_d, cd_a, cd_b) = (
-        orient(a, b, c),
-        orient(a, b, d),
-        orient(c, d, a),
-        orient(c, d, b),
+fn triangle_projection_axis(triangle: [[f64; 3]; 3]) -> Option<ProjectionAxis> {
+    let n_z = orient2d(
+        [triangle[0][0], triangle[0][1]],
+        [triangle[1][0], triangle[1][1]],
+        [triangle[2][0], triangle[2][1]],
     );
-    let epsilon = tolerance.min(1.0e-10);
-    (ab_c > epsilon && ab_d < -epsilon || ab_c < -epsilon && ab_d > epsilon)
-        && (cd_a > epsilon && cd_b < -epsilon || cd_a < -epsilon && cd_b > epsilon)
+    if n_z != 0 {
+        return Some(ProjectionAxis::Z);
+    }
+    let n_x = orient2d(
+        [triangle[0][1], triangle[0][2]],
+        [triangle[1][1], triangle[1][2]],
+        [triangle[2][1], triangle[2][2]],
+    );
+    if n_x != 0 {
+        return Some(ProjectionAxis::X);
+    }
+    let n_y = orient2d(
+        [triangle[0][2], triangle[0][0]],
+        [triangle[1][2], triangle[1][0]],
+        [triangle[2][2], triangle[2][0]],
+    );
+    (n_y != 0).then_some(ProjectionAxis::Y)
 }
 
-fn point_in_triangle_2d(point: [f64; 2], triangle: [[f64; 2]; 3], tolerance: f64) -> bool {
-    signs_all_strictly_inside(point, triangle, tolerance)
+fn project_cyclic(point: [f64; 3], axis: ProjectionAxis) -> [f64; 2] {
+    match axis {
+        ProjectionAxis::X => [point[1], point[2]],
+        ProjectionAxis::Y => [point[2], point[0]],
+        ProjectionAxis::Z => [point[0], point[1]],
+    }
 }
 
-fn signs_all_strictly_inside(point: [f64; 2], triangle: [[f64; 2]; 3], tolerance: f64) -> bool {
-    let orientations: Vec<_> = (0..3)
-        .map(|index| {
-            let a = triangle[index];
-            let b = triangle[(index + 1) % 3];
-            (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0])
+fn point_on_segment_2d(start: [f64; 2], end: [f64; 2], point: [f64; 2]) -> bool {
+    let x_min = start[0].min(end[0]);
+    let x_max = start[0].max(end[0]);
+    let y_min = start[1].min(end[1]);
+    let y_max = start[1].max(end[1]);
+    point[0] >= x_min && point[0] <= x_max && point[1] >= y_min && point[1] <= y_max
+}
+
+fn segments_intersect_2d_exact(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let ab_c = orient2d(a, b, c);
+    let ab_d = orient2d(a, b, d);
+    let cd_a = orient2d(c, d, a);
+    let cd_b = orient2d(c, d, b);
+    if ab_c == 0 && point_on_segment_2d(a, b, c) {
+        return true;
+    }
+    if ab_d == 0 && point_on_segment_2d(a, b, d) {
+        return true;
+    }
+    if cd_a == 0 && point_on_segment_2d(c, d, a) {
+        return true;
+    }
+    if cd_b == 0 && point_on_segment_2d(c, d, b) {
+        return true;
+    }
+    let straddle_ab = (ab_c > 0 && ab_d < 0) || (ab_c < 0 && ab_d > 0);
+    let straddle_cd = (cd_a > 0 && cd_b < 0) || (cd_a < 0 && cd_b > 0);
+    straddle_ab && straddle_cd
+}
+
+fn point_in_triangle_2d_exact(point: [f64; 2], triangle: [[f64; 2]; 3]) -> bool {
+    let orientation = orient2d(triangle[0], triangle[1], triangle[2]);
+    if orientation == 0 {
+        return (0..3).any(|index| {
+            let start = triangle[index];
+            let end = triangle[(index + 1) % 3];
+            orient2d(start, end, point) == 0 && point_on_segment_2d(start, end, point)
+        });
+    }
+    (0..3).all(|index| {
+        let side = orient2d(triangle[index], triangle[(index + 1) % 3], point);
+        side == 0 || side == orientation
+    })
+}
+
+fn point_in_triangle_coplanar_exact(
+    point: [f64; 3],
+    triangle: [[f64; 3]; 3],
+    axis: ProjectionAxis,
+) -> bool {
+    let projected = triangle.map(|vertex| project_cyclic(vertex, axis));
+    point_in_triangle_2d_exact(project_cyclic(point, axis), projected)
+}
+
+fn segment_intersects_triangle_coplanar_2d(
+    start: [f64; 2],
+    end: [f64; 2],
+    triangle: [[f64; 2]; 3],
+) -> bool {
+    if point_in_triangle_2d_exact(start, triangle) || point_in_triangle_2d_exact(end, triangle) {
+        return true;
+    }
+    (0..3).any(|index| {
+        segments_intersect_2d_exact(start, end, triangle[index], triangle[(index + 1) % 3])
+    })
+}
+
+fn segment_intersects_triangle_exact(
+    start: [f64; 3],
+    end: [f64; 3],
+    triangle: [[f64; 3]; 3],
+) -> bool {
+    let Some(axis) = triangle_projection_axis(triangle) else {
+        return false;
+    };
+    let side_start = orient3d(triangle[0], triangle[1], triangle[2], start);
+    let side_end = orient3d(triangle[0], triangle[1], triangle[2], end);
+    if (side_start > 0 && side_end > 0) || (side_start < 0 && side_end < 0) {
+        return false;
+    }
+    if side_start == 0 && side_end == 0 {
+        let projected = triangle.map(|vertex| project_cyclic(vertex, axis));
+        return segment_intersects_triangle_coplanar_2d(
+            project_cyclic(start, axis),
+            project_cyclic(end, axis),
+            projected,
+        );
+    }
+    if side_start == 0 {
+        return point_in_triangle_coplanar_exact(start, triangle, axis);
+    }
+    if side_end == 0 {
+        return point_in_triangle_coplanar_exact(end, triangle, axis);
+    }
+    (0..3).all(|index| {
+        let edge_volume = orient3d(triangle[index], triangle[(index + 1) % 3], start, end);
+        edge_volume == 0 || (edge_volume > 0) == (side_end > 0)
+    })
+}
+
+fn triangles_intersect(left: [[f64; 3]; 3], right: [[f64; 3]; 3]) -> bool {
+    if triangle_projection_axis(left).is_none() || triangle_projection_axis(right).is_none() {
+        return false;
+    }
+    (0..3).any(|index| segment_intersects_triangle_exact(left[index], left[(index + 1) % 3], right))
+        || (0..3).any(|index| {
+            segment_intersects_triangle_exact(right[index], right[(index + 1) % 3], left)
         })
-        .collect();
-    orientations.iter().all(|value| *value > tolerance)
-        || orientations.iter().all(|value| *value < -tolerance)
 }
 
 fn subtract(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {

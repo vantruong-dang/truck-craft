@@ -372,6 +372,10 @@ pub fn audit_solid(label: &str, solid: &Solid, mesh_tolerance: f64) -> Result<So
             "{label}: boolean returned a solid with no boundary shells"
         ));
     }
+    let topology = truck_craft_verify::topo_audit(solid.boundaries(), None);
+    if let Some(message) = topology.failure_message(label) {
+        return Err(message);
+    }
     let mesh = time_phase(PhaseKind::Tess, || {
         solid.triangulation(mesh_tolerance).to_polygon()
     });

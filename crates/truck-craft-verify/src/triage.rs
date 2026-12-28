@@ -45,6 +45,8 @@ pub enum FailureTriage {
     BooleanNoBoundary,
     /// A Boolean result had an open or inconsistently oriented shell.
     BooleanOpenShell,
+    /// A closed shell's Euler-Poincare genus differs from the expected genus.
+    TopoGenusMismatch,
     /// No more specific structural label matched.
     Unclassified,
 }
@@ -71,6 +73,7 @@ impl FailureTriage {
             Self::PerfBloat => "PERF_BLOAT",
             Self::BooleanNoBoundary => "BOOLEAN_NO_BOUNDARY",
             Self::BooleanOpenShell => "BOOLEAN_OPEN_SHELL",
+            Self::TopoGenusMismatch => "TOPO_GENUS_MISMATCH",
             Self::Unclassified => "UNCLASSIFIED",
         }
     }
@@ -101,6 +104,8 @@ impl FailureTriage {
             Self::TimeoutBlowup
         } else if lower.contains("ram_bloat") || lower.contains("ram bloat") {
             Self::RamBloat
+        } else if lower.contains("topo_genus_mismatch") || lower.contains("genus mismatch") {
+            Self::TopoGenusMismatch
         } else if lower.contains("silent_wrong_boundary") {
             Self::SilentWrongBoundary
         } else if lower.contains("inside out")
@@ -242,6 +247,14 @@ mod tests {
         assert_eq!(
             FailureTriage::classify("[TIMEOUT_BLOWUP] killed at 30.0s", None),
             FailureTriage::TimeoutBlowup
+        );
+        assert_eq!(
+            FailureTriage::classify("[TOPO_GENUS_MISMATCH] genus 1 expected 0", None),
+            FailureTriage::TopoGenusMismatch
+        );
+        assert_eq!(
+            FailureTriage::TopoGenusMismatch.code(),
+            "TOPO_GENUS_MISMATCH"
         );
         assert_eq!(
             FailureTriage::classify("something unexpected", None),

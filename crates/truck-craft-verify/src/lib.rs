@@ -6,13 +6,14 @@ use serde::Serialize;
 use std::{collections::HashSet, fmt::Debug};
 use truck_craft_topology::{Shell as TopologyShell, shell::ShellCondition};
 
+pub mod exact_predicates;
 mod geometry;
 pub use geometry::{
-    EdgeDihedralGap, FilletC1Report, GeometryMeasurements, MeshDihedralReport, TriangleMesh,
-    TriangleQualityReport, WatertightnessReport, analytic_g1_edge_gaps, audit_fillet_c1_tangency,
-    edge_dihedral_gaps, measure_edge_face_deviation, mesh_dihedral_gaps, self_intersection_count,
-    shared_edge_watertightness, triangle_quality, unmatched_triangle_edge_count,
-    weld_triangle_mesh,
+    EdgeDihedralGap, FilletC1Report, GeometryMeasurements, MeshDihedralReport, SI_EXACT,
+    TriangleMesh, TriangleQualityReport, WatertightnessReport, analytic_g1_edge_gaps,
+    audit_fillet_c1_tangency, edge_dihedral_gaps, measure_edge_face_deviation, mesh_dihedral_gaps,
+    self_intersection_count, shared_edge_watertightness, triangle_quality,
+    unmatched_triangle_edge_count, weld_triangle_mesh,
 };
 mod measurement;
 pub use measurement::{
@@ -61,9 +62,13 @@ mod thickness;
 pub use thickness::{WallThicknessReport, audit_wall_thickness};
 mod winding;
 pub use winding::{
-    AntipodalWindingReport, WindingPurityReport, antipodal_winding_report, audit_winding_purity,
-    generalized_winding_number, scale_relative_tolerance,
+    AntipodalWindingComponents, AntipodalWindingReport, WindingPurityReport,
+    antipodal_winding_components, antipodal_winding_report, audit_winding_purity,
+    boundary_solid_angle_residual, exact_ray_winding, generalized_winding_number,
+    scale_relative_tolerance, winding_components,
 };
+mod topo_audit;
+pub use topo_audit::{TopoAuditReport, topo_audit, topo_audit_with_geometry};
 mod volume;
 pub use volume::{
     OperationVolumeSignAudit, PrismatoidVolumeAudit, TWISTED_PRISMATOID_RELATIVE_TOLERANCE,
