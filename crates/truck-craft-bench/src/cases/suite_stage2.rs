@@ -1149,7 +1149,7 @@ const SPLINE_BEZIER: [[[f64; 2]; 4]; 8] = [
     ],
 ];
 
-fn spline_outline_solid(height: f64) -> Solid {
+pub(crate) fn spline_outline_solid(height: f64) -> Solid {
     let vertices: Vec<Vertex> = SPLINE_BEZIER
         .iter()
         .map(|segment| builder::vertex(Point3::new(segment[0][0], segment[0][1], 0.0)))
@@ -1304,7 +1304,7 @@ fn fillet_chained_two_stage_contract() -> Result<(), String> {
     Ok(())
 }
 
-fn rotated_square_wire(side: f64, z: f64, angle_rad: f64) -> Wire {
+pub(crate) fn rotated_square_wire(side: f64, z: f64, angle_rad: f64) -> Wire {
     let half = side * 0.5;
     let (sin, cos) = angle_rad.sin_cos();
     let base = [(-half, -half), (half, -half), (half, half), (-half, half)];
@@ -1532,7 +1532,7 @@ fn require_analytic_solid(
         .map_err(|error| stage2_silent(label, error))
 }
 
-fn mesh_volume_area(solid: &Solid, tolerance: f64) -> Result<(f64, f64), String> {
+pub(crate) fn mesh_volume_area(solid: &Solid, tolerance: f64) -> Result<(f64, f64), String> {
     let polygon = solid.triangulation(tolerance).to_polygon();
     let volume = polygon.volume();
     let positions = polygon.positions();
@@ -1602,7 +1602,7 @@ fn require_structural_solid(
     Ok((volume, area))
 }
 
-fn unique_shell_edges(shell: &Shell) -> Vec<Edge> {
+pub(crate) fn unique_shell_edges(shell: &Shell) -> Vec<Edge> {
     shell.edge_iter().fold(Vec::new(), |mut edges, edge| {
         if !edges.iter().any(|known: &Edge| known.id() == edge.id()) {
             edges.push(edge.clone());
@@ -1617,7 +1617,7 @@ fn edge_midpoint(edge: &Edge) -> Point3 {
     curve.evaluate(0.5 * (t0 + t1))
 }
 
-fn face_center(face: &Face) -> Point3 {
+pub(crate) fn face_center(face: &Face) -> Point3 {
     let mut sum = Vector3::zero();
     let mut count = 0usize;
     for wire in face.boundaries() {
@@ -1629,7 +1629,7 @@ fn face_center(face: &Face) -> Point3 {
     Point3::from_vec(sum / count.max(1) as f64)
 }
 
-fn face_outward_normal(face: &Face) -> Option<Vector3> {
+pub(crate) fn face_outward_normal(face: &Face) -> Option<Vector3> {
     match face_analytic_carrier(face)? {
         AnalyticSurfaceKind::Plane(plane) => {
             let mut normal = plane.normal().normalize();
@@ -1720,7 +1720,7 @@ fn indexed_polyhedron(points: &[Point3], face_indices: &[&[usize]]) -> Solid {
     Solid::new_unchecked(vec![faces.into()])
 }
 
-fn square_pyramid() -> Solid {
+pub(crate) fn square_pyramid() -> Solid {
     let points = [
         Point3::new(-5.0, -5.0, 0.0),
         Point3::new(5.0, -5.0, 0.0),
@@ -1740,7 +1740,7 @@ fn square_pyramid() -> Solid {
     )
 }
 
-fn l_shape_solid() -> Solid {
+pub(crate) fn l_shape_solid() -> Solid {
     let outline = [
         (0.0, 0.0),
         (20.0, 0.0),
@@ -2096,7 +2096,7 @@ fn fillet_edge_consumption_contract() -> Result<(), String> {
     }
 }
 
-fn rect_wire_xy(width: f64, height: f64) -> Wire {
+pub(crate) fn rect_wire_xy(width: f64, height: f64) -> Wire {
     let hx = width * 0.5;
     let hy = height * 0.5;
     let vertices = builder::vertices([
@@ -2125,7 +2125,12 @@ fn regular_ngon_wire(count: usize, radius: f64, z: f64) -> Wire {
         .collect()
 }
 
-fn build_helix_wire(radius: f64, pitch: f64, turns: f64, samples: usize) -> (Wire, Vector3, f64) {
+pub(crate) fn build_helix_wire(
+    radius: f64,
+    pitch: f64,
+    turns: f64,
+    samples: usize,
+) -> (Wire, Vector3, f64) {
     let total_angle = TAU * turns;
     let total_height = pitch * turns;
     let points: Vec<Point3> = (0..=samples)
@@ -2182,7 +2187,12 @@ fn build_helix_wire(radius: f64, pitch: f64, turns: f64, samples: usize) -> (Wir
     (wire, tangent, length)
 }
 
-fn circle_profile_wire(center: Point3, axis: Vector3, radius: f64, divisions: usize) -> Wire {
+pub(crate) fn circle_profile_wire(
+    center: Point3,
+    axis: Vector3,
+    radius: f64,
+    divisions: usize,
+) -> Wire {
     let axis = axis.normalize();
     let seed = if axis.x.abs() < 0.8 {
         Vector3::unit_x()
@@ -2475,7 +2485,7 @@ fn sweep_solid_linear_envelopes() -> Result<(), String> {
     )
 }
 
-fn cylinder_along(origin: Point3, axis: Vector3, radius: f64, height: f64) -> Solid {
+pub(crate) fn cylinder_along(origin: Point3, axis: Vector3, radius: f64, height: f64) -> Solid {
     let unit = axis.normalize();
     let reference = if unit.x.abs() < 0.9 {
         Vector3::unit_x()

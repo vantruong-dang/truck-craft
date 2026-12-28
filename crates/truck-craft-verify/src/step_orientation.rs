@@ -88,6 +88,57 @@ impl StepOrientationReport {
     }
 }
 
+/// Entity-kind counts decoded from a STEP file by the independent parser.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StepEntityFidelityReport {
+    /// Counts for every top-level or complex-component entity kind.
+    pub counts: BTreeMap<String, usize>,
+    /// Required analytic entity kinds that were present.
+    pub required: Vec<String>,
+}
+
+/// Audits that a STEP export actually contains the requested analytic entity
+/// kinds, catching a silent downgrade to B-spline or polyline entities.
+///
+/// # Errors
+///
+/// Returns a `[STEP_ENTITY_LOSS]` message when the text cannot be parsed or
+/// any requested entity kind is absent.
+pub fn audit_step_analytic_entities(
+    step_text: &str,
+    required: &[&str],
+) -> Result<StepEntityFidelityReport, String> {
+    let entities = parse_entities(step_text).map_err(|error| error.to_string())?;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for entity in entities.values() {
+        *counts.entry(entity.kind.clone()).or_default() += 1;
+        for argument in &entity.args {
+            if let Value::Typed(name, _) = argument {
+                *counts.entry(name.clone()).or_default() += 1;
+            }
+        }
+    }
+    let mut normalized_required = Vec::with_capacity(required.len());
+    let mut missing = Vec::new();
+    for kind in required {
+        let normalized = kind.trim().to_ascii_uppercase();
+        normalized_required.push(normalized.clone());
+        if counts.get(&normalized).copied().unwrap_or(0) == 0 {
+            missing.push(normalized);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "[STEP_ENTITY_LOSS] STEP export missing required analytic entities: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(StepEntityFidelityReport {
+        counts,
+        required: normalized_required,
+    })
+}
+
 /// Audits a STEP AP203/AP214 string with an independent ISO 10303-21 parser.
 ///
 /// The parser decodes `CLOSED_SHELL`, `ADVANCED_FACE`, `FACE_OUTER_BOUND` /
@@ -1941,6 +1992,36 @@ impl Model {
         sign: f64,
         face_id: u32,
     ) -> Result<f64, StepOrientationError> {
+        if let Some(full_surface_volume) = surface.full_surface_volume() {
+            // On a closed sphere/torus a face with only negative loops is the
+            // full surface minus several cap/disk holes, e.g. an exposed ball
+            // patch from a union with two overlapping neighbors removed.
+            let mut has_positive = false;
+            for loop_info in loops {
+                let area = loop_info.signed_area;
+                if area.abs() <= 1.0e-16 {
+                    return Err(StepOrientationError::InvalidTopology(format!(
+                        "ADVANCED_FACE #{face_id} has a zero-area parameter-space loop"
+                    )));
+                }
+                has_positive |= (area > 0.0) == (sign > 0.0);
+            }
+            let mut natural_volume = if has_positive {
+                0.0
+            } else {
+                full_surface_volume
+            };
+            for loop_info in loops {
+                let area = loop_info.signed_area;
+                let integral = integrate_uv_polygon(surface, &loop_info.uv, area > 0.0)?;
+                if (area > 0.0) == (sign > 0.0) {
+                    natural_volume += integral;
+                } else {
+                    natural_volume -= integral;
+                }
+            }
+            return Ok(sign * natural_volume);
+        }
         let mut outer_flags = Vec::with_capacity(loops.len());
         for (index, loop_info) in loops.iter().enumerate() {
             let probe = loop_info.uv[0];

@@ -31,6 +31,12 @@ pub enum FailureTriage {
     WindingJumpBroken,
     /// A tessellation exploded in face or triangle count versus expectation.
     OverFaceted,
+    /// A new operator passed canonical axes but failed a rotated or scaled transform.
+    NonGeneralHardcode,
+    /// STEP export silently downgraded or lost a required analytic entity.
+    StepEntityLoss,
+    /// One case worker exceeded the single-case memory budget.
+    RamBloat,
     /// The case failed because of a budget timeout or excessive bloat.
     PerfBloat,
     /// A Boolean result had no boundary shells at all.
@@ -56,6 +62,9 @@ impl FailureTriage {
             Self::InvertedShell => "INVERTED_SHELL",
             Self::WindingJumpBroken => "WINDING_JUMP_BROKEN",
             Self::OverFaceted => "OVER_FACETED",
+            Self::NonGeneralHardcode => "NON_GENERAL_HARDCODE",
+            Self::StepEntityLoss => "STEP_ENTITY_LOSS",
+            Self::RamBloat => "RAM_BLOAT",
             Self::PerfBloat => "PERF_BLOAT",
             Self::BooleanNoBoundary => "BOOLEAN_NO_BOUNDARY",
             Self::BooleanOpenShell => "BOOLEAN_OPEN_SHELL",
@@ -81,6 +90,12 @@ impl FailureTriage {
             Self::WindingJumpBroken
         } else if lower.contains("over_faceted") {
             Self::OverFaceted
+        } else if lower.contains("non_general_hardcode") || lower.contains("non-general hardcode") {
+            Self::NonGeneralHardcode
+        } else if lower.contains("step_entity_loss") || lower.contains("step entity loss") {
+            Self::StepEntityLoss
+        } else if lower.contains("ram_bloat") || lower.contains("ram bloat") {
+            Self::RamBloat
         } else if lower.contains("silent_wrong_boundary") {
             Self::SilentWrongBoundary
         } else if lower.contains("inside out")
@@ -202,6 +217,22 @@ mod tests {
         assert_eq!(
             FailureTriage::classify("[OVER_FACETED] triangles", None),
             FailureTriage::OverFaceted
+        );
+        assert_eq!(
+            FailureTriage::classify("[OVER_FACETED] sphere", None),
+            FailureTriage::OverFaceted
+        );
+        assert_eq!(
+            FailureTriage::classify("[NON_GENERAL_HARDCODE] rotated", None),
+            FailureTriage::NonGeneralHardcode
+        );
+        assert_eq!(
+            FailureTriage::classify("[STEP_ENTITY_LOSS] downgraded", None),
+            FailureTriage::StepEntityLoss
+        );
+        assert_eq!(
+            FailureTriage::classify("[RAM_BLOAT] 557 MiB", None),
+            FailureTriage::RamBloat
         );
         assert_eq!(
             FailureTriage::classify("something unexpected", None),

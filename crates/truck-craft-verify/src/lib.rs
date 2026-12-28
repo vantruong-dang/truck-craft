@@ -1,5 +1,7 @@
 //! Small topology checks with explicit limits and machine-readable receipts.
 
+#![forbid(unsafe_code)]
+
 use serde::Serialize;
 use std::{collections::HashSet, fmt::Debug};
 use truck_craft_topology::{Shell as TopologyShell, shell::ShellCondition};
@@ -22,8 +24,22 @@ mod triage;
 pub use triage::FailureTriage;
 mod step_orientation;
 pub use step_orientation::{
-    StepOrientationError, StepOrientationReport, audit_step_independent_orientation,
+    StepEntityFidelityReport, StepOrientationError, StepOrientationReport,
+    audit_step_analytic_entities, audit_step_independent_orientation,
 };
+
+/// Returns the `OVER_FACETED` signature when face or triangle budgets explode.
+pub fn over_faceted_signature(
+    face_count: usize,
+    triangle_count: usize,
+    expected_faces: Option<usize>,
+) -> Option<&'static str> {
+    let ratio_blown = face_count > 0 && triangle_count > face_count.saturating_mul(4096);
+    let count_blown = expected_faces.is_some_and(|expected| {
+        expected > 0 && face_count > expected.saturating_mul(4).max(expected.saturating_add(16))
+    });
+    (ratio_blown || count_blown).then_some(FailureTriage::OverFaceted.code())
+}
 mod sweep;
 pub use sweep::{
     BoundaryCandidate, BoundarySweepOutcome, BoundarySweepReport, MinimizedRepro,

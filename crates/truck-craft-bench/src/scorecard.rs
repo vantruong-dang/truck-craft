@@ -6,7 +6,7 @@
 //! data rows and reports pass counts, silent-wrong failures, fail-closed
 //! refusals, self-intersection detections, median latency and peak RSS.
 
-use crate::{CaseRecord, Outcome, SsiCaseRecord};
+use crate::{CaseRecord, GeneralizationSplit, Outcome, RAM_BLOAT_THRESHOLD_MB, SsiCaseRecord};
 use truck_craft_verify::FailureTriage;
 
 /// One of the four paper suites measured by the scorecard.
@@ -207,6 +207,10 @@ pub struct ScorecardCase {
     pub duration_ms: Option<f64>,
     /// Peak resident set size in MiB, when recorded.
     pub peak_rss_mb: Option<f64>,
+    /// Public/holdout split recorded by generalization matrices.
+    pub generalization: Option<GeneralizationSplit>,
+    /// Whether the case attached an auto-minimized reproducer.
+    pub has_minimized_repro: bool,
 }
 
 impl ScorecardCase {
@@ -224,6 +228,8 @@ impl ScorecardCase {
             detail: detail.into(),
             duration_ms,
             peak_rss_mb,
+            generalization: None,
+            has_minimized_repro: false,
         }
     }
 }
@@ -237,13 +243,16 @@ pub fn scorecard_cases(records: &[CaseRecord], ssi_corpus: &[SsiCaseRecord]) -> 
             Outcome::Fail => "fail",
             Outcome::Skip => "skip",
         };
-        ScorecardCase::new(
+        let mut case = ScorecardCase::new(
             record.id,
             outcome,
             record.detail.clone(),
             Some(record.duration.as_secs_f64() * 1_000.0),
             record.peak_rss_mb,
-        )
+        );
+        case.generalization = record.generalization;
+        case.has_minimized_repro = record.minimized_repro.is_some();
+        case
     });
     let ssi = ssi_corpus.iter().map(|record| {
         ScorecardCase::new(
@@ -722,6 +731,299 @@ pub fn render_stage2_scorecard(rows: &[Stage2ScorecardRow]) -> String {
         ));
     }
     output
+}
+
+/// One generalization torture matrix in the Stage 2 v2 anti-overfitting suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GeneralizationAxis {
+    /// Periodic seam crossing on sphere, torus, cone and revolved ring.
+    PeriodicSeamTorture,
+    /// Sub-tolerance cuts, shallow booleans and edge probes.
+    SubToleranceAndEdgeProbes,
+    /// Chained multi-operator acid pipelines.
+    OperatorChainingAcid,
+    /// 3D rigid rotation and multiscale invariance.
+    Metamorphic3dAndMultiscale,
+    /// SplitMix64 public vs holdout parameter sweeps.
+    HoldoutParameterSweeps,
+    /// Analytic STEP entity fidelity and facet budgets.
+    StepFidelityAndFacetGuard,
+}
+
+impl GeneralizationAxis {
+    /// All six matrices in display order.
+    pub const ALL: [Self; 6] = [
+        Self::PeriodicSeamTorture,
+        Self::SubToleranceAndEdgeProbes,
+        Self::OperatorChainingAcid,
+        Self::Metamorphic3dAndMultiscale,
+        Self::HoldoutParameterSweeps,
+        Self::StepFidelityAndFacetGuard,
+    ];
+
+    /// Human-readable row label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PeriodicSeamTorture => "Periodic Seam Torture",
+            Self::SubToleranceAndEdgeProbes => "Sub-Tolerance & Edge Probes",
+            Self::OperatorChainingAcid => "Operator Chaining Acid",
+            Self::Metamorphic3dAndMultiscale => "Metamorphic 3D & Multiscale",
+            Self::HoldoutParameterSweeps => "Holdout Parameter Sweeps",
+            Self::StepFidelityAndFacetGuard => "STEP Fidelity & Facet Guard",
+        }
+    }
+}
+
+/// Tags a `gen/*` case identifier for the generalization scorecard.
+pub fn generalization_tags(case_id: &str) -> Vec<GeneralizationAxis> {
+    let name = case_id.rsplit('/').next().unwrap_or(case_id);
+    if !case_id.starts_with("gen/") {
+        return Vec::new();
+    }
+    let axis = if name.contains("periodic_seam") {
+        Some(GeneralizationAxis::PeriodicSeamTorture)
+    } else if name.contains("sub_tolerance") {
+        Some(GeneralizationAxis::SubToleranceAndEdgeProbes)
+    } else if name.contains("operator_chaining") {
+        Some(GeneralizationAxis::OperatorChainingAcid)
+    } else if name.contains("metamorphic") {
+        Some(GeneralizationAxis::Metamorphic3dAndMultiscale)
+    } else if name.contains("holdout") {
+        Some(GeneralizationAxis::HoldoutParameterSweeps)
+    } else if name.contains("step_fidelity") {
+        Some(GeneralizationAxis::StepFidelityAndFacetGuard)
+    } else {
+        None
+    };
+    axis.into_iter().collect()
+}
+
+fn parse_ratio_after(text: &str, marker: &str) -> Option<(u32, u32)> {
+    let start = text.find(marker)? + marker.len();
+    let tail = &text[start..];
+    let tail = tail.trim_start_matches([' ', ':', '=']);
+    let slash = tail.find('/')?;
+    let pass = tail[..slash].trim().parse::<u32>().ok()?;
+    let rest = &tail[slash + 1..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let total = digits.parse::<u32>().ok()?;
+    (total > 0 && pass <= total).then_some((pass, total))
+}
+
+fn scorecard_generalization_split(case: &ScorecardCase) -> GeneralizationSplit {
+    if let Some(split) = case.generalization {
+        return split;
+    }
+    let public = parse_ratio_after(&case.detail, "PUBLIC_PASS=");
+    let holdout = parse_ratio_after(&case.detail, "HOLDOUT_PASS=");
+    if let (Some((public_pass, public_total)), Some((holdout_pass, holdout_total))) =
+        (public, holdout)
+    {
+        return GeneralizationSplit {
+            public_pass,
+            public_total,
+            holdout_pass,
+            holdout_total,
+        };
+    }
+    let pass = u32::from(case.outcome == "pass");
+    GeneralizationSplit {
+        public_pass: pass,
+        public_total: 1,
+        holdout_pass: pass,
+        holdout_total: 1,
+    }
+}
+
+/// One rendered Generalization scorecard row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeneralizationScorecardRow {
+    /// Generalization matrix axis.
+    pub axis: GeneralizationAxis,
+    /// Tagged cases with a passing outcome.
+    pub pass: usize,
+    /// All tagged cases.
+    pub total: usize,
+    /// Public-seed passing probes.
+    pub public_pass: u32,
+    /// Public-seed attempted probes.
+    pub public_total: u32,
+    /// Holdout-seed passing probes.
+    pub holdout_pass: u32,
+    /// Holdout-seed attempted probes.
+    pub holdout_total: u32,
+    /// True when `public_pass_rate - holdout_pass_rate > 20%`.
+    pub gap_warning: bool,
+    /// Failed cases carrying a silent-wrong signature.
+    pub silent_wrong: usize,
+    /// Failed cases carrying `NON_GENERAL_HARDCODE`.
+    pub non_general_hardcode: usize,
+    /// Failed cases carrying `STEP_ENTITY_LOSS`.
+    pub step_entity_loss: usize,
+    /// Cases with `RAM_BLOAT` or RSS above the threshold.
+    pub ram_bloat: usize,
+    /// Failed cases carrying `OVER_FACETED`.
+    pub over_faceted: usize,
+    /// Cases whose detail reports a positive self-intersection count.
+    pub si_positive: usize,
+    /// Median duration over tagged cases, in milliseconds.
+    pub median_ms: Option<f64>,
+    /// Largest peak RSS over tagged cases, in MiB.
+    pub peak_rss_mb: Option<f64>,
+    /// Number of tagged cases with a minimized reproducer.
+    pub minimized_repros: usize,
+}
+
+/// Returns whether one scorecard case triggers a `RAM_BLOAT` warning.
+pub fn is_ram_bloat_case(peak_rss_mb: Option<f64>, detail: &str) -> bool {
+    peak_rss_mb.is_some_and(|value| value.is_finite() && value >= RAM_BLOAT_THRESHOLD_MB)
+        || detail.to_ascii_uppercase().contains("RAM_BLOAT")
+}
+
+/// Computes the six Generalization scorecard rows from head cases.
+pub fn generalization_scorecard_rows(
+    head: &[ScorecardCase],
+    base: Option<&[ScorecardCase]>,
+) -> Vec<GeneralizationScorecardRow> {
+    let _ = base;
+    GeneralizationAxis::ALL
+        .into_iter()
+        .map(|axis| {
+            let tagged: Vec<&ScorecardCase> = head
+                .iter()
+                .filter(|case| generalization_tags(&case.id).contains(&axis))
+                .collect();
+            let total = tagged.len();
+            let pass = tagged.iter().filter(|case| case.outcome == "pass").count();
+            let failed: Vec<&&ScorecardCase> = tagged
+                .iter()
+                .filter(|case| case.outcome == "fail")
+                .collect();
+            let code_count = |code: &str| {
+                failed
+                    .iter()
+                    .filter(|case| FailureTriage::classify(&case.detail, None).code() == code)
+                    .count()
+            };
+            let mut public_pass = 0u32;
+            let mut public_total = 0u32;
+            let mut holdout_pass = 0u32;
+            let mut holdout_total = 0u32;
+            for case in &tagged {
+                let split = scorecard_generalization_split(case);
+                public_pass += split.public_pass;
+                public_total += split.public_total;
+                holdout_pass += split.holdout_pass;
+                holdout_total += split.holdout_total;
+            }
+            let public_rate = if public_total > 0 {
+                f64::from(public_pass) / f64::from(public_total)
+            } else {
+                0.0
+            };
+            let holdout_rate = if holdout_total > 0 {
+                f64::from(holdout_pass) / f64::from(holdout_total)
+            } else {
+                0.0
+            };
+            GeneralizationScorecardRow {
+                axis,
+                pass,
+                total,
+                public_pass,
+                public_total,
+                holdout_pass,
+                holdout_total,
+                gap_warning: public_rate - holdout_rate > 0.20,
+                silent_wrong: code_count("SILENT_WRONG_BOUNDARY")
+                    + code_count("STEP_INVERTED")
+                    + code_count("INVERTED_SHELL")
+                    + code_count("DOUBLE_COVER_OVERLAP")
+                    + code_count("WINDING_JUMP_BROKEN"),
+                non_general_hardcode: code_count("NON_GENERAL_HARDCODE"),
+                step_entity_loss: code_count("STEP_ENTITY_LOSS"),
+                ram_bloat: tagged
+                    .iter()
+                    .filter(|case| is_ram_bloat_case(case.peak_rss_mb, &case.detail))
+                    .count(),
+                over_faceted: code_count("OVER_FACETED"),
+                si_positive: tagged
+                    .iter()
+                    .filter(|case| detail_si_positive(&case.detail))
+                    .count(),
+                median_ms: median_ms(&tagged),
+                peak_rss_mb: peak_rss(&tagged),
+                minimized_repros: tagged
+                    .iter()
+                    .filter(|case| case.has_minimized_repro)
+                    .count(),
+            }
+        })
+        .collect()
+}
+
+/// Renders the six-row `## Generalization Scorecard` Markdown table.
+pub fn render_generalization_scorecard(rows: &[GeneralizationScorecardRow]) -> String {
+    let mut output = String::from(
+        "## Generalization Scorecard\n\n| Matrix | Cases (Pass/Total) | Public Pass | Holdout Pass | Gap >20% | Silent-Wrong | Non-General | Step-Loss | Ram-Bloat | Over-Faceted | SI>0 | Median ms | Peak RSS | Repro |\n| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+    );
+    for row in rows {
+        let median = row
+            .median_ms
+            .map_or_else(|| "N/A".to_owned(), |value| format!("{value:.1}"));
+        let rss = row
+            .peak_rss_mb
+            .map_or_else(|| "N/A".to_owned(), |value| format!("{value:.1} MiB"));
+        let gap = if row.gap_warning { "WARN" } else { "ok" };
+        output.push_str(&format!(
+            "| {} | {}/{} | {}/{} | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            row.axis.label(),
+            row.pass,
+            row.total,
+            row.public_pass,
+            row.public_total,
+            row.holdout_pass,
+            row.holdout_total,
+            gap,
+            row.silent_wrong,
+            row.non_general_hardcode,
+            row.step_entity_loss,
+            row.ram_bloat,
+            row.over_faceted,
+            row.si_positive,
+            median,
+            rss,
+            row.minimized_repros
+        ));
+    }
+    output
+}
+
+/// Renders a `## RAM_BLOAT Warnings` section for scorecards when needed.
+pub fn render_ram_bloat_warnings(cases: &[ScorecardCase]) -> Option<String> {
+    let mut rows: Vec<&ScorecardCase> = cases
+        .iter()
+        .filter(|case| is_ram_bloat_case(case.peak_rss_mb, &case.detail))
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut output = format!(
+        "## RAM_BLOAT Warnings\n\nSingle-case peak RSS threshold: {RAM_BLOAT_THRESHOLD_MB:.0} MiB.\n\n| Case | Peak RSS | Detail |\n| --- | ---: | --- |\n"
+    );
+    for case in rows {
+        let rss = case
+            .peak_rss_mb
+            .map_or_else(|| "N/A".to_owned(), |value| format!("{value:.1} MiB"));
+        output.push_str(&format!(
+            "| `{}` | {} | {} |\n",
+            case.id,
+            rss,
+            case.detail.replace('|', "\\|")
+        ));
+    }
+    Some(output)
 }
 
 #[cfg(test)]

@@ -87,6 +87,8 @@ thread_local! {
     static CASE_METRICS: RefCell<Option<CaseMetrics>> = const { RefCell::new(None) };
     static MINIMIZED_REPRO: RefCell<Option<truck_craft_verify::MinimizedRepro>> =
         const { RefCell::new(None) };
+    static GENERALIZATION_SPLIT: RefCell<Option<crate::GeneralizationSplit>> =
+        const { RefCell::new(None) };
     static CASE_PHASES: RefCell<PhaseAccumulator> =
         const { RefCell::new(PhaseAccumulator {
             build_ms: None,
@@ -102,6 +104,17 @@ pub fn reset_case_metrics() {
     CASE_METRICS.with(|slot| *slot.borrow_mut() = None);
     CASE_PHASES.with(|slot| *slot.borrow_mut() = PhaseAccumulator::default());
     MINIMIZED_REPRO.with(|slot| *slot.borrow_mut() = None);
+    GENERALIZATION_SPLIT.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// Stores the public/holdout split collected by a generalization case.
+pub(crate) fn record_generalization_split(split: crate::GeneralizationSplit) {
+    GENERALIZATION_SPLIT.with(|slot| *slot.borrow_mut() = Some(split));
+}
+
+/// Takes the public/holdout split collected by the case that just ran.
+pub(crate) fn take_generalization_split() -> Option<crate::GeneralizationSplit> {
+    GENERALIZATION_SPLIT.with(|slot| slot.borrow_mut().take())
 }
 
 /// Stores the bounded auto-minimized reproducer produced by a matrix case.

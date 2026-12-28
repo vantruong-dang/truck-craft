@@ -1,9 +1,11 @@
 //! Regression and performance diff between two benchmark JSON reports.
 
-use crate::PhaseTimings;
 use crate::scorecard::{
-    ScorecardCase, render_scorecard, render_stage2_scorecard, scorecard_rows, stage2_scorecard_rows,
+    ScorecardCase, generalization_scorecard_rows, is_ram_bloat_case,
+    render_generalization_scorecard, render_scorecard, render_stage2_scorecard, scorecard_rows,
+    stage2_scorecard_rows,
 };
+use crate::{GeneralizationSplit, PhaseTimings, RAM_BLOAT_THRESHOLD_MB};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use truck_craft_verify::FailureTriage;
@@ -53,6 +55,8 @@ pub struct DiffReport {
     pub suspected_perf: Vec<SeverePerfRegression>,
     /// Number of head failure signatures absent from the baseline failures.
     pub new_failure_signatures: usize,
+    /// Number of head cases over the per-case RAM_BLOAT threshold.
+    pub ram_bloat_warnings: usize,
 }
 
 /// Returns `(delta_ms, percent_change)` only when both the absolute and the
@@ -103,6 +107,8 @@ struct CaseSnapshot {
     zero_area_face_count: Option<u64>,
     phase_ms: Option<PhaseTimings>,
     peak_rss_mb: Option<f64>,
+    generalization: Option<GeneralizationSplit>,
+    has_minimized_repro: bool,
 }
 
 impl CaseSnapshot {
@@ -128,6 +134,11 @@ impl CaseSnapshot {
                 .cloned()
                 .and_then(|value| serde_json::from_value::<PhaseTimings>(value).ok()),
             peak_rss_mb: case.get("peak_rss_mb").and_then(Value::as_f64),
+            generalization: case
+                .get("generalization")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<GeneralizationSplit>(value).ok()),
+            has_minimized_repro: case.get("minimized_repro").is_some(),
         })
     }
 }
@@ -600,15 +611,47 @@ fn failure_clusters_markdown(clusters: &BTreeMap<FailureSignature, FailureCluste
     output
 }
 
+fn ram_bloat_markdown(head_cases: &BTreeMap<String, CaseSnapshot>) -> (String, usize) {
+    let mut rows: Vec<(&str, f64, &str)> = head_cases
+        .iter()
+        .filter(|(_, snapshot)| is_ram_bloat_case(snapshot.peak_rss_mb, &snapshot.detail))
+        .map(|(id, snapshot)| {
+            (
+                id.as_str(),
+                snapshot.peak_rss_mb.unwrap_or(f64::NAN),
+                snapshot.detail.as_str(),
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        return (String::new(), 0);
+    }
+    rows.sort_by(|left, right| left.0.cmp(right.0));
+    let mut output = format!(
+        "\n### RAM_BLOAT >= {RAM_BLOAT_THRESHOLD_MB:.0} MiB\n\n| Case | Peak RSS MiB | Detail |\n| --- | ---: | --- |\n"
+    );
+    for (id, rss, detail) in &rows {
+        let rss_text = if rss.is_finite() {
+            format!("{rss:.1}")
+        } else {
+            "N/A".to_owned()
+        };
+        let clean = detail.replace('|', "\\|");
+        output.push_str(&format!("| `{id}` | {rss_text} | {clean} |\n"));
+    }
+    (output, rows.len())
+}
+
 fn render_rss_summary(
     base_cases: &BTreeMap<String, CaseSnapshot>,
     head_cases: &BTreeMap<String, CaseSnapshot>,
 ) -> String {
+    let (bloat_warnings, _) = ram_bloat_markdown(head_cases);
     let base_has_rss = base_cases
         .values()
         .any(|snapshot| snapshot.peak_rss_mb.is_some());
     if !base_has_rss {
-        return "Peak RSS: N/A (baseline lacks peak_rss_mb)\n".to_owned();
+        return format!("Peak RSS: N/A (baseline lacks peak_rss_mb)\n{bloat_warnings}");
     }
     let mut compared = 0usize;
     let mut total_delta = 0.0_f64;
@@ -634,7 +677,7 @@ fn render_rss_summary(
         }
     }
     if compared == 0 {
-        return "Peak RSS: N/A (no shared peak_rss_mb cases)\n".to_owned();
+        return format!("Peak RSS: N/A (no shared peak_rss_mb cases)\n{bloat_warnings}");
     }
     rows.sort_by(|left, right| {
         (right.2 - right.1)
@@ -658,6 +701,7 @@ fn render_rss_summary(
             ));
         }
     }
+    output.push_str(&bloat_warnings);
     output
 }
 
@@ -666,13 +710,16 @@ fn scorecard_snapshot(
     ssi: &BTreeMap<String, String>,
 ) -> Vec<ScorecardCase> {
     let cases = cases.iter().map(|(id, snapshot)| {
-        ScorecardCase::new(
+        let mut case = ScorecardCase::new(
             id.clone(),
             snapshot.outcome.clone(),
             snapshot.detail.clone(),
             snapshot.duration,
             snapshot.peak_rss_mb,
-        )
+        );
+        case.generalization = snapshot.generalization;
+        case.has_minimized_repro = snapshot.has_minimized_repro;
+        case
     });
     let ssi = ssi.iter().map(|(id, outcome)| {
         ScorecardCase::new(
@@ -700,6 +747,7 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
     let mut filtered_perf = 0usize;
     let mut scorecard_head: Vec<ScorecardCase> = Vec::new();
     let mut scorecard_base: Vec<ScorecardCase> = Vec::new();
+    let mut ram_bloat_warnings = 0usize;
 
     if base.is_array() && head.is_array() {
         vertex_audit_table(
@@ -756,6 +804,10 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
             &mut regressed,
         );
         bloat = bloat_rows(&base_cases, &head_cases);
+        ram_bloat_warnings = head_cases
+            .values()
+            .filter(|snapshot| is_ram_bloat_case(snapshot.peak_rss_mb, &snapshot.detail))
+            .count();
         rss_markdown = Some(render_rss_summary(&base_cases, &head_cases));
         for (id, head_case) in &head_cases {
             if head_case.outcome == "fail" {
@@ -826,10 +878,16 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
         &scorecard_head,
         Some(&scorecard_base),
     ));
+    let generalization_scorecard = render_generalization_scorecard(&generalization_scorecard_rows(
+        &scorecard_head,
+        Some(&scorecard_base),
+    ));
     let mut output = String::new();
     output.push_str(&scorecard);
     output.push('\n');
     output.push_str(&stage2_scorecard);
+    output.push('\n');
+    output.push_str(&generalization_scorecard);
     output.push_str("\n## Fixed\n\n");
     if fixed.is_empty() {
         output.push_str("_(none)_\n");
@@ -969,6 +1027,7 @@ fn build_diff_report(base: &Value, head: &Value) -> DiffReport {
             })
             .collect(),
         new_failure_signatures: new_failure_signatures.len(),
+        ram_bloat_warnings,
     }
 }
 

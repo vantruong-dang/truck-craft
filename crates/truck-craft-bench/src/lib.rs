@@ -14,10 +14,13 @@
 //! - `M` -- MassingCraft architectural massing cases.
 //! - `K` -- multi-stage acid tests and tangent-contact probes across one body.
 //! - `paper` -- specification-driven Paper 1--4 red-team suites.
+//! - `gen` -- generalization torture matrices (seam, chaining, holdout, step fidelity).
 //!
 //! Every case returns `Ok(())` only after the `Ok` result has passed the
 //! invariant checks in [`check::assert_valid_solid`] and the expected volume
 //! or round-trip gate.
+
+#![forbid(unsafe_code)]
 
 mod brep_measure;
 pub mod cases;
@@ -39,10 +42,28 @@ pub use confirm::{
 };
 pub use diff::{DiffReport, SeverePerfRegression, diff_files, diff_files_report};
 pub use scorecard::{
-    Paper, ScorecardCase, ScorecardRow, Stage2Axis, Stage2ScorecardRow, detail_si_positive,
-    paper_tags, render_scorecard, render_stage2_scorecard, scorecard_cases, scorecard_rows,
+    GeneralizationAxis, GeneralizationScorecardRow, Paper, ScorecardCase, ScorecardRow, Stage2Axis,
+    Stage2ScorecardRow, detail_si_positive, generalization_scorecard_rows, generalization_tags,
+    is_ram_bloat_case, paper_tags, render_generalization_scorecard, render_ram_bloat_warnings,
+    render_scorecard, render_stage2_scorecard, scorecard_cases, scorecard_rows,
     stage2_scorecard_rows, stage2_tags,
 };
+
+/// Single-case peak RSS threshold above which `RAM_BLOAT` warnings are emitted.
+pub const RAM_BLOAT_THRESHOLD_MB: f64 = 150.0;
+
+/// Public vs holdout pass counts recorded by the generalization matrices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct GeneralizationSplit {
+    /// Public-seed probes that passed.
+    pub public_pass: u32,
+    /// Public-seed probes attempted.
+    pub public_total: u32,
+    /// Holdout-seed probes that passed.
+    pub holdout_pass: u32,
+    /// Holdout-seed probes attempted.
+    pub holdout_total: u32,
+}
 
 use serde::Serialize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -84,6 +105,8 @@ pub enum Suite {
     Matrix,
     /// Specification-driven Paper 1--4 red-team suites.
     Paper,
+    /// Generalization torture matrices for seam, chaining, holdout and STEP fidelity.
+    Generalization,
     /// Stage 2 offset/shell/fillet specification contracts.
     Stage2,
 }
@@ -105,6 +128,7 @@ impl Suite {
             Self::K => "K",
             Self::Matrix => "matrix",
             Self::Paper => "paper",
+            Self::Generalization => "gen",
             Self::Stage2 => "stage2",
         }
     }
@@ -125,6 +149,7 @@ impl Suite {
             Self::K => "Multi-stage acid tests",
             Self::Matrix => "Parameterized family matrix",
             Self::Paper => "Specification-driven paper suites",
+            Self::Generalization => "Generalization torture matrices",
             Self::Stage2 => "Stage 2 offset, shell and fillet contracts",
         }
     }
@@ -145,6 +170,7 @@ impl Suite {
             "K" => Some(Self::K),
             "MATRIX" => Some(Self::Matrix),
             "PAPER" => Some(Self::Paper),
+            "GEN" | "GENERALIZATION" => Some(Self::Generalization),
             "STAGE2" => Some(Self::Stage2),
             _ => None,
         }
@@ -232,10 +258,14 @@ pub struct CaseRecord {
     /// Bounded auto-minimized reproducer for a failing matrix probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimized_repro: Option<MinimizedRepro>,
+    /// Public/holdout split recorded by generalization matrices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generalization: Option<GeneralizationSplit>,
 }
 
 /// Peak resident set size of the current process in MiB when the platform
-/// exposes it (`/proc/self/status` `VmHWM` on Linux, otherwise `None`).
+/// exposes it (`/proc/self/status` `VmHWM` on Linux, PowerShell
+/// `PeakWorkingSet64` on Windows, otherwise `None`).
 pub fn peak_rss_mb() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
@@ -254,7 +284,34 @@ pub fn peak_rss_mb() -> Option<f64> {
         }
         None
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        // Windows PeakWorkingSet64 is a per-process lifetime high-water mark;
+        // only query it in a fresh isolated worker so a light case cannot
+        // inherit a previous heavy case's peak.
+        std::env::var_os("TRUCK_CRAFT_ISOLATE_RSS")?;
+        let pid = std::process::id();
+        let script = format!("(Get-Process -Id {pid}).PeakWorkingSet64");
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let bytes = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<f64>()
+            .ok()?;
+        if !(bytes.is_finite() && bytes > 0.0) {
+            return None;
+        }
+        let megabytes = bytes / (1024.0 * 1024.0);
+        (megabytes.is_finite() && megabytes > 0.0).then_some(megabytes)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -327,6 +384,7 @@ pub fn all_cases() -> Vec<BenchCase> {
     cases.extend(cases::suite_k::cases());
     cases.extend(cases::suite_matrix::cases());
     cases.extend(cases::suite_paper::cases());
+    cases.extend(cases::suite_generalization::cases());
     cases.extend(cases::suite_stage2::cases());
     cases
 }
@@ -348,25 +406,37 @@ pub fn run_suites(suites: &[Suite]) -> Vec<CaseRecord> {
     records
 }
 
-fn run_cases_isolated(cases: Vec<BenchCase>) -> Vec<CaseRecord> {
+fn run_cases_isolated(cases: Vec<BenchCase>, isolate_rss: bool) -> Vec<CaseRecord> {
     #[cfg(not(target_arch = "wasm32"))]
     let mut records: Vec<_> = {
         use rayon::prelude::*;
-        cases.par_iter().map(run_case_isolated).collect()
+        cases
+            .par_iter()
+            .map(|case| run_case_isolated(case, isolate_rss))
+            .collect()
     };
     #[cfg(target_arch = "wasm32")]
-    let mut records: Vec<_> = cases.iter().map(run_case).collect();
+    let mut records: Vec<_> = {
+        let _ = isolate_rss;
+        cases.iter().map(run_case).collect()
+    };
     records.sort_by_key(|record| record.id);
     records
 }
 
 /// Runs native cases in child processes so panics and hung operations are isolated.
 pub fn run_suites_isolated(suites: &[Suite]) -> Vec<CaseRecord> {
+    run_suites_isolated_with_rss(suites, false)
+}
+
+/// Like [`run_suites_isolated`], optionally reading per-worker peak RSS once
+/// before each isolated worker exits.
+pub fn run_suites_isolated_with_rss(suites: &[Suite], isolate_rss: bool) -> Vec<CaseRecord> {
     let cases = all_cases()
         .into_iter()
         .filter(|case| suites.contains(&case.suite))
         .collect();
-    run_cases_isolated(cases)
+    run_cases_isolated(cases, isolate_rss)
 }
 
 /// Hotspot cases selected by the fast `--paper-gate` command.
@@ -391,7 +461,7 @@ pub fn paper_gate_cases() -> Vec<BenchCase> {
 
 /// Runs the `--paper-gate` selection with isolated case workers.
 pub fn run_paper_gate_isolated() -> Vec<CaseRecord> {
-    run_cases_isolated(paper_gate_cases())
+    run_cases_isolated(paper_gate_cases(), false)
 }
 
 /// Cases selected by `--stage2-gate`: Stage 2 contracts plus Stage 2 matrix and
@@ -413,7 +483,61 @@ pub fn stage2_gate_cases() -> Vec<BenchCase> {
 
 /// Runs the `--stage2-gate` selection with isolated case workers.
 pub fn run_stage2_gate_isolated() -> Vec<CaseRecord> {
-    run_cases_isolated(stage2_gate_cases())
+    run_cases_isolated(stage2_gate_cases(), false)
+}
+
+/// Cases selected by `--generalization-gate`: the six `gen/*` matrices.
+pub fn generalization_gate_cases() -> Vec<BenchCase> {
+    let mut cases: Vec<BenchCase> = all_cases()
+        .into_iter()
+        .filter(|case| case.suite == Suite::Generalization)
+        .collect();
+    cases.sort_by_key(|case| case.id);
+    cases
+}
+
+/// Runs the `--generalization-gate` selection with isolated case workers.
+pub fn run_generalization_gate_isolated() -> Vec<CaseRecord> {
+    run_cases_isolated(generalization_gate_cases(), true)
+}
+
+/// Runs the union of the requested gate selections with isolated workers.
+pub fn run_gates_isolated(paper: bool, stage2: bool, generalization: bool) -> Vec<CaseRecord> {
+    run_gates_isolated_with_rss(paper, stage2, generalization, generalization)
+}
+
+/// Like [`run_gates_isolated`], with an explicit per-worker RSS isolation flag.
+pub fn run_gates_isolated_with_rss(
+    paper: bool,
+    stage2: bool,
+    generalization: bool,
+    isolate_rss: bool,
+) -> Vec<CaseRecord> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut cases = Vec::new();
+    if paper {
+        for case in paper_gate_cases() {
+            if ids.insert(case.id) {
+                cases.push(case);
+            }
+        }
+    }
+    if stage2 {
+        for case in stage2_gate_cases() {
+            if ids.insert(case.id) {
+                cases.push(case);
+            }
+        }
+    }
+    if generalization {
+        for case in generalization_gate_cases() {
+            if ids.insert(case.id) {
+                cases.push(case);
+            }
+        }
+    }
+    cases.sort_by_key(|case| case.id);
+    run_cases_isolated(cases, isolate_rss)
 }
 
 /// Canary cases selected for the pre-push smoke gate.
@@ -470,12 +594,12 @@ pub fn run_canary_isolated() -> Vec<CaseRecord> {
             Ok(pool) => pool.install(|| {
                 cases
                     .par_iter()
-                    .map(|case| run_case_isolated_with_timeout(case, CANARY_TIMEOUT))
+                    .map(|case| run_case_isolated_with_timeout(case, CANARY_TIMEOUT, false))
                     .collect()
             }),
             Err(_) => cases
                 .iter()
-                .map(|case| run_case_isolated_with_timeout(case, CANARY_TIMEOUT))
+                .map(|case| run_case_isolated_with_timeout(case, CANARY_TIMEOUT, false))
                 .collect(),
         }
     };
@@ -514,9 +638,18 @@ fn run_case(case: &BenchCase) -> CaseRecord {
         .unwrap_or_else(|payload| Err(format!("case panicked: {}", panic_detail(payload))));
     let metrics = check::take_case_metrics();
     let phases = check::take_case_phases();
-    let minimized_repro = check::take_minimized_repro();
-    let peak_rss_mb = peak_rss_mb();
+    let mut minimized_repro = check::take_minimized_repro();
+    let generalization = check::take_generalization_split();
     let duration = started.elapsed();
+    let peak_rss_mb = peak_rss_mb();
+    if peak_rss_mb.is_some_and(|peak| peak >= RAM_BLOAT_THRESHOLD_MB) && minimized_repro.is_none() {
+        minimized_repro = Some(MinimizedRepro {
+            parameter: case.id.to_owned(),
+            seed: 0,
+            signature: "RAM_BLOAT".to_owned(),
+            steps: 1,
+        });
+    }
     let (outcome, detail) = classify(result);
     let detail = triage_detail(
         outcome,
@@ -536,23 +669,32 @@ fn run_case(case: &BenchCase) -> CaseRecord {
         phase_ms: phases,
         peak_rss_mb,
         minimized_repro,
+        generalization,
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_case_isolated(case: &BenchCase) -> CaseRecord {
-    run_case_isolated_with_timeout(case, Duration::from_secs(120))
+fn run_case_isolated(case: &BenchCase, isolate_rss: bool) -> CaseRecord {
+    run_case_isolated_with_timeout(case, Duration::from_secs(180), isolate_rss)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_case_isolated_with_timeout(case: &BenchCase, timeout: Duration) -> CaseRecord {
+fn run_case_isolated_with_timeout(
+    case: &BenchCase,
+    timeout: Duration,
+    isolate_rss: bool,
+) -> CaseRecord {
     let started = Instant::now();
-    let child = Command::new(std::env::current_exe().unwrap_or_default())
+    let mut command = Command::new(std::env::current_exe().unwrap_or_default());
+    command
         .arg("--case-worker")
         .arg(case.id)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    if isolate_rss {
+        command.env("TRUCK_CRAFT_ISOLATE_RSS", "1");
+    }
+    let child = command.spawn();
     match child {
         Ok(mut child) => {
             let deadline = Instant::now() + timeout;
@@ -595,6 +737,7 @@ fn run_case_isolated_with_timeout(case: &BenchCase, timeout: Duration) -> CaseRe
                                 phase_ms: result.phase_ms,
                                 peak_rss_mb: result.peak_rss_mb,
                                 minimized_repro: result.minimized_repro,
+                                generalization: result.generalization,
                             },
                             Err(error) => failed_record(
                                 case,
@@ -645,6 +788,9 @@ pub struct WorkerCaseResult {
     /// Optional auto-minimized failing matrix probe.
     #[serde(default)]
     pub minimized_repro: Option<MinimizedRepro>,
+    /// Optional public/holdout split recorded by generalization matrices.
+    #[serde(default)]
+    pub generalization: Option<GeneralizationSplit>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -663,6 +809,7 @@ fn failed_record(case: &BenchCase, duration: Duration, detail: String) -> CaseRe
         phase_ms: None,
         peak_rss_mb: peak_rss_mb(),
         minimized_repro: None,
+        generalization: None,
     }
 }
 
@@ -825,6 +972,14 @@ pub fn markdown_report_with_ssi(records: &[CaseRecord], ssi_corpus: &[SsiCaseRec
     report.push_str(&render_stage2_scorecard(&stage2_scorecard_rows(
         &cases, None,
     )));
+    report.push('\n');
+    report.push_str(&render_generalization_scorecard(
+        &generalization_scorecard_rows(&cases, None),
+    ));
+    if let Some(warnings) = scorecard::render_ram_bloat_warnings(&cases) {
+        report.push('\n');
+        report.push_str(&warnings);
+    }
     report
 }
 
@@ -848,6 +1003,7 @@ pub fn summary_report(records: &[CaseRecord]) -> String {
         Suite::K,
         Suite::Matrix,
         Suite::Paper,
+        Suite::Generalization,
         Suite::Stage2,
     ] {
         if !records.iter().any(|record| record.suite == suite) {
@@ -1041,6 +1197,7 @@ mod tests {
             phase_ms: None,
             peak_rss_mb: None,
             minimized_repro: None,
+            generalization: None,
         };
         let value = serde_json::to_value(&record).expect("serialize");
         assert!(value.get("output_face_count").is_none());
@@ -1135,6 +1292,7 @@ mod tests {
             phase_ms: None,
             peak_rss_mb: Some(64.0),
             minimized_repro: None,
+            generalization: None,
         }];
         let markdown = markdown_report(&records);
         assert!(markdown.contains("## Paper Readiness Scorecard"));

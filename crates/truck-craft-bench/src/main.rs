@@ -1,13 +1,15 @@
 //! Command-line entry point for the `truck-craft` benchmark harness.
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use truck_craft_bench::run_canary_isolated;
 #[cfg(not(target_arch = "wasm32"))]
-use truck_craft_bench::run_suites_isolated;
+use truck_craft_bench::run_suites_isolated_with_rss;
 use truck_craft_bench::{
     Outcome, SsiCaseRecord, Suite, WorkerCaseResult, json_report, markdown_report_with_ssi,
-    run_case_by_id, run_oracles, run_paper_gate_isolated, run_ssi_corpus, summary_report,
+    run_case_by_id, run_oracles, run_ssi_corpus, summary_report,
 };
 #[cfg(target_arch = "wasm32")]
 use truck_craft_bench::{run_all, run_suites};
@@ -34,6 +36,7 @@ fn main() -> std::process::ExitCode {
             phase_ms: record.phase_ms,
             peak_rss_mb: record.peak_rss_mb,
             minimized_repro: record.minimized_repro,
+            generalization: record.generalization,
         };
         return match serde_json::to_string(&response) {
             Ok(json) => {
@@ -54,6 +57,8 @@ fn main() -> std::process::ExitCode {
     let mut canary = false;
     let mut paper_gate = false;
     let mut stage2_gate = false;
+    let mut generalization_gate = false;
+    let mut isolate_rss = false;
     let mut confirm_suspect = false;
     let mut diff_paths: Option<(String, String)> = None;
     let mut arguments = raw_arguments.into_iter();
@@ -75,6 +80,8 @@ fn main() -> std::process::ExitCode {
             "--canary" => canary = true,
             "--paper-gate" => paper_gate = true,
             "--stage2-gate" => stage2_gate = true,
+            "--generalization-gate" => generalization_gate = true,
+            "--isolate-rss" => isolate_rss = true,
             "--diff" => {
                 let Some(base) = arguments.next() else {
                     eprintln!("--diff requires <base.json> <head.json>");
@@ -211,39 +218,49 @@ fn main() -> std::process::ExitCode {
     #[cfg(not(target_arch = "wasm32"))]
     let mut records = if canary {
         run_canary_isolated()
-    } else if paper_gate {
-        run_paper_gate_isolated()
-    } else if stage2_gate {
-        truck_craft_bench::run_stage2_gate_isolated()
+    } else if paper_gate || stage2_gate || generalization_gate {
+        truck_craft_bench::run_gates_isolated_with_rss(
+            paper_gate,
+            stage2_gate,
+            generalization_gate,
+            isolate_rss || generalization_gate,
+        )
     } else {
-        run_suites_isolated(if suites.is_empty() {
-            &[
-                Suite::A,
-                Suite::B,
-                Suite::C,
-                Suite::D,
-                Suite::E,
-                Suite::F,
-                Suite::G,
-                Suite::H,
-                Suite::I,
-                Suite::M,
-                Suite::K,
-                Suite::Matrix,
-                Suite::Paper,
-                Suite::Stage2,
-            ]
-        } else {
-            &suites
-        })
+        run_suites_isolated_with_rss(
+            if suites.is_empty() {
+                &[
+                    Suite::A,
+                    Suite::B,
+                    Suite::C,
+                    Suite::D,
+                    Suite::E,
+                    Suite::F,
+                    Suite::G,
+                    Suite::H,
+                    Suite::I,
+                    Suite::M,
+                    Suite::K,
+                    Suite::Matrix,
+                    Suite::Paper,
+                    Suite::Generalization,
+                    Suite::Stage2,
+                ]
+            } else {
+                &suites
+            },
+            isolate_rss,
+        )
     };
     #[cfg(target_arch = "wasm32")]
     let mut records = if canary {
         truck_craft_bench::run_canary_isolated()
-    } else if paper_gate {
-        run_paper_gate_isolated()
-    } else if stage2_gate {
-        truck_craft_bench::run_stage2_gate_isolated()
+    } else if paper_gate || stage2_gate || generalization_gate {
+        truck_craft_bench::run_gates_isolated_with_rss(
+            paper_gate,
+            stage2_gate,
+            generalization_gate,
+            isolate_rss || generalization_gate,
+        )
     } else if suites.is_empty() {
         run_all()
     } else {
@@ -467,6 +484,8 @@ fn print_help() {
          and `--oracle-step STEP` supplies a STEP file (repeatable).\n\
          `--paper-gate` runs only the paper suite, SSI corpus and named readiness hotspots.\n\
          `--stage2-gate` runs Stage 2 offset/shell/fillet contracts and prints the Stage 2 scorecard.\n\
+         `--generalization-gate` runs the six `gen/*` anti-overfitting torture matrices and prints the Generalization scorecard.\n\
+         `--isolate-rss` reads PeakWorkingSet64 once per isolated worker for per-case RAM_BLOAT detection.\n\
          `--canary` runs a compact parallel smoke selection; `--strict` exits non-zero\n\
          when any case fails or a strict `--diff` sees a severe perf regression.\n\
          `--confirm-suspect` with `--diff` rechecks suspected severe perf cases\n\

@@ -6,7 +6,8 @@ use truck_craft_verify::{
     BoundaryCandidate, FailureTriage, METAMORPHIC_EULER_DEGREES, MeasurementReference,
     MetamorphicTransform, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, antipodal_winding_report,
     audit_fail_closed_sweep, audit_fillet_c1_tangency, audit_measurements,
-    audit_step_independent_orientation, audit_winding_purity, measure_triangle_mesh,
+    audit_step_analytic_entities, audit_step_independent_orientation, audit_winding_purity,
+    generalized_winding_number, measure_triangle_mesh, over_faceted_signature,
     shared_edge_watertightness, unmatched_triangle_edge_count, zero_area_face_count,
 };
 
@@ -368,5 +369,182 @@ fn mutation_11_flipped_step_orientation_is_caught_independently() {
     assert_eq!(
         FailureTriage::classify(&message, None),
         FailureTriage::StepInverted
+    );
+}
+
+fn twisted_square_tower_mesh(twist_radians: f64) -> TriangleMesh {
+    let half = 20.0_f64;
+    let height = 100.0_f64;
+    let base = [(-half, -half), (half, -half), (half, half), (-half, half)];
+    let mut vertices = Vec::with_capacity(8);
+    for (x, y) in base {
+        vertices.push([x, y, 0.0]);
+    }
+    let (sin, cos) = twist_radians.sin_cos();
+    for (x, y) in base {
+        vertices.push([x * cos - y * sin, x * sin + y * cos, height]);
+    }
+    let mut triangles = vec![[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7]];
+    for index in 0..4 {
+        let next = (index + 1) % 4;
+        let bottom = [index, next];
+        let top = [4 + index, 4 + next];
+        triangles.push([bottom[0] as usize, bottom[1] as usize, top[1] as usize]);
+        triangles.push([bottom[0] as usize, top[1] as usize, top[0] as usize]);
+    }
+    TriangleMesh {
+        vertices,
+        triangles,
+    }
+}
+
+#[test]
+fn mutation_12_twisted_loft_wrong_correspondence() {
+    // mutant_twisted_loft_wrong_correspondence: shifting the top-section
+    // cyclic correspondence by one vertex changes the effective twist from
+    // 10.5 deg to -79.5 deg, inflating the volume by roughly 13% and moving
+    // interior material away from the reference probe.
+    let twist = 10.5_f64.to_radians();
+    let correct = twisted_square_tower_mesh(twist);
+    let wrong = twisted_square_tower_mesh(twist - std::f64::consts::FRAC_PI_2);
+    let correct_measured = measure_triangle_mesh(&correct).expect("correct tower measures");
+    let wrong_measured = measure_triangle_mesh(&wrong).expect("wrong tower measures");
+    let ratio = wrong_measured.volume / correct_measured.volume;
+    assert!(
+        (1.10..=1.16).contains(&ratio),
+        "wrong correspondence volume ratio {ratio:.4} is not near +13%"
+    );
+    let reference = MeasurementReference {
+        volume: Some(correct_measured.volume),
+        surface_area: Some(correct_measured.surface_area),
+        centroid: Some(correct_measured.centroid),
+    };
+    let audit = audit_measurements(&wrong_measured, &reference, STEP_MEASUREMENT_TOLERANCE);
+    assert!(
+        !audit.passed,
+        "wrong twisted-loft correspondence must fail the 1e-6 measurement oracle"
+    );
+    let mut probe_flipped = false;
+    for x in -25..=25 {
+        for y in -25..=25 {
+            let probe = [f64::from(x), f64::from(y), 50.0];
+            let w_correct = generalized_winding_number(&correct, probe);
+            let w_wrong = generalized_winding_number(&wrong, probe);
+            if (w_correct.round() - w_wrong.round()).abs() > 0.5 {
+                probe_flipped = true;
+                break;
+            }
+        }
+        if probe_flipped {
+            break;
+        }
+    }
+    assert!(
+        probe_flipped,
+        "wrong twisted-loft correspondence must flip at least one interior/exterior probe"
+    );
+}
+
+fn unit_sphere_mesh(divisions_u: usize, divisions_v: usize) -> TriangleMesh {
+    let mut vertices = Vec::new();
+    for iv in 0..=divisions_v {
+        let v =
+            -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * iv as f64 / divisions_v as f64;
+        for iu in 0..divisions_u {
+            let u = std::f64::consts::TAU * iu as f64 / divisions_u as f64;
+            vertices.push([v.cos() * u.cos(), v.cos() * u.sin(), v.sin()]);
+        }
+    }
+    let mut triangles = Vec::new();
+    for iv in 0..divisions_v {
+        for iu in 0..divisions_u {
+            let next_u = (iu + 1) % divisions_u;
+            let a = iv * divisions_u + iu;
+            let b = iv * divisions_u + next_u;
+            let c = (iv + 1) * divisions_u + iu;
+            let d = (iv + 1) * divisions_u + next_u;
+            triangles.push([a, b, c]);
+            triangles.push([b, d, c]);
+        }
+    }
+    TriangleMesh {
+        vertices,
+        triangles,
+    }
+}
+
+#[test]
+fn mutation_13_single_flipped_subface_small_delta() {
+    // mutant_single_flipped_subface_small_delta: flip one small subface of a
+    // curved grid while keeping the triangle count identical.
+    let base = unit_sphere_mesh(24, 12);
+    let base_measured = measure_triangle_mesh(&base).expect("base sphere measures");
+    let mut mutant = base.clone();
+    let flip_index = mutant.triangles.len() / 2;
+    mutant.triangles[flip_index].swap(1, 2);
+    assert_eq!(mutant.triangles.len(), base.triangles.len());
+    let mutant_measured = measure_triangle_mesh(&mutant).expect("mutant sphere measures");
+    let relative_delta =
+        (mutant_measured.volume - base_measured.volume).abs() / base_measured.volume;
+    assert!(
+        (1.0e-3..=2.0e-2).contains(&relative_delta),
+        "single-subface flip delta {relative_delta:.4} is not a small sub-percent perturbation"
+    );
+    let reference = MeasurementReference {
+        volume: Some(base_measured.volume),
+        surface_area: Some(base_measured.surface_area),
+        centroid: Some(base_measured.centroid),
+    };
+    let audit = audit_measurements(&mutant_measured, &reference, STEP_MEASUREMENT_TOLERANCE);
+    assert!(
+        !audit.passed,
+        "a single flipped subface must fail the measurement oracle"
+    );
+    let purity = audit_winding_purity(&mutant, 0x5355_4246_4143_4531);
+    assert!(
+        !purity.passed(),
+        "a single flipped subface must fail GWN purity: {purity:?}"
+    );
+}
+
+#[test]
+fn mutation_14_over_faceted_sphere() {
+    // mutant_over_faceted_sphere: a single spherical face shattered into 60
+    // sub-faces must trip the OVER_FACETED signature.
+    let signature = over_faceted_signature(60, 120, Some(1));
+    assert_eq!(
+        signature,
+        Some(FailureTriage::OverFaceted.code()),
+        "60 sub-faces for a 1-face sphere must be rejected"
+    );
+    assert_eq!(
+        FailureTriage::classify("[OVER_FACETED] 60 faces for expected 1", None),
+        FailureTriage::OverFaceted
+    );
+    assert_eq!(over_faceted_signature(1, 120, Some(1)), None);
+}
+
+const SPHERE_STEP_SNIPPET: &str =
+    "ISO-10303-21;\nDATA;\n#1 = SPHERICAL_SURFACE('', #2, 5.0);\nENDSEC;\nEND-ISO-10303-21;\n";
+
+#[test]
+fn mutation_15_step_analytic_downgrade() {
+    // mutant_step_analytic_downgrade: keep analytic sphere entity in the
+    // clean STEP, then replace it with a B-spline surface and require the
+    // STEP_ENTITY_LOSS guard.
+    let clean_entities = audit_step_analytic_entities(SPHERE_STEP_SNIPPET, &["SPHERICAL_SURFACE"])
+        .expect("clean analytic sphere STEP must keep SPHERICAL_SURFACE");
+    assert_eq!(clean_entities.counts.get("SPHERICAL_SURFACE"), Some(&1));
+    let downgraded =
+        SPHERE_STEP_SNIPPET.replace("SPHERICAL_SURFACE", "B_SPLINE_SURFACE_WITH_KNOTS");
+    let error = audit_step_analytic_entities(&downgraded, &["SPHERICAL_SURFACE"])
+        .expect_err("downgraded B-spline sphere must raise STEP_ENTITY_LOSS");
+    assert!(
+        error.contains("STEP_ENTITY_LOSS"),
+        "downgrade error must carry STEP_ENTITY_LOSS: {error}"
+    );
+    assert_eq!(
+        FailureTriage::classify(&error, None),
+        FailureTriage::StepEntityLoss
     );
 }
