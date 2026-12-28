@@ -2,6 +2,9 @@
 
 use truck_craft_geometry::prelude::{Line, Plane, Point3};
 use truck_craft_topology::{Edge, Face, Shell, Vertex, wire};
+use truck_craft_verify::trimmed_oracle::{
+    Bezier2D, Containment2D, Loop2D, Point2, bao_winding_number, detect_pcurve_self_intersection,
+};
 use truck_craft_verify::{
     BoundaryCandidate, FailureTriage, METAMORPHIC_EULER_DEGREES, MeasurementReference,
     MetamorphicTransform, SI_EXACT, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, VolumeOperation,
@@ -879,4 +882,66 @@ fn mutation_21_topo_audit_genus_mismatch_is_caught() {
     let open_report = topo_audit(std::slice::from_ref(&open), None);
     assert_eq!(open_report.open_edges, 4, "{open_report:?}");
     assert!(!open_report.passed(1.0e-6));
+}
+
+/// WHAT: A closed figure-eight p-curve built from rational quadratic arcs is
+/// detected as self-intersecting at its center while winding is `+1` on the
+/// left wing, `-1` on the right wing, and `0` outside.
+/// WHY: A self-intersecting trim loop is an invalid p-curve that must be
+/// rejected, while its winding field must remain mathematically exact.
+/// ROOT CAUSE: A 2D oracle without exact segment intersection tests or without
+/// Bao ellipse-bound winding cannot detect the crossing or classify both wings.
+/// INVARIANT: `detect_pcurve_self_intersection` reports
+/// `has_self_intersection == true` with `crossing_count >= 1`, and
+/// `bao_winding_number` returns `Inside(1)`, `Inside(-1)`, `Outside`.
+/// GENERALIZATION: GENERAL: applies to every self-intersecting closed 2D
+/// Bezier trim loop.
+#[test]
+fn mutation_22_pcurve_self_intersect_figure8() {
+    // mutant_pcurve_self_intersect_figure8: two tangent rational Bezier
+    // circles traversed with opposite orientations, crossing at the origin.
+    let weight = std::f64::consts::FRAC_1_SQRT_2;
+    let arc = |start: Point2, control: Point2, end: Point2| Bezier2D {
+        ctrl: vec![start, control, end],
+        weights: Some(vec![1.0, weight, 1.0]),
+    };
+    let point = Point2::new;
+    let loop2d = Loop2D {
+        segments: vec![
+            arc(point(0.0, 0.0), point(0.0, 1.0), point(-1.0, 1.0)),
+            arc(point(-1.0, 1.0), point(-2.0, 1.0), point(-2.0, 0.0)),
+            arc(point(-2.0, 0.0), point(-2.0, -1.0), point(-1.0, -1.0)),
+            arc(point(-1.0, -1.0), point(0.0, -1.0), point(0.0, 0.0)),
+            arc(point(0.0, 0.0), point(0.0, 1.0), point(1.0, 1.0)),
+            arc(point(1.0, 1.0), point(2.0, 1.0), point(2.0, 0.0)),
+            arc(point(2.0, 0.0), point(2.0, -1.0), point(1.0, -1.0)),
+            arc(point(1.0, -1.0), point(0.0, -1.0), point(0.0, 0.0)),
+        ],
+    };
+    let report = detect_pcurve_self_intersection(&loop2d, 1.0e-4);
+    assert!(
+        report.has_self_intersection,
+        "figure-eight p-curve must self-intersect: {report:?}"
+    );
+    assert!(report.crossing_count >= 1, "{report:?}");
+    let crossing = match report.first_crossing {
+        Some(point) => point,
+        None => panic!("self-intersection must expose a crossing point"),
+    };
+    assert!(
+        (crossing.u * crossing.u + crossing.v * crossing.v).sqrt() < 1.0e-6,
+        "crossing must be at the figure-eight center: {report:?}"
+    );
+    assert_eq!(
+        bao_winding_number(point(-1.0, 0.0), &loop2d, 1.0e-9),
+        Ok(Containment2D::Inside(1))
+    );
+    assert_eq!(
+        bao_winding_number(point(1.0, 0.0), &loop2d, 1.0e-9),
+        Ok(Containment2D::Inside(-1))
+    );
+    assert_eq!(
+        bao_winding_number(point(0.0, 2.0), &loop2d, 1.0e-9),
+        Ok(Containment2D::Outside)
+    );
 }

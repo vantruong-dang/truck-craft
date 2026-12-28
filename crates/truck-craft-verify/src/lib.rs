@@ -8,6 +8,7 @@ use truck_craft_topology::{Shell as TopologyShell, shell::ShellCondition};
 
 pub mod exact_predicates;
 mod geometry;
+pub mod trimmed_oracle;
 pub use geometry::{
     EdgeDihedralGap, FilletC1Report, GeometryMeasurements, MeshDihedralReport, SI_EXACT,
     TriangleMesh, TriangleQualityReport, WatertightnessReport, analytic_g1_edge_gaps,
