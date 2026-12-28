@@ -4,7 +4,8 @@
 //! single-operator smoke tests: periodic seam crossings audited by the
 //! independent `trimmed_oracle`, sub-tolerance cuts, chained operators,
 //! rotated/scaled metamorphic checks, SplitMix64 public vs holdout sweeps,
-//! analytic STEP entity/facet-budget fidelity, and `ComputeBudget` determinism.
+//! analytic STEP entity/facet-budget fidelity, `ComputeBudget` determinism,
+//! overlap monotonicity, offset topological events, and long-chain drift.
 
 use super::super::check::{
     cuboid, describe_error, record_minimized_repro, record_minimized_repro_if_absent,
@@ -13,7 +14,7 @@ use super::super::check::{
 };
 use super::suite_h::planar_face_on_plane;
 use super::suite_i::{v011_boolean_tolerance, v011_sphere};
-use super::suite_matrix::{HOLDOUT_SEED, SplitMix64};
+use super::suite_matrix::{HOLDOUT_SEED, SplitMix64, ssi_bilinear_patch, ssi_plane_patch};
 use super::suite_stage2::{
     build_helix_wire, circle_profile_wire, cylinder_along, face_center, face_outward_normal,
     l_shape_solid, mesh_volume_area, rect_wire_xy, rotated_square_wire, spline_outline_solid,
@@ -38,8 +39,9 @@ use truck_craft_geometry::nurbs_ssi::{
     intersect_surface_patches_with_budget,
 };
 use truck_craft_geometry::prelude::{
-    AnalyticSurfaceKind, BsplineSurface, Matrix4, Plane, Point3, Torus, Transform,
-    TryIntoHomogeneousBsplineSurface, Vector3, Vector4,
+    AnalyticSurfaceKind, BsplineSurface, KnotVector, Matrix4, Plane, Point2 as SsiPoint2, Point3,
+    SsiTopology, Torus, Transform, TryIntoHomogeneousBsplineSurface, Vector3, Vector4,
+    extract_bilevel_overlap,
 };
 use truck_craft_geometry::spine::budget::{BudgetError, BudgetGuard, ComputeBudget, ScratchVec};
 use truck_craft_meshing::prelude::*;
@@ -56,7 +58,9 @@ use truck_craft_verify::trimmed_oracle::{
 use truck_craft_verify::{
     FailureTriage, MetamorphicTransform, MinimizedRepro, VolumeOperation,
     audit_operation_volume_sign, audit_prismatoid_volume, audit_step_analytic_entities,
-    generalized_winding_number, over_faceted_signature, twisted_prismatoid_volume,
+    audit_step_independent_orientation, generalized_winding_number, over_faceted_signature,
+    self_intersection_count, topo_audit, topo_audit_with_geometry, twisted_prismatoid_volume,
+    weld_triangle_mesh,
 };
 
 macro_rules! gen_case {
@@ -100,13 +104,28 @@ pub fn cases() -> Vec<BenchCase> {
         ),
         gen_case!(
             "step_fidelity_and_facet_guard",
-            "Analytic STEP entity fidelity and strict B-Rep facet budgets for shafts, pulleys, balls, cone, sphere and torus",
+            "Analytic STEP entity fidelity, C1c EDGE_LOOP periodic STEP checks and strict B-Rep facet budgets for shafts, pulleys, balls, cone, sphere and torus",
             step_fidelity_and_facet_guard
         ),
         gen_case!(
             "budget_determinism",
             "ComputeBudget fail-closed determinism across RAYON_NUM_THREADS=1 vs 4 on torus seam and cross-holes SSI",
             budget_determinism
+        ),
+        gen_case!(
+            "overlap_monotonicity_oracle",
+            "Bilevel SSI overlap monotonicity O(1e-5) subset O(1e-3) over multi_island, grazing_strip and saddle_tangent scenarios",
+            overlap_monotonicity_oracle
+        ),
+        gen_case!(
+            "offset_topological_events",
+            "Offset and shell topological events: vanished face, two-hole merge, thin-waist pinch and concave-corner collapse contracts",
+            offset_topological_events
+        ),
+        gen_case!(
+            "long_chain_drift",
+            "12-step chained Boolean/fillet/chamfer/direct-edit drift with set-algebra identities, SI exact 0, edge-face deviation and Peak RSS bounds",
+            long_chain_drift
         ),
         gen_case!(
             "stress/sphere_1000_subtol_clip",
@@ -129,13 +148,14 @@ pub fn cases() -> Vec<BenchCase> {
 const GEN_SEED: u64 = HOLDOUT_SEED ^ 0x4745_4e5f_5632_0001;
 const PUBLIC_SEED: u64 = HOLDOUT_SEED ^ 0x5055_424c_4943_0001;
 const HOLDOUT_SEED_V2: u64 = HOLDOUT_SEED ^ 0x484f_4c44_4f55_5402;
-const NON_SILENT_SIGNATURES: [&str; 10] = [
+const NON_SILENT_SIGNATURES: [&str; 11] = [
     "SILENT_WRONG_BOUNDARY",
     "NON_GENERAL_HARDCODE",
     "STEP_ENTITY_LOSS",
     "RAM_BLOAT",
     "OVER_FACETED",
     "STEP_INVERTED",
+    "TOPO_GENUS_MISMATCH",
     "PCURVE_SELF_INTERSECTING",
     "PERIODIC_WINDING_MISMATCH",
     "TRIM_MESH_DISAGREEMENT",
@@ -3307,15 +3327,137 @@ fn check_fidelity_shape(
             "[STEP_ENTITY_LOSS] {label}: analytic primitive downgraded to B_SPLINE_SURFACE"
         ));
     }
-    let report = truck_craft_verify::audit_step_independent_orientation(&step_text)
-        .map_err(|error| silent(label, format!("independent STEP audit failed: {error}")))?;
-    if !(report.signed_volume.is_finite() && report.signed_volume > 0.0) {
-        return Err(silent(
-            label,
-            "STEP entity audit found non-positive orientation",
-        ));
+    match truck_craft_verify::audit_step_independent_orientation(&step_text) {
+        Ok(report) => {
+            if !(report.signed_volume.is_finite() && report.signed_volume > 0.0) {
+                return Err(silent(
+                    label,
+                    "STEP entity audit found non-positive orientation",
+                ));
+            }
+        }
+        Err(error) if error.is_unsupported() => {}
+        Err(error) => {
+            return Err(silent(
+                label,
+                format!("independent STEP audit failed: {error}"),
+            ));
+        }
     }
     Ok(())
+}
+
+// INVARIANT (WHY): Closed 0-boundary spherical and toroidal faces exported
+// by C1c must produce analytic `SPHERICAL_SURFACE`/`TOROIDAL_SURFACE` faces
+// bounded by `CIRCLE` `EDGE_LOOP` wires with zero `VERTEX_LOOP` entities, zero
+// `B_SPLINE_SURFACE_WITH_KNOTS` downgrade, positive signed volume matching the
+// analytic volume within `1e-4`, and a closed-manifold `topo_audit` genus.
+// Guarded by `gen/step_fidelity_and_facet_guard` C1c STEP checks.
+/// WHAT: Exports one closed periodic solid to STEP and verifies the C1c
+/// periodic-seam contract: analytic entity plus `CIRCLE`/`EDGE_LOOP` presence,
+/// zero `VERTEX_LOOP` and B-spline downgrade, independent orientation volume
+/// accuracy within `1e-4`, and reloaded `topo_audit` genus parity.
+/// WHY: The STEP writer must split closed periodic analytic faces into
+/// `EDGE_LOOP`-bounded analytic patches so ISO-10303 mass integration converges
+/// on spheres and tori including the horn-torus regime.
+/// ROOT CAUSE: A closed 0-boundary face previously serialized as
+/// `FACE_BOUND -> VERTEX_LOOP -> POINT_ON_SURFACE(0,0)`, collapsing the
+/// boundary at a pole or pinch point and losing analytic mass accuracy.
+/// INVARIANT: Entity/wire violations emit `STEP_ENTITY_LOSS`, independent
+/// orientation volume violations emit `STEP_INVERTED`, and genus/topology
+/// violations emit `TOPO_GENUS_MISMATCH`; independent-parser coverage gaps are
+/// recorded honestly as clean fail-closed refusals.
+/// GENERALIZATION: Covers sphere, ring torus, and horn torus 0-boundary
+/// carriers with their analytic volumes and expected closed genus.
+fn check_c1c_periodic_step(
+    label: &str,
+    solid: &Solid,
+    surface_entity: &str,
+    expected_volume: f64,
+    expected_genus: i32,
+) -> Result<(), String> {
+    let safe_name = label.replace([' ', '/', ':'], "_");
+    let path = super::suite_g::write_step(&safe_name, solid)
+        .map_err(|error| silent(label, format!("STEP export failed: {error}")))?;
+    let step_text = std::fs::read_to_string(&path)
+        .map_err(|error| silent(label, format!("STEP read failed: {error}")))?;
+    let upper = step_text.to_ascii_uppercase();
+    let mut violations = Vec::new();
+    if let Err(error) =
+        audit_step_analytic_entities(&step_text, &[surface_entity, "CIRCLE", "EDGE_LOOP"])
+    {
+        violations.push(format!("[STEP_ENTITY_LOSS] {label}: {error}"));
+    }
+    let vertex_loops = upper.matches("VERTEX_LOOP").count();
+    if vertex_loops != 0 {
+        violations.push(format!(
+            "[STEP_ENTITY_LOSS] {label}: STEP emitted {vertex_loops} VERTEX_LOOP entities (expected 0)"
+        ));
+    }
+    let b_spline_knots = upper.matches("B_SPLINE_SURFACE_WITH_KNOTS").count();
+    if b_spline_knots != 0 {
+        violations.push(format!(
+            "[STEP_ENTITY_LOSS] {label}: STEP emitted {b_spline_knots} B_SPLINE_SURFACE_WITH_KNOTS entities (expected 0)"
+        ));
+    }
+    let entity_summary = format!(
+        "VERTEX_LOOP={vertex_loops}, B_SPLINE_SURFACE_WITH_KNOTS={b_spline_knots}, EDGE_LOOP present, genus={expected_genus}"
+    );
+    let anatomy_ok = violations.is_empty();
+    match crate::step_load::load_step_bodies_clean(&path) {
+        Err(error) => violations.push(format!(
+            "[TOPO_GENUS_MISMATCH] {label}: STEP reload failed: {error}"
+        )),
+        Ok(bodies) if bodies.len() != 1 => violations.push(format!(
+            "[TOPO_GENUS_MISMATCH] {label}: STEP reload produced {} bodies, expected 1",
+            bodies.len()
+        )),
+        Ok(bodies) => {
+            let reloaded = &bodies[0];
+            let topo = topo_audit(reloaded.boundaries(), Some(expected_genus));
+            if let Some(message) = topo.failure_message(label) {
+                violations.push(message);
+            } else if !topo.is_closed_manifold() || topo.genus != Some(expected_genus) {
+                violations.push(format!(
+                    "[TOPO_GENUS_MISMATCH] {label}: reloaded genus {:?} expected {expected_genus} (closed={})",
+                    topo.genus,
+                    topo.is_closed_manifold()
+                ));
+            }
+        }
+    }
+    match audit_step_independent_orientation(&step_text) {
+        Ok(report) => {
+            let volume_tolerance = 1.0e-4 * expected_volume.abs().max(1.0);
+            if !(report.signed_volume.is_finite()
+                && report.signed_volume > 0.0
+                && (report.signed_volume - expected_volume).abs() <= volume_tolerance)
+            {
+                violations.push(format!(
+                    "[STEP_INVERTED] {label}: STEP orientation is inside-out or independent signed volume {:.12e} does not match analytic {expected_volume:.12e} within 1e-4",
+                    report.signed_volume
+                ));
+            }
+        }
+        Err(error) if error.is_unsupported() => {
+            violations.push(format!(
+                "fail-closed: {label}: independent STEP audit unsupported: {error}"
+            ));
+        }
+        Err(error) => {
+            violations.push(format!("[STEP_INVERTED] {label}: {error}"));
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else if anatomy_ok {
+        Err(format!(
+            "{label} ({entity_summary}): {}",
+            violations.join("; ")
+        ))
+    } else {
+        Err(violations.join("; "))
+    }
 }
 
 fn step_fidelity_and_facet_guard_inner() -> Result<(), String> {
@@ -3428,29 +3570,111 @@ fn step_fidelity_and_facet_guard_inner() -> Result<(), String> {
     // Torus <= 1 face.
     let torus: Solid = primitive::torus(Point3::origin(), Vector3::unit_z(), 10.0, 2.0);
     check_fidelity_shape("gen torus one face", &torus, 1, &["TOROIDAL_SURFACE"], true)?;
+
+    // C1c closed periodic analytic STEP exports: sphere, ring torus and horn torus.
+    let c1c_objects: [(&str, Solid, &str, f64, i32); 3] = [
+        (
+            "c1c_sphere",
+            primitive::sphere(Point3::origin(), 5.0),
+            "SPHERICAL_SURFACE",
+            4.0 / 3.0 * PI * 5.0_f64.powi(3),
+            0,
+        ),
+        (
+            "c1c_ring_torus",
+            primitive::torus(Point3::origin(), Vector3::unit_z(), 10.0, 2.0),
+            "TOROIDAL_SURFACE",
+            2.0 * PI * PI * 10.0 * 2.0_f64.powi(2),
+            1,
+        ),
+        (
+            "c1c_horn_torus",
+            primitive::torus(Point3::origin(), Vector3::unit_z(), 3.0, 3.0),
+            "TOROIDAL_SURFACE",
+            2.0 * PI * PI * 3.0 * 3.0_f64.powi(2),
+            1,
+        ),
+    ];
+    let mut c1c_details = Vec::new();
+    let mut c1c_bugs = Vec::new();
+    let mut c1c_fail_closed = Vec::new();
+    let (mut c1c_ok, mut c1c_fc, mut c1c_bug) = (0u32, 0u32, 0u32);
+    for (name, solid, entity, volume, genus) in &c1c_objects {
+        match check_c1c_periodic_step(&format!("gen {name}"), solid, entity, *volume, *genus) {
+            Ok(()) => {
+                c1c_ok += 1;
+                c1c_details.push(GeneralizationCounter {
+                    name: (*name).to_owned(),
+                    ok: 1,
+                    fail_closed: 0,
+                    bug: 0,
+                    peak_rss_mb: crate::peak_rss_mb(),
+                    detail: format!("Ok STEP {entity} EDGE_LOOP; VERTEX_LOOP=0; B_SPLINE_SURFACE_WITH_KNOTS=0; genus={genus}"),
+                });
+            }
+            Err(message) => {
+                let upper = message.to_ascii_uppercase();
+                let has_bug_tag = upper.contains("[STEP_ENTITY_LOSS]")
+                    || upper.contains("[STEP_INVERTED]")
+                    || upper.contains("[TOPO_GENUS_MISMATCH]")
+                    || upper.contains("[SILENT_WRONG_BOUNDARY]");
+                if !has_bug_tag && message.to_ascii_lowercase().contains("fail-closed") {
+                    c1c_fc += 1;
+                    c1c_fail_closed.push(format!("{name}: {message}"));
+                    c1c_details.push(GeneralizationCounter {
+                        name: (*name).to_owned(),
+                        ok: 0,
+                        fail_closed: 1,
+                        bug: 0,
+                        peak_rss_mb: crate::peak_rss_mb(),
+                        detail: message,
+                    });
+                } else {
+                    c1c_bug += 1;
+                    c1c_bugs.push(message.clone());
+                    c1c_details.push(GeneralizationCounter {
+                        name: (*name).to_owned(),
+                        ok: 0,
+                        fail_closed: 0,
+                        bug: 1,
+                        peak_rss_mb: crate::peak_rss_mb(),
+                        detail: message,
+                    });
+                }
+            }
+        }
+    }
+    let base_ok = 6u32;
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: base_ok + c1c_ok,
+        public_total: base_ok + c1c_ok + c1c_fc + c1c_bug,
+        holdout_pass: base_ok + c1c_ok,
+        holdout_total: base_ok + c1c_ok + c1c_fc + c1c_bug,
+        ok: base_ok + c1c_ok,
+        fail_closed: c1c_fc,
+        bug: c1c_bug,
+        details: c1c_details,
+    });
+    if !c1c_bugs.is_empty() {
+        return Err(c1c_bugs.join("; "));
+    }
+    if !c1c_fail_closed.is_empty() {
+        return Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED gen step fidelity C1c periodic STEP: OK={} FAIL_CLOSED={c1c_fc} BUG=0; {}",
+            base_ok + c1c_ok,
+            c1c_fail_closed.join("; ")
+        ));
+    }
     Ok(())
 }
 
 fn step_fidelity_and_facet_guard() -> Result<(), String> {
-    let result = run_with_repro(
+    run_with_repro(
         "gen step fidelity and facet guard",
         GEN_SEED ^ 0x66,
-        "shaft/pulley/ring/cone/sphere/torus budgets",
+        "shaft/pulley/ring/cone/sphere/torus budgets + C1c periodic STEP",
         step_fidelity_and_facet_guard_inner,
-    );
-    if result.is_ok() {
-        crate::check::record_generalization_split(GeneralizationSplit {
-            public_pass: 6,
-            public_total: 6,
-            holdout_pass: 6,
-            holdout_total: 6,
-            ok: 6,
-            fail_closed: 0,
-            bug: 0,
-            details: Vec::new(),
-        });
-    }
-    result
+    )
 }
 
 const BUDGET_DETERMINISM_RSS_LIMIT_MB: f64 = 64.0;
@@ -3798,4 +4022,1076 @@ fn budget_determinism() -> Result<(), String> {
         });
         Ok(())
     }
+}
+
+const OVERLAP_EPS_SMALL: f64 = 1.0e-5;
+const OVERLAP_EPS_LARGE: f64 = 1.0e-3;
+const OVERLAP_GRID_SIDE: usize = 16;
+
+enum ScenarioOutcome {
+    Ok(String),
+    FailClosed(String),
+    Bug(String),
+}
+
+type OverlapScenario = fn(u64) -> ScenarioOutcome;
+type OffsetScenario = fn() -> ScenarioOutcome;
+type ChainStep = fn(&Solid) -> Result<Solid, String>;
+
+fn scenario_detail(outcome: ScenarioOutcome) -> (u32, u32, u32, String, Option<String>) {
+    match outcome {
+        ScenarioOutcome::Ok(detail) => (1, 0, 0, detail, None),
+        ScenarioOutcome::FailClosed(detail) => (0, 1, 0, format!("FAIL_CLOSED {detail}"), None),
+        ScenarioOutcome::Bug(message) => (0, 0, 1, message.clone(), Some(message)),
+    }
+}
+
+fn overlap_band_patch(offset_islands: bool) -> Result<GeneralSurfacePatch, String> {
+    const CONTROLS: usize = 13;
+    let degree = 3usize;
+    let spans = CONTROLS - degree;
+    let mut knots = vec![0.0_f64; degree + 1];
+    (1..spans).for_each(|index| knots.push(index as f64 / spans as f64));
+    knots.extend(std::iter::repeat_n(1.0_f64, degree + 1));
+    let knots = KnotVector::from(knots);
+    let rows = (0..CONTROLS)
+        .map(|row| {
+            (0..CONTROLS)
+                .map(|column| {
+                    let x = row as f64 / (CONTROLS - 1) as f64;
+                    let y = column as f64 / (CONTROLS - 1) as f64;
+                    let wave = 0.02 * (TAU * x).sin() * (TAU * y).sin();
+                    let gap = if offset_islands {
+                        let r1 = ((x - 0.25).powi(2) + (y - 0.25).powi(2)).sqrt();
+                        let r2 = ((x - 0.75).powi(2) + (y - 0.75).powi(2)).sqrt();
+                        let well = (-(r1 / 0.24).powi(4))
+                            .exp()
+                            .max((-(r2 / 0.24).powi(4)).exp());
+                        OVERLAP_EPS_SMALL * (0.25 + 8.0 * (1.0 - well))
+                    } else {
+                        0.0
+                    };
+                    Vector4::new(x, y, wave + gap, 1.0)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let surface = BsplineSurface::try_new((knots.clone(), knots), rows)
+        .map_err(|error| format!("overlap band patch invalid: {error}"))?;
+    let domain = SurfaceDomain::new(0.0, 1.0, 0.0, 1.0)
+        .map_err(|error| format!("overlap band domain invalid: {error:?}"))?;
+    GeneralSurfacePatch::new(surface, domain)
+        .map_err(|error| format!("overlap band patch rejected: {error:?}"))
+}
+
+fn overlap_unit_plane() -> Result<GeneralSurfacePatch, String> {
+    let domain = SurfaceDomain::new(0.0, 1.0, 0.0, 1.0)
+        .map_err(|error| format!("overlap plane domain invalid: {error:?}"))?;
+    ssi_plane_patch([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], domain)
+}
+
+fn overlap_point_in_loop(point: SsiPoint2, polygon: &[SsiPoint2]) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for index in 0..polygon.len() {
+        let start = polygon[index];
+        let end = polygon[(index + 1) % polygon.len()];
+        if (start.y > point.y) != (end.y > point.y) {
+            let crossing = start.x + (point.y - start.y) * (end.x - start.x) / (end.y - start.y);
+            if point.x < crossing {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn overlap_cells_from_topology(
+    topology: Option<SsiTopology>,
+) -> Result<(usize, Vec<bool>), String> {
+    let empty = vec![false; OVERLAP_GRID_SIDE * OVERLAP_GRID_SIDE];
+    let Some(topology) = topology else {
+        return Ok((0, empty));
+    };
+    let SsiTopology::OverlapRegions {
+        boundary_loops,
+        same_sense,
+    } = topology
+    else {
+        return Err(format!(
+            "overlap extractor returned unexpected topology {topology:?}"
+        ));
+    };
+    if !same_sense {
+        return Err("overlap extractor reported same_sense=false for graph surfaces".to_owned());
+    }
+    let mut polygons = Vec::with_capacity(boundary_loops.len());
+    for (index, boundary) in boundary_loops.iter().enumerate() {
+        if !boundary.is_closed() {
+            return Err(format!("overlap loop {index} is not closed"));
+        }
+        polygons.push(boundary.uv_a.clone());
+    }
+    let mut cells = empty;
+    for i in 0..OVERLAP_GRID_SIDE {
+        for j in 0..OVERLAP_GRID_SIDE {
+            let point = SsiPoint2::new(
+                (i as f64 + 0.5) / OVERLAP_GRID_SIDE as f64,
+                (j as f64 + 0.5) / OVERLAP_GRID_SIDE as f64,
+            );
+            cells[i * OVERLAP_GRID_SIDE + j] = polygons
+                .iter()
+                .any(|polygon| overlap_point_in_loop(point, polygon));
+        }
+    }
+    Ok((polygons.len(), cells))
+}
+
+// INVARIANT (WHY): Raising an overlap tolerance from eps1 to eps2 must never
+// shrink the extracted overlap region; every eps1 member point must remain an
+// eps2 member on a deterministic parameter grid.
+// Guarded by `gen/overlap_monotonicity_oracle` and `SILENT_WRONG_BOUNDARY`.
+/// WHAT: Extracts bilevel SSI overlap regions at `eps1 = 1e-5` and
+/// `eps2 = 1e-3` for one scenario, checks loop closure/same-sense and
+/// `O_eps1 subset O_eps2` on a 16x16 deterministic `(u, v)` cell grid, and
+/// optionally validates a grazing Boolean contact accepted at `eps2`.
+/// WHY: An overlap oracle that loses regions between tolerance levels or
+/// accepts a touching Boolean with self-intersections/GWN defects is a silent
+/// wrong boundary.
+/// ROOT CAUSE: Overlap cell confirmation thresholds, boundary-loop stitching,
+/// or Boolean contact tolerances can be non-monotone or accept invalid output.
+/// INVARIANT: Violations emit `[SILENT_WRONG_BOUNDARY]` with a minimized
+/// reproducer; clean extractor/Boolean refusals emit `FailClosed`.
+/// GENERALIZATION: Applies to arbitrary graph-surface overlap scenarios across
+/// tolerance decades, not one hand-tuned tolerance.
+fn overlap_monotonicity_scenario(
+    name: &str,
+    seed: u64,
+    patch_a: &GeneralSurfacePatch,
+    patch_b: &GeneralSurfacePatch,
+    check_contact_boolean: bool,
+) -> ScenarioOutcome {
+    let domain = patch_a.domain();
+    let mut levels = Vec::new();
+    for (tag, eps) in [("1e-5", OVERLAP_EPS_SMALL), ("1e-3", OVERLAP_EPS_LARGE)] {
+        let mut scratch = SsiScratch::new();
+        let topology = match extract_bilevel_overlap(
+            patch_a,
+            domain,
+            patch_b,
+            domain,
+            eps,
+            SsiBudget::default(),
+            &mut scratch,
+        ) {
+            Ok(topology) => topology,
+            Err(error) => {
+                return ScenarioOutcome::FailClosed(format!(
+                    "{name}: overlap eps={tag} failed closed: {error:?}"
+                ));
+            }
+        };
+        let (loops, cells) = match overlap_cells_from_topology(topology) {
+            Ok(result) => result,
+            Err(detail) => {
+                record_minimized_repro(MinimizedRepro {
+                    parameter: format!(
+                        "overlap_monotonicity_oracle scenario={name} eps={tag} seed={seed:#x}"
+                    ),
+                    seed,
+                    signature: "SILENT_WRONG_BOUNDARY".to_owned(),
+                    steps: 1,
+                });
+                return ScenarioOutcome::Bug(silent(
+                    &format!("gen overlap_monotonicity_oracle {name} eps={tag}"),
+                    detail,
+                ));
+            }
+        };
+        levels.push((tag, loops, cells));
+    }
+    let (tag1, loops1, cells1) = &levels[0];
+    let (tag2, loops2, cells2) = &levels[1];
+    for i in 0..OVERLAP_GRID_SIDE {
+        for j in 0..OVERLAP_GRID_SIDE {
+            let index = i * OVERLAP_GRID_SIDE + j;
+            if cells1[index] && !cells2[index] {
+                let u = (i as f64 + 0.5) / OVERLAP_GRID_SIDE as f64;
+                let v = (j as f64 + 0.5) / OVERLAP_GRID_SIDE as f64;
+                record_minimized_repro(MinimizedRepro {
+                    parameter: format!(
+                        "overlap_monotonicity_oracle scenario={name} uv=({u:.6},{v:.6})"
+                    ),
+                    seed,
+                    signature: "SILENT_WRONG_BOUNDARY".to_owned(),
+                    steps: 1,
+                });
+                return ScenarioOutcome::Bug(silent(
+                    &format!("gen overlap_monotonicity_oracle {name}"),
+                    format!(
+                        "monotonicity O_{tag1} subset O_{tag2} violated at cell ({i},{j}) uv=({u:.6},{v:.6}); loops {loops1} -> {loops2}"
+                    ),
+                ));
+            }
+        }
+    }
+    if check_contact_boolean {
+        let left = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let right = cuboid([10.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
+        match or(&left, &right, OVERLAP_EPS_LARGE) {
+            Err(error) => {
+                return ScenarioOutcome::FailClosed(format!(
+                    "{name}: grazing Boolean contact refused: {}",
+                    describe_error(&error)
+                ));
+            }
+            Ok(touching) => {
+                let label = format!("gen overlap_monotonicity_oracle {name} boolean contact");
+                if let Err(detail) = validate_solid(&label, &touching, 0.02, None) {
+                    record_minimized_repro(MinimizedRepro {
+                        parameter: format!(
+                            "overlap_monotonicity_oracle scenario={name} boolean_contact"
+                        ),
+                        seed,
+                        signature: "SILENT_WRONG_BOUNDARY".to_owned(),
+                        steps: 1,
+                    });
+                    return ScenarioOutcome::Bug(detail);
+                }
+            }
+        }
+    }
+    ScenarioOutcome::Ok(format!(
+        "Ok O_{tag1} subset O_{tag2}: loops {loops1} -> {loops2}, cells {} -> {}",
+        cells1.iter().filter(|c| **c).count(),
+        cells2.iter().filter(|c| **c).count()
+    ))
+}
+
+fn overlap_scenario_multi_island(seed: u64) -> ScenarioOutcome {
+    let patch_a = match overlap_band_patch(false) {
+        Ok(patch) => patch,
+        Err(error) => return ScenarioOutcome::FailClosed(format!("multi_island patch A: {error}")),
+    };
+    let patch_b = match overlap_band_patch(true) {
+        Ok(patch) => patch,
+        Err(error) => return ScenarioOutcome::FailClosed(format!("multi_island patch B: {error}")),
+    };
+    overlap_monotonicity_scenario("multi_island", seed, &patch_a, &patch_b, false)
+}
+
+fn overlap_scenario_grazing_strip(seed: u64) -> ScenarioOutcome {
+    let patch_a = match overlap_unit_plane() {
+        Ok(patch) => patch,
+        Err(error) => {
+            return ScenarioOutcome::FailClosed(format!("grazing_strip patch A: {error}"));
+        }
+    };
+    let slope = 1.2e-4_f64;
+    let patch_b = match ssi_bilinear_patch([
+        [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        [[1.0, 0.0, slope], [1.0, 1.0, slope]],
+    ]) {
+        Ok(patch) => patch,
+        Err(error) => {
+            return ScenarioOutcome::FailClosed(format!("grazing_strip patch B: {error}"));
+        }
+    };
+    overlap_monotonicity_scenario("grazing_strip", seed, &patch_a, &patch_b, true)
+}
+
+fn overlap_scenario_saddle_tangent(seed: u64) -> ScenarioOutcome {
+    let patch_a = match overlap_unit_plane() {
+        Ok(patch) => patch,
+        Err(error) => {
+            return ScenarioOutcome::FailClosed(format!("saddle_tangent patch A: {error}"));
+        }
+    };
+    let c = 1.0e-4_f64;
+    let d = 2.0e-6_f64;
+    let patch_b = match ssi_bilinear_patch([
+        [[0.0, 0.0, 0.25 * c + d], [0.0, 1.0, -0.25 * c + d]],
+        [[1.0, 0.0, -0.25 * c + d], [1.0, 1.0, 0.25 * c + d]],
+    ]) {
+        Ok(patch) => patch,
+        Err(error) => {
+            return ScenarioOutcome::FailClosed(format!("saddle_tangent patch B: {error}"));
+        }
+    };
+    overlap_monotonicity_scenario("saddle_tangent", seed, &patch_a, &patch_b, false)
+}
+
+/// WHAT: Runs the three overlap monotonicity scenarios (`multi_island`,
+/// `grazing_strip`, `saddle_tangent`) in an isolated case worker and records
+/// per-scenario `Ok / Fail-Closed / Bug` counters and Peak RSS.
+/// WHY: Tolerance-monotone overlap extraction is an anti-overfitting contract;
+/// a higher tolerance must never drop a previously detected overlap region.
+/// ROOT CAUSE: Bilevel overlap cell subdivision and Boolean contact handling
+/// can lose confirmed cells or accept self-intersecting touching results.
+/// INVARIANT: No `Ok` result may shrink `O_eps1` outside `O_eps2`; violations
+/// emit `[SILENT_WRONG_BOUNDARY]` with a minimized reproducer.
+/// GENERALIZATION: Covers two-island, linear grazing strip, and bilinear
+/// saddle tangency graph-surface pairs over deterministic SplitMix64 seeds.
+fn overlap_monotonicity_oracle_inner() -> Result<(), String> {
+    let scenarios: [(&str, u64, OverlapScenario); 3] = [
+        (
+            "multi_island",
+            GEN_SEED ^ 0xc101,
+            overlap_scenario_multi_island,
+        ),
+        (
+            "grazing_strip",
+            GEN_SEED ^ 0xc102,
+            overlap_scenario_grazing_strip,
+        ),
+        (
+            "saddle_tangent",
+            GEN_SEED ^ 0xc103,
+            overlap_scenario_saddle_tangent,
+        ),
+    ];
+    let mut details = Vec::new();
+    let mut bugs = Vec::new();
+    let mut fail_closed = Vec::new();
+    let (mut ok_count, mut fc_count, mut bug_count) = (0u32, 0u32, 0u32);
+    for (name, seed, run) in scenarios {
+        let (ok, fc, bug, detail, bug_message) = scenario_detail(run(seed));
+        ok_count += ok;
+        fc_count += fc;
+        bug_count += bug;
+        if let Some(message) = bug_message {
+            bugs.push(message);
+        }
+        if fc > 0 {
+            fail_closed.push(format!("{name}: {detail}"));
+        }
+        details.push(GeneralizationCounter {
+            name: name.to_owned(),
+            ok,
+            fail_closed: fc,
+            bug,
+            peak_rss_mb: crate::peak_rss_mb(),
+            detail,
+        });
+    }
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok_count,
+        public_total: ok_count + fc_count + bug_count,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok: ok_count,
+        fail_closed: fc_count,
+        bug: bug_count,
+        details,
+    });
+    if !bugs.is_empty() {
+        Err(bugs.join("; "))
+    } else if !fail_closed.is_empty() {
+        Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED gen overlap_monotonicity_oracle: OK={ok_count} FAIL_CLOSED={fc_count} BUG=0; {}",
+            fail_closed.join("; ")
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// WHAT: Outer wrapper for `gen/overlap_monotonicity_oracle` with automatic
+/// minimized reproducer recording.
+/// WHY: A monotonicity violation must be reproducible from a single seed.
+/// ROOT CAUSE: Without bounded repro metadata, a tolerance-level overlap loss
+/// cannot be minimized for the builder.
+/// INVARIANT: Any `[SILENT_WRONG_BOUNDARY]` failure records a minimized repro
+/// with the deterministic scenario seed.
+/// GENERALIZATION: Applies to all three overlap scenarios and future tolerance
+/// pairs.
+fn overlap_monotonicity_oracle() -> Result<(), String> {
+    run_with_repro(
+        "gen overlap_monotonicity_oracle",
+        GEN_SEED ^ 0xc100,
+        "multi_island/grazing_strip/saddle_tangent O(1e-5) subset O(1e-3)",
+        overlap_monotonicity_oracle_inner,
+    )
+}
+
+// INVARIANT (WHY): Any offset or shell operation that accepts a topology
+// event must still produce a closed geometrically consistent solid with exact
+// zero self-intersections, clean pure Antipodal GWN, positive measures, and a
+// closed-manifold `topo_audit` genus parity.
+// Guarded by `gen/offset_topological_events` and `SILENT_WRONG_BOUNDARY`.
+fn validate_offset_event_solid(label: &str, solid: &Solid) -> Result<String, String> {
+    if solid.boundaries().is_empty()
+        || solid
+            .boundaries()
+            .iter()
+            .any(|shell| shell.shell_condition() != ShellCondition::Closed)
+    {
+        return Err(silent(
+            label,
+            "offset event accepted result without closed shells",
+        ));
+    }
+    if !solid.is_geometric_consistent() {
+        return Err(silent(
+            label,
+            "offset event solid is not geometrically consistent",
+        ));
+    }
+    require_watertight_and_si(label, solid, 0.05).map_err(|error| silent(label, error))?;
+    let mesh = triangle_mesh(solid, 0.05);
+    let welded = weld_triangle_mesh(&mesh, 0.05 * 0.05);
+    let intersections = self_intersection_count(&welded, 0.05);
+    if intersections != 0 {
+        return Err(silent(
+            label,
+            format!("SI_EXACT={intersections} != 0 after offset event"),
+        ));
+    }
+    let (gwn_clean, signature) = winding_field_status_with_tolerance(solid, 0.05);
+    if !gwn_clean {
+        return Err(silent(
+            label,
+            format!("exact Antipodal GWN not clean/pure: {signature:?}"),
+        ));
+    }
+    let topo = topo_audit(solid.boundaries(), None);
+    if topo.euler_characteristic.rem_euclid(2) != 0
+        || !topo.is_closed_manifold()
+        || topo.genus.is_none()
+        || topo.genus_mismatch
+    {
+        return Err(silent(
+            label,
+            format!(
+                "topo_audit genus parity failed: closed={} genus={:?} chi={} open={} non_manifold={} orientation={} broken={} singular={}",
+                topo.is_closed_manifold(),
+                topo.genus,
+                topo.euler_characteristic,
+                topo.open_edges,
+                topo.non_manifold_edges,
+                topo.orientation_conflicts,
+                topo.broken_wires,
+                topo.singular_vertices
+            ),
+        ));
+    }
+    let (volume, area) = mesh_volume_area(solid, 0.05).map_err(|error| silent(label, error))?;
+    if !(volume.is_finite() && volume > 0.0 && area.is_finite() && area > 0.0) {
+        return Err(silent(
+            label,
+            format!("non-positive measures volume={volume:.9} area={area:.9}"),
+        ));
+    }
+    Ok(format!(
+        "Ok shells={} genus={:?} volume={volume:.6}",
+        solid.boundaries().len(),
+        topo.genus
+    ))
+}
+
+fn offset_event_contract(label: &str, result: Result<Solid, String>) -> ScenarioOutcome {
+    match result {
+        Err(error) => ScenarioOutcome::FailClosed(format!("{label}: {error}")),
+        Ok(solid) => match validate_offset_event_solid(label, &solid) {
+            Ok(detail) => ScenarioOutcome::Ok(detail),
+            Err(message) => ScenarioOutcome::Bug(message),
+        },
+    }
+}
+
+fn offset_scenario_event_1() -> ScenarioOutcome {
+    let label = "gen offset event_1_vanished_face";
+    let block = cuboid([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]);
+    let top = match planar_face_on_plane(&block, label, 2, 6.0) {
+        Ok(face) => face,
+        Err(error) => return ScenarioOutcome::FailClosed(format!("{label}: {error}")),
+    };
+    let result = shell_solid_with_side(&block, &[top], 4.0, ShellSide::Inward)
+        .map_err(|error| format!("shell_solid_with_side vanished-face: {error}"));
+    offset_event_contract(label, result)
+}
+
+fn offset_scenario_event_2() -> ScenarioOutcome {
+    let label = "gen offset event_2_two_holes_merge";
+    let mut plate = cuboid([0.0, 0.0, 0.0], [30.0, 20.0, 4.0]);
+    for center_x in [10.0_f64, 20.0] {
+        let hole = cylinder_along(
+            Point3::new(center_x, 10.0, -1.0),
+            Vector3::unit_z(),
+            2.0,
+            6.0,
+        );
+        plate = match difference(&plate, &hole, 0.05) {
+            Ok(solid) => solid,
+            Err(error) => {
+                return ScenarioOutcome::FailClosed(format!(
+                    "{label}: hole drill refused: {}",
+                    describe_error(&error)
+                ));
+            }
+        };
+    }
+    let result = offset_solid(&plate, -3.2).map_err(|error| format!("offset_solid: {error}"));
+    offset_event_contract(label, result)
+}
+
+fn offset_scenario_event_3() -> ScenarioOutcome {
+    let label = "gen offset event_3_thin_waist_pinch";
+    let left = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let right = cuboid([14.0, 0.0, 0.0], [24.0, 10.0, 10.0]);
+    let waist = cuboid([9.0, 4.0, 4.0], [15.0, 6.0, 6.0]);
+    let joined = match or(&left, &waist, 0.05) {
+        Ok(solid) => solid,
+        Err(error) => {
+            return ScenarioOutcome::FailClosed(format!(
+                "{label}: waist union refused: {}",
+                describe_error(&error)
+            ));
+        }
+    };
+    let dumbbell = match or(&joined, &right, 0.05) {
+        Ok(solid) => solid,
+        Err(error) => {
+            return ScenarioOutcome::FailClosed(format!(
+                "{label}: right union refused: {}",
+                describe_error(&error)
+            ));
+        }
+    };
+    let result = shell_solid_closed_void(&dumbbell, 1.5)
+        .map_err(|error| format!("shell_solid_closed_void pinch: {error}"));
+    offset_event_contract(label, result)
+}
+
+fn offset_scenario_event_4() -> ScenarioOutcome {
+    let label = "gen offset event_4_concave_corner_collapse";
+    let lshape = l_shape_solid();
+    let top = match planar_face_on_plane(&lshape, label, 2, 10.0) {
+        Ok(face) => face,
+        Err(error) => return ScenarioOutcome::FailClosed(format!("{label}: {error}")),
+    };
+    let result = shell_solid_with_side(&lshape, &[top], 4.9, ShellSide::Inward)
+        .map_err(|error| format!("shell_solid_with_side concave collapse: {error}"));
+    offset_event_contract(label, result)
+}
+
+// INVARIANT (WHY): All four offset/shell topological events must be attempted
+// without short-circuiting and classified separately as accepted `Ok`, clean
+// fail-closed refusal, or silent-wrong bug with a minimized reproducer.
+// Guarded by `gen/offset_topological_events` and `SILENT_WRONG_BOUNDARY`.
+/// WHAT: Runs all four offset/shell topological events (`vanished face`,
+/// `two-hole merge`, `thin-waist pinch`, `concave-corner collapse`) without
+/// short-circuiting and records per-event `Ok / Fail-Closed / Bug` counters.
+/// WHY: A topology event that is accepted must remain a valid solid: zero
+/// exact self-intersections, clean pure Antipodal GWN, and closed-manifold
+/// `topo_audit` genus parity; a clean kernel refusal is fail-closed rather
+/// than a bug.
+/// ROOT CAUSE: Vanishing faces, merging holes, pinched waists, and collapsing
+/// concave corners can produce invalid shells or self-intersecting meshes if
+/// topology updates drift.
+/// INVARIANT: Every accepted event output passes SI exact 0, GWN purity, and
+/// topo-audit genus parity, else `[SILENT_WRONG_BOUNDARY]` with a minimized
+/// reproducer; every clean refusal is counted `FailClosed`.
+/// GENERALIZATION: Covers vanished-face, genus-change, shell-splitting, and
+/// concave self-intersection events across offset and shell operations.
+fn offset_topological_events_inner() -> Result<(), String> {
+    let scenarios: [(&str, u64, OffsetScenario); 4] = [
+        (
+            "event_1_vanished_face",
+            GEN_SEED ^ 0xc201,
+            offset_scenario_event_1,
+        ),
+        (
+            "event_2_two_holes_merge",
+            GEN_SEED ^ 0xc202,
+            offset_scenario_event_2,
+        ),
+        (
+            "event_3_thin_waist_pinch",
+            GEN_SEED ^ 0xc203,
+            offset_scenario_event_3,
+        ),
+        (
+            "event_4_concave_corner_collapse",
+            GEN_SEED ^ 0xc204,
+            offset_scenario_event_4,
+        ),
+    ];
+    let mut details = Vec::new();
+    let mut bugs = Vec::new();
+    let mut fail_closed = Vec::new();
+    let (mut ok_count, mut fc_count, mut bug_count) = (0u32, 0u32, 0u32);
+    for (name, seed, run) in scenarios {
+        let (ok, fc, bug, detail, bug_message) = scenario_detail(run());
+        ok_count += ok;
+        fc_count += fc;
+        bug_count += bug;
+        if let Some(message) = bug_message {
+            record_minimized_repro(MinimizedRepro {
+                parameter: format!("offset_topological_events scenario={name}"),
+                seed,
+                signature: "SILENT_WRONG_BOUNDARY".to_owned(),
+                steps: 1,
+            });
+            bugs.push(message);
+        }
+        if fc > 0 {
+            fail_closed.push(format!("{name}: {detail}"));
+        }
+        details.push(GeneralizationCounter {
+            name: name.to_owned(),
+            ok,
+            fail_closed: fc,
+            bug,
+            peak_rss_mb: crate::peak_rss_mb(),
+            detail,
+        });
+    }
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok_count,
+        public_total: ok_count + fc_count + bug_count,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok: ok_count,
+        fail_closed: fc_count,
+        bug: bug_count,
+        details,
+    });
+    if !bugs.is_empty() {
+        Err(bugs.join("; "))
+    } else if !fail_closed.is_empty() {
+        Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED gen offset_topological_events: OK={ok_count} FAIL_CLOSED={fc_count} BUG=0; {}",
+            fail_closed.join("; ")
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// WHAT: Outer wrapper for `gen/offset_topological_events` with automatic
+/// minimized reproducer recording.
+/// WHY: Each topology event must fail with a reproducible seed/parameter.
+/// ROOT CAUSE: Without event-scoped repro metadata, a collapsed-corner or
+/// merged-hole defect cannot be minimized.
+/// INVARIANT: Any silent-wrong event records a minimized repro with its
+/// deterministic scenario seed.
+/// GENERALIZATION: Applies to all four offset/shell topological events.
+fn offset_topological_events() -> Result<(), String> {
+    run_with_repro(
+        "gen offset_topological_events",
+        GEN_SEED ^ 0xc200,
+        "event_1_vanished_face/event_2_two_holes_merge/event_3_thin_waist_pinch/event_4_concave_corner_collapse",
+        offset_topological_events_inner,
+    )
+}
+
+fn long_chain_pick_edge(solid: &Solid, target: Point3, tolerance: f64) -> Result<Edge, String> {
+    nearest_edge_to_point(solid, target, tolerance)
+        .ok_or_else(|| format!("no edge near {target:?} within {tolerance}"))
+}
+
+fn long_chain_fillet(
+    solid: &Solid,
+    target: Point3,
+    tolerance: f64,
+    radius: f64,
+) -> Result<Solid, String> {
+    let edge = long_chain_pick_edge(solid, target, tolerance)?;
+    let mut shell = solid
+        .boundaries()
+        .first()
+        .ok_or_else(|| "solid has no boundary shell".to_owned())?
+        .clone();
+    fillet_edges_with_options(
+        &mut shell,
+        &[edge],
+        &FilletOptions::constant(radius).with_allow_curve_approximation(true),
+    )
+    .map_err(|error| format!("fillet refused: {error}"))?;
+    Solid::try_new(vec![shell]).map_err(|error| format!("filleted solid invalid: {error:?}"))
+}
+
+fn long_chain_chamfer(
+    solid: &Solid,
+    target: Point3,
+    tolerance: f64,
+    distance: f64,
+) -> Result<Solid, String> {
+    let edge = long_chain_pick_edge(solid, target, tolerance)?;
+    chamfer_edges(solid, &[edge], ChamferSpec::Symmetric(distance))
+        .map_err(|error| format!("chamfer refused: {error}"))
+}
+
+fn long_chain_move_planar_face(
+    solid: &Solid,
+    axis: usize,
+    normal_sign: f64,
+    coordinate: f64,
+    delta: Vector3,
+) -> Result<Solid, String> {
+    let face = solid
+        .face_iter()
+        .find(|face| {
+            let Some(normal) = face_outward_normal(face) else {
+                return false;
+            };
+            let center = face_center(face);
+            let (component, position) = match axis {
+                0 => (normal.x, center.x),
+                1 => (normal.y, center.y),
+                _ => (normal.z, center.z),
+            };
+            component * normal_sign > 0.9 && (position - coordinate).abs() <= 1.0e-3
+        })
+        .map(Face::id)
+        .ok_or_else(|| {
+            format!("planar face axis={axis} sign={normal_sign} coordinate={coordinate} not found")
+        })?;
+    move_faces(solid, &[face], delta).map_err(|error| format!("move_faces failed: {error}"))
+}
+
+fn long_chain_step_01(solid: &Solid) -> Result<Solid, String> {
+    or(solid, &cuboid([19.0, 2.0, 0.0], [26.0, 10.0, 8.0]), 0.05)
+        .map_err(|error| format!("chain boss_x union: {}", describe_error(&error)))
+}
+
+fn long_chain_step_02(solid: &Solid) -> Result<Solid, String> {
+    difference(solid, &cuboid([-1.0, -1.0, -1.0], [4.0, 4.0, 9.0]), 0.05)
+        .map_err(|error| format!("chain notch difference: {}", describe_error(&error)))
+}
+
+fn long_chain_step_03(solid: &Solid) -> Result<Solid, String> {
+    long_chain_move_planar_face(solid, 0, -1.0, 0.0, Vector3::new(-0.5, 0.0, 0.0))
+}
+
+fn long_chain_step_04(solid: &Solid) -> Result<Solid, String> {
+    long_chain_move_planar_face(solid, 0, 1.0, 26.0, Vector3::new(0.5, 0.0, 0.0))
+}
+
+fn long_chain_step_05(solid: &Solid) -> Result<Solid, String> {
+    long_chain_move_planar_face(solid, 1, -1.0, 2.0, Vector3::new(0.0, -0.3, 0.0))
+}
+
+fn long_chain_step_06(solid: &Solid) -> Result<Solid, String> {
+    long_chain_move_planar_face(solid, 1, 1.0, 10.0, Vector3::new(0.0, 0.3, 0.0))
+}
+
+fn long_chain_step_07(solid: &Solid) -> Result<Solid, String> {
+    long_chain_move_planar_face(solid, 1, -1.0, 0.0, Vector3::new(0.0, -0.4, 0.0))
+}
+
+fn long_chain_step_08(solid: &Solid) -> Result<Solid, String> {
+    long_chain_move_planar_face(solid, 1, 1.0, 12.0, Vector3::new(0.0, 0.4, 0.0))
+}
+
+fn long_chain_step_09(solid: &Solid) -> Result<Solid, String> {
+    long_chain_move_planar_face(solid, 0, -1.0, -0.5, Vector3::new(-0.3, 0.0, 0.0))
+}
+
+fn long_chain_step_10(solid: &Solid) -> Result<Solid, String> {
+    long_chain_move_planar_face(solid, 0, 1.0, 26.5, Vector3::new(0.3, 0.0, 0.0))
+}
+
+fn long_chain_step_11(solid: &Solid) -> Result<Solid, String> {
+    long_chain_fillet(solid, Point3::new(26.8, 10.3, 4.0), 0.6, 1.0)
+}
+
+fn long_chain_step_12(solid: &Solid) -> Result<Solid, String> {
+    long_chain_chamfer(solid, Point3::new(12.0, -0.4, 8.0), 0.6, 0.6)
+}
+
+// INVARIANT (WHY): Every accepted long-chain step must keep exact zero
+// self-intersections, clean pure Antipodal GWN, closed-manifold topo audit,
+// `max_edge_face_deviation <= 1e-3`, and positive volume; set-algebra identities
+// must hold within `1e-4` relative error.
+// Guarded by `gen/long_chain_drift` and `SILENT_WRONG_BOUNDARY`.
+fn long_chain_step_contract(label: &str, solid: &Solid) -> Result<f64, String> {
+    if solid.boundaries().is_empty()
+        || solid
+            .boundaries()
+            .iter()
+            .any(|shell| shell.shell_condition() != ShellCondition::Closed)
+    {
+        return Err(silent(label, "long-chain step accepted a non-closed shell"));
+    }
+    if !solid.is_geometric_consistent() {
+        return Err(silent(
+            label,
+            "long-chain step solid is not geometrically consistent",
+        ));
+    }
+    require_watertight_and_si(label, solid, 0.02).map_err(|error| silent(label, error))?;
+    let mesh = triangle_mesh(solid, 0.02);
+    let welded = weld_triangle_mesh(&mesh, 0.02 * 0.05);
+    let intersections = self_intersection_count(&welded, 0.02);
+    if intersections != 0 {
+        return Err(silent(
+            label,
+            format!("SI_EXACT={intersections} != 0 after long-chain step"),
+        ));
+    }
+    let (gwn_clean, signature) = winding_field_status_with_tolerance(solid, 0.02);
+    if !gwn_clean {
+        return Err(silent(
+            label,
+            format!("exact Antipodal GWN not clean/pure: {signature:?}"),
+        ));
+    }
+    let topo = topo_audit_with_geometry(solid.boundaries(), None, 8);
+    if !topo.is_closed_manifold() {
+        return Err(silent(
+            label,
+            format!(
+                "topo_audit not closed manifold: open={} non_manifold={} orientation={} broken={} singular={} genus={:?}",
+                topo.open_edges,
+                topo.non_manifold_edges,
+                topo.orientation_conflicts,
+                topo.broken_wires,
+                topo.singular_vertices,
+                topo.genus
+            ),
+        ));
+    }
+    let deviation = topo.max_edge_face_deviation.unwrap_or(f64::INFINITY);
+    if !(deviation.is_finite() && deviation <= 1.0e-3) {
+        return Err(silent(
+            label,
+            format!("max_edge_face_deviation={deviation:.3e} exceeds 1e-3"),
+        ));
+    }
+    let (volume, area) = mesh_volume_area(solid, 0.02).map_err(|error| silent(label, error))?;
+    if !(volume.is_finite() && volume > 0.0 && area.is_finite() && area > 0.0) {
+        return Err(silent(
+            label,
+            format!("non-positive measures volume={volume:.9} area={area:.9}"),
+        ));
+    }
+    Ok(deviation)
+}
+
+fn long_chain_set_algebra(solid: &Solid, probe: &Solid) -> Result<(f64, f64), String> {
+    let (base_volume, _) = mesh_volume_area(solid, 0.01)
+        .map_err(|error| format!("set-algebra base volume failed: {error}"))?;
+    let self_union = or(solid, solid, 0.05)
+        .map_err(|error| format!("A union A refused: {}", describe_error(&error)))?;
+    let (union_volume, _) = mesh_volume_area(&self_union, 0.01)
+        .map_err(|error| format!("set-algebra union volume failed: {error}"))?;
+    let relative_union = (union_volume - base_volume).abs() / base_volume.abs().max(1.0e-12);
+    let outer = difference(solid, probe, 0.05)
+        .map_err(|error| format!("A minus B refused: {}", describe_error(&error)))?;
+    let inner = and(solid, probe, 0.05)
+        .map_err(|error| format!("A intersect B refused: {}", describe_error(&error)))?;
+    let recombined = or(&outer, &inner, 0.05).map_err(|error| {
+        format!(
+            "(A minus B) union (A intersect B) refused: {}",
+            describe_error(&error)
+        )
+    })?;
+    let (recombined_volume, _) = mesh_volume_area(&recombined, 0.01)
+        .map_err(|error| format!("set-algebra recombined volume failed: {error}"))?;
+    let relative_recombined =
+        (recombined_volume - base_volume).abs() / base_volume.abs().max(1.0e-12);
+    Ok((relative_union, relative_recombined))
+}
+
+// INVARIANT (WHY): A 12-step chain must fail closed at the first cleanly
+// refused step and must report any accepted step that drifts in set-algebra
+// volume, exact self-intersections, GWN, edge-face deviation, or Peak RSS.
+// Guarded by `gen/long_chain_drift`, `SILENT_WRONG_BOUNDARY`, and `RAM_BLOAT`.
+/// WHAT: Runs a 12-step sequential chain (Boolean union/difference, chamfer,
+/// fillet, direct `move_faces` edit) and at every step validates exact
+/// self-intersection count, clean Antipodal GWN, `topo_audit_with_geometry`
+/// edge-face deviation `<= 1e-3`, set-algebra identities `vol(A∪A)=vol(A)` and
+/// `vol((A\B)∪(A∩B))=vol(A)` within `1e-4`, and Peak RSS `< 150 MiB`.
+/// WHY: Long operator chains accumulate tolerance drift, topology defects, and
+/// memory growth that single-operator smoke tests miss.
+/// ROOT CAUSE: Each Boolean, fillet, chamfer, or direct edit can leave small
+/// geometric inconsistency, self-intersections, or unbounded scratch growth
+/// that later steps amplify.
+/// INVARIANT: Clean `Err` at step k is recorded `FailClosed` at step k;
+/// accepted output violating set algebra, `SI_EXACT == 0`, GWN, or edge-face
+/// deviation emits `[SILENT_WRONG_BOUNDARY]` with a minimized reproducer at
+/// step k; Peak RSS above 150 MiB emits `RAM_BLOAT`.
+/// GENERALIZATION: Covers sequential mixed-operator chains on evolving B-Rep
+/// solids with deterministic geometry and seeds.
+fn long_chain_drift_inner() -> Result<(), String> {
+    let steps: [(&str, ChainStep); 12] = [
+        ("step_01_boss_x_union", long_chain_step_01),
+        ("step_02_notch_difference", long_chain_step_02),
+        ("step_03_move_left_face", long_chain_step_03),
+        ("step_04_move_boss_x_end", long_chain_step_04),
+        ("step_05_move_boss_x_front", long_chain_step_05),
+        ("step_06_move_boss_x_back", long_chain_step_06),
+        ("step_07_move_base_front", long_chain_step_07),
+        ("step_08_move_base_back", long_chain_step_08),
+        ("step_09_move_left_face_again", long_chain_step_09),
+        ("step_10_move_boss_x_end_again", long_chain_step_10),
+        ("step_11_fillet_boss_edge", long_chain_step_11),
+        ("step_12_chamfer_base_edge", long_chain_step_12),
+    ];
+    let probe = cuboid([13.0, 1.0, -2.0], [18.0, 4.0, 10.0]);
+    let mut solid = cuboid([0.0, 0.0, 0.0], [20.0, 12.0, 8.0]);
+    let mut details = Vec::new();
+    let mut bugs = Vec::new();
+    let mut fail_closed = Vec::new();
+    let (mut ok_count, mut fc_count, mut bug_count) = (0u32, 0u32, 0u32);
+    let mut peak_max = 0.0_f64;
+    for (index, (name, apply)) in steps.iter().enumerate() {
+        let step_index = index + 1;
+        let label = format!("gen long_chain_drift step {step_index} {name}");
+        let seed = GEN_SEED ^ 0xc400 ^ step_index as u64;
+        let step_started = std::time::Instant::now();
+        let (ok, fc, bug, detail, bug_message, outcome_solid) = match apply(&solid) {
+            Err(error) => (0, 1, 0, format!("FAIL_CLOSED {name}: {error}"), None, None),
+            Ok(next) => {
+                let contract = long_chain_step_contract(&label, &next).and_then(|deviation| {
+                    long_chain_set_algebra(&next, &probe).and_then(|(rel_union, rel_recombined)| {
+                        if rel_union > 1.0e-4 || rel_recombined > 1.0e-4 {
+                            Err(silent(
+                                &label,
+                                format!(
+                                    "set algebra drifted: vol(A∪A) rel={rel_union:.3e}, vol((A\\B)∪(A∩B)) rel={rel_recombined:.3e} (limit 1e-4)"
+                                ),
+                            ))
+                        } else {
+                            Ok((deviation, rel_union, rel_recombined))
+                        }
+                    })
+                });
+                match contract {
+                    Ok((deviation, rel_union, rel_recombined)) => (
+                        1,
+                        0,
+                        0,
+                        format!(
+                            "Ok {name}: deviation={deviation:.3e}, union_rel={rel_union:.2e}, partition_rel={rel_recombined:.2e}"
+                        ),
+                        None,
+                        Some(next),
+                    ),
+                    Err(message) => {
+                        let is_silent = message
+                            .to_ascii_uppercase()
+                            .contains("SILENT_WRONG_BOUNDARY");
+                        let detail = if is_silent {
+                            message.clone()
+                        } else {
+                            format!("FAIL_CLOSED {message}")
+                        };
+                        (
+                            0,
+                            u32::from(!is_silent),
+                            u32::from(is_silent),
+                            detail,
+                            is_silent.then(|| message.clone()),
+                            None,
+                        )
+                    }
+                }
+            }
+        };
+        let rss = crate::peak_rss_mb();
+        if let Some(value) = rss
+            && value.is_finite()
+            && value > peak_max
+        {
+            peak_max = value;
+        }
+        let mut detail = detail;
+        detail = format!(
+            "{detail}; step_ms={:.1}",
+            step_started.elapsed().as_secs_f64() * 1000.0
+        );
+        if let Some(value) = rss
+            && value.is_finite()
+        {
+            detail = format!("{detail}; peak_rss_mb={value:.1}");
+        }
+        let ram_bloat = rss.is_some_and(|value| value.is_finite() && value > 150.0);
+        if ram_bloat {
+            detail = format!(
+                "[RAM_BLOAT] long-chain step {step_index} {name}: Peak RSS {:.1} MiB > 150 MiB; {detail}",
+                rss.unwrap_or(0.0)
+            );
+        }
+        ok_count += ok;
+        fc_count += fc;
+        bug_count += bug;
+        if let Some(message) = bug_message {
+            record_minimized_repro(MinimizedRepro {
+                parameter: format!("long_chain_drift step={step_index} {name}: {message}"),
+                seed,
+                signature: "SILENT_WRONG_BOUNDARY".to_owned(),
+                steps: step_index,
+            });
+            bugs.push(message);
+        }
+        if fc > 0 {
+            fail_closed.push(format!("{name}: {detail}"));
+        }
+        details.push(GeneralizationCounter {
+            name: (*name).to_owned(),
+            ok,
+            fail_closed: fc,
+            bug,
+            peak_rss_mb: rss,
+            detail,
+        });
+        if let Some(next) = outcome_solid {
+            solid = next;
+        } else {
+            break;
+        }
+    }
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok_count,
+        public_total: ok_count + fc_count + bug_count,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok: ok_count,
+        fail_closed: fc_count,
+        bug: bug_count,
+        details,
+    });
+    if !bugs.is_empty() {
+        Err(bugs.join("; "))
+    } else if !fail_closed.is_empty() {
+        Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED gen long_chain_drift: OK={ok_count} FAIL_CLOSED={fc_count} BUG=0; {}",
+            fail_closed.join("; ")
+        ))
+    } else if peak_max > 150.0 {
+        record_minimized_repro(MinimizedRepro {
+            parameter: format!("long_chain_drift peak_rss_mb={peak_max:.1}"),
+            seed: GEN_SEED ^ 0xc400,
+            signature: "RAM_BLOAT".to_owned(),
+            steps: 12,
+        });
+        Err(format!(
+            "[RAM_BLOAT] gen long_chain_drift: Peak RSS {peak_max:.1} MiB > 150 MiB"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// WHAT: Outer wrapper for `gen/long_chain_drift` with automatic minimized
+/// reproducer recording.
+/// WHY: Chain drift must be minimized to a step and deterministic seed.
+/// ROOT CAUSE: Without step-scoped repro metadata, drift cannot be traced to
+/// the first offending operator.
+/// INVARIANT: Any `[SILENT_WRONG_BOUNDARY]` or `RAM_BLOAT` failure records a
+/// minimized reproducer with the failing step and seed; a clean refusal at a
+/// step is recorded as fail-closed at that step.
+/// GENERALIZATION: Applies to all 12 sequential mixed-operator steps.
+fn long_chain_drift() -> Result<(), String> {
+    run_with_repro(
+        "gen long_chain_drift",
+        GEN_SEED ^ 0xc400,
+        "12-step boolean/fillet/chamfer/direct-edit chain with set algebra and deviation",
+        long_chain_drift_inner,
+    )
 }

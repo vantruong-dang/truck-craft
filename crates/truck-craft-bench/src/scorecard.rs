@@ -512,7 +512,7 @@ pub struct ScorecardRow {
     pub delta: String,
 }
 
-const SILENT_WRONG_CODES: [&str; 11] = [
+const SILENT_WRONG_CODES: [&str; 12] = [
     "SILENT_WRONG_BOUNDARY",
     "DOUBLE_COVER_OVERLAP",
     "INVERTED_SHELL",
@@ -520,6 +520,7 @@ const SILENT_WRONG_CODES: [&str; 11] = [
     "OVER_FACETED",
     "STEP_INVERTED",
     "STEP_RT_ORIENTATION",
+    "TOPO_GENUS_MISMATCH",
     "PCURVE_SELF_INTERSECTING",
     "PERIODIC_WINDING_MISMATCH",
     "TRIM_MESH_DISAGREEMENT",
@@ -976,11 +977,17 @@ pub enum GeneralizationAxis {
     StepFidelityAndFacetGuard,
     /// Deterministic fail-closed behavior under a tight `ComputeBudget`.
     ComputeBudgetDeterminism,
+    /// Bilevel SSI overlap monotonicity across tolerance levels.
+    OverlapMonotonicityOracle,
+    /// Offset and shell topological events (vanished face, merge, pinch, collapse).
+    OffsetTopologicalEvents,
+    /// Twelve-step chained operator drift with set-algebra identities.
+    LongChainDrift,
 }
 
 impl GeneralizationAxis {
-    /// All seven matrices in display order.
-    pub const ALL: [Self; 7] = [
+    /// All ten matrices in display order.
+    pub const ALL: [Self; 10] = [
         Self::PeriodicSeamTorture,
         Self::SubToleranceAndEdgeProbes,
         Self::OperatorChainingAcid,
@@ -988,6 +995,9 @@ impl GeneralizationAxis {
         Self::HoldoutParameterSweeps,
         Self::StepFidelityAndFacetGuard,
         Self::ComputeBudgetDeterminism,
+        Self::OverlapMonotonicityOracle,
+        Self::OffsetTopologicalEvents,
+        Self::LongChainDrift,
     ];
 
     /// Human-readable row label.
@@ -1000,6 +1010,9 @@ impl GeneralizationAxis {
             Self::HoldoutParameterSweeps => "Holdout Parameter Sweeps",
             Self::StepFidelityAndFacetGuard => "STEP Fidelity & Facet Guard",
             Self::ComputeBudgetDeterminism => "ComputeBudget Determinism",
+            Self::OverlapMonotonicityOracle => "Overlap Monotonicity Oracle",
+            Self::OffsetTopologicalEvents => "Offset Topological Events",
+            Self::LongChainDrift => "Long Chain Drift",
         }
     }
 }
@@ -1024,6 +1037,12 @@ pub fn generalization_tags(case_id: &str) -> Vec<GeneralizationAxis> {
         Some(GeneralizationAxis::StepFidelityAndFacetGuard)
     } else if name.contains("budget_determinism") {
         Some(GeneralizationAxis::ComputeBudgetDeterminism)
+    } else if name.contains("overlap_monotonicity") {
+        Some(GeneralizationAxis::OverlapMonotonicityOracle)
+    } else if name.contains("offset_topological_events") {
+        Some(GeneralizationAxis::OffsetTopologicalEvents)
+    } else if name.contains("long_chain_drift") {
+        Some(GeneralizationAxis::LongChainDrift)
     } else if name.contains("stress") && name.contains("subtol") {
         Some(GeneralizationAxis::SubToleranceAndEdgeProbes)
     } else if name.contains("stress") {
@@ -1140,7 +1159,7 @@ fn case_is_ram_bloat(case: &ScorecardCase) -> bool {
         })
 }
 
-/// Computes the seven Generalization scorecard rows from head cases.
+/// Computes the ten Generalization scorecard rows from head cases.
 pub fn generalization_scorecard_rows(
     head: &[ScorecardCase],
     base: Option<&[ScorecardCase]>,
@@ -1259,7 +1278,7 @@ pub fn generalization_scorecard_rows(
         .collect()
 }
 
-/// Renders the seven-row `## Generalization Scorecard` Markdown table.
+/// Renders the ten-row `## Generalization Scorecard` Markdown table.
 pub fn render_generalization_scorecard(rows: &[GeneralizationScorecardRow]) -> String {
     let mut output = String::from(
         "## Generalization Scorecard\n\n| Matrix | Cases (Pass/Total) | Ok | Fail-Closed | Bug | Public Pass | Holdout Pass | Gap >20% | Silent-Wrong | Non-General | Step-Loss | Ram-Bloat | Over-Faceted | SI>0 | Median ms | Peak RSS | Repro |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",

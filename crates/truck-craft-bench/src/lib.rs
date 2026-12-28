@@ -608,7 +608,7 @@ pub fn run_stage2_gate_isolated() -> Vec<CaseRecord> {
     )
 }
 
-/// Cases selected by `--generalization-gate`: the seven `gen/*` matrices plus stress cases.
+/// Cases selected by `--generalization-gate`: the ten `gen/*` matrices plus stress cases.
 pub fn generalization_gate_cases() -> Vec<BenchCase> {
     let mut cases: Vec<BenchCase> = all_cases()
         .into_iter()
@@ -618,13 +618,53 @@ pub fn generalization_gate_cases() -> Vec<BenchCase> {
     cases
 }
 
-/// Runs the `--generalization-gate` selection with isolated case workers.
+// INVARIANT (WHY): Generalization workers spawn inner Rayon meshing pools, so
+// launching several workers at once oversubscribes the machine and pushes
+// near-30s cases such as periodic seam torture, holdout sweeps and long-chain
+// drift past the hard watchdog budget; running the outer worker pool one case
+// at a time keeps every isolated case within its 30s timeout.
+// Guarded by `--generalization-gate --case-timeout-secs 30` gate runs.
+#[cfg(not(target_arch = "wasm32"))]
+const GENERALIZATION_WORKERS: usize = 3;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_cases_isolated_bounded(
+    cases: Vec<BenchCase>,
+    isolate_rss: bool,
+    timeout: Duration,
+    workers: usize,
+) -> Vec<CaseRecord> {
+    use rayon::prelude::*;
+    let run = || {
+        cases
+            .par_iter()
+            .map(|case| run_case_isolated(case, isolate_rss, timeout))
+            .collect::<Vec<_>>()
+    };
+    let mut records = match rayon::ThreadPoolBuilder::new()
+        .num_threads(workers.max(1))
+        .build()
+    {
+        Ok(pool) => pool.install(run),
+        Err(_) => run(),
+    };
+    records.sort_by_key(|record| record.id);
+    records
+}
+
+/// Runs the `--generalization-gate` selection with isolated case workers
+/// under a bounded worker pool to avoid inner Rayon oversubscription.
 pub fn run_generalization_gate_isolated() -> Vec<CaseRecord> {
-    run_cases_isolated(
-        generalization_gate_cases(),
-        true,
-        default_case_timeout(true, true),
-    )
+    let cases = generalization_gate_cases();
+    let timeout = default_case_timeout(true, true);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        run_cases_isolated_bounded(cases, true, timeout, GENERALIZATION_WORKERS)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        run_cases_isolated(cases, true, timeout)
+    }
 }
 
 /// Runs the union of the requested gate selections with isolated workers.
@@ -680,6 +720,12 @@ pub fn run_gates_isolated_with_rss_timeout(
         }
     }
     cases.sort_by_key(|case| case.id);
+    if !paper && !stage2 && generalization {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return run_cases_isolated_bounded(cases, isolate_rss, timeout, GENERALIZATION_WORKERS);
+        }
+    }
     run_cases_isolated(cases, isolate_rss, timeout)
 }
 

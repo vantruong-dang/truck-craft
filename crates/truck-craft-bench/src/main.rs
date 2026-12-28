@@ -513,7 +513,7 @@ fn print_help() {
          and `--oracle-step STEP` supplies a STEP file (repeatable).\n\
          `--paper-gate` runs only the paper suite, SSI corpus and named readiness hotspots.\n\
          `--stage2-gate` runs Stage 2 offset/shell/fillet contracts and prints the Stage 2 scorecard.\n\
-         `--generalization-gate` runs the `gen/*` anti-overfitting torture matrices (including 16 metamorphic operators and compute-budget determinism) and prints the Generalization scorecard.\n\
+         `--generalization-gate` runs the `gen/*` anti-overfitting torture matrices (including 16 metamorphic operators, compute-budget determinism, overlap monotonicity, offset topological events and long-chain drift) and prints the Generalization scorecard.\n\
          `--case-timeout-secs N` sets the hard per-worker watchdog timeout (release default: 30s for `--generalization-gate`/`--isolate-rss`, else 180s).\n\
          `--isolate-rss` reads PeakWorkingSet64 once per isolated worker for per-case RAM_BLOAT detection.\n\
          `--canary` runs a compact parallel smoke selection; `--strict` exits non-zero\n\
