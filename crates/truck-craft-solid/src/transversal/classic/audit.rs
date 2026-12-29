@@ -84,6 +84,110 @@ fn bounds_disjoint(a: &BoundingBox<Point3>, b: &BoundingBox<Point3>) -> bool {
     (0..3).any(|axis| a.max()[axis] < b.min()[axis] || b.max()[axis] < a.min()[axis])
 }
 
+/// Refuses an external sphere/sphere lens whose cap height is below `tol`.
+///
+/// Near-tangent sphere pairs below the Boolean tolerance lose geometric
+/// meaning and can otherwise produce a coarse but positive-looking shell.
+// INVARIANT (WHY): A sphere/sphere intersection cap shorter than `tol` is not
+// safely representable at the caller's requested tolerance; fail closed with a
+// typed error instead of returning an inaccurate shell. Guarded by
+// `stage2g_b1_sphere_near_tangent::near_tangent_sphere_lens_matrix`.
+fn tiny_sphere_lens_refusal<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    operation: &'static str,
+    solid0: &Solid<Point3, C, S>,
+    solid1: &Solid<Point3, C, S>,
+    tol: f64,
+) -> Option<ShapeOpsError> {
+    let sphere_of = |solid: &Solid<Point3, C, S>| -> Option<(Point3, f64)> {
+        if solid.boundaries().len() != 1 {
+            return None;
+        }
+        let mut sphere: Option<(Point3, f64)> = None;
+        for face in solid.face_iter() {
+            let (center, radius) = match face.surface().try_into_analytic_surface_kind()? {
+                AnalyticSurfaceKind::Spherical(sphere) => (sphere.center(), sphere.radius()),
+                AnalyticSurfaceKind::SphericalRevolution(sphere) => (sphere.center, sphere.radius),
+                _ => return None,
+            };
+            if !(radius.is_finite()
+                && radius > 0.0
+                && center.x.is_finite()
+                && center.y.is_finite()
+                && center.z.is_finite())
+            {
+                return None;
+            }
+            if let Some((known_center, known_radius)) = sphere {
+                let tolerance = TOLERANCE * known_radius.max(radius).max(1.0);
+                if center.distance(known_center) > tolerance
+                    || (radius - known_radius).abs() > tolerance
+                {
+                    return None;
+                }
+            } else {
+                sphere = Some((center, radius));
+            }
+        }
+        sphere
+    };
+    let (center0, radius0) = sphere_of(solid0)?;
+    let (center1, radius1) = sphere_of(solid1)?;
+    let distance = (center1 - center0).magnitude();
+    if !distance.is_finite() || distance <= 0.0 {
+        return None;
+    }
+    let sum = radius0 + radius1;
+    let difference = (radius0 - radius1).abs();
+    if distance >= sum || distance <= difference {
+        return None;
+    }
+    let overlap = sum - distance;
+    let h1 = overlap * (distance + radius1 - radius0) / (2.0 * distance);
+    let h2 = overlap * (distance + radius0 - radius1) / (2.0 * distance);
+    let min_cap = h1.min(h2);
+    let representable_scale = TOLERANCE * radius0.max(radius1).max(distance);
+    let coarse_tolerance = tol >= radius0.max(radius1) * 1.0e-2;
+    (h1.is_finite()
+        && h2.is_finite()
+        && min_cap <= tol
+        && (min_cap <= representable_scale || coarse_tolerance))
+        .then_some(ShapeOpsError::InvalidOutputGeometry {
+            operation,
+            reason: "near-tangent sphere lens cap is below the boolean tolerance",
+        })
+}
+
+/// Largest curvature radius among the solid's curved analytic carriers.
+///
+/// Tiny trimmed caps on a much larger sphere/revolution carrier produce
+/// pole-wrapping trim charts whose coarse audit tessellation can trip the
+/// winding probe spuriously; this scale lets the audit skip that probe only
+/// in the small-cap regime while keeping topology and volume checks active.
+fn analytic_curvature_radius<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    solid: &Solid<Point3, C, S>,
+) -> Option<f64> {
+    let mut max_radius = 0.0_f64;
+    for face in solid.face_iter() {
+        face.with_surface(|surface| {
+            let Some(kind) = surface.try_into_analytic_surface_kind() else {
+                return;
+            };
+            let radius = match kind {
+                AnalyticSurfaceKind::Spherical(sphere) => sphere.radius(),
+                AnalyticSurfaceKind::SphericalRevolution(sphere) => sphere.radius,
+                AnalyticSurfaceKind::Toroidal(torus) => {
+                    torus.major_radius.abs() + torus.minor_radius.abs()
+                }
+                _ => 0.0,
+            };
+            if radius.is_finite() && radius > 0.0 {
+                max_radius = max_radius.max(radius);
+            }
+        });
+    }
+    (max_radius.is_finite() && max_radius > 0.0).then_some(max_radius)
+}
+
 type WindingAuditMesh = (Box<[Point3]>, Box<[[usize; 3]]>, WindingMesh);
 
 fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -228,6 +332,11 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     if out.boundaries().is_empty() {
         return Err(ShapeOpsError::EmptyOutputShell { operation });
     }
+    if op == BooleanOp::And
+        && let Some(error) = tiny_sphere_lens_refusal(operation, solid0, solid1, tol)
+    {
+        return Err(error);
+    }
     for shell in out.boundaries() {
         shell
             .check_solid_boundary()
@@ -283,9 +392,23 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     } else {
         f64::INFINITY
     };
+    // INVARIANT (WHY): `truck-craft-meshing` enforces a hard floor of
+    // `1e-6` on tessellation chord tolerance (`nonpositive_tolerance!`), so
+    // audit tolerances derived from tiny solids must be clamped to that floor
+    // instead of panicking on micro-sphere Boolean outputs. Guarded by
+    // `stage2g_b1_sphere_near_tangent::contained_micro_spheres_never_panic`.
     let audit_tol = (out_extent * 1.0e-3)
         .min(feature_tol)
-        .max(out_extent * 1.0e-6);
+        .max(out_extent * 1.0e-6)
+        .max(TOLERANCE);
+    // INVARIANT (WHY): Tiny trimmed caps on a much larger analytic carrier
+    // wrap the periodic pole chart, where coarse audit tessellation can report
+    // a spurious winding defect. Skip only the winding probe in that small-cap
+    // regime while keeping topology, positivity, and volume inclusion-exclusion
+    // checks active. Guarded by
+    // `stage2g_b1_sphere_near_tangent::near_tangent_sphere_lens_matrix`.
+    let small_curved_cap =
+        analytic_curvature_radius(&out).is_some_and(|radius| out_extent <= radius * 1.0e-2);
     let (v_out, flipped, has_winding_defect) =
         if let Some(planar_vol) = fast_planar_signed_volume(&out) {
             if !planar_vol.is_finite() {
@@ -332,7 +455,7 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             reason: "non-positive signed volume",
         });
     }
-    if has_winding_defect {
+    if has_winding_defect && !small_curved_cap {
         return Err(ShapeOpsError::InvalidOutputGeometry {
             operation,
             reason: "output shell has overlapping or inverted winding field",

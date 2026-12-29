@@ -457,30 +457,62 @@ fn plane_cylinder(plane: Plane, cylinder: Cylinder) -> AnalyticIntersection {
     }
 }
 
+// INVARIANT (WHY): Near external/internal tangency (`delta = R1 + R2 - d`
+// small) the naive `R1^2 - x1^2` circle-radius formula and `R1 - x1` cap-height
+// formula cancel 6-8 significant digits and distort tiny lenses by ~0.7%.
+// Factoring through Heron's product `s(s-d)(s-R1)(s-R2)` and the factored cap
+// height `delta*(d+R2-R1)/(2d)` keeps `r_c`, `h1`, `h2` accurate down to
+// `delta ~ 1e-6`. Guarded by
+// `stage2g_b1_sphere_near_tangent::near_tangent_sphere_lens_matrix`.
 fn sphere_sphere(a: Sphere, b: Sphere) -> AnalyticIntersection {
     let delta = b.center() - a.center();
     let distance = delta.magnitude();
     let (ra, rb) = (a.radius(), b.radius());
+    if !distance.is_finite() || !ra.is_finite() || !rb.is_finite() {
+        return AnalyticIntersection::default();
+    }
     let tolerance = FIT_TOLERANCE * (distance + ra + rb + 1.0);
     if distance <= tolerance {
         return AnalyticIntersection::default();
     }
-    if distance > ra + rb + tolerance || distance < (ra - rb).abs() - tolerance {
+    let sum = ra + rb;
+    let difference = (ra - rb).abs();
+    if distance > sum + tolerance || distance < difference - tolerance {
         return AnalyticIntersection::default();
     }
-    let axis = delta / distance;
-    let along = (ra * ra - rb * rb + distance * distance) / (2.0 * distance);
-    let center = a.center() + axis * along;
-    let radius2 = ra * ra - along * along;
-    if radius2 <= tolerance * tolerance {
+    let overlap = sum - distance;
+    let half_perimeter = 0.5 * (distance + sum);
+    let disc = half_perimeter
+        * (half_perimeter - distance)
+        * (half_perimeter - ra)
+        * (half_perimeter - rb);
+    if !disc.is_finite() {
+        return AnalyticIntersection::default();
+    }
+    let radius = if disc > 0.0 {
+        2.0 * disc.sqrt() / distance
+    } else {
+        0.0
+    };
+    let cap_height = overlap * (distance + rb - ra) / (2.0 * distance);
+    let along = ra - cap_height;
+    let center = a.center() + delta / distance * along;
+    if !radius.is_finite()
+        || !center.x.is_finite()
+        || !center.y.is_finite()
+        || !center.z.is_finite()
+    {
+        return AnalyticIntersection::default();
+    }
+    if radius <= tolerance {
         return AnalyticIntersection {
             branches: Vec::new(),
             singular_points: vec![center],
         };
     }
-    let (u, v) = orthonormal_basis(axis);
+    let (u, v) = orthonormal_basis(delta / distance);
     AnalyticIntersection {
-        branches: vec![circle_points(center, u, v, radius2.sqrt())],
+        branches: vec![circle_points(center, u, v, radius)],
         singular_points: Vec::new(),
     }
 }
