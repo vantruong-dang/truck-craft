@@ -126,6 +126,89 @@ where
         .collect();
     let period_u = surface.period_u();
     let period_v = surface.period_v();
+    if (period_u.is_some() || period_v.is_some()) && !polygons.is_empty() {
+        let ori_sign = if face.orientation() { 1 } else { -1 };
+        let windings: Vec<(i32, i32)> = polygons
+            .iter()
+            .map(|(poly, _)| {
+                let (wu, wv) = parameter_winding(poly, period_u, period_v);
+                (wu * ori_sign, wv * ori_sign)
+            })
+            .collect();
+        let any_u = windings.iter().any(|&(wu, _)| wu != 0);
+        let any_v = windings.iter().any(|&(_, wv)| wv != 0);
+        if (any_u ^ any_v)
+            && windings.iter().all(|&(wu, wv)| {
+                let w = if any_v { wv } else { wu };
+                w.abs() <= 1
+            })
+        {
+            let winding_axis = usize::from(any_v);
+            let stacking_axis = 1 - winding_axis;
+            let winding_period = if winding_axis == 0 {
+                period_u
+            } else {
+                period_v
+            };
+            let stacking_period = if stacking_axis == 0 {
+                period_u
+            } else {
+                period_v
+            };
+            if let (Some(period), None) = (winding_period, stacking_period) {
+                let (u_range, v_range) = surface.parameter_range();
+                let pick = |bound: std::ops::Bound<f64>| match bound {
+                    std::ops::Bound::Included(value) | std::ops::Bound::Excluded(value) => value,
+                    std::ops::Bound::Unbounded => 0.0,
+                };
+                let (u0, u1) = (pick(u_range.0), pick(u_range.1));
+                let (v0, v1) = (pick(v_range.0), pick(v_range.1));
+                let inside_winding = |point: Point2| -> bool {
+                    polygons
+                        .iter()
+                        .zip(windings.iter())
+                        .all(|((poly, _), &(wu, wv))| {
+                            let w = if winding_axis == 0 { wu } else { wv };
+                            if w == 0 {
+                                !include_periodic(poly, point, period_u, period_v)
+                            } else {
+                                let below = cylinder_below_winding_loop(
+                                    poly,
+                                    w * ori_sign,
+                                    point,
+                                    winding_axis,
+                                    stacking_axis,
+                                    period,
+                                );
+                                let is_lower = is_lower_winding_boundary(winding_axis, w);
+                                if is_lower { !below } else { below }
+                            }
+                        })
+                };
+                // INVARIANT (WHY): Winding caps and bands on periodic 1-face
+                // surfaces (such as cut spheres) cannot use closed 2D polygon
+                // containment; sample the parameter chart against exact
+                // cylinder-side parity so probes always land inside the true
+                // cap or band. Guarded by
+                // `sphere_chain_halfcut_generalized_3axis`.
+                for grid in [8usize, 24usize] {
+                    if let Some(candidate) = (0..grid)
+                        .flat_map(|i| {
+                            (0..grid).map(move |j| {
+                                Point2::new(
+                                    u0 + (u1 - u0) * (i as f64 + 0.5) / grid as f64,
+                                    v0 + (v1 - v0) * (j as f64 + 0.5) / grid as f64,
+                                )
+                            })
+                        })
+                        .find(|point| inside_winding(*point))
+                    {
+                        return Some(surface.evaluate(candidate.x, candidate.y));
+                    }
+                }
+            }
+        }
+    }
     if (period_u.is_some() || period_v.is_some())
         && !polygons.is_empty()
         && polygons.iter().all(|(_, area)| *area < 0.0)
@@ -385,12 +468,84 @@ where
     Some((new_face, status))
 }
 
-/// Divides a closed face (no boundary wires) along intersection loops.
+/// Whether a winding boundary loop (`|w| == 1`) bounds a face region from
+/// below along the non-periodic stacking axis (interior lies toward larger
+/// stacking coordinates).
 ///
-/// Contractible loops split the face into one cap per positively oriented loop
-/// and a complementary face carrying every negatively oriented loop as a hole.
-/// Non-contractible loops that wrap a periodic axis split the face into bands
-/// stacked along the other parameter axis.
+/// In a right-handed `(u, v)` chart, moving along `+u` has its left interior
+/// toward `+v` (`winding_axis == 0 => lower iff w > 0`), whereas moving along
+/// `+v` has its left interior toward `-u` (`winding_axis == 1 => lower iff w < 0`).
+fn is_lower_winding_boundary(winding_axis: usize, winding: i32) -> bool {
+    (winding_axis == 0) == (winding > 0)
+}
+
+/// Tests whether `query` lies on the lower-`stacking_axis` side of a periodic
+/// loop `poly` that wraps once (`|winding| == 1`) around `winding_axis` with
+/// period `period`.
+///
+/// Uses exact ray-crossing parity along `-stacking_axis` across periodic tiles
+/// of `poly`, so oblique or notched winding loops are classified without
+/// assuming constant stacking coordinates.
+fn cylinder_below_winding_loop(
+    poly: &PolylineCurve<Point2>,
+    winding: i32,
+    query: Point2,
+    winding_axis: usize,
+    stacking_axis: usize,
+    period: f64,
+) -> bool {
+    let n = poly.len();
+    if n < 2 || winding == 0 || !period.is_finite() || period <= 0.0 {
+        return false;
+    }
+    let first = poly[0];
+    let closed_last = {
+        let mut pt = first;
+        pt[winding_axis] = first[winding_axis] + f64::from(winding) * period;
+        pt
+    };
+    let mut min_w = closed_last[winding_axis];
+    let mut max_w = closed_last[winding_axis];
+    for &p in poly.iter().take(n - 1) {
+        min_w = min_w.min(p[winding_axis]);
+        max_w = max_w.max(p[winding_axis]);
+    }
+    let qw = query[winding_axis];
+    let qs = query[stacking_axis];
+    let m_min = ((qw - max_w) / period).floor() as i32 - 1;
+    let m_max = ((qw - min_w) / period).ceil() as i32 + 1;
+    let mut crossings = 0usize;
+    for m in m_min..=m_max {
+        let shift = f64::from(m) * period;
+        for index in 0..n - 1 {
+            let a = poly[index];
+            let b = if index + 1 == n - 1 {
+                closed_last
+            } else {
+                poly[index + 1]
+            };
+            let aw = a[winding_axis] + shift;
+            let bw = b[winding_axis] + shift;
+            if (aw > qw) != (bw > qw) {
+                let t = (qw - aw) / (bw - aw);
+                let s_cross = a[stacking_axis] + t * (b[stacking_axis] - a[stacking_axis]);
+                if s_cross < qs {
+                    crossings += 1;
+                }
+            }
+        }
+    }
+    crossings.is_multiple_of(2)
+}
+
+/// Divides a closed or periodic-complement face along intersection loops.
+///
+/// Contractible loops split the face into positive caps (with any nested
+/// negative holes attached) and a complementary face carrying the remaining
+/// negative holes. Non-contractible loops that wrap a periodic axis split the
+/// face into polar caps and/or bands along the stacking axis, preserving
+/// triple-intersection notches where an existing hole crossed the cut as well
+/// as untouched contractible holes in each region.
 fn divide_closed_face<C, S>(
     face: &Face<Point3, C, S>,
     loops: &Loops<Point3, C>,
@@ -424,6 +579,14 @@ where
     if chunks.is_empty() {
         return Some(vec![(face.clone(), ShapesOpStatus::Unknown)]);
     }
+    let scale_at = |at: Point2| {
+        surface_ref
+            .uder(at.x, at.y)
+            .cross(surface_ref.vder(at.x, at.y))
+            .magnitude()
+    };
+    let area_tolerance = (tol * 1.0e-3).max(TOLERANCE).powi(2);
+    let negligible = |area: f64, at: Point2| (area * scale_at(at)).abs() < area_tolerance;
     let has_winding = chunks
         .iter()
         .any(|chunk| chunk.winding_u != 0 || chunk.winding_v != 0);
@@ -437,27 +600,52 @@ where
         {
             return None;
         }
-        let positive: Vec<&ClosedLoopChunk<'_, C>> =
-            chunks.iter().filter(|chunk| chunk.area > 0.0).collect();
-        let negative: Vec<&ClosedLoopChunk<'_, C>> =
-            chunks.iter().filter(|chunk| chunk.area < 0.0).collect();
+        let mut positive: Vec<Vec<&ClosedLoopChunk<'_, C>>> = chunks
+            .iter()
+            .filter(|chunk| chunk.area > 0.0 && !negligible(chunk.area, chunk.poly.front()))
+            .map(|chunk| vec![chunk])
+            .collect();
+        let negative: Vec<&ClosedLoopChunk<'_, C>> = chunks
+            .iter()
+            .filter(|chunk| chunk.area < 0.0 && !negligible(chunk.area, chunk.poly.front()))
+            .collect();
         if positive.is_empty() && negative.is_empty() {
             return Some(vec![(face.clone(), ShapesOpStatus::Unknown)]);
         }
-        let mut parts = Vec::with_capacity(positive.len() + usize::from(!negative.is_empty()));
-        for chunk in &positive {
-            parts.push(closed_face_part(
-                face,
-                vec![chunk.wire.deref().clone()],
-                chunk.wire.status(),
-            )?);
+        let mut complement_holes: Vec<&ClosedLoopChunk<'_, C>> = Vec::new();
+        for chunk in negative {
+            let pt = beside(&chunk.poly);
+            let containing: Vec<usize> = (0..positive.len())
+                .filter(|&i| {
+                    !positive[i].is_empty()
+                        && include_periodic(&positive[i][0].poly, pt, period_u, period_v)
+                })
+                .collect();
+            let is_inverse = |i: usize| negligible(positive[i][0].area + chunk.area, pt);
+            let parent = containing
+                .iter()
+                .copied()
+                .filter(|&i| !is_inverse(i))
+                .min_by(|&a, &b| positive[a][0].area.total_cmp(&positive[b][0].area));
+            match (parent, containing.first()) {
+                (Some(i), _) => positive[i].push(chunk),
+                (None, Some(&i)) => positive[i].clear(),
+                (None, None) => complement_holes.push(chunk),
+            }
         }
-        if !negative.is_empty() {
-            let wires = negative
+        let mut parts =
+            Vec::with_capacity(positive.len() + usize::from(!complement_holes.is_empty()));
+        for cap in positive.into_iter().filter(|cap| !cap.is_empty()) {
+            let wires = cap.iter().map(|chunk| chunk.wire.deref().clone()).collect();
+            let status = combined_status(cap.iter().map(|chunk| chunk.wire.status()));
+            parts.push(closed_face_part(face, wires, status)?);
+        }
+        if !complement_holes.is_empty() {
+            let wires = complement_holes
                 .iter()
                 .map(|chunk| chunk.wire.deref().clone())
                 .collect();
-            let status = combined_status(negative.iter().map(|chunk| chunk.wire.status()));
+            let status = combined_status(complement_holes.iter().map(|chunk| chunk.wire.status()));
             parts.push(closed_face_part(face, wires, status)?);
         }
         return Some(parts);
@@ -467,17 +655,192 @@ where
     if any_u && any_v {
         return None;
     }
+    let winding_axis = usize::from(any_v);
+    let winding_of = |chunk: &ClosedLoopChunk<'_, C>| match winding_axis {
+        0 => chunk.winding_u,
+        _ => chunk.winding_v,
+    };
+    let winding_period = if winding_axis == 0 {
+        period_u
+    } else {
+        period_v
+    }?;
+    let stacking_axis = 1 - winding_axis;
+    let stacking_period = if stacking_axis == 0 {
+        period_u
+    } else {
+        period_v
+    };
+    let mean_stack = |poly: &PolylineCurve<Point2>| -> f64 {
+        poly.iter().map(|point| point[stacking_axis]).sum::<f64>() / poly.len().max(1) as f64
+    };
+    if stacking_period.is_none() {
+        // INVARIANT (WHY): A plane cutting a periodic 1-face complement sphere
+        // across existing sphere-sphere hole loops splits each hole at the
+        // triple-intersection vertices into two distinct winding loops (north
+        // and south notched boundaries) that do not share identical 3D
+        // geometry, optionally alongside untouched contractible holes. Pair
+        // winding regions by exact chart orientation (`lowers`/`uppers`) and
+        // assign contractible holes by cylinder-side parity instead of
+        // requiring `same_loop_geometry`. Guarded by
+        // `sphere_chain_halfcut_generalized_3axis`.
+        let mut lowers: Vec<(f64, usize)> = Vec::new();
+        let mut uppers: Vec<(f64, usize)> = Vec::new();
+        let mut positive_caps: Vec<Vec<usize>> = Vec::new();
+        let mut negative_holes: Vec<usize> = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let w = winding_of(chunk);
+            if w != 0 {
+                if w.abs() != 1 {
+                    return None;
+                }
+                let level = mean_stack(&chunk.poly);
+                if is_lower_winding_boundary(winding_axis, w) {
+                    lowers.push((level, index));
+                } else {
+                    uppers.push((level, index));
+                }
+            } else {
+                match (chunk.poly.first(), chunk.poly.last()) {
+                    (Some(&front), Some(&back)) if front.distance(back) <= tol.max(TOLERANCE) => {}
+                    _ => return None,
+                }
+                if negligible(chunk.area, chunk.poly.front()) {
+                    continue;
+                }
+                if chunk.area > 0.0 {
+                    positive_caps.push(vec![index]);
+                } else {
+                    negative_holes.push(index);
+                }
+            }
+        }
+        if lowers.len() != uppers.len() || lowers.is_empty() {
+            return None;
+        }
+        lowers.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+        uppers.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+        let scale = world_polyline(&chunks[uppers[0].1].poly, surface_ref)
+            .first()
+            .map_or(1.0, |point| 1.0 + point.to_vec().magnitude());
+        let geometry_tolerance = (tol * 1.0e-2).max(TOLERANCE * 100.0) * scale.max(1.0);
+        struct WindingRegion {
+            lower: Option<usize>,
+            upper: Option<usize>,
+            wires: Vec<usize>,
+        }
+        let count = uppers.len();
+        let mut regions: Vec<WindingRegion> = Vec::with_capacity(count + 1);
+        regions.push(WindingRegion {
+            lower: None,
+            upper: Some(uppers[0].1),
+            wires: vec![uppers[0].1],
+        });
+        for k in 0..count.saturating_sub(1) {
+            let lower_idx = lowers[k].1;
+            let upper_idx = uppers[k + 1].1;
+            if same_loop_geometry(
+                &chunks[lower_idx].poly,
+                &chunks[upper_idx].poly,
+                surface_ref,
+                geometry_tolerance,
+            ) {
+                continue;
+            }
+            regions.push(WindingRegion {
+                lower: Some(lower_idx),
+                upper: Some(upper_idx),
+                wires: vec![lower_idx, upper_idx],
+            });
+        }
+        regions.push(WindingRegion {
+            lower: Some(lowers[count - 1].1),
+            upper: None,
+            wires: vec![lowers[count - 1].1],
+        });
+        for hole_idx in negative_holes {
+            let hole = &chunks[hole_idx];
+            let pt = beside(&hole.poly);
+            let containing: Vec<usize> = (0..positive_caps.len())
+                .filter(|&i| {
+                    !positive_caps[i].is_empty()
+                        && include_periodic(
+                            &chunks[positive_caps[i][0]].poly,
+                            pt,
+                            period_u,
+                            period_v,
+                        )
+                })
+                .collect();
+            let is_inverse =
+                |i: usize| negligible(chunks[positive_caps[i][0]].area + hole.area, pt);
+            let parent_cap = containing
+                .iter()
+                .copied()
+                .filter(|&i| !is_inverse(i))
+                .min_by(|&a, &b| {
+                    chunks[positive_caps[a][0]]
+                        .area
+                        .total_cmp(&chunks[positive_caps[b][0]].area)
+                });
+            match (parent_cap, containing.first()) {
+                (Some(i), _) => positive_caps[i].push(hole_idx),
+                (None, Some(&i)) => positive_caps[i].clear(),
+                (None, None) => {
+                    let target = regions.iter_mut().find(|region| {
+                        let below_upper = region.upper.is_none_or(|idx| {
+                            cylinder_below_winding_loop(
+                                &chunks[idx].poly,
+                                winding_of(&chunks[idx]),
+                                pt,
+                                winding_axis,
+                                stacking_axis,
+                                winding_period,
+                            )
+                        });
+                        let above_lower = region.lower.is_none_or(|idx| {
+                            !cylinder_below_winding_loop(
+                                &chunks[idx].poly,
+                                winding_of(&chunks[idx]),
+                                pt,
+                                winding_axis,
+                                stacking_axis,
+                                winding_period,
+                            )
+                        });
+                        below_upper && above_lower
+                    });
+                    target?.wires.push(hole_idx);
+                }
+            }
+        }
+        let mut parts: Vec<FaceWithShapesOpStatus<C, S>> =
+            Vec::with_capacity(regions.len() + positive_caps.len());
+        for region in regions {
+            let wires = region
+                .wires
+                .iter()
+                .map(|&idx| chunks[idx].wire.deref().clone())
+                .collect();
+            let status = combined_status(region.wires.iter().map(|&idx| chunks[idx].wire.status()));
+            parts.push(closed_face_part(face, wires, status)?);
+        }
+        for cap in positive_caps.into_iter().filter(|cap| !cap.is_empty()) {
+            let wires = cap
+                .iter()
+                .map(|&idx| chunks[idx].wire.deref().clone())
+                .collect();
+            let status = combined_status(cap.iter().map(|&idx| chunks[idx].wire.status()));
+            parts.push(closed_face_part(face, wires, status)?);
+        }
+        return Some(parts);
+    }
     if chunks
         .iter()
         .any(|chunk| chunk.winding_u == 0 && chunk.winding_v == 0)
     {
         return None;
     }
-    let winding_axis = usize::from(any_v);
-    let winding_of = |chunk: &ClosedLoopChunk<'_, C>| match winding_axis {
-        0 => chunk.winding_u,
-        _ => chunk.winding_v,
-    };
     if chunks.iter().any(|chunk| winding_of(chunk).abs() != 1) {
         return None;
     }
@@ -494,12 +857,6 @@ where
         .first()
         .map_or(1.0, |point| 1.0 + point.to_vec().magnitude());
     let geometry_tolerance = (tol * 1.0e-2).max(TOLERANCE * 100.0) * scale.max(1.0);
-    let stacking_axis = 1 - winding_axis;
-    let stacking_period = if stacking_axis == 0 {
-        period_u
-    } else {
-        period_v
-    };
     let mut used = vec![false; chunks.len()];
     let mut bands: Vec<(f64, usize, usize)> = Vec::with_capacity(positive.len());
     for &positive_index in &positive {
@@ -515,12 +872,7 @@ where
         let negative_index = negative_index?;
         used[positive_index] = true;
         used[negative_index] = true;
-        let average = chunks[positive_index]
-            .poly
-            .iter()
-            .map(|point| point[stacking_axis])
-            .sum::<f64>()
-            / chunks[positive_index].poly.len().max(1) as f64;
+        let average = mean_stack(&chunks[positive_index].poly);
         let level = match stacking_period {
             Some(period) if period > 0.0 => average.rem_euclid(period),
             _ => average,
@@ -541,35 +893,13 @@ where
     let status_of = |index: usize| chunks[index].wire.status();
     let mut parts = Vec::new();
     let count = bands.len();
-    if stacking_period.is_some() {
-        for index in 0..count {
-            let next = (index + 1) % count;
-            let (_, positive_index, _) = bands[index];
-            let (_, _, negative_index) = bands[next];
-            let wires = vec![wire_of(positive_index), wire_of(negative_index)];
-            let status = combined_status([status_of(positive_index), status_of(negative_index)]);
-            parts.push(closed_face_part(face, wires, status)?);
-        }
-    } else {
-        let (_, _, first_negative) = bands[0];
-        parts.push(closed_face_part(
-            face,
-            vec![wire_of(first_negative)],
-            status_of(first_negative),
-        )?);
-        for pair in bands.windows(2) {
-            let (_, lower_positive, _) = pair[0];
-            let (_, _, upper_negative) = pair[1];
-            let wires = vec![wire_of(lower_positive), wire_of(upper_negative)];
-            let status = combined_status([status_of(lower_positive), status_of(upper_negative)]);
-            parts.push(closed_face_part(face, wires, status)?);
-        }
-        let (_, last_positive, _) = bands[count - 1];
-        parts.push(closed_face_part(
-            face,
-            vec![wire_of(last_positive)],
-            status_of(last_positive),
-        )?);
+    for index in 0..count {
+        let next = (index + 1) % count;
+        let (_, positive_index, _) = bands[index];
+        let (_, _, negative_index) = bands[next];
+        let wires = vec![wire_of(positive_index), wire_of(negative_index)];
+        let status = combined_status([status_of(positive_index), status_of(negative_index)]);
+        parts.push(closed_face_part(face, wires, status)?);
     }
     Some(parts)
 }

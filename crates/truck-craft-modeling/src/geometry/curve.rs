@@ -460,6 +460,44 @@ fn snap_parameter_curve_endpoints(
 impl SnapCurveEndpoints for Curve {
     fn snap_endpoints(&mut self, front: Point3, back: Point3) {
         match self {
+            Curve::Line(line) => {
+                line.0 = front;
+                line.1 = back;
+            }
+            Curve::BsplineCurve(curve) => {
+                // INVARIANT (WHY): Clamped B-spline leaders of welded
+                // intersection edges must snap their end control points to the
+                // welded vertices so `Edge::is_geometric_consistent` holds
+                // across multiscale (`100x`) Booleans. Guarded by
+                // `sphere_chain_halfcut_generalized_3axis`.
+                let len = curve.control_points().len();
+                if len >= 2 {
+                    if curve.front().near(&curve.control_points()[0]) {
+                        *curve.control_point_mut(0) = front;
+                    }
+                    if curve.back().near(&curve.control_points()[len - 1]) {
+                        *curve.control_point_mut(len - 1) = back;
+                    }
+                }
+            }
+            Curve::NurbsCurve(curve) => {
+                let len = curve.control_points().len();
+                if len >= 2 {
+                    if curve.front().near(&curve.control_points()[0].to_point()) {
+                        let point = curve.control_point_mut(0);
+                        let weight = point.w;
+                        *point = (front.to_vec() * weight).extend(weight);
+                    }
+                    if curve
+                        .back()
+                        .near(&curve.control_points()[len - 1].to_point())
+                    {
+                        let point = curve.control_point_mut(len - 1);
+                        let weight = point.w;
+                        *point = (back.to_vec() * weight).extend(weight);
+                    }
+                }
+            }
             Curve::IntersectionCurve(curve) => {
                 curve.leader_mut().snap_endpoints(front, back);
                 if let Some(boundary) = curve.boundary0_mut() {
@@ -470,7 +508,6 @@ impl SnapCurveEndpoints for Curve {
                 }
             }
             Curve::ParameterCurve(curve) => snap_parameter_curve_endpoints(curve, front, back),
-            _ => {}
         }
     }
 }
