@@ -371,6 +371,7 @@ fn sweep_from_samples(
     let first_frame = frames[0].0;
 
     // Sample each profile edge into local `(x, y)` coordinates and compute its shared `u_params`.
+    let multi_turn = n_stations > 40;
     let profile_edge_samples: Vec<ProfileEdgeSample> = edge_list
         .iter()
         .map(|edge| {
@@ -378,6 +379,8 @@ fn sweep_from_samples(
             let (ct0, ct1) = curve.range_tuple();
             let u_steps = if matches!(curve, Curve::Line(_)) {
                 1
+            } else if multi_turn {
+                12
             } else {
                 24
             };
@@ -428,97 +431,143 @@ fn sweep_from_samples(
                 .map_err(|e| ModelingError::InvalidTopology(e.to_string()))
         };
 
-    // Construct shared start and end ring vertices in world space.
-    let start_verts: Vec<Vertex> = (0..n_prof)
-        .map(|k| {
-            let (x, y) = profile_edge_samples[k].0[0];
-            let local_p = frames[0].0.local_to_world(x * frames[0].1, y * frames[0].1);
-            Vertex::new(canonical.to_world_point(LocalPoint(local_p)))
+    // INVARIANT (WHY): Multi-turn periodic/helical sweeps (`n_stations > 40`,
+    // >~2.5 turns) must be pitch-stratified into <=180-degree half-turn
+    // segments (`STATIONS_PER_SEGMENT = 8` at 16 stations/turn) sharing exact
+    // ring vertices and cross-section edges. Keeping each segment <= 180 deg
+    // gives tight non-wrapping AABBs for Boolean broadphase, avoids C0 join
+    // triangulation self-intersections, and eliminates 25x249 monolithic
+    // B-spline faces whose SSI and tessellation explode quadratically.
+    // Guarded by `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
+    let segment_ranges: Vec<(usize, usize)> = if multi_turn {
+        const STATIONS_PER_SEGMENT: usize = 8;
+        let last = n_stations - 1;
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        while start < last {
+            let remaining = last - start;
+            let end = if remaining <= STATIONS_PER_SEGMENT + STATIONS_PER_SEGMENT / 2 {
+                last
+            } else {
+                start + STATIONS_PER_SEGMENT
+            };
+            ranges.push((start, end));
+            start = end;
+        }
+        ranges
+    } else {
+        vec![(0, n_stations - 1)]
+    };
+
+    // Build shared cross-section ring vertices and ring edges at every segment boundary.
+    let n_rings = segment_ranges.len() + 1;
+    let ring_station_indices: Vec<usize> = std::iter::once(0usize)
+        .chain(segment_ranges.iter().map(|&(_, end)| end))
+        .collect();
+    let ring_verts: Vec<Vec<Vertex>> = ring_station_indices
+        .iter()
+        .map(|&station| {
+            let (frame, scale) = frames[station];
+            (0..n_prof)
+                .map(|k| {
+                    let (x, y) = profile_edge_samples[k].0[0];
+                    let local_p = frame.local_to_world(x * scale, y * scale);
+                    Vertex::new(canonical.to_world_point(LocalPoint(local_p)))
+                })
+                .collect()
         })
         .collect();
-    let end_frame = frames[n_stations - 1];
-    let end_verts: Vec<Vertex> = (0..n_prof)
-        .map(|k| {
-            let (x, y) = profile_edge_samples[k].0[0];
-            let local_p = end_frame.0.local_to_world(x * end_frame.1, y * end_frame.1);
-            Vertex::new(canonical.to_world_point(LocalPoint(local_p)))
-        })
-        .collect();
-
-    let v_deg = 3.min(n_stations - 1);
-
-    // Build shared longitudinal curves along each profile vertex using the shared `v_params`.
-    let lon_edges: Vec<Edge> = (0..n_prof)
-        .map(|k| {
-            let (x, y) = profile_edge_samples[k].0[0];
-            let pts: Vec<Point3> = frames
-                .iter()
-                .map(|(f, s)| f.local_to_world(x * *s, y * *s))
-                .collect();
-            let local_curve = interpolate_curve_with_params(&pts, &v_params, v_deg)?;
-            let curve = to_world_curve(local_curve)?;
-            Ok(Edge::new_unchecked(&start_verts[k], &end_verts[k], curve))
+    let ring_edges: Vec<Vec<Edge>> = ring_station_indices
+        .iter()
+        .enumerate()
+        .map(|(ring_idx, &station)| {
+            let (frame, scale) = frames[station];
+            (0..n_prof)
+                .map(|k| {
+                    let kn = (k + 1) % n_prof;
+                    let (samples_uv, u_params) = &profile_edge_samples[k];
+                    let u_deg = if samples_uv.len() <= 2 { 1 } else { 3 };
+                    let pts: Vec<Point3> = samples_uv
+                        .iter()
+                        .map(|&(x, y)| frame.local_to_world(x * scale, y * scale))
+                        .collect();
+                    let curve =
+                        to_world_curve(interpolate_curve_with_params(&pts, u_params, u_deg)?)?;
+                    Ok(Edge::new_unchecked(
+                        &ring_verts[ring_idx][k],
+                        &ring_verts[ring_idx][kn],
+                        curve,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ModelingError>>()
         })
         .collect::<Result<Vec<_>, ModelingError>>()?;
 
-    // Build side faces and shared start/end boundary edges with matching knots.
-    let mut start_edges = Vec::with_capacity(n_prof);
-    let mut end_edges = Vec::with_capacity(n_prof);
     let mut shell = Shell::new();
+    for (seg_idx, &(seg_start, seg_end)) in segment_ranges.iter().enumerate() {
+        let seg_frames = &frames[seg_start..=seg_end];
+        let seg_stations = seg_frames.len();
+        let seg_v_params = if segment_ranges.len() == 1 {
+            v_params.clone()
+        } else {
+            normalized_params_from_cumulative(&cent[seg_start..=seg_end])
+        };
+        let v_deg = 3.min(seg_stations - 1);
 
-    for k in 0..n_prof {
-        let kn = (k + 1) % n_prof;
-        let (samples_uv, u_params) = &profile_edge_samples[k];
-        let u_deg = if samples_uv.len() <= 2 { 1 } else { 3 };
-
-        let grid: Vec<Vec<Point3>> = samples_uv
-            .iter()
-            .map(|&(x, y)| {
-                frames
+        let lon_edges: Vec<Edge> = (0..n_prof)
+            .map(|k| {
+                let (x, y) = profile_edge_samples[k].0[0];
+                let pts: Vec<Point3> = seg_frames
                     .iter()
                     .map(|(f, s)| f.local_to_world(x * *s, y * *s))
-                    .collect()
+                    .collect();
+                let local_curve = interpolate_curve_with_params(&pts, &seg_v_params, v_deg)?;
+                let curve = to_world_curve(local_curve)?;
+                Ok(Edge::new_unchecked(
+                    &ring_verts[seg_idx][k],
+                    &ring_verts[seg_idx + 1][k],
+                    curve,
+                ))
             })
-            .collect();
+            .collect::<Result<Vec<_>, ModelingError>>()?;
 
-        let local_surf =
-            build_swept_bspline_surface_shared(&grid, u_params, &v_params, u_deg, v_deg)?;
-        let surf = to_world_surface(local_surf)?;
+        for k in 0..n_prof {
+            let kn = (k + 1) % n_prof;
+            let (samples_uv, u_params) = &profile_edge_samples[k];
+            let u_deg = if samples_uv.len() <= 2 { 1 } else { 3 };
+            let grid: Vec<Vec<Point3>> = samples_uv
+                .iter()
+                .map(|&(x, y)| {
+                    seg_frames
+                        .iter()
+                        .map(|(f, s)| f.local_to_world(x * *s, y * *s))
+                        .collect()
+                })
+                .collect();
+            let local_surf =
+                build_swept_bspline_surface_shared(&grid, u_params, &seg_v_params, u_deg, v_deg)?;
+            let surf = to_world_surface(local_surf)?;
 
-        let start_pts: Vec<Point3> = grid.iter().map(|col| col[0]).collect();
-        let end_pts: Vec<Point3> = grid.iter().map(|col| col[n_stations - 1]).collect();
-        let e_start = Edge::new_unchecked(
-            &start_verts[k],
-            &start_verts[kn],
-            to_world_curve(interpolate_curve_with_params(&start_pts, u_params, u_deg)?)?,
-        );
-        let e_end = Edge::new_unchecked(
-            &end_verts[k],
-            &end_verts[kn],
-            to_world_curve(interpolate_curve_with_params(&end_pts, u_params, u_deg)?)?,
-        );
-
-        let wire = Wire::from(vec![
-            e_start.clone(),
-            lon_edges[kn].clone(),
-            e_end.inverse(),
-            lon_edges[k].inverse(),
-        ]);
-        let face = Face::try_new(vec![wire], Surface::BsplineSurface(surf))
-            .map_err(ModelingError::from)?;
-        shell.push(face);
-        start_edges.push(e_start);
-        end_edges.push(e_end);
+            let wire = Wire::from(vec![
+                ring_edges[seg_idx][k].clone(),
+                lon_edges[kn].clone(),
+                ring_edges[seg_idx + 1][k].inverse(),
+                lon_edges[k].inverse(),
+            ]);
+            let face = Face::try_new(vec![wire], Surface::BsplineSurface(surf))
+                .map_err(ModelingError::from)?;
+            shell.push(face);
+        }
     }
 
     // Start cap (flipped so normal points backward along `-t0`).
-    let start_wire: Wire = start_edges.iter().rev().map(Edge::inverse).collect();
+    let start_wire: Wire = ring_edges[0].iter().rev().map(Edge::inverse).collect();
     let start_cap = builder::try_attach_plane::<Curve, Surface>(vec![start_wire])
         .map_err(ModelingError::from)?;
     shell.push(start_cap);
 
     // End cap (normal points forward along end tangent).
-    let end_wire: Wire = end_edges.iter().cloned().collect();
+    let end_wire: Wire = ring_edges[n_rings - 1].iter().cloned().collect();
     let end_cap =
         builder::try_attach_plane::<Curve, Surface>(vec![end_wire]).map_err(ModelingError::from)?;
     shell.push(end_cap);

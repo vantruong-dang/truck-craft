@@ -472,6 +472,85 @@ where
         })
 }
 
+/// Detects when a 4-edge non-analytic tensor-product face covers its full
+/// rectangular parameter domain `[u0, u1] x [v0, v1]` (such as a swept
+/// B-spline patch whose 4 edges are exact boundary isocurves), avoiding
+/// thousands of `search_parameter` inversions per edge in `face_trim`.
+// INVARIANT (WHY): Swept/lofted B-spline faces have boundary wires coinciding
+// with `[u0, u1] x [v0, v1]` isocurves; verifying all 4 corners and edge
+// midpoints directly in O(1) replaces 4000-point `search_parameter` scans and
+// collapses the UV trim polygon from 8000 vertices to 4 while remaining exact.
+// Guarded by `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
+fn full_domain_quad_uv<C, S>(face: &Face<Point3, C, S>, surface: &S) -> Option<Vec<Point2>>
+where
+    C: Clone + BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3, Vector = Vector3>,
+    S: ParametricSurface3D<Point = Point3> + TryIntoAnalyticSurfaceKind,
+{
+    if surface.try_into_analytic_surface_kind().is_some() {
+        return None;
+    }
+    let wires = face.absolute_boundaries();
+    if wires.len() != 1 || wires[0].len() != 4 {
+        return None;
+    }
+    let (u_range, v_range) = surface.parameter_range();
+    let bound_val = |b: std::ops::Bound<f64>| match b {
+        std::ops::Bound::Included(val) | std::ops::Bound::Excluded(val) => Some(val),
+        std::ops::Bound::Unbounded => None,
+    };
+    let (u0, u1) = (bound_val(u_range.0)?, bound_val(u_range.1)?);
+    let (v0, v1) = (bound_val(v_range.0)?, bound_val(v_range.1)?);
+    if !(u1 > u0 && v1 > v0 && u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite())
+    {
+        return None;
+    }
+    let corners_uv = [
+        Point2::new(u0, v0),
+        Point2::new(u1, v0),
+        Point2::new(u1, v1),
+        Point2::new(u0, v1),
+    ];
+    let corners_3d = corners_uv.map(|uv| surface.evaluate(uv.x, uv.y));
+    let tol = TOLERANCE * 10.0;
+    let mut matched_uv = Vec::with_capacity(4);
+    for edge in wires[0].edge_iter() {
+        let front = edge.front().point();
+        let back = edge.back().point();
+        let f_idx = corners_3d.iter().position(|c| c.distance(front) <= tol)?;
+        let b_idx = corners_3d.iter().position(|c| c.distance(back) <= tol)?;
+        let uv_a = corners_uv[f_idx];
+        let uv_b = corners_uv[b_idx];
+        // Edge must run along one constant-u or constant-v boundary.
+        let same_u = (uv_a.x - uv_b.x).abs() <= 1.0e-12;
+        let same_v = (uv_a.y - uv_b.y).abs() <= 1.0e-12;
+        if !(same_u ^ same_v) {
+            return None;
+        }
+        // Verify 3 interior edge samples lie on the matching boundary isocurve.
+        let matches_iso = edge.with_curve(|curve| {
+            let (t0, t1) = curve.range_tuple();
+            let (s0, s1) = if edge.orientation() {
+                (t0, t1)
+            } else {
+                (t1, t0)
+            };
+            [0.25, 0.5, 0.75].into_iter().all(|frac| {
+                let p_edge = curve.evaluate(s0 + (s1 - s0) * frac);
+                let uv = Point2::new(
+                    uv_a.x + (uv_b.x - uv_a.x) * frac,
+                    uv_a.y + (uv_b.y - uv_a.y) * frac,
+                );
+                surface.evaluate(uv.x, uv.y).distance(p_edge) <= tol * 10.0
+            })
+        });
+        if !matches_iso {
+            return None;
+        }
+        matched_uv.push(uv_a);
+    }
+    Some(matched_uv)
+}
+
 pub(super) fn face_trim<C, S>(face: &Face<Point3, C, S>, surface: &S) -> Option<FaceTrim>
 where
     C: Clone
@@ -551,83 +630,96 @@ where
     }
     let mut ready_loops: Vec<Vec<Point2>> = Vec::new();
     let mut wrapping: Vec<(usize, f64, Vec<Point2>, f64)> = Vec::new();
-    for wire in face.absolute_boundaries() {
-        let mut polygon: Vec<Point2> = Vec::new();
-        let mut hint: Option<(f64, f64)> = None;
-        let mut previous: Option<Point2> = None;
-        for edge in wire.edge_iter() {
-            let mut points = edge.with_curve(|curve| {
-                let mut points = curve.parameter_division(curve.range_tuple(), chord_tol).1;
-                if points.len() < 2 {
-                    let (t0, t1) = curve.range_tuple();
-                    points = vec![curve.evaluate(t0), curve.evaluate(t1)];
-                }
-                points
-            });
-            let exact = allow_exact_boundaries
-                .then(|| edge.with_curve(|curve| curve.parameter_boundary_2d(surface, chord_tol)))
-                .flatten()
-                .filter(|points| points.len() >= 2);
-            if let Some(mut exact) = exact {
-                if !edge.orientation() {
-                    exact.reverse();
-                }
-                // `parameter_boundary_2d` returns a continuously unwrapped UV
-                // chain for this edge. Shift the entire chain as one rigid
-                // periodic translation so its start meets `previous` instead
-                // of re-wrapping internal half-period steps (e.g. 2-point
-                // semicircles where `±pi` is equidistant under `round`).
-                let offset = previous.map_or(Vector2::zero(), |reference| {
-                    shift_to_near(exact[0], reference, period_u, period_v) - exact[0]
+    if let Some(quad_uv) = full_domain_quad_uv(face, surface) {
+        saw_wire = true;
+        complement_candidate = false;
+        ready_loops.push(quad_uv);
+    } else {
+        for wire in face.absolute_boundaries() {
+            let mut polygon: Vec<Point2> = Vec::new();
+            let mut hint: Option<(f64, f64)> = None;
+            let mut previous: Option<Point2> = None;
+            for edge in wire.edge_iter() {
+                let mut points = edge.with_curve(|curve| {
+                    let mut points = curve.parameter_division(curve.range_tuple(), chord_tol).1;
+                    if points.len() < 2 {
+                        let (t0, t1) = curve.range_tuple();
+                        points = vec![curve.evaluate(t0), curve.evaluate(t1)];
+                    }
+                    points
                 });
+                let exact = allow_exact_boundaries
+                    .then(|| {
+                        edge.with_curve(|curve| curve.parameter_boundary_2d(surface, chord_tol))
+                    })
+                    .flatten()
+                    .filter(|points| points.len() >= 2);
+                if let Some(mut exact) = exact {
+                    if !edge.orientation() {
+                        exact.reverse();
+                    }
+                    // `parameter_boundary_2d` returns a continuously unwrapped UV
+                    // chain for this edge. Shift the entire chain as one rigid
+                    // periodic translation so its start meets `previous` instead
+                    // of re-wrapping internal half-period steps (e.g. 2-point
+                    // semicircles where `±pi` is equidistant under `round`).
+                    let offset = previous.map_or(Vector2::zero(), |reference| {
+                        shift_to_near(exact[0], reference, period_u, period_v) - exact[0]
+                    });
+                    let skip = usize::from(!polygon.is_empty());
+                    for raw in exact.into_iter().skip(skip) {
+                        let parameter = raw + offset;
+                        previous = Some(parameter);
+                        hint = Some((parameter.x, parameter.y));
+                        polygon.push(parameter);
+                    }
+                    continue;
+                }
+                if !edge.orientation() {
+                    points.reverse();
+                }
                 let skip = usize::from(!polygon.is_empty());
-                for raw in exact.into_iter().skip(skip) {
-                    let parameter = raw + offset;
+                for point in points.into_iter().skip(skip) {
+                    let raw = point_parameter_fast(
+                        surface,
+                        fast.as_ref(),
+                        point,
+                        hint,
+                        TOLERANCE * 10.0,
+                    )?;
+                    let parameter = previous.map_or(raw, |reference| {
+                        shift_to_near(raw, reference, period_u, period_v)
+                    });
                     previous = Some(parameter);
                     hint = Some((parameter.x, parameter.y));
                     polygon.push(parameter);
                 }
-                continue;
             }
-            if !edge.orientation() {
-                points.reverse();
-            }
-            let skip = usize::from(!polygon.is_empty());
-            for point in points.into_iter().skip(skip) {
-                let raw =
-                    point_parameter_fast(surface, fast.as_ref(), point, hint, TOLERANCE * 10.0)?;
-                let parameter = previous.map_or(raw, |reference| {
-                    shift_to_near(raw, reference, period_u, period_v)
-                });
-                previous = Some(parameter);
-                hint = Some((parameter.x, parameter.y));
-                polygon.push(parameter);
-            }
-        }
-        if polygon.len() >= 2 {
-            saw_wire = true;
-            if let Some((axis, period)) = wrapping_period(&polygon, period_u, period_v) {
-                complement_candidate = false;
-                let other = 1 - axis;
-                let center =
-                    polygon.iter().map(|point| point[other]).sum::<f64>() / polygon.len() as f64;
-                wrapping.push((axis, period, polygon, center));
-            } else {
-                if polygon.len() >= 3
-                    && polygon
-                        .first()
-                        .zip(polygon.last())
-                        .is_some_and(|(a, b)| a.distance(*b) < 1.0e-12)
-                {
-                    polygon.pop();
-                }
-                if polygon.len() >= 3 {
-                    if signed_parameter_area(&polygon) >= 0.0 {
+            if polygon.len() >= 2 {
+                saw_wire = true;
+                if let Some((axis, period)) = wrapping_period(&polygon, period_u, period_v) {
+                    complement_candidate = false;
+                    let other = 1 - axis;
+                    let center = polygon.iter().map(|point| point[other]).sum::<f64>()
+                        / polygon.len() as f64;
+                    wrapping.push((axis, period, polygon, center));
+                } else {
+                    if polygon.len() >= 3
+                        && polygon
+                            .first()
+                            .zip(polygon.last())
+                            .is_some_and(|(a, b)| a.distance(*b) < 1.0e-12)
+                    {
+                        polygon.pop();
+                    }
+                    if polygon.len() >= 3 {
+                        if signed_parameter_area(&polygon) >= 0.0 {
+                            complement_candidate = false;
+                        }
+                        ready_loops.push(polygon);
+                    } else {
                         complement_candidate = false;
                     }
-                    ready_loops.push(polygon);
-                } else {
-                    complement_candidate = false;
                 }
             }
         }
@@ -645,9 +737,64 @@ where
                 .iter()
                 .take_while(|entry| entry.0 == wrapping[start].0 && entry.1 == wrapping[start].1)
                 .count();
-        for pair in wrapping[start..end].as_chunks::<2>().0 {
-            if let Some(polygon) = band_polygon(&pair[0].2, &pair[1].2, pair[0].0, pair[0].1) {
-                ready_loops.push(polygon);
+        let group = &wrapping[start..end];
+        if group.len() == 1 {
+            // INVARIANT (WHY): A single periodic wrapping loop on a closed
+            // pole-bounded carrier (such as a Ø1000 sphere clipped once near
+            // its pole) bounds a spherical cap between the loop and the
+            // opposite domain pole; closing it to that pole via `band_polygon`
+            // keeps `face_trim` exact so analytic SSI resolves the face
+            // directly without falling back to polygon-shell marching. Guarded
+            // by `stage2g_4a_acid3_acid6_timeouts::large_sphere_high_ratio_cut_3axis_matrix`.
+            let (axis, period, ref polygon, center) = group[0];
+            let other = 1 - axis;
+            let (u_range, v_range) = surface.parameter_range();
+            let other_range = if other == 0 { u_range } else { v_range };
+            let bound_val = |b: std::ops::Bound<f64>| match b {
+                std::ops::Bound::Included(val) | std::ops::Bound::Excluded(val) => Some(val),
+                std::ops::Bound::Unbounded => None,
+            };
+            if let (Some(other_min), Some(other_max)) =
+                (bound_val(other_range.0), bound_val(other_range.1))
+                && other_min.is_finite()
+                && other_max.is_finite()
+                && other_max > other_min
+                && let (Some(first), Some(last)) = (polygon.first(), polygon.last())
+            {
+                let delta = last[axis] - first[axis];
+                let is_lower = (axis == 0) == (delta > 0.0);
+                let other_cap = if is_lower { other_max } else { other_min };
+                let make_pt = |a_val: f64, o_val: f64| {
+                    if axis == 0 {
+                        Point2::new(a_val, o_val)
+                    } else {
+                        Point2::new(o_val, a_val)
+                    }
+                };
+                let cap_boundary = [
+                    make_pt(last[axis], other_cap),
+                    make_pt(first[axis], other_cap),
+                ];
+                if let Some(band) = band_polygon(polygon, &cap_boundary, axis, period) {
+                    ready_loops.push(band);
+                    for o_step in 1..=4 {
+                        let o_val = center + (other_cap - center) * (o_step as f64 / 4.0);
+                        for a_step in 0..8 {
+                            let a_val = first[axis] + delta * (a_step as f64 / 8.0);
+                            let uv = make_pt(a_val, o_val);
+                            let pt = surface.evaluate(uv.x, uv.y);
+                            if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+                                bounds.push(pt);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for pair in group.as_chunks::<2>().0 {
+                if let Some(polygon) = band_polygon(&pair[0].2, &pair[1].2, pair[0].0, pair[0].1) {
+                    ready_loops.push(polygon);
+                }
             }
         }
         start = end;
@@ -1032,8 +1179,51 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+fn inside_trim_with_uv<S>(
+    trim: &FaceTrim,
+    surface: &S,
+    point: Point3,
+    known_uv: Option<Point2>,
+    hint: &mut Option<(f64, f64)>,
+    surface_tol: f64,
+) -> bool
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    if trim.full {
+        return true;
+    }
+    // INVARIANT (WHY): NURBS SSI tracing already produces exact `(u, v)`
+    // coordinates on both surfaces; verifying `known_uv` via a single
+    // `surface.evaluate` before falling back to `point_parameter_fast` avoids
+    // thousands of full-grid `search_parameter` scans on multi-turn helical
+    // B-spline faces. Guarded by
+    // `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
+    if let Some(uv) = known_uv
+        && uv.x.is_finite()
+        && uv.y.is_finite()
+        && surface.evaluate(uv.x, uv.y).distance(point) <= surface_tol
+    {
+        *hint = Some((uv.x, uv.y));
+        let inside = point_in_polygon(
+            &trim.loops,
+            &trim.loop_bounds,
+            uv,
+            trim.param_tol,
+            trim.period_u,
+            trim.period_v,
+        );
+        return if trim.complement { !inside } else { inside };
+    }
+    inside_trim(trim, surface, point, hint, surface_tol)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn clip_branch<S>(
     branch: &IntersectionBranch,
+    uv_hints: Option<(&[Point2], &[Point2])>,
     trim0: &FaceTrim,
     trim1: &FaceTrim,
     surface0: &S,
@@ -1059,11 +1249,20 @@ where
     };
     let mut hint00 = None;
     let mut hint01 = None;
+    let (uv0_slice, uv1_slice) = match uv_hints {
+        Some((u0, u1)) if u0.len() == points.len() && u1.len() == points.len() => {
+            (Some(u0), Some(u1))
+        }
+        _ => (None, None),
+    };
     let inside = points
         .iter()
-        .map(|&point| {
-            inside_trim(trim0, surface0, point, &mut hint00, surface_tol)
-                && inside_trim(trim1, surface1, point, &mut hint01, surface_tol)
+        .enumerate()
+        .map(|(idx, &point)| {
+            let known0 = uv0_slice.map(|s| s[idx]);
+            let known1 = uv1_slice.map(|s| s[idx]);
+            inside_trim_with_uv(trim0, surface0, point, known0, &mut hint00, surface_tol)
+                && inside_trim_with_uv(trim1, surface1, point, known1, &mut hint01, surface_tol)
         })
         .collect::<Vec<_>>();
     let all_inside = inside.iter().all(|flag| *flag);
@@ -2203,6 +2402,7 @@ fn clipped_branches_to_curves<C, S>(
     surface0: &S,
     surface1: &S,
     branches: Vec<IntersectionBranch>,
+    branch_uvs: Option<&[(Vec<Point2>, Vec<Point2>)]>,
     singular_points: &[Point3],
     open_surface_tol: f64,
 ) -> Option<Vec<ClippedCurve<S>>>
@@ -2269,10 +2469,22 @@ where
             .min_by(|a, b| a.distance(point).total_cmp(&b.distance(point)))
     };
     let mut curves = Vec::new();
-    for raw_branch in branches {
-        for branch in split_branch_at_singular_points(raw_branch, singular_points, sp_tol) {
-            for mut run in clip_branch(&branch, trim0, trim1, surface0, surface1, open_surface_tol)
-            {
+    for (raw_idx, raw_branch) in branches.into_iter().enumerate() {
+        let raw_uv = branch_uvs
+            .and_then(|list| list.get(raw_idx))
+            .map(|(u0, u1)| (u0.as_slice(), u1.as_slice()));
+        let split = split_branch_at_singular_points(raw_branch, singular_points, sp_tol);
+        let use_uv = (split.len() == 1).then_some(raw_uv).flatten();
+        for branch in split {
+            for mut run in clip_branch(
+                &branch,
+                use_uv,
+                trim0,
+                trim1,
+                surface0,
+                surface1,
+                open_surface_tol,
+            ) {
                 if run.len() < 2 {
                     continue;
                 }
@@ -2849,6 +3061,7 @@ where
         surface0,
         surface1,
         branches,
+        None,
         &singular_points,
         TOLERANCE * 0.1,
     )?;
@@ -3024,21 +3237,27 @@ where
         return None;
     }
     let singular_points: Vec<Point3> = result.singular_points.iter().map(|p| p.point).collect();
-    let branches: Vec<IntersectionBranch> = result
-        .branches
-        .into_iter()
-        .map(|branch| {
-            let points = if branch.closed {
-                trim_repeated_closed_lap(branch.points)
-            } else {
-                branch.points
-            };
-            IntersectionBranch {
-                points,
-                closed: branch.closed,
-            }
-        })
-        .collect();
+    let mut branches = Vec::with_capacity(result.branches.len());
+    let mut branch_uvs: Vec<(Vec<Point2>, Vec<Point2>)> = Vec::with_capacity(result.branches.len());
+    for branch in result.branches {
+        let orig_len = branch.points.len();
+        let points = if branch.closed {
+            trim_repeated_closed_lap(branch.points)
+        } else {
+            branch.points
+        };
+        let keep_len = points.len();
+        let (mut uv_a, mut uv_b) = (branch.uv_a, branch.uv_b);
+        if keep_len <= orig_len {
+            uv_a.truncate(keep_len);
+            uv_b.truncate(keep_len);
+        }
+        branch_uvs.push((uv_a, uv_b));
+        branches.push(IntersectionBranch {
+            points,
+            closed: branch.closed,
+        });
+    }
     let curves = clipped_branches_to_curves(
         face0,
         face1,
@@ -3047,6 +3266,7 @@ where
         surface0,
         surface1,
         branches,
+        Some(&branch_uvs),
         &singular_points,
         TOLERANCE * 10.0,
     )?;

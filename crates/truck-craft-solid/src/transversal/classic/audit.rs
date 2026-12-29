@@ -47,31 +47,14 @@ impl BooleanOp {
 // `difference volume exceeds base operand` rejections on rotated tori. Guarded
 // by `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`
 // and `stage2f_1b_boolean_seam::root_b_acid6_sphere_1000_micro_cap_clip`.
-fn solid_geometric_bounds<C, S: ShapeOpsSurface>(
+fn solid_geometric_bounds<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
 ) -> BoundingBox<Point3> {
     let mut bounds: BoundingBox<Point3> =
         solid.vertex_iter().map(|vertex| vertex.point()).collect();
     for shell in solid.boundaries() {
         for face in shell.face_iter() {
-            if face.edge_iter().next().is_some() {
-                continue;
-            }
-            face.with_surface(|surface| {
-                let (u_range, v_range) = surface.try_range_tuple();
-                let u_range = u_range.unwrap_or((0.0, 1.0));
-                let v_range = v_range.unwrap_or((0.0, 1.0));
-                for iu in 0..5 {
-                    let u = u_range.0 + (u_range.1 - u_range.0) * (iu as f64 / 4.0);
-                    for iv in 0..5 {
-                        let v = v_range.0 + (v_range.1 - v_range.0) * (iv as f64 / 4.0);
-                        let pt = surface.evaluate(u, v);
-                        if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
-                            bounds.push(pt);
-                        }
-                    }
-                }
-            });
+            super::divide_face::extend_trimmed_analytic_bounds(face, &mut bounds);
         }
     }
     bounds

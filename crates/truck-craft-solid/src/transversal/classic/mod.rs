@@ -29,6 +29,8 @@ mod intersection_curve;
 mod loops_store;
 mod planar_faces;
 
+pub(super) use divide_face::extend_trimmed_analytic_bounds;
+
 use super::integrate::{ShapeOpsCurve, ShapeOpsError, ShapeOpsSurface};
 use rustc_hash::FxHashMap as HashMap;
 use truck_craft_geometry::prelude::*;
@@ -332,18 +334,6 @@ pub(super) fn solid_signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }))
 }
 
-/// Split one pair of shells into `[and_shell, or_shell]` (0.3.2 verbatim): build
-/// intersection loops, divide faces, classify each divided face as `and`/`or`,
-/// then ray-cast the remaining `unknown` faces against the other shell.
-fn process_one_pair_of_shells<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
-    shell0: &Shell<Point3, C, S>,
-    shell1: &Shell<Point3, C, S>,
-    tol: f64,
-    keep_and: bool,
-) -> Option<Shell<Point3, C, S>> {
-    process_one_pair_of_shells_classified(shell0, shell1, tol, keep_and, false)
-}
-
 fn shell_classification_tolerance<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell: &Shell<Point3, C, S>,
     tol: f64,
@@ -351,6 +341,9 @@ fn shell_classification_tolerance<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let mut bounds = BoundingBox::<Point3>::new();
     for vertex in shell.vertex_iter() {
         bounds.push(vertex.point());
+    }
+    for face in shell.face_iter() {
+        extend_trimmed_analytic_bounds(face, &mut bounds);
     }
     if bounds.is_empty() {
         for face in shell.face_iter() {
@@ -373,9 +366,11 @@ fn shell_classification_tolerance<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }
     // INVARIANT (WHY): Classification-only polygon shells (`!unknown.is_empty()`)
     // never perform marching SSI; bounding their chord tolerance relative to
-    // shell extent prevents multi-million-triangle RAM blowups when callers
+    // the true trimmed shell extent (including trimmed large-radius spheres and
+    // tori) prevents multi-million-triangle RAM and timeout blowups when callers
     // supply `1e-4..1e-5` Boolean tolerances on large curved carriers. Guarded
-    // by `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
+    // by `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`
+    // and `stage2g_4a_acid3_acid6_timeouts::large_sphere_high_ratio_cut_3axis_matrix`.
     let extent = if bounds.is_empty() {
         0.0
     } else {
@@ -384,138 +379,34 @@ fn shell_classification_tolerance<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     tol.max(extent * 2.0e-4).max(TOLERANCE)
 }
 
-/// [`process_one_pair_of_shells`] with control over the loop-status hints.
-///
-/// With `geometric_only`, the first operand's loops are reset to `Unknown`,
-/// its faces are divided regardless, and each region is classified by its
-/// winding number against the second operand instead of by the local
-/// `and`/`or` side hint. The caller uses this to recover a pair whose
-/// status-guided split does not close.
-fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+/// Divides and classifies faces from an already-computed pair of `LoopsStore`s,
+/// allowing the `geometric_only = true` retry to reuse SSI curves without
+/// recomputing coplanar, curved-overlap, or NURBS intersection passes.
+#[allow(clippy::too_many_arguments)]
+fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell0: &Shell<Point3, C, S>,
     shell1: &Shell<Point3, C, S>,
+    imprinted: &Option<coplanar::Imprinted<C, S>>,
+    curved: &curved_overlap::CurvedImprinted<C, S>,
+    layers: coplanar::ToleranceLayers,
     tol: f64,
+    poly_tol0: f64,
+    poly_tol1: f64,
+    poly_shell0: &mut Option<Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>>,
+    poly_shell1: &mut Option<Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>>,
+    loops_store0: &loops_store::LoopsStore<Point3, C>,
+    loops_store1: &loops_store::LoopsStore<Point3, C>,
+    has_singular: bool,
+    loops_need_sew: bool,
+    flat: bool,
+    all_planar: bool,
     keep_and: bool,
     geometric_only: bool,
 ) -> Option<Shell<Point3, C, S>> {
-    if tol <= 0.0 {
-        return None;
-    }
-    let layers = coplanar::tolerance_layers(shell0, shell1, tol);
-    // Keep the caller tolerance in the marching layer; coplanar imprint and
-    // coplanar classification use the strict scale-aware `coplanar_eps` layer.
-    let tol = layers.marching_tol;
-    let imprinted = coplanar::imprint(shell0, shell1, layers.coplanar_eps);
-    let (shell0, shell1) = match &imprinted {
-        Some(found) => (&found.shell0, &found.shell1),
-        None => (shell0, shell1),
-    };
-    let curved =
-        curved_overlap::imprint(shell0, shell1, layers.coplanar_eps, layers.local_tol, tol)?;
-    let (shell0, shell1) = match (
-        curved.changed,
-        curved.shell0.as_ref(),
-        curved.shell1.as_ref(),
-    ) {
-        (true, Some(s0), Some(s1)) => (s0, s1),
-        _ => (shell0, shell1),
-    };
     let has_curved_overlap = !curved.skip_pairs.is_empty();
-    let flat = imprinted.is_some() || has_curved_overlap;
-    let all_planar = loops_store::all_planar_shells(shell0, shell1);
-    let skip_polygon_shells = !has_curved_overlap
-        && ((flat && all_planar)
-            || (!flat && loops_store::can_skip_polygon_shells(shell0, shell1, tol)));
-    // INVARIANT (WHY): The Boolean classifier tessellates both operands and
-    // divided-face probes only to the extent-relative classification floor;
-    // the marching tolerance stays at `tol` so micro-penetrations still
-    // resolve while a tiny retry tolerance cannot blow up RSS on freeform
-    // NURBS operands. Guarded by
-    // `stage2g_3_chaining_acid_audit::chaining_memory_stays_bounded` and
-    // `stage2f_1b_boolean_seam::root_b_acid10_micro_penetration_2e5_union`.
-    let poly_tol0 = shell_classification_tolerance(shell0, tol);
-    let poly_tol1 = shell_classification_tolerance(shell1, tol);
-    let mut poly_shell0 = (!skip_polygon_shells).then(|| {
-        triangulate_with_spans_with_options(
-            shell0,
-            TessellationOptions {
-                tolerance: poly_tol0,
-                repair_collapsed_poles: false,
-                ..Default::default()
-            },
-        )
-        .shell
-    });
-    let mut poly_shell1 = (!skip_polygon_shells).then(|| {
-        triangulate_with_spans_with_options(
-            shell1,
-            TessellationOptions {
-                tolerance: poly_tol1,
-                repair_collapsed_poles: false,
-                ..Default::default()
-            },
-        )
-        .shell
-    });
-    let make_loops_stores =
-        |p0: Option<&Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>>,
-         p1: Option<&Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>>| {
-            loops_store::create_loops_stores(
-                shell0,
-                p0,
-                shell1,
-                p1,
-                loops_store::LoopsStoreRequest {
-                    flat: flat.then_some(layers.coplanar_eps),
-                    boundary_tol: tol,
-                    skip_pairs: &curved.skip_pairs,
-                    synchronize_boundary_splits: geometric_only || flat,
-                },
-            )
-        };
-    let loops_quad = match make_loops_stores(poly_shell0.as_ref(), poly_shell1.as_ref()) {
-        Some(quad) => quad,
-        None if skip_polygon_shells => {
-            poly_shell0.get_or_insert_with(|| {
-                triangulate_with_spans_with_options(
-                    shell0,
-                    TessellationOptions {
-                        tolerance: poly_tol0,
-                        repair_collapsed_poles: false,
-                        ..Default::default()
-                    },
-                )
-                .shell
-            });
-            poly_shell1.get_or_insert_with(|| {
-                triangulate_with_spans_with_options(
-                    shell1,
-                    TessellationOptions {
-                        tolerance: poly_tol1,
-                        repair_collapsed_poles: false,
-                        ..Default::default()
-                    },
-                )
-                .shell
-            });
-            make_loops_stores(poly_shell0.as_ref(), poly_shell1.as_ref())?
-        }
-        None => return None,
-    };
-    let loops_store::LoopsStoreQuadruple {
-        geom_loops_store0: mut loops_store0,
-        geom_loops_store1: mut loops_store1,
-        has_singular,
-        needs_sew: loops_need_sew,
-        ..
-    } = loops_quad;
-    if geometric_only {
-        loops_store0.clear_status();
-        loops_store1.clear_status();
-    }
-    let cls0 = divide_face::divide_faces(shell0, &loops_store0, tol, geometric_only);
+    let cls0 = divide_face::divide_faces(shell0, loops_store0, tol, geometric_only);
     let mut cls0 = cls0?;
-    let cls1 = divide_face::divide_faces(shell1, &loops_store1, tol, geometric_only);
+    let cls1 = divide_face::divide_faces(shell1, loops_store1, tol, geometric_only);
     let mut cls1 = cls1?;
     let (mut taken0, mut taken1) = match &imprinted {
         Some(found) => {
@@ -552,7 +443,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         let need_shell1_poly = !unknown0.is_empty();
         if need_shell0_poly && poly_shell0.is_none() {
             let class_tol0 = shell_classification_tolerance(shell0, tol);
-            poly_shell0 = Some(
+            *poly_shell0 = Some(
                 triangulate_with_spans_with_options(
                     shell0,
                     TessellationOptions {
@@ -566,7 +457,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         }
         if need_shell1_poly && poly_shell1.is_none() {
             let class_tol1 = shell_classification_tolerance(shell1, tol);
-            poly_shell1 = Some(
+            *poly_shell1 = Some(
                 triangulate_with_spans_with_options(
                     shell1,
                     TessellationOptions {
@@ -1091,13 +982,15 @@ fn shell_components_are_valid<C, S>(shell: &Shell<Point3, C, S>) -> bool {
             .all(|component| component.check_solid_boundary().is_ok())
 }
 
-/// [`process_one_pair_of_shells`] with a geometric-retry fallback.
-///
-/// The status-guided split of a face can produce regions whose boundary does
-/// not close. Retry with the first operand's loop hints cleared, so each of its
-/// regions is classified by winding number against the second operand, and
-/// keep the retry only when it is valid: the original result still wins
-/// otherwise, so the caller sees the same typed failure as before.
+/// [`process_one_pair_of_shells`] with a geometric-retry fallback that reuses
+/// the already-computed SSI `LoopsStore` instead of re-running coplanar,
+/// curved-overlap, and NURBS SSI passes from scratch.
+// INVARIANT (WHY): When the status-guided split does not close, retrying with
+// `geometric_only = true` only clears loop status hints and synchronizes
+// boundary splits; reusing the computed `LoopsStoreQuadruple` eliminates a
+// full duplicate SSI pass on complex multi-turn sweeps while preserving exact
+// retry semantics. Guarded by
+// `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
 fn process_one_pair_with_retry<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell0: &Shell<Point3, C, S>,
     shell1: &Shell<Point3, C, S>,
@@ -1105,27 +998,183 @@ fn process_one_pair_with_retry<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     keep_and: bool,
     operation: &'static str,
 ) -> ClassicResult<Shell<Point3, C, S>> {
-    let part = process_one_pair_of_shells(shell0, shell1, tol, keep_and)
-        .map(|shell| split_singular_vertices(&shell).unwrap_or(shell));
-    if let Some(current) = part.as_ref() {
-        let part = current.clone();
+    if tol <= 0.0 {
+        return Err(ShapeOpsError::EmptyOutputShell { operation });
+    }
+    let layers = coplanar::tolerance_layers(shell0, shell1, tol);
+    let tol = layers.marching_tol;
+    let imprinted = coplanar::imprint(shell0, shell1, layers.coplanar_eps);
+    let (shell0, shell1) = match &imprinted {
+        Some(found) => (&found.shell0, &found.shell1),
+        None => (shell0, shell1),
+    };
+    let Some(curved) =
+        curved_overlap::imprint(shell0, shell1, layers.coplanar_eps, layers.local_tol, tol)
+    else {
+        return Err(ShapeOpsError::EmptyOutputShell { operation });
+    };
+    let (shell0, shell1) = match (
+        curved.changed,
+        curved.shell0.as_ref(),
+        curved.shell1.as_ref(),
+    ) {
+        (true, Some(s0), Some(s1)) => (s0, s1),
+        _ => (shell0, shell1),
+    };
+    let has_curved_overlap = !curved.skip_pairs.is_empty();
+    let flat = imprinted.is_some() || has_curved_overlap;
+    let all_planar = loops_store::all_planar_shells(shell0, shell1);
+    let skip_polygon_shells = !has_curved_overlap
+        && ((flat && all_planar) || loops_store::can_skip_polygon_shells(shell0, shell1, tol));
+    let poly_tol0 = shell_classification_tolerance(shell0, tol);
+    let poly_tol1 = shell_classification_tolerance(shell1, tol);
+    let mut poly_shell0 = (!skip_polygon_shells).then(|| {
+        triangulate_with_spans_with_options(
+            shell0,
+            TessellationOptions {
+                tolerance: poly_tol0,
+                repair_collapsed_poles: false,
+                ..Default::default()
+            },
+        )
+        .shell
+    });
+    let mut poly_shell1 = (!skip_polygon_shells).then(|| {
+        triangulate_with_spans_with_options(
+            shell1,
+            TessellationOptions {
+                tolerance: poly_tol1,
+                repair_collapsed_poles: false,
+                ..Default::default()
+            },
+        )
+        .shell
+    });
+    let make_loops_stores =
+        |p0: Option<&Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>>,
+         p1: Option<&Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>>| {
+            loops_store::create_loops_stores(
+                shell0,
+                p0,
+                shell1,
+                p1,
+                loops_store::LoopsStoreRequest {
+                    flat: flat.then_some(layers.coplanar_eps),
+                    boundary_tol: tol,
+                    skip_pairs: &curved.skip_pairs,
+                    synchronize_boundary_splits: flat,
+                },
+            )
+        };
+    let loops_quad = match make_loops_stores(poly_shell0.as_ref(), poly_shell1.as_ref()) {
+        Some(quad) => quad,
+        None if skip_polygon_shells => {
+            poly_shell0.get_or_insert_with(|| {
+                triangulate_with_spans_with_options(
+                    shell0,
+                    TessellationOptions {
+                        tolerance: poly_tol0,
+                        repair_collapsed_poles: false,
+                        ..Default::default()
+                    },
+                )
+                .shell
+            });
+            poly_shell1.get_or_insert_with(|| {
+                triangulate_with_spans_with_options(
+                    shell1,
+                    TessellationOptions {
+                        tolerance: poly_tol1,
+                        repair_collapsed_poles: false,
+                        ..Default::default()
+                    },
+                )
+                .shell
+            });
+            match make_loops_stores(poly_shell0.as_ref(), poly_shell1.as_ref()) {
+                Some(quad) => quad,
+                None => return Err(ShapeOpsError::EmptyOutputShell { operation }),
+            }
+        }
+        None => return Err(ShapeOpsError::EmptyOutputShell { operation }),
+    };
+
+    let assemble =
+        |mut loops_store0: loops_store::LoopsStore<Point3, C>,
+         mut loops_store1: loops_store::LoopsStore<Point3, C>,
+         poly_shell0: &mut Option<Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>>,
+         poly_shell1: &mut Option<Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>>,
+         geometric_only: bool|
+         -> Option<Shell<Point3, C, S>> {
+            if geometric_only {
+                if !(flat || loops_quad.has_singular || loops_quad.needs_sew) {
+                    loops_store::sync_boundary_splits(shell0, &mut loops_store0, tol);
+                    loops_store::sync_boundary_splits(shell1, &mut loops_store1, tol);
+                    loops_store::split_self_touching_wires(&mut loops_store0);
+                    loops_store::split_self_touching_wires(&mut loops_store1);
+                }
+                loops_store0.clear_status();
+                loops_store1.clear_status();
+            }
+            assemble_from_loops(
+                shell0,
+                shell1,
+                &imprinted,
+                &curved,
+                layers,
+                tol,
+                poly_tol0,
+                poly_tol1,
+                poly_shell0,
+                poly_shell1,
+                &loops_store0,
+                &loops_store1,
+                loops_quad.has_singular,
+                loops_quad.needs_sew,
+                flat,
+                all_planar,
+                keep_and,
+                geometric_only,
+            )
+        };
+
+    let part = assemble(
+        loops_quad.geom_loops_store0.clone(),
+        loops_quad.geom_loops_store1.clone(),
+        &mut poly_shell0,
+        &mut poly_shell1,
+        false,
+    )
+    .map(|shell| split_singular_vertices(&shell).unwrap_or(shell));
+    if let Some(part) = part {
         if shell_components_are_valid(&part) {
             return Ok(part);
         }
-    }
-    let retry = process_one_pair_of_shells_classified(shell0, shell1, tol, keep_and, true)
+        let retry = assemble(
+            loops_quad.geom_loops_store0,
+            loops_quad.geom_loops_store1,
+            &mut poly_shell0,
+            &mut poly_shell1,
+            true,
+        )
         .map(|shell| split_singular_vertices(&shell).unwrap_or(shell));
-    let part = match part {
-        Some(part) => part,
-        None => match retry.as_ref() {
-            Some(retry) if shell_components_are_valid(retry) => return Ok(retry.clone()),
-            _ => return Err(ShapeOpsError::EmptyOutputShell { operation }),
-        },
-    };
-    Ok(match retry {
-        Some(retry) if shell_components_are_valid(&retry) => retry,
-        _ => part,
-    })
+        return Ok(match retry {
+            Some(retry) if shell_components_are_valid(&retry) => retry,
+            _ => part,
+        });
+    }
+    let retry = assemble(
+        loops_quad.geom_loops_store0,
+        loops_quad.geom_loops_store1,
+        &mut poly_shell0,
+        &mut poly_shell1,
+        true,
+    )
+    .map(|shell| split_singular_vertices(&shell).unwrap_or(shell));
+    match retry {
+        Some(retry) if shell_components_are_valid(&retry) => Ok(retry),
+        _ => Err(ShapeOpsError::EmptyOutputShell { operation }),
+    }
 }
 
 fn finalize<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
