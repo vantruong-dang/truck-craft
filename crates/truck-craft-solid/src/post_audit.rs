@@ -12,7 +12,10 @@ use std::result::Result as StdResult;
 use thiserror::Error;
 use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
-use truck_craft_modeling::{Curve, Edge, Shell, Solid, Vertex};
+use truck_craft_modeling::{
+    AnalyticSurfaceKind, Curve, Edge, Face, Shell, Solid, Surface, Vertex, Wire,
+    face_analytic_carrier,
+};
 use truck_craft_topology::{EdgeId, Solid as TopologySolid, VertexId, shell::ShellCondition};
 
 /// Verification policy governing [`UnauditedSolid::audit_and_seal`].
@@ -99,34 +102,467 @@ struct EdgeIncidence {
     backward: usize,
 }
 
-// INVARIANT (WHY): Closed 0-vertex analytic carriers such as Sphere, Torus,
-// and Ellipsoid have no boundary vertices, yet they are valid non-empty
-// solids. Sampling each face's parameter domain deterministically keeps
-// `extent > 0.0` for those carriers without hardcoding shapes or face counts.
-// Guarded by `stage2f_1a_draft_void::closed_void_shell_box_sphere_and_overflow`.
-fn solid_vertex_extent(solid: &Solid) -> f64 {
-    let mut bounds = BoundingBox::<Point3>::new();
-    for vertex in solid.vertex_iter() {
-        bounds.push(vertex.point());
+// INVARIANT (WHY): Closed 0-vertex carriers (Sphere, Torus, Ellipsoid) and
+// trimmed closed periodic analytic faces (such as a large clipped sphere with
+// a small flat cap or hole) can have zero vertices or vertices clustered on a
+// tiny feature while the kept surface spans the full carrier diameter.
+// Sampling boundary edge curves, 0-edge carrier parameter grids, and
+// interior-verified UV samples on trimmed closed analytic carriers keeps
+// `solid_surface_bounds` accurate across both `post_audit` and `feature`
+// without inflating trimmed micro-caps. Guarded by
+// `stage2f_1a_draft_void::closed_void_shell_box_sphere_and_overflow` and
+// `stage3a_thicken_shell::closed_void_shell_large_curved_solid`.
+const BOUNDARY_EDGE_SAMPLES: usize = 4;
+const UNTRIMMED_SURFACE_GRID: usize = 4;
+const TRIMMED_UV_PROJECTION_TRIALS: usize = 100;
+const TRIMMED_UV_MIN_TOLERANCE: f64 = 1.0e-5;
+const TRIMMED_UV_TOLERANCE_RATIO: f64 = 1.0e-2;
+const TRIMMED_UV_U_FRACS: [f64; 5] = [0.02, 0.25, 0.5, 0.75, 0.98];
+const TRIMMED_UV_V_FRACS: [f64; 4] = [0.0, 0.25, 0.5, 0.75];
+
+fn is_finite_point(point: Point3) -> bool {
+    point.x.is_finite() && point.y.is_finite() && point.z.is_finite()
+}
+
+fn shift_uv_near(
+    mut parameter: Point2,
+    reference: Point2,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+) -> Point2 {
+    if let Some(period) = period_u
+        && period > 0.0
+    {
+        parameter.x += ((reference.x - parameter.x) / period).round() * period;
     }
-    for shell in solid.boundaries() {
-        for face in shell.face_iter() {
-            let surface = face.oriented_surface();
-            let (u_range, v_range) = surface.try_range_tuple();
-            let u_range = u_range.unwrap_or((0.0, 1.0));
-            let v_range = v_range.unwrap_or((0.0, 1.0));
-            for iu in 0..5 {
-                let u = u_range.0 + (u_range.1 - u_range.0) * (iu as f64 / 4.0);
-                for iv in 0..5 {
-                    let v = v_range.0 + (v_range.1 - v_range.0) * (iv as f64 / 4.0);
-                    let point = surface.evaluate(u, v);
-                    if point.x.is_finite() && point.y.is_finite() && point.z.is_finite() {
-                        bounds.push(point);
-                    }
+    if let Some(period) = period_v
+        && period > 0.0
+    {
+        parameter.y += ((reference.y - parameter.y) / period).round() * period;
+    }
+    parameter
+}
+
+fn project_wire_uv_for_bounds(
+    surface: &Surface,
+    wire: &Wire,
+    tol: f64,
+) -> Option<PolylineCurve<Point2>> {
+    let first_pt = wire.front_vertex()?.point();
+    let first: Point2 = surface
+        .search_nearest_parameter(first_pt, None, TRIMMED_UV_PROJECTION_TRIALS)?
+        .into();
+    let period_u = surface.period_u();
+    let period_v = surface.period_v();
+    let mut vec = vec![first];
+    for edge in wire.edge_iter() {
+        let &last_uv = vec.last()?;
+        let mut prev = last_uv;
+        let div = edge.with_curve(|curve| {
+            let pts = curve.parameter_division(curve.range_tuple(), tol).1;
+            if pts.len() >= 2 {
+                pts
+            } else {
+                let (t0, t1) = curve.range_tuple();
+                vec![curve.evaluate(t0), curve.evaluate(t1)]
+            }
+        });
+        let iter: Box<dyn Iterator<Item = Point3>> = if edge.orientation() {
+            Box::new(div.into_iter().skip(1))
+        } else {
+            Box::new(div.into_iter().rev().skip(1))
+        };
+        for q in iter {
+            let raw: Point2 = surface
+                .search_nearest_parameter(q, Some(prev.into()), TRIMMED_UV_PROJECTION_TRIALS)
+                .or_else(|| {
+                    surface.search_nearest_parameter(q, None, TRIMMED_UV_PROJECTION_TRIALS)
+                })?
+                .into();
+            prev = shift_uv_near(raw, prev, period_u, period_v);
+            vec.push(prev);
+        }
+    }
+    Some(PolylineCurve(vec))
+}
+
+fn include_periodic_uv(
+    poly: &PolylineCurve<Point2>,
+    point: Point2,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+) -> bool {
+    let shifts = |period: Option<f64>| match period {
+        Some(period) if period > 0.0 => [-period, 0.0, period],
+        _ => [0.0, 0.0, 0.0],
+    };
+    let u_shifts = shifts(period_u);
+    let v_shifts = shifts(period_v);
+    for &du in &u_shifts {
+        for &dv in &v_shifts {
+            if poly.include(Point2::new(point.x + du, point.y + dv)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parameter_winding_for_bounds(
+    poly: &PolylineCurve<Point2>,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+) -> (i32, i32) {
+    let (Some(first), Some(last)) = (poly.first().copied(), poly.last().copied()) else {
+        return (0, 0);
+    };
+    let winding = |delta: f64, period: Option<f64>| match period {
+        Some(period) if period > 0.0 => (delta / period).round() as i32,
+        _ => 0,
+    };
+    (
+        winding(last.x - first.x, period_u),
+        winding(last.y - first.y, period_v),
+    )
+}
+
+fn below_winding_loop_for_bounds(
+    poly: &PolylineCurve<Point2>,
+    winding: i32,
+    query: Point2,
+    winding_axis: usize,
+    stacking_axis: usize,
+    period: f64,
+) -> bool {
+    let n = poly.len();
+    if n < 2 || winding == 0 || !period.is_finite() || period <= 0.0 {
+        return false;
+    }
+    let first = poly[0];
+    let mut closed_last = first;
+    closed_last[winding_axis] = first[winding_axis] + f64::from(winding) * period;
+    let mut min_w = closed_last[winding_axis];
+    let mut max_w = closed_last[winding_axis];
+    for &p in poly.iter().take(n - 1) {
+        min_w = min_w.min(p[winding_axis]);
+        max_w = max_w.max(p[winding_axis]);
+    }
+    let qw = query[winding_axis];
+    let qs = query[stacking_axis];
+    let m_min = ((qw - max_w) / period).floor() as i32 - 1;
+    let m_max = ((qw - min_w) / period).ceil() as i32 + 1;
+    let mut crossings = 0usize;
+    for m in m_min..=m_max {
+        let shift = f64::from(m) * period;
+        for index in 0..n - 1 {
+            let a = poly[index];
+            let b = if index + 1 == n - 1 {
+                closed_last
+            } else {
+                poly[index + 1]
+            };
+            let aw = a[winding_axis] + shift;
+            let bw = b[winding_axis] + shift;
+            if (aw > qw) != (bw > qw) {
+                let t = (qw - aw) / (bw - aw);
+                let s_cross = a[stacking_axis] + t * (b[stacking_axis] - a[stacking_axis]);
+                if s_cross < qs {
+                    crossings += 1;
                 }
             }
         }
     }
+    crossings.is_multiple_of(2)
+}
+
+fn extend_trimmed_closed_analytic_bounds(face: &Face, bounds: &mut BoundingBox<Point3>) {
+    let surface = face.surface();
+    let carrier = face_analytic_carrier(face);
+    let is_closed_analytic = matches!(
+        carrier,
+        Some(
+            AnalyticSurfaceKind::Spherical(_)
+                | AnalyticSurfaceKind::SphericalRevolution(_)
+                | AnalyticSurfaceKind::Toroidal(_)
+        )
+    );
+    if !is_closed_analytic {
+        return;
+    }
+    let (u_range, v_range) = surface.parameter_range();
+    let pick = |bound: std::ops::Bound<f64>| match bound {
+        std::ops::Bound::Included(value) | std::ops::Bound::Excluded(value) => value,
+        std::ops::Bound::Unbounded => 0.0,
+    };
+    let (u0, u1) = (pick(u_range.0), pick(u_range.1));
+    let (v0, v1) = (pick(v_range.0), pick(v_range.1));
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
+    {
+        return;
+    }
+    let vertex_bounds: BoundingBox<Point3> = face.vertex_iter().map(|v| v.point()).collect();
+    let boundary_tol = if vertex_bounds.is_empty() {
+        TRIMMED_UV_MIN_TOLERANCE
+    } else {
+        (vertex_bounds.diameter() * TRIMMED_UV_TOLERANCE_RATIO).max(TRIMMED_UV_MIN_TOLERANCE)
+    };
+    let polygons: Vec<(PolylineCurve<Point2>, f64)> = face
+        .boundaries()
+        .iter()
+        .filter_map(|wire| {
+            let poly = project_wire_uv_for_bounds(&surface, wire, boundary_tol)?;
+            let area = poly.area();
+            Some((poly, area))
+        })
+        .collect();
+    if polygons.is_empty() {
+        return;
+    }
+    let period_u = surface.period_u();
+    let period_v = surface.period_v();
+    let ori_sign = if face.orientation() { 1 } else { -1 };
+    let windings: Vec<(i32, i32)> = polygons
+        .iter()
+        .map(|(poly, _)| {
+            let (wu, wv) = parameter_winding_for_bounds(poly, period_u, period_v);
+            (wu * ori_sign, wv * ori_sign)
+        })
+        .collect();
+    let any_u = windings.iter().any(|&(wu, _)| wu != 0);
+    let any_v = windings.iter().any(|&(_, wv)| wv != 0);
+    let winding_mode = (any_u ^ any_v)
+        && windings.iter().all(|&(wu, wv)| {
+            let w = if any_v { wv } else { wu };
+            w.abs() <= 1
+        });
+    let complement_mode = !winding_mode
+        && (period_u.is_some() || period_v.is_some())
+        && polygons.iter().all(|(_, area)| *area < 0.0);
+    let outer_index = polygons
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.1.abs().total_cmp(&b.1.1.abs()))
+        .map(|(idx, _)| idx);
+
+    let contains_uv = |point: Point2| -> bool {
+        if winding_mode {
+            let winding_axis = usize::from(any_v);
+            let stacking_axis = 1 - winding_axis;
+            let winding_period = if winding_axis == 0 {
+                period_u
+            } else {
+                period_v
+            };
+            let stacking_period = if stacking_axis == 0 {
+                period_u
+            } else {
+                period_v
+            };
+            if let (Some(period), None) = (winding_period, stacking_period) {
+                return polygons
+                    .iter()
+                    .zip(windings.iter())
+                    .all(|((poly, _), &(wu, wv))| {
+                        let w = if winding_axis == 0 { wu } else { wv };
+                        if w == 0 {
+                            !include_periodic_uv(poly, point, period_u, period_v)
+                        } else {
+                            let below = below_winding_loop_for_bounds(
+                                poly,
+                                w * ori_sign,
+                                point,
+                                winding_axis,
+                                stacking_axis,
+                                period,
+                            );
+                            let is_lower = (winding_axis == 0) == (w > 0);
+                            if is_lower { !below } else { below }
+                        }
+                    });
+            }
+        }
+        if complement_mode {
+            return !polygons
+                .iter()
+                .any(|(poly, _)| include_periodic_uv(poly, point, period_u, period_v));
+        }
+        let Some(outer_idx) = outer_index else {
+            return false;
+        };
+        include_periodic_uv(&polygons[outer_idx].0, point, period_u, period_v)
+            && polygons.iter().enumerate().all(|(idx, (poly, _))| {
+                idx == outer_idx || !include_periodic_uv(poly, point, period_u, period_v)
+            })
+    };
+
+    for &fu in &TRIMMED_UV_U_FRACS {
+        let u = u0 + (u1 - u0) * fu;
+        for &fv in &TRIMMED_UV_V_FRACS {
+            let v = v0 + (v1 - v0) * fv;
+            if contains_uv(Point2::new(u, v)) {
+                let pt = surface.evaluate(u, v);
+                if is_finite_point(pt) {
+                    bounds.push(pt);
+                }
+            }
+        }
+    }
+    if let Some((center, radius)) = match carrier {
+        Some(AnalyticSurfaceKind::Spherical(sphere)) => Some((sphere.center(), sphere.radius())),
+        Some(AnalyticSurfaceKind::SphericalRevolution(sphere)) => {
+            Some((sphere.center, sphere.radius))
+        }
+        _ => None,
+    } {
+        for dir in [
+            Vector3::unit_x(),
+            -Vector3::unit_x(),
+            Vector3::unit_y(),
+            -Vector3::unit_y(),
+            Vector3::unit_z(),
+            -Vector3::unit_z(),
+        ] {
+            let candidate = center + dir * radius;
+            if let Some(uv) = surface.search_nearest_parameter(candidate, None, 16)
+                && contains_uv(Point2::new(uv.0, uv.1))
+            {
+                bounds.push(candidate);
+            }
+        }
+    }
+}
+
+/// Visits conservative surface-aware sample points on a [`Face`].
+pub(crate) fn visit_face_surface_points(face: &Face, mut visit: impl FnMut(Point3)) {
+    let mut has_boundary = false;
+    for wire in face.boundaries() {
+        for edge in wire.edge_iter() {
+            has_boundary = true;
+            let p_front = edge.front().point();
+            if is_finite_point(p_front) {
+                visit(p_front);
+            }
+            let p_back = edge.back().point();
+            if is_finite_point(p_back) {
+                visit(p_back);
+            }
+            let curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
+            for index in 1..BOUNDARY_EDGE_SAMPLES {
+                let t = t0 + (t1 - t0) * (index as f64 / BOUNDARY_EDGE_SAMPLES as f64);
+                let point = curve.evaluate(t);
+                if is_finite_point(point) {
+                    visit(point);
+                }
+            }
+        }
+    }
+    if !has_boundary {
+        let surface = face.oriented_surface();
+        let (u_range, v_range) = surface.try_range_tuple();
+        let u_range = u_range.unwrap_or((0.0, 1.0));
+        let v_range = v_range.unwrap_or((0.0, 1.0));
+        for iu in 0..=UNTRIMMED_SURFACE_GRID {
+            let u =
+                u_range.0 + (u_range.1 - u_range.0) * (iu as f64 / UNTRIMMED_SURFACE_GRID as f64);
+            for iv in 0..=UNTRIMMED_SURFACE_GRID {
+                let v = v_range.0
+                    + (v_range.1 - v_range.0) * (iv as f64 / UNTRIMMED_SURFACE_GRID as f64);
+                let point = surface.evaluate(u, v);
+                if is_finite_point(point) {
+                    visit(point);
+                }
+            }
+        }
+    } else {
+        let mut trimmed_bounds = BoundingBox::<Point3>::new();
+        extend_trimmed_closed_analytic_bounds(face, &mut trimmed_bounds);
+        if !trimmed_bounds.is_empty() {
+            for point in [
+                trimmed_bounds.min(),
+                trimmed_bounds.max(),
+                Point3::new(
+                    trimmed_bounds.min().x,
+                    trimmed_bounds.min().y,
+                    trimmed_bounds.max().z,
+                ),
+                Point3::new(
+                    trimmed_bounds.min().x,
+                    trimmed_bounds.max().y,
+                    trimmed_bounds.min().z,
+                ),
+                Point3::new(
+                    trimmed_bounds.max().x,
+                    trimmed_bounds.min().y,
+                    trimmed_bounds.min().z,
+                ),
+                Point3::new(
+                    trimmed_bounds.max().x,
+                    trimmed_bounds.max().y,
+                    trimmed_bounds.min().z,
+                ),
+                Point3::new(
+                    trimmed_bounds.max().x,
+                    trimmed_bounds.min().y,
+                    trimmed_bounds.max().z,
+                ),
+                Point3::new(
+                    trimmed_bounds.min().x,
+                    trimmed_bounds.max().y,
+                    trimmed_bounds.max().z,
+                ),
+            ] {
+                visit(point);
+            }
+        }
+    }
+}
+
+fn extend_face_surface_bounds(face: &Face, bounds: &mut BoundingBox<Point3>) {
+    visit_face_surface_points(face, |point| bounds.push(point));
+}
+
+/// Computes conservative surface-aware 3D bounds for a single [`Face`].
+pub(crate) fn face_surface_bounds(face: &Face) -> BoundingBox<Point3> {
+    let mut bounds = BoundingBox::<Point3>::new();
+    extend_face_surface_bounds(face, &mut bounds);
+    bounds
+}
+
+/// Computes conservative surface-aware 3D bounds for a [`Shell`].
+pub(crate) fn shell_surface_bounds(shell: &Shell) -> BoundingBox<Point3> {
+    let mut bounds = BoundingBox::<Point3>::new();
+    for vertex in shell.vertex_iter() {
+        let pt = vertex.point();
+        if is_finite_point(pt) {
+            bounds.push(pt);
+        }
+    }
+    for face in shell.face_iter() {
+        extend_face_surface_bounds(face, &mut bounds);
+    }
+    bounds
+}
+
+/// Computes conservative surface-aware 3D bounds for a [`Solid`].
+pub(crate) fn solid_surface_bounds(solid: &Solid) -> BoundingBox<Point3> {
+    let mut bounds = BoundingBox::<Point3>::new();
+    for vertex in solid.vertex_iter() {
+        let pt = vertex.point();
+        if is_finite_point(pt) {
+            bounds.push(pt);
+        }
+    }
+    for shell in solid.boundaries() {
+        for face in shell.face_iter() {
+            extend_face_surface_bounds(face, &mut bounds);
+        }
+    }
+    bounds
+}
+
+fn solid_vertex_extent(solid: &Solid) -> f64 {
+    let bounds = solid_surface_bounds(solid);
     if bounds.is_empty() {
         0.0
     } else {

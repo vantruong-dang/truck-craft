@@ -23,7 +23,8 @@ use crate::direct_edit::SolidError;
 use crate::direct_edit::require_closed_solid;
 use crate::post_audit::{
     AuditFailure, AuditPolicy, UnauditedSolid, build_winding_mesh_from_triangulated,
-    signed_volume_from_triangulated,
+    face_surface_bounds, shell_surface_bounds, signed_volume_from_triangulated,
+    solid_surface_bounds, visit_face_surface_points,
 };
 
 type SolidResult<T> = std::result::Result<T, SolidError>;
@@ -124,84 +125,21 @@ fn canonical_to_world_matrix(frame: &CanonicalFrame) -> Matrix4 {
     )
 }
 
-fn extend_surface_samples(surface: &ModelSurface, bounds: &mut BoundingBox<Point3>) {
-    let (u_range, v_range) = surface.try_range_tuple();
-    let u_range = u_range.unwrap_or((0.0, 1.0));
-    let v_range = v_range.unwrap_or((0.0, 1.0));
-    const SAMPLES: usize = 4;
-    for iu in 0..=SAMPLES {
-        let u = u_range.0 + (u_range.1 - u_range.0) * (iu as f64 / SAMPLES as f64);
-        for iv in 0..=SAMPLES {
-            let v = v_range.0 + (v_range.1 - v_range.0) * (iv as f64 / SAMPLES as f64);
-            let point = surface.evaluate(u, v);
-            if finite_point(point) {
-                bounds.push(point);
-            }
-        }
-    }
-}
-
-fn visit_face_points(face: &ModelFace, mut visit: impl FnMut(Point3)) {
-    let mut has_boundary = false;
-    for wire in face.boundaries() {
-        for edge in wire.edge_iter() {
-            has_boundary = true;
-            visit(edge.front().point());
-            visit(edge.back().point());
-            let curve = edge.curve();
-            let (t0, t1) = curve.range_tuple();
-            const EDGE_SAMPLES: usize = 4;
-            for index in 1..EDGE_SAMPLES {
-                let t = t0 + (t1 - t0) * (index as f64 / EDGE_SAMPLES as f64);
-                let point = curve.evaluate(t);
-                if finite_point(point) {
-                    visit(point);
-                }
-            }
-        }
-    }
-    if !has_boundary {
-        let mut bounds = BoundingBox::<Point3>::new();
-        extend_surface_samples(&face.surface(), &mut bounds);
-        if !bounds.is_empty() {
-            for point in [
-                bounds.min(),
-                bounds.max(),
-                Point3::new(bounds.min().x, bounds.min().y, bounds.max().z),
-                Point3::new(bounds.min().x, bounds.max().y, bounds.min().z),
-                Point3::new(bounds.max().x, bounds.min().y, bounds.min().z),
-                Point3::new(bounds.max().x, bounds.max().y, bounds.min().z),
-                Point3::new(bounds.max().x, bounds.min().y, bounds.max().z),
-                Point3::new(bounds.min().x, bounds.max().y, bounds.max().z),
-            ] {
-                visit(point);
-            }
-        }
-    }
-}
-
+// INVARIANT (WHY): Feature operators share the canonical SSOT surface-aware
+// bounds helpers from `post_audit` so trimmed closed analytic solids (such as
+// large spheres with small caps or holes) and 0-vertex carriers preserve true
+// surface extent across `extrude_up_to_face` and `drill_hole_to_next_face`.
+// Guarded by `stage3a_thicken_shell::closed_void_shell_large_curved_solid`.
 fn face_bounds(face: &ModelFace) -> BoundingBox<Point3> {
-    let mut bounds = BoundingBox::<Point3>::new();
-    visit_face_points(face, |point| bounds.push(point));
-    bounds
+    face_surface_bounds(face)
 }
 
 fn shell_bounds(shell: &ModelShell) -> BoundingBox<Point3> {
-    let mut bounds = BoundingBox::<Point3>::new();
-    for face in shell.face_iter() {
-        visit_face_points(face, |point| bounds.push(point));
-    }
-    bounds
+    shell_surface_bounds(shell)
 }
 
 fn solid_bounds(solid: &ModelSolid) -> BoundingBox<Point3> {
-    let mut bounds = BoundingBox::<Point3>::new();
-    for shell in solid.boundaries() {
-        for face in shell.face_iter() {
-            visit_face_points(face, |point| bounds.push(point));
-        }
-    }
-    bounds
+    solid_surface_bounds(solid)
 }
 
 fn face_center(face: &ModelFace) -> SolidResult<Point3> {
@@ -397,7 +335,7 @@ fn candidate_face_samples_on_surface(candidate: &ModelFace, target: &ModelFace, 
     let target_surface = target.surface();
     let mut checked = 0_usize;
     let mut all_match = true;
-    visit_face_points(candidate, |point| {
+    visit_face_surface_points(candidate, |point| {
         if checked < 64 {
             checked += 1;
             if !surface_contains_point(&target_surface, point, tol) {
