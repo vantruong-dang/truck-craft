@@ -11,6 +11,7 @@ use super::faces_classification::FacesClassification;
 use super::loops_store::*;
 use rustc_hash::FxHashMap as HashMap;
 use std::ops::Deref;
+use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
 use truck_craft_topology::*;
 
@@ -89,6 +90,253 @@ where
         Some(vec)
     })?;
     Some(PolylineCurve(vec))
+}
+
+fn project_wire_uv_nearest<C, S>(
+    surface: &S,
+    wire: &Wire<Point3, C>,
+    tol: f64,
+) -> Option<PolylineCurve<Point2>>
+where
+    C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3> + ParameterBoundary2D<S>,
+    S: Clone + ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let first_pt = wire.front_vertex()?.point();
+    let first: Point2 = surface
+        .search_nearest_parameter(first_pt, None, 100)?
+        .into();
+    let period_u = surface.period_u();
+    let period_v = surface.period_v();
+    let mut vec = vec![first];
+    for edge in wire.edge_iter() {
+        let mut p = *vec.last()?;
+        let div = edge.with_curve(|curve| {
+            let pts = curve.parameter_division(curve.range_tuple(), tol).1;
+            if pts.len() >= 2 {
+                pts
+            } else {
+                let (t0, t1) = curve.range_tuple();
+                vec![curve.evaluate(t0), curve.evaluate(t1)]
+            }
+        });
+        let iter: Box<dyn Iterator<Item = Point3>> = if edge.orientation() {
+            Box::new(div.into_iter().skip(1))
+        } else {
+            Box::new(div.into_iter().rev().skip(1))
+        };
+        for q in iter {
+            let raw: Point2 = surface
+                .search_nearest_parameter(q, Some(p.into()), 100)
+                .or_else(|| surface.search_nearest_parameter(q, None, 100))?
+                .into();
+            p = shift_parameter_near(raw, p, period_u, period_v);
+            vec.push(p);
+        }
+    }
+    Some(PolylineCurve(vec))
+}
+
+/// Extends `bounds` with interior-verified surface samples for closed/periodic
+/// analytic carriers (such as uncut or trimmed 1-face spheres and tori) whose
+/// boundary vertices can cluster on a tiny cut flat (e.g. a Ø1 flat on a Ø1000
+/// sphere) while the kept surface spans the full carrier diameter.
+///
+/// For tiny trimmed caps (such as a micro-cap near a pole), coarse interior
+/// grid samples fall outside the cap's UV trim, so `bounds` stays tight to the
+/// cap's boundary vertices without inflating micro-cap tolerances.
+// INVARIANT (WHY): Trimmed large-radius periodic analytic faces (such as a
+// Ø1000 sphere clipped just below its pole, including off-axis SE(3) rotated
+// placements) own vertices only on the small cut circle; testing a
+// deterministic UV grid against the face's UV trim via
+// `search_nearest_parameter` recovers the true kept extent for
+// `shell_classification_tolerance`, `solid_geometric_bounds`, and
+// `boolean_scale_invariant_once` without inflating micro-caps. Guarded by
+// `stage2g_4a_acid3_acid6_timeouts::large_sphere_high_ratio_cut_3axis_matrix`
+// and `stage2f_1b_boolean_seam::root_b_acid6_sphere_1000_micro_cap_clip`.
+pub(crate) fn extend_trimmed_analytic_bounds<C, S>(
+    face: &Face<Point3, C, S>,
+    bounds: &mut BoundingBox<Point3>,
+) where
+    C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3> + ParameterBoundary2D<S>,
+    S: Clone
+        + ParametricSurface3D
+        + TryIntoAnalyticSurfaceKind
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let surface = face.surface();
+    let is_closed_analytic = matches!(
+        surface.try_into_analytic_surface_kind(),
+        Some(
+            AnalyticSurfaceKind::Spherical(_)
+                | AnalyticSurfaceKind::SphericalRevolution(_)
+                | AnalyticSurfaceKind::Toroidal(_)
+        )
+    );
+    let has_edges = face.edge_iter().next().is_some();
+    if has_edges && !is_closed_analytic {
+        return;
+    }
+    let (u_range, v_range) = surface.parameter_range();
+    let pick = |bound: std::ops::Bound<f64>| match bound {
+        std::ops::Bound::Included(value) | std::ops::Bound::Excluded(value) => value,
+        std::ops::Bound::Unbounded => 0.0,
+    };
+    let (u0, u1) = (pick(u_range.0), pick(u_range.1));
+    let (v0, v1) = (pick(v_range.0), pick(v_range.1));
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
+    {
+        return;
+    }
+    let u_fracs = [0.02, 0.25, 0.5, 0.75, 0.98];
+    let v_fracs = [0.0, 0.25, 0.5, 0.75];
+    if !has_edges {
+        for &fu in &u_fracs {
+            let u = u0 + (u1 - u0) * fu;
+            for &fv in &v_fracs {
+                let v = v0 + (v1 - v0) * fv;
+                let pt = surface.evaluate(u, v);
+                if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+                    bounds.push(pt);
+                }
+            }
+        }
+        return;
+    }
+
+    let vertex_bounds: BoundingBox<Point3> = face.vertex_iter().map(|v| v.point()).collect();
+    let boundary_tol = if vertex_bounds.is_empty() {
+        TOLERANCE * 10.0
+    } else {
+        (vertex_bounds.diameter() * 1.0e-2).max(TOLERANCE * 10.0)
+    };
+    let polygons: Vec<(PolylineCurve<Point2>, f64)> = face
+        .boundaries()
+        .iter()
+        .filter_map(|wire| {
+            let poly = project_wire_uv_nearest(&surface, wire, boundary_tol)?;
+            let area = poly.area();
+            Some((poly, area))
+        })
+        .collect();
+    if polygons.is_empty() {
+        return;
+    }
+    let period_u = surface.period_u();
+    let period_v = surface.period_v();
+    let ori_sign = if face.orientation() { 1 } else { -1 };
+    let windings: Vec<(i32, i32)> = polygons
+        .iter()
+        .map(|(poly, _)| {
+            let (wu, wv) = parameter_winding(poly, period_u, period_v);
+            (wu * ori_sign, wv * ori_sign)
+        })
+        .collect();
+    let any_u = windings.iter().any(|&(wu, _)| wu != 0);
+    let any_v = windings.iter().any(|&(_, wv)| wv != 0);
+    let winding_mode = (any_u ^ any_v)
+        && windings.iter().all(|&(wu, wv)| {
+            let w = if any_v { wv } else { wu };
+            w.abs() <= 1
+        });
+    let complement_mode = !winding_mode
+        && (period_u.is_some() || period_v.is_some())
+        && polygons.iter().all(|(_, area)| *area < 0.0);
+    let outer_index = polygons
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.1.abs().total_cmp(&b.1.1.abs()))
+        .map(|(idx, _)| idx);
+
+    let contains_uv = |point: Point2| -> bool {
+        if winding_mode {
+            let winding_axis = usize::from(any_v);
+            let stacking_axis = 1 - winding_axis;
+            let winding_period = if winding_axis == 0 {
+                period_u
+            } else {
+                period_v
+            };
+            let stacking_period = if stacking_axis == 0 {
+                period_u
+            } else {
+                period_v
+            };
+            if let (Some(period), None) = (winding_period, stacking_period) {
+                return polygons
+                    .iter()
+                    .zip(windings.iter())
+                    .all(|((poly, _), &(wu, wv))| {
+                        let w = if winding_axis == 0 { wu } else { wv };
+                        if w == 0 {
+                            !include_periodic(poly, point, period_u, period_v)
+                        } else {
+                            let below = cylinder_below_winding_loop(
+                                poly,
+                                w * ori_sign,
+                                point,
+                                winding_axis,
+                                stacking_axis,
+                                period,
+                            );
+                            let is_lower = is_lower_winding_boundary(winding_axis, w);
+                            if is_lower { !below } else { below }
+                        }
+                    });
+            }
+        }
+        if complement_mode {
+            return !polygons
+                .iter()
+                .any(|(poly, _)| include_periodic(poly, point, period_u, period_v));
+        }
+        let Some(outer_idx) = outer_index else {
+            return false;
+        };
+        include_periodic(&polygons[outer_idx].0, point, period_u, period_v)
+            && polygons.iter().enumerate().all(|(idx, (poly, _))| {
+                idx == outer_idx || !include_periodic(poly, point, period_u, period_v)
+            })
+    };
+
+    for &fu in &u_fracs {
+        let u = u0 + (u1 - u0) * fu;
+        for &fv in &v_fracs {
+            let v = v0 + (v1 - v0) * fv;
+            if contains_uv(Point2::new(u, v)) {
+                let pt = surface.evaluate(u, v);
+                if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+                    bounds.push(pt);
+                }
+            }
+        }
+    }
+    // Also test the 6 world-axis extrema on spherical carriers so SE(3)
+    // rotated spheres recover their exact world-space diameter `2 * radius`
+    // without shrinking under off-axis rotation.
+    if let Some((center, radius)) = match surface.try_into_analytic_surface_kind() {
+        Some(AnalyticSurfaceKind::Spherical(sphere)) => Some((sphere.center(), sphere.radius())),
+        Some(AnalyticSurfaceKind::SphericalRevolution(sphere)) => {
+            Some((sphere.center, sphere.radius))
+        }
+        _ => None,
+    } {
+        for dir in [
+            Vector3::unit_x(),
+            -Vector3::unit_x(),
+            Vector3::unit_y(),
+            -Vector3::unit_y(),
+            Vector3::unit_z(),
+            -Vector3::unit_z(),
+        ] {
+            let candidate = center + dir * radius;
+            if let Some(uv) = surface.search_nearest_parameter(candidate, None, 16)
+                && contains_uv(Point2::new(uv.0, uv.1))
+            {
+                bounds.push(candidate);
+            }
+        }
+    }
 }
 
 /// An interior point of `face` in world coordinates, computed in its

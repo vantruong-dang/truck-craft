@@ -8,6 +8,8 @@
 
 use super::{SsiError, SsiResult, SurfaceDomain};
 use crate::prelude::*;
+use crate::spine::ComputeBudget;
+use smallvec::SmallVec;
 
 /// Axis-aligned bounding box in model space.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,12 +79,6 @@ pub(crate) struct SurfaceJet {
     pub(crate) duu: Vector3,
     pub(crate) duv: Vector3,
     pub(crate) dvv: Vector3,
-}
-
-struct ControlGrid {
-    knots_u: Vec<f64>,
-    knots_v: Vec<f64>,
-    rows: Vec<Vec<Vector4>>,
 }
 
 impl BezierPatch {
@@ -298,7 +294,7 @@ impl BezierPatch {
         }
     }
 
-    fn split_u(&self) -> (Self, Self) {
+    pub(crate) fn split_u(&self) -> (Self, Self) {
         let cols = self.degree_v + 1;
         let rows = self.degree_u + 1;
         let mut left = vec![Vector4::zero(); rows * cols];
@@ -336,7 +332,7 @@ impl BezierPatch {
         )
     }
 
-    fn split_v(&self) -> (Self, Self) {
+    pub(crate) fn split_v(&self) -> (Self, Self) {
         let cols = self.degree_v + 1;
         let rows = self.degree_u + 1;
         let mut left = vec![Vector4::zero(); rows * cols];
@@ -425,7 +421,7 @@ fn zero_jet() -> SurfaceJet {
     }
 }
 
-fn bernstein(degree: usize, t: f64) -> smallvec::SmallVec<[f64; 16]> {
+fn bernstein(degree: usize, t: f64) -> SmallVec<[f64; 16]> {
     let mut values = smallvec::smallvec![0.0; degree + 1];
     match degree {
         0 => {
@@ -459,30 +455,181 @@ fn control_bbox(ctrl: &[Vector4], rows: usize, cols: usize) -> Aabb3 {
     bbox
 }
 
-/// Splits a homogeneous B-spline surface into rational Bezier patches over `domain`.
-pub(crate) fn extract_bezier_patches(
+/// Computes a conservative 3D AABB of `surface` over the active knot spans
+/// intersecting `domain` using the convex hull of positive-weight control points.
+pub(crate) fn domain_control_bbox(
     surface: &BsplineSurface<Vector4>,
     domain: SurfaceDomain,
+) -> Option<Aabb3> {
+    let knots_u = surface.knot_vector_u();
+    let knots_v = surface.knot_vector_v();
+    let ctrl = surface.control_points();
+    if ctrl.is_empty() || ctrl[0].is_empty() {
+        return None;
+    }
+    let degree_u = surface.udegree();
+    let degree_v = surface.vdegree();
+    let rows = ctrl.len();
+    let cols = ctrl[0].len();
+    if degree_u == 0
+        || degree_v == 0
+        || rows + degree_u + 1 != knots_u.len()
+        || cols + degree_v + 1 != knots_v.len()
+    {
+        return None;
+    }
+    let tol_u = 1.0e-12 * (knots_u[knots_u.len() - 1] - knots_u[0]).max(1.0);
+    let tol_v = 1.0e-12 * (knots_v[knots_v.len() - 1] - knots_v[0]).max(1.0);
+    let mut u_min_cp = rows;
+    let mut u_max_cp = 0usize;
+    for i in degree_u..rows {
+        let a = knots_u[i];
+        let b = knots_u[i + 1];
+        if b > a + tol_u && b > domain.u.0 + tol_u && a < domain.u.1 - tol_u {
+            u_min_cp = u_min_cp.min(i - degree_u);
+            u_max_cp = u_max_cp.max(i);
+        }
+    }
+    let mut v_min_cp = cols;
+    let mut v_max_cp = 0usize;
+    for j in degree_v..cols {
+        let a = knots_v[j];
+        let b = knots_v[j + 1];
+        if b > a + tol_v && b > domain.v.0 + tol_v && a < domain.v.1 - tol_v {
+            v_min_cp = v_min_cp.min(j - degree_v);
+            v_max_cp = v_max_cp.max(j);
+        }
+    }
+    if u_min_cp > u_max_cp || v_min_cp > v_max_cp {
+        return None;
+    }
+    let mut bbox = Aabb3::empty();
+    for row in &ctrl[u_min_cp..=u_max_cp] {
+        for point in &row[v_min_cp..=v_max_cp] {
+            if !point.w.is_finite() || point.w <= 0.0 {
+                return None;
+            }
+            bbox.include(point.to_point());
+        }
+    }
+    (bbox.min.x.is_finite() && bbox.max.x.is_finite()).then_some(bbox)
+}
+
+/// Extracts one 1D Bezier segment over `[t_lo, t_hi]` from a local knot window
+/// `knots` (`2 * degree + 2` entries) and `degree + 1` local control points
+/// using Boehm knot insertion restricted to the single active span.
+fn extract_local_bezier_1d(
+    local_knots: &[f64],
+    local_ctrl: &[Vector4],
+    degree: usize,
+    t_lo: f64,
+    t_hi: f64,
+) -> SsiResult<SmallVec<[Vector4; 8]>> {
+    let mut knots: SmallVec<[f64; 24]> = SmallVec::from_slice(local_knots);
+    let mut ctrl: SmallVec<[Vector4; 16]> = SmallVec::from_slice(local_ctrl);
+    let scale = (knots[knots.len() - 1] - knots[0]).max(1.0);
+    let snap_tol = 1.0e-12 * scale;
+
+    let snap = |ks: &[f64], val: f64| -> f64 {
+        ks.iter()
+            .copied()
+            .find(|&k| (k - val).abs() <= snap_tol)
+            .unwrap_or(val)
+    };
+    let mult = |ks: &[f64], val: f64| -> usize { ks.iter().filter(|&&k| k == val).count() };
+
+    let insert_to = |ks: &mut SmallVec<[f64; 24]>,
+                     cps: &mut SmallVec<[Vector4; 16]>,
+                     target_val: f64|
+     -> SsiResult<()> {
+        let mut val = snap(ks, target_val);
+        if val <= ks[0] || val >= ks[ks.len() - 1] {
+            return Ok(());
+        }
+        let mut guard = 0usize;
+        while mult(ks, val) < degree {
+            let n = cps.len() - 1;
+            let k = ks
+                .iter()
+                .rposition(|&x| x <= val)
+                .ok_or(SsiError::InvalidDomain)?
+                .min(n);
+            let s = mult(ks, val);
+            if k < degree || k + 1 < s {
+                return Err(SsiError::UnsupportedSurface);
+            }
+            let mut next_cps: SmallVec<[Vector4; 16]> = SmallVec::with_capacity(cps.len() + 1);
+            next_cps.extend_from_slice(&cps[..=(k - degree)]);
+            for i in (k - degree + 1)..=(k - s) {
+                let denom = ks[i + degree] - ks[i];
+                let alpha = if denom.abs() <= f64::EPSILON {
+                    0.0
+                } else {
+                    (val - ks[i]) / denom
+                };
+                next_cps.push(cps[i] * alpha + cps[i - 1] * (1.0 - alpha));
+            }
+            next_cps.extend_from_slice(&cps[(k - s)..=n]);
+            ks.insert(k + 1, val);
+            *cps = next_cps;
+            guard += 1;
+            if guard > degree + 2 {
+                return Err(SsiError::UnsupportedSurface);
+            }
+            val = snap(ks, val);
+        }
+        Ok(())
+    };
+
+    insert_to(&mut knots, &mut ctrl, t_lo)?;
+    insert_to(&mut knots, &mut ctrl, t_hi)?;
+    let snapped_lo = snap(&knots, t_lo);
+    let idx = knots
+        .iter()
+        .rposition(|&x| x <= snapped_lo + snap_tol)
+        .ok_or(SsiError::InvalidDomain)?;
+    if idx < degree || idx >= ctrl.len() {
+        return Err(SsiError::UnsupportedSurface);
+    }
+    let mut out = SmallVec::with_capacity(degree + 1);
+    out.extend_from_slice(&ctrl[(idx - degree)..=idx]);
+    Ok(out)
+}
+
+/// Splits a homogeneous B-spline surface into rational Bezier patches over
+/// `domain`, skipping knot spans whose conservative control-point AABB is
+/// disjoint from `clip_bbox` by more than `bbox_tol`.
+// INVARIANT (WHY): Extracting each overlapping knot span directly from its
+// `(p+1)x(q+1)` local control window and pruning disjoint spans via the
+// convex-hull AABB before Boehm insertion avoids O(N_v^2 * N_u) global grid
+// copying on multi-turn helical sweeps (e.g. 25x249 B-spline surfaces) while
+// producing bit-identical rational Bezier patches for every active span.
+// Guarded by `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
+pub(crate) fn extract_bezier_patches_overlapping(
+    surface: &BsplineSurface<Vector4>,
+    domain: SurfaceDomain,
+    clip_bbox: Option<&Aabb3>,
+    bbox_tol: f64,
+    budget: &mut ComputeBudget,
 ) -> SsiResult<Vec<BezierPatch>> {
-    let knots_u = surface.knot_vector_u().to_vec();
-    let knots_v = surface.knot_vector_v().to_vec();
+    let knots_u = surface.knot_vector_u();
+    let knots_v = surface.knot_vector_v();
     let ctrl = surface.control_points();
     if ctrl.is_empty() || ctrl[0].is_empty() {
         return Err(SsiError::UnsupportedSurface);
     }
     let rows = ctrl.len();
     let cols = ctrl[0].len();
-    if rows + surface.udegree() + 1 != knots_u.len()
-        || cols + surface.vdegree() + 1 != knots_v.len()
+    let degree_u = surface.udegree();
+    let degree_v = surface.vdegree();
+    if degree_u == 0
+        || degree_v == 0
+        || rows + degree_u + 1 != knots_u.len()
+        || cols + degree_v + 1 != knots_v.len()
     {
         return Err(SsiError::UnsupportedSurface);
     }
-    let degree_u = surface.udegree();
-    let degree_v = surface.vdegree();
-    if degree_u == 0 || degree_v == 0 {
-        return Err(SsiError::UnsupportedSurface);
-    }
-    if !is_clamped(&knots_u, degree_u) || !is_clamped(&knots_v, degree_v) {
+    if !is_clamped(knots_u, degree_u) || !is_clamped(knots_v, degree_v) {
         return Err(SsiError::UnsupportedSurface);
     }
     let full_u = (knots_u[0], knots_u[knots_u.len() - 1]);
@@ -495,48 +642,91 @@ pub(crate) fn extract_bezier_patches(
     {
         return Err(SsiError::InvalidDomain);
     }
-    let effective = SurfaceDomain {
-        u: (u0, u1),
-        v: (v0, v1),
-    };
-    let mut grid = ControlGrid {
-        knots_u,
-        knots_v,
-        rows: ctrl.clone(),
-    };
+    let tol_u = 1.0e-12 * (full_u.1 - full_u.0).max(1.0);
+    let tol_v = 1.0e-12 * (full_v.1 - full_v.0).max(1.0);
 
-    let u_breaks = breakpoints(&grid.knots_u, degree_u, effective.u);
-    let v_breaks = breakpoints(&grid.knots_v, degree_v, effective.v);
-    for (index, &u) in u_breaks.iter().enumerate() {
-        let target = if index == 0 || index + 1 == u_breaks.len() {
-            degree_u + 1
-        } else {
-            degree_u
-        };
-        ensure_multiplicity_u(&mut grid, u, target, degree_u)?;
+    let mut active_u: Vec<(usize, f64, f64)> = Vec::new();
+    for i in degree_u..rows {
+        let a = knots_u[i];
+        let b = knots_u[i + 1];
+        if b <= a + tol_u {
+            continue;
+        }
+        let lo = a.max(u0);
+        let hi = b.min(u1);
+        if hi > lo + tol_u {
+            active_u.push((i, lo, hi));
+        }
     }
-    for (index, &v) in v_breaks.iter().enumerate() {
-        let target = if index == 0 || index + 1 == v_breaks.len() {
-            degree_v + 1
-        } else {
-            degree_v
-        };
-        ensure_multiplicity_v(&mut grid, v, target, degree_v)?;
+    let mut active_v: Vec<(usize, f64, f64)> = Vec::new();
+    for j in degree_v..cols {
+        let a = knots_v[j];
+        let b = knots_v[j + 1];
+        if b <= a + tol_v {
+            continue;
+        }
+        let lo = a.max(v0);
+        let hi = b.min(v1);
+        if hi > lo + tol_v {
+            active_v.push((j, lo, hi));
+        }
     }
-
-    let u_spans = spans_with_controls(&grid.knots_u, grid.rows.len(), degree_u, effective.u);
-    let v_spans = spans_with_controls(&grid.knots_v, grid.rows[0].len(), degree_v, effective.v);
-    if u_spans.is_empty() || v_spans.is_empty() {
+    if active_u.is_empty() || active_v.is_empty() {
         return Err(SsiError::InvalidDomain);
     }
-    let mut patches = Vec::with_capacity(u_spans.len() * v_spans.len());
-    for &(u_start, u_stop, u_end, u_lo, u_hi) in &u_spans {
-        for &(v_start, v_stop, v_end, v_lo, v_hi) in &v_spans {
-            let patch_ctrl: Vec<Vector4> = grid.rows[u_start..u_stop]
-                .iter()
-                .flat_map(|row| row[v_start..v_stop].iter().copied())
-                .collect();
-            let _ = (u_end, v_end);
+
+    // Pre-validate positive weights on active control points and compute
+    // per-span AABBs in one pass so disjoint helical turns are skipped in O(1).
+    let pu1 = degree_u + 1;
+    let pv1 = degree_v + 1;
+    let mut patches = Vec::new();
+    let mut col_in: SmallVec<[Vector4; 8]> = SmallVec::with_capacity(pu1);
+    let mut u_refined: SmallVec<[Vector4; 16]> = SmallVec::with_capacity(pu1 * pv1);
+    let mut row_in: SmallVec<[Vector4; 8]> = SmallVec::with_capacity(pv1);
+
+    for &(ku_idx, u_lo, u_hi) in &active_u {
+        let local_ku = &knots_u[(ku_idx - degree_u)..=(ku_idx + degree_u + 1)];
+        for &(kv_idx, v_lo, v_hi) in &active_v {
+            budget.charge_step().map_err(|_| SsiError::BudgetExceeded)?;
+            let mut span_bbox = Aabb3::empty();
+            for row in &ctrl[(ku_idx - degree_u)..=ku_idx] {
+                for point in &row[(kv_idx - degree_v)..=kv_idx] {
+                    if !point.w.is_finite() || point.w <= 0.0 {
+                        return Err(SsiError::UnsupportedSurface);
+                    }
+                    span_bbox.include(point.to_point());
+                }
+            }
+            if let Some(clip) = clip_bbox
+                && !span_bbox.intersects(clip, bbox_tol)
+            {
+                continue;
+            }
+
+            // Refine along `u` for each of the `degree_v + 1` local columns.
+            u_refined.clear();
+            u_refined.resize(pu1 * pv1, Vector4::zero());
+            for dj in 0..pv1 {
+                col_in.clear();
+                for di in 0..pu1 {
+                    col_in.push(ctrl[ku_idx - degree_u + di][kv_idx - degree_v + dj]);
+                }
+                let extracted_u = extract_local_bezier_1d(local_ku, &col_in, degree_u, u_lo, u_hi)?;
+                for di in 0..pu1 {
+                    u_refined[di * pv1 + dj] = extracted_u[di];
+                }
+            }
+
+            // Refine along `v` for each of the `degree_u + 1` local rows.
+            let local_kv = &knots_v[(kv_idx - degree_v)..=(kv_idx + degree_v + 1)];
+            let mut patch_ctrl = Vec::with_capacity(pu1 * pv1);
+            for di in 0..pu1 {
+                row_in.clear();
+                row_in.extend_from_slice(&u_refined[di * pv1..(di + 1) * pv1]);
+                let extracted_v = extract_local_bezier_1d(local_kv, &row_in, degree_v, v_lo, v_hi)?;
+                patch_ctrl.extend_from_slice(&extracted_v);
+            }
+
             let uv = SurfaceDomain {
                 u: (u_lo, u_hi),
                 v: (v_lo, v_hi),
@@ -557,174 +747,4 @@ fn is_clamped(knots: &[f64], degree: usize) -> bool {
     let head = knots.iter().take_while(|&&k| k == start).count();
     let tail = knots.iter().rev().take_while(|&&k| k == end).count();
     head > degree && tail > degree
-}
-
-fn breakpoints(knots: &[f64], degree: usize, range: (f64, f64)) -> Vec<f64> {
-    let mut values = vec![range.0, range.1];
-    let (a, b) = (knots[0], knots[knots.len() - 1]);
-    let tolerance = 1.0e-12 * (b - a).max(1.0);
-    for &knot in knots {
-        if knot > range.0 + tolerance && knot < range.1 - tolerance {
-            values.push(knot);
-        }
-    }
-    values.sort_by(f64::total_cmp);
-    values.dedup_by(|left, right| (*left - *right).abs() <= tolerance);
-    let _ = degree;
-    values
-}
-
-fn ensure_multiplicity_u(
-    grid: &mut ControlGrid,
-    u: f64,
-    target: usize,
-    degree: usize,
-) -> SsiResult<()> {
-    let mut value = snap_knot(&grid.knots_u, u);
-    if value <= grid.knots_u[0] || value >= grid.knots_u[grid.knots_u.len() - 1] {
-        return Ok(());
-    }
-    let mut guard = 0;
-    while multiplicity(&grid.knots_u, value) < target {
-        insert_knot_u(grid, value)?;
-        guard += 1;
-        if guard > degree + 2 {
-            return Err(SsiError::UnsupportedSurface);
-        }
-        value = snap_knot(&grid.knots_u, value);
-    }
-    Ok(())
-}
-
-fn ensure_multiplicity_v(
-    grid: &mut ControlGrid,
-    v: f64,
-    target: usize,
-    degree: usize,
-) -> SsiResult<()> {
-    let mut value = snap_knot(&grid.knots_v, v);
-    if value <= grid.knots_v[0] || value >= grid.knots_v[grid.knots_v.len() - 1] {
-        return Ok(());
-    }
-    let mut guard = 0;
-    while multiplicity(&grid.knots_v, value) < target {
-        insert_knot_v(grid, value)?;
-        guard += 1;
-        if guard > degree + 2 {
-            return Err(SsiError::UnsupportedSurface);
-        }
-        value = snap_knot(&grid.knots_v, value);
-    }
-    Ok(())
-}
-
-fn snap_knot(knots: &[f64], value: f64) -> f64 {
-    let scale = (knots[knots.len() - 1] - knots[0]).max(1.0);
-    let tolerance = 1.0e-12 * scale;
-    knots
-        .iter()
-        .copied()
-        .find(|knot| (*knot - value).abs() <= tolerance)
-        .unwrap_or(value)
-}
-
-fn multiplicity(knots: &[f64], value: f64) -> usize {
-    knots.iter().filter(|&&knot| knot == value).count()
-}
-
-fn insert_knot_u(grid: &mut ControlGrid, u: f64) -> SsiResult<()> {
-    let p = grid.knots_u.len() - grid.rows.len() - 1;
-    let n = grid.rows.len() - 1;
-    let k = grid
-        .knots_u
-        .iter()
-        .rposition(|&x| x <= u)
-        .ok_or(SsiError::InvalidDomain)?
-        .min(n);
-    let s = multiplicity(&grid.knots_u, u);
-    if k < p || k + 1 < s {
-        return Err(SsiError::UnsupportedSurface);
-    }
-    let cols = grid.rows[0].len();
-    let mut rows = vec![vec![Vector4::zero(); cols]; n + 2];
-    rows[..=(k - p)].clone_from_slice(&grid.rows[..=(k - p)]);
-    rows[(k - s + 1)..=(n + 1)].clone_from_slice(&grid.rows[(k - s)..=n]);
-    for i in (k - p + 1)..=(k - s) {
-        let denom = grid.knots_u[i + p] - grid.knots_u[i];
-        let alpha = if denom.abs() <= f64::EPSILON {
-            0.0
-        } else {
-            (u - grid.knots_u[i]) / denom
-        };
-        for j in 0..cols {
-            rows[i][j] = grid.rows[i][j] * alpha + grid.rows[i - 1][j] * (1.0 - alpha);
-        }
-    }
-    grid.knots_u.insert(k + 1, u);
-    grid.rows = rows;
-    Ok(())
-}
-
-fn insert_knot_v(grid: &mut ControlGrid, v: f64) -> SsiResult<()> {
-    let q = grid.knots_v.len() - grid.rows[0].len() - 1;
-    let n = grid.rows[0].len() - 1;
-    let k = grid
-        .knots_v
-        .iter()
-        .rposition(|&x| x <= v)
-        .ok_or(SsiError::InvalidDomain)?
-        .min(n);
-    let s = multiplicity(&grid.knots_v, v);
-    if k < q || k + 1 < s {
-        return Err(SsiError::UnsupportedSurface);
-    }
-    let rows = grid
-        .rows
-        .iter()
-        .map(|old| {
-            let mut row = vec![Vector4::zero(); old.len() + 1];
-            row[..=(k - q)].copy_from_slice(&old[..=(k - q)]);
-            row[(k - s + 1)..=(n + 1)].copy_from_slice(&old[(k - s)..=n]);
-            for i in (k - q + 1)..=(k - s) {
-                let denom = grid.knots_v[i + q] - grid.knots_v[i];
-                let alpha = if denom.abs() <= f64::EPSILON {
-                    0.0
-                } else {
-                    (v - grid.knots_v[i]) / denom
-                };
-                row[i] = old[i] * alpha + old[i - 1] * (1.0 - alpha);
-            }
-            row
-        })
-        .collect();
-    grid.knots_v.insert(k + 1, v);
-    grid.rows = rows;
-    Ok(())
-}
-
-/// Returns consecutive active spans inside `range`: `(control_start, control_stop,
-/// knot_index, lower_param, upper_param)`.
-fn spans_with_controls(
-    knots: &[f64],
-    control_count: usize,
-    degree: usize,
-    range: (f64, f64),
-) -> Vec<(usize, usize, usize, f64, f64)> {
-    let tolerance = 1.0e-12 * (knots[knots.len() - 1] - knots[0]).max(1.0);
-    let mut spans = Vec::new();
-    for i in degree..knots.len().saturating_sub(1) {
-        let a = knots[i];
-        let b = knots[i + 1];
-        if b <= a + tolerance {
-            continue;
-        }
-        if a < range.0 - tolerance || b > range.1 + tolerance {
-            continue;
-        }
-        if i < degree || i + 1 > control_count {
-            continue;
-        }
-        spans.push((i - degree, i + 1, i, a.max(range.0), b.min(range.1)));
-    }
-    spans
 }

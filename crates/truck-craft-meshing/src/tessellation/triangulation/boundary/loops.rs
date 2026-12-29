@@ -390,7 +390,21 @@ impl PolyBoundary {
                 *range = Some((seam, seam + period));
             }
         }
-        if !closed.iter().any(|curve| loop_orientation(curve))
+        // INVARIANT (WHY): A closed boundary loop that collapses to zero UV
+        // area at coarse tessellation tolerance (e.g. a Ø1 planar cap sampled
+        // at `tol >= 0.5` on a Ø1000 clip plane) must not be treated as a
+        // negative-area hole that synthesizes the full `(u0, u1) x (v0, v1)`
+        // carrier rectangle. Only untrimmed faces, periodic complement
+        // domains, or genuinely negatively-oriented hole loops add the outer
+        // parameter frame. Guarded by
+        // `stage2g_4a_acid3_acid6_timeouts::large_sphere_high_ratio_cut_3axis_matrix`.
+        let needs_outer_domain_frame = closed.is_empty()
+            || complement_domain
+            || closed
+                .iter()
+                .any(|curve| loop_signed_area(curve) < -TOLERANCE * TOLERANCE);
+        if needs_outer_domain_frame
+            && !closed.iter().any(|curve| loop_orientation(curve))
             && let (Some((u0, u1)), Some((v0, v1))) = (urange, vrange)
         {
             let p = [

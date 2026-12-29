@@ -1028,7 +1028,7 @@ where
 
 /// Splits original shell boundary edges in every face using the same cached
 /// split vertices introduced on one face by a singular intersection endpoint.
-fn sync_boundary_splits<C, S>(
+pub(super) fn sync_boundary_splits<C, S>(
     shell: &Shell<Point3, C, S>,
     store: &mut LoopsStore<Point3, C>,
     boundary_tol: f64,
@@ -1234,7 +1234,7 @@ fn split_self_touching_wire<P: Copy, C: Clone>(wire: &Wire<P, C>) -> Vec<Wire<P,
     }
 }
 
-fn split_self_touching_wires<P: Copy, C: Clone>(store: &mut LoopsStore<P, C>) {
+pub(super) fn split_self_touching_wires<P: Copy, C: Clone>(store: &mut LoopsStore<P, C>) {
     store.iter_mut().for_each(|loops| {
         let wires: Vec<(Wire<P, C>, ShapesOpStatus)> = loops
             .iter()
@@ -1383,9 +1383,8 @@ where
     S: Clone + TryIntoAnalyticSurfaceKind + TryIntoHomogeneousBsplineSurface,
 {
     let surface = face.surface();
-    let kind = surface.try_into_analytic_surface_kind()?;
-    match kind {
-        AnalyticSurfaceKind::Plane(plane) => {
+    match surface.try_into_analytic_surface_kind() {
+        Some(AnalyticSurfaceKind::Plane(plane)) => {
             let wires = face.absolute_boundaries();
             let mut best_index = None;
             let mut best_span = 0.0_f64;
@@ -1450,8 +1449,9 @@ where
             Some(bounds)
         }
         other => {
-            if let Some(CanonicalSurface::Cylinder(cyl)) =
-                CanonicalSurface::from_analytic_kind(other)
+            if let Some(other) = other
+                && let Some(CanonicalSurface::Cylinder(cyl)) =
+                    CanonicalSurface::from_analytic_kind(other)
                 && face.edge_iter().next().is_some()
             {
                 let origin = cyl.origin();
@@ -1572,23 +1572,37 @@ where
             .face_iter()
             .map(|face| {
                 let surface = face.surface();
-                let kind = surface.try_into_analytic_surface_kind()?;
-                let canonical = CanonicalSurface::from_analytic_kind(kind)?;
-                match canonical {
-                    CanonicalSurface::Plane(_) => {
-                        Some((Some(geometric_face_bounds(face, tol)?), canonical))
-                    }
-                    // INVARIANT (WHY): Analytic curved carriers (`Cylinder`,
-                    // `Sphere`, `Cone`, `Torus`) are solved directly by
-                    // `intersect_canonical` without needing upfront marching
-                    // polygon shells, avoiding multi-million-triangle RAM
-                    // blowups when callers pass tight tolerances (`1e-4..1e-5`).
-                    // Guarded by
-                    // `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
-                    CanonicalSurface::Cylinder(_)
-                    | CanonicalSurface::Sphere(_)
-                    | CanonicalSurface::Cone(_)
-                    | CanonicalSurface::Torus(_) => Some((None, canonical)),
+                if let Some(kind) = surface.try_into_analytic_surface_kind()
+                    && let Some(canonical) = CanonicalSurface::from_analytic_kind(kind)
+                {
+                    return match canonical {
+                        CanonicalSurface::Plane(_) => {
+                            Some((Some(geometric_face_bounds(face, tol)?), Some(canonical)))
+                        }
+                        // INVARIANT (WHY): Analytic curved carriers (`Cylinder`,
+                        // `Sphere`, `Cone`, `Torus`) are solved directly by
+                        // `intersect_canonical` without needing upfront marching
+                        // polygon shells, avoiding multi-million-triangle RAM
+                        // blowups when callers pass tight tolerances (`1e-4..1e-5`).
+                        // Guarded by
+                        // `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
+                        CanonicalSurface::Cylinder(_)
+                        | CanonicalSurface::Sphere(_)
+                        | CanonicalSurface::Cone(_)
+                        | CanonicalSurface::Torus(_) => Some((None, Some(canonical))),
+                    };
+                }
+                // INVARIANT (WHY): NURBS/B-spline curved carriers with
+                // homogeneous patch support (e.g. helical sweep faces) are
+                // solved directly by `clipped_nurbs_curves` without upfront
+                // marching polygon meshes; skipping upfront tessellation avoids
+                // 500k+ triangle blowups while `create_loops_stores` falls back
+                // lazily if any pair ever needs marching. Guarded by
+                // `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
+                if super::analytic_curves::has_nurbs_patch(&surface) {
+                    Some((None, None))
+                } else {
+                    None
                 }
             })
             .collect::<Option<Vec<_>>>()
@@ -1599,25 +1613,27 @@ where
     let has_curved = faces0
         .iter()
         .chain(faces1.iter())
-        .any(|(_, canonical)| !matches!(canonical, CanonicalSurface::Plane(_)));
-    // INVARIANT (WHY): Whenever curved analytic faces are present,
+        .any(|(_, canonical)| !matches!(canonical, Some(CanonicalSurface::Plane(_))));
+    // INVARIANT (WHY): Whenever curved analytic or NURBS faces are present,
     // `analytic_plane_plane` is enabled in `create_loops_stores` so touching
     // plane-plane pairs are clipped analytically without marching polygon
     // shells. Skipping upfront polygon tessellation here eliminates the
-    // 387 MiB RAM blowup on multi-hole curved Booleans. Guarded by
-    // `stage2g_2a_ram_and_transversal::cross_holes_4_then_boolean_bounded_and_closed`.
+    // 387 MiB RAM blowup on multi-hole curved Booleans and multi-turn helical
+    // sweeps. Guarded by
+    // `stage2g_2a_ram_and_transversal::cross_holes_4_then_boolean_bounded_and_closed`
+    // and `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
     if has_curved {
         return true;
     }
     for (bounds0, canonical0) in &faces0 {
-        if !matches!(canonical0, CanonicalSurface::Plane(_)) {
+        if !matches!(canonical0, Some(CanonicalSurface::Plane(_))) {
             continue;
         }
         let Some(bounds0) = bounds0 else {
             continue;
         };
         for (bounds1, canonical1) in &faces1 {
-            if !matches!(canonical1, CanonicalSurface::Plane(_)) {
+            if !matches!(canonical1, Some(CanonicalSurface::Plane(_))) {
                 continue;
             }
             if bounds1

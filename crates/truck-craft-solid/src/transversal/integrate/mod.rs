@@ -8,6 +8,7 @@ use rustc_hash::FxHashSet;
 use std::iter::{once, repeat};
 use thiserror::Error;
 use truck_craft_geometry::prelude::*;
+use truck_craft_geometry::spine::CanonicalFrame;
 use truck_craft_meshing::tessellation::{ExactTrimBoundary2D, Parallelizable};
 use truck_craft_topology::{errors::Error as TopologyError, shell::ShellCondition, *};
 
@@ -965,11 +966,17 @@ where
         + ExactTrimBoundary2D
         + Parallelizable,
 {
-    let bounds: BoundingBox<Point3> = solid0
+    let mut bounds: BoundingBox<Point3> = solid0
         .vertex_iter()
         .chain(solid1.vertex_iter())
         .map(|vertex| vertex.point())
         .collect();
+    #[cfg(feature = "marching-ssi")]
+    {
+        for face in solid0.face_iter().chain(solid1.face_iter()) {
+            classic::extend_trimmed_analytic_bounds(face, &mut bounds);
+        }
+    }
     if bounds.is_empty() {
         return match kind {
             BooleanKind::And => and_raw(solid0, solid1, tol),
@@ -1004,19 +1011,39 @@ where
             BooleanKind::Difference => difference_raw(solid0, solid1, tol),
         };
     }
-    let scale = 1.0 / extent;
-    let to_unit = Matrix4::from_scale(scale) * Matrix4::from_translation(-center.to_vec());
-    let from_unit = Matrix4::from_translation(center.to_vec()) * Matrix4::from_scale(extent);
+    // INVARIANT (WHY): Normalizing extreme-scale and far-from-origin operands
+    // through `CanonicalFrame::from_bbox` over interior-verified trimmed
+    // analytic bounds keeps large-radius spheres with tiny features (e.g.
+    // Ø1000 sphere + Ø0.12 pin) centered and unit-scaled instead of only
+    // translating them by the tiny flat's vertex centroid, while mapping
+    // `CanonicalFrame`'s `[-1, 1]^3` box to unit extent `[-0.5, 0.5]^3`
+    // preserves `stage2g_2a` cone/torus scale-100 normalization parity.
+    // Guarded by
+    // `stage2g_4a_acid3_acid6_timeouts::large_sphere_high_ratio_cut_3axis_matrix`
+    // and `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
+    let Some(frame) = CanonicalFrame::from_bbox(min, max) else {
+        return match kind {
+            BooleanKind::And => and_raw(solid0, solid1, tol),
+            BooleanKind::Or => or_raw(solid0, solid1, tol),
+            BooleanKind::Difference => difference_raw(solid0, solid1, tol),
+        };
+    };
+    let full_scale = 2.0 * frame.scale();
+    let inv_full_scale = 0.5 * frame.inv_scale();
+    let to_unit =
+        Matrix4::from_scale(inv_full_scale) * Matrix4::from_translation(-frame.origin().to_vec());
+    let from_unit =
+        Matrix4::from_translation(frame.origin().to_vec()) * Matrix4::from_scale(full_scale);
     let unit0 = transformed_solid(solid0, to_unit);
     let unit1 = transformed_solid(solid1, to_unit);
-    let unit_tol = (tol * scale).max(TOLERANCE);
+    let unit_tol = (0.5 * frame.to_local_tol(tol)).max(TOLERANCE);
     let unit_result = match kind {
         BooleanKind::And => and_raw(&unit0, &unit1, unit_tol),
         BooleanKind::Or => or_raw(&unit0, &unit1, unit_tol),
         BooleanKind::Difference => difference_raw(&unit0, &unit1, unit_tol),
     }?;
     let result = transformed_solid(&unit_result, from_unit);
-    snap_solid_edge_endpoints(&result, (extent * TOLERANCE * 4.0).max(tol));
+    snap_solid_edge_endpoints(&result, (full_scale * TOLERANCE * 4.0).max(tol));
     Ok(result)
 }
 

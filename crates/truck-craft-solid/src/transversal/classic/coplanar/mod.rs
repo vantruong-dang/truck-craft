@@ -56,8 +56,8 @@ impl PlaneOf {
         let raw_sin_angle = self.normal.cross(plane.normal).magnitude().min(1.0);
         // Treat round-off-level normal noise as exactly parallel; otherwise
         // the extent term inflates coincident opposite-facing faces above the
-        // strict coplanarity layer.
-        let sin_angle = if raw_sin_angle <= 8.0 * f64::EPSILON {
+        // strict coplanarity layer across chained SE(3)/scale transforms.
+        let sin_angle = if raw_sin_angle <= 64.0 * f64::EPSILON {
             0.0
         } else {
             raw_sin_angle
@@ -79,16 +79,26 @@ pub(super) struct ToleranceLayers {
     pub(super) marching_tol: f64,
 }
 
-pub(super) fn tolerance_layers<C, S>(
+// INVARIANT (WHY): Extending `bounds` with interior-verified trimmed analytic
+// samples prevents a large-radius sphere with a small flat cap (e.g. Ø1 flat
+// on a Ø1000 sphere) from collapsing `coplanar_eps` by 1000x below 1-ULP
+// transform round-trip precision while keeping all-planar cubes bit-identical
+// so `gap = f64::EPSILON` near-misses stay separate shells. Guarded by
+// `stage2g_4a_acid3_acid6_timeouts::large_sphere_high_ratio_cut_3axis_matrix`
+// and `architecture_guards::coplanar_near_misses_do_not_merge_blocks_2557e35a_4772955b_06aa62ec`.
+pub(super) fn tolerance_layers<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell0: &Shell<Point3, C, S>,
     shell1: &Shell<Point3, C, S>,
     marching_tol: f64,
 ) -> ToleranceLayers {
-    let bounds: BoundingBox<Point3> = shell0
+    let mut bounds: BoundingBox<Point3> = shell0
         .vertex_iter()
         .chain(shell1.vertex_iter())
         .map(|vertex| vertex.point())
         .collect();
+    for face in shell0.face_iter().chain(shell1.face_iter()) {
+        super::extend_trimmed_analytic_bounds(face, &mut bounds);
+    }
     let diameter = bounds.diameter();
     let scale = if diameter > 0.0 { diameter } else { 1.0 };
     ToleranceLayers {
@@ -114,16 +124,29 @@ pub(super) fn plane_and_canonical<C, S: TryIntoAnalyticSurfaceKind + Clone>(
     let plane = match kind {
         AnalyticSurfaceKind::Plane(plane) => {
             let normal = plane.normal();
-            let origin = plane.origin();
+            let raw_origin = plane.origin();
             let bounds: BoundingBox<Point3> = face
                 .absolute_boundaries()
                 .iter()
                 .flat_map(|wire| wire.vertex_iter())
                 .map(|vertex| vertex.point())
                 .collect();
-            let (min, max) = match bounds.is_empty() {
-                true => (origin, origin),
-                false => (bounds.min(), bounds.max()),
+            // INVARIANT (WHY): Anchor `PlaneOf::origin` at the face's own
+            // boundary centroid projected onto the supporting plane instead of
+            // a distant inherited carrier origin (e.g. the corner of a 1000x1000
+            // `clip_half_space_z` cuboid 707 units from a Ø1 flat), preventing
+            // 1-ULP normal noise on SE(3) rotated faces from amplifying across
+            // an unrelated lever arm while preserving exact `f64::EPSILON`
+            // separation on near-miss blocks. Guarded by
+            // `stage2g_4a_acid3_acid6_timeouts::large_sphere_high_ratio_cut_3axis_matrix`
+            // and `architecture_guards::coplanar_near_misses_do_not_merge_blocks_2557e35a_4772955b_06aa62ec`.
+            let (origin, min, max) = match bounds.is_empty() {
+                true => (raw_origin, raw_origin, raw_origin),
+                false => {
+                    let center = bounds.center();
+                    let projected = center - normal * (center - raw_origin).dot(normal);
+                    (projected, bounds.min(), bounds.max())
+                }
             };
             Some(PlaneOf {
                 origin,
@@ -154,10 +177,32 @@ pub(super) fn coplanar(a: PlaneOf, b: PlaneOf, tol: f64) -> bool {
     // to ~machine epsilon; a larger scale tolerance belongs only to faces that
     // face the same way and can accumulate arithmetic drift from earlier
     // operations.
+    // INVARIANT (WHY): Axis-aligned planes keep the exact `tol * 8.0e-5`
+    // threshold so `gap = f64::EPSILON` near-miss blocks stay separate shells;
+    // oblique SE(3)-rotated planes incur a Wilkinson `R * R^-1` dot-product
+    // round-off of a few ULPs (~3..8 * f64::EPSILON * coord_scale), so
+    // flooring oblique opposite-facing planes at `16 * f64::EPSILON *
+    // coord_scale` keeps SE(3) coincident interfaces closed while rejecting
+    // real gaps (`>= 1e-12`). Guarded by
+    // `stage2g_4a_acid3_acid6_timeouts::large_sphere_high_ratio_cut_3axis_matrix`
+    // and `architecture_guards::coplanar_near_misses_do_not_merge_blocks_2557e35a_4772955b_06aa62ec`.
     let effective_tol = if a.normal.dot(b.normal) > 0.0 {
         tol
     } else {
-        tol * 8.0e-5
+        let base = tol * 8.0e-5;
+        let axis_aligned =
+            a.normal.x.abs().max(a.normal.y.abs()).max(a.normal.z.abs()) >= 1.0 - 1.0e-12;
+        if axis_aligned {
+            base
+        } else {
+            let coord_scale = a
+                .origin
+                .to_vec()
+                .magnitude()
+                .max(b.origin.to_vec().magnitude())
+                .max(1.0);
+            base.max(16.0 * f64::EPSILON * coord_scale)
+        }
     };
     a.max_distance_to(b) <= effective_tol && b.max_distance_to(a) <= effective_tol
 }

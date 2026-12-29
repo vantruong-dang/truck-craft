@@ -306,8 +306,15 @@ fn audit_edge_surface_conformance(solid: &Solid, extent: f64) -> StdResult<(), A
                 }
                 let mut hint: Option<(f64, f64)> = None;
                 for (sample_index, point) in samples.iter().enumerate() {
+                    // INVARIANT (WHY): Hinted Newton projection on high-aspect
+                    // curved B-spline ribbons can stop at a distant local
+                    // minimum; retry unhinted global projection when the hinted
+                    // residual exceeds `geom_tol` without loosening `geom_tol`.
+                    // Guarded by
+                    // `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
                     let projection = surface
                         .search_nearest_parameter(*point, hint, 32)
+                        .filter(|uv| point.distance(surface.evaluate(uv.0, uv.1)) <= geom_tol)
                         .or_else(|| surface.search_nearest_parameter(*point, None, 128));
                     let Some(uv) = projection else {
                         return Err(edge_surface_failure(
