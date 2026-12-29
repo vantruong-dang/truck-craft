@@ -19,6 +19,10 @@ use crate::post_audit::{
     AuditFailure, AuditPolicy, UnauditedSolid, signed_volume_from_triangulated,
     surface_area_from_triangulated, winding_field_defect_from_triangulated,
 };
+use crate::shelling_rim::{
+    SplitChains, SplitMap, build_planar_rim_faces, build_split_chains, detect_rim_crossing,
+    expand_wire,
+};
 use crate::{ShellError, shelling};
 
 // INVARIANT (WHY): Every offset/thickening result must be sealed with the
@@ -1573,6 +1577,32 @@ fn build_layer_face(
     Ok(built)
 }
 
+fn build_layer_face_with_chains(
+    face: &MFace,
+    target_surface: &ModelSurface,
+    layer: &MappedLayer,
+    face_orientation: bool,
+    split_chains: &SplitChains<ModelCurve>,
+) -> OffsetResult<MFace> {
+    let wires: Vec<MWire> = face
+        .absolute_boundaries()
+        .iter()
+        .map(|wire| {
+            let mapped = mapped_wire(wire, &layer.edges)?;
+            if split_chains.is_empty() {
+                Ok(mapped)
+            } else {
+                Ok(MWire::from(expand_wire(&mapped, split_chains)))
+            }
+        })
+        .collect::<OffsetResult<Vec<_>>>()?;
+    let mut built = Face::new_unchecked(wires, target_surface.clone());
+    if !face_orientation {
+        built.invert();
+    }
+    Ok(built)
+}
+
 /// Input accepted by [`thicken_surface`].
 pub trait ThickenInput {
     /// Returns the faces forming the surface patch to thicken.
@@ -2665,19 +2695,39 @@ fn connector_edge(
     Ok(edge)
 }
 
-fn append_open_face_rims(
+struct OpenRimWire {
+    face_idx: usize,
+    outer_wire: MWire,
+    inner_wire: MWire,
+    selected: Vec<bool>,
+    special: bool,
+    plane_normal: Option<Vector3>,
+}
+
+// INVARIANT (WHY): When an open face's offset inner boundary crosses its outer
+// boundary at a concave reflex edge, naive per-edge skinning overlaps the rim
+// quads and double-counts area; splitting both loops at their planar crossings
+// and keeping only symmetric-difference cells preserves exact rim and foot
+// geometry. Guarded by
+// `stage2g_b2a_shell_concave_step::shell_lblock_concave_step_matrix`.
+fn prepare_open_face_rims(
     faces: &[MFace],
     open_set: &HashMap<FaceId<ModelSurface>, ()>,
     outer_layer: &MappedLayer,
     inner_layer: &MappedLayer,
-    new_faces: &mut Vec<MFace>,
-) -> ShellResult<()> {
+    scale: f64,
+) -> ShellResult<(Vec<OpenRimWire>, SplitChains<ModelCurve>)> {
     let open_open = open_open_edges(faces, open_set);
-    let mut connectors: HashMap<(VertexId<Point3>, VertexId<Point3>), MEdge> = HashMap::default();
-    for face in faces
-        .iter()
-        .filter(|face| open_set.contains_key(&face.id()))
-    {
+    let mut splits: SplitMap<ModelCurve> = Vec::new();
+    let mut specs = Vec::new();
+    for (face_idx, face) in faces.iter().enumerate() {
+        if !open_set.contains_key(&face.id()) {
+            continue;
+        }
+        let plane_normal = match face.surface() {
+            ModelSurface::Plane(plane) => Some(plane.normal()),
+            _ => None,
+        };
         for wire in face.boundaries() {
             let outer_wire =
                 mapped_wire(&wire, &outer_layer.edges).map_err(|_| ShellError::WallTooThick)?;
@@ -2686,65 +2736,195 @@ fn append_open_face_rims(
             if outer_wire.len() != inner_wire.len() {
                 return Err(ShellError::InvalidOpenFaces);
             }
-            let original_edges: Vec<MEdge> = wire.iter().cloned().collect();
-            let selected: Vec<bool> = original_edges
+            let selected: Vec<bool> = wire
                 .iter()
                 .map(|edge| !open_open.get(&edge.id()).copied().unwrap_or(false))
                 .collect();
-            if selected.iter().all(|flag| *flag) {
-                let skin =
-                    builder::try_skin_wires::<ModelCurve, ModelSurface>(&[outer_wire, inner_wire])
-                        .map_err(|_| ShellError::WallTooThick)?;
-                new_faces.extend(skin);
+            let all_selected = selected.iter().all(|flag| *flag);
+            let mut special = false;
+            if all_selected && let Some(normal) = plane_normal {
+                let mut candidate_splits: SplitMap<ModelCurve> = Vec::new();
+                if detect_rim_crossing(
+                    &outer_wire,
+                    &inner_wire,
+                    normal,
+                    scale,
+                    &mut candidate_splits,
+                ) == Some(true)
+                {
+                    let candidate_chains = build_split_chains(candidate_splits, scale)
+                        .map_err(ShellError::InvalidOutput)?;
+                    if build_planar_rim_faces(
+                        &outer_wire,
+                        &inner_wire,
+                        face.surface(),
+                        normal,
+                        face.orientation(),
+                        &candidate_chains,
+                        scale,
+                    )
+                    .is_ok()
+                    {
+                        let _ = detect_rim_crossing(
+                            &outer_wire,
+                            &inner_wire,
+                            normal,
+                            scale,
+                            &mut splits,
+                        );
+                        special = true;
+                    }
+                }
+            }
+            specs.push(OpenRimWire {
+                face_idx,
+                outer_wire,
+                inner_wire,
+                selected,
+                special,
+                plane_normal,
+            });
+        }
+    }
+    let split_chains = build_split_chains(splits, scale).map_err(ShellError::InvalidOutput)?;
+    Ok((specs, split_chains))
+}
+
+fn expanded_selected_edges(
+    wire: &MWire,
+    selected: &[bool],
+    chains: &SplitChains<ModelCurve>,
+) -> Vec<(MEdge, bool)> {
+    wire.iter()
+        .enumerate()
+        .flat_map(|(index, edge)| {
+            let keep = selected.get(index).copied().unwrap_or(false);
+            let pieces: Vec<MEdge> = match chains.get(edge.id()) {
+                Some(chain) if edge.orientation() => chain.clone(),
+                Some(chain) => chain.iter().rev().map(Edge::inverse).collect(),
+                None => vec![edge.clone()],
+            };
+            pieces
+                .into_iter()
+                .map(move |piece| (piece, keep))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn append_open_face_rims(
+    faces: &[MFace],
+    specs: &[OpenRimWire],
+    split_chains: &SplitChains<ModelCurve>,
+    scale: f64,
+    new_faces: &mut Vec<MFace>,
+) -> ShellResult<()> {
+    let mut connectors: HashMap<(VertexId<Point3>, VertexId<Point3>), MEdge> = HashMap::default();
+    for spec in specs {
+        let Some(face) = faces.get(spec.face_idx) else {
+            return Err(ShellError::InvalidOutput("open face missing"));
+        };
+        if spec.special {
+            let Some(normal) = spec.plane_normal else {
+                return Err(ShellError::InvalidOutput("non-planar rim crossing"));
+            };
+            let planar_rims = build_planar_rim_faces(
+                &spec.outer_wire,
+                &spec.inner_wire,
+                face.surface(),
+                normal,
+                face.orientation(),
+                split_chains,
+                scale,
+            );
+            if let Ok(rim_faces) = planar_rims {
+                new_faces.extend(rim_faces);
                 continue;
             }
-            let outer_edges: Vec<MEdge> = outer_wire.iter().cloned().collect();
-            let inner_edges: Vec<MEdge> = inner_wire.iter().cloned().collect();
-            let count = selected.len();
-            let mut visited = vec![false; count];
-            for start in 0..count {
-                if !selected[start] || visited[start] || selected[(start + count - 1) % count] {
-                    continue;
-                }
-                let mut run = Vec::new();
-                let mut current = start;
-                while selected[current] && !visited[current] {
-                    visited[current] = true;
-                    run.push(current);
-                    current = (current + 1) % count;
-                }
-                let Some(&first_idx) = run.first() else {
-                    continue;
-                };
-                let Some(&last_idx) = run.last() else {
-                    continue;
-                };
-                let outer_start = outer_edges[first_idx].front();
-                let outer_end = outer_edges[last_idx].back();
-                let inner_start = inner_edges[first_idx].front();
-                let inner_end = inner_edges[last_idx].back();
-                let mut effective = Vec::new();
-                for &idx in &run {
-                    effective.push(outer_edges[idx].clone());
-                }
-                effective.push(connector_edge(&mut connectors, outer_end, inner_end)?);
-                for &idx in run.iter().rev() {
-                    effective.push(inner_edges[idx].inverse());
-                }
-                effective
-                    .push(connector_edge(&mut connectors, outer_start, inner_start)?.inverse());
-                let effective_wire = MWire::from(effective);
-                let stored_wire = if face.orientation() {
-                    effective_wire
-                } else {
-                    effective_wire.inverse()
-                };
-                let mut rim = Face::new_unchecked(vec![stored_wire], face.surface());
-                if !face.orientation() {
-                    rim.invert();
-                }
-                new_faces.push(rim);
+        }
+        let outer_pairs = expanded_selected_edges(&spec.outer_wire, &spec.selected, split_chains);
+        let inner_pairs = expanded_selected_edges(&spec.inner_wire, &spec.selected, split_chains);
+        if outer_pairs.len() != inner_pairs.len() {
+            return Err(ShellError::InvalidOpenFaces);
+        }
+        let outer_edges: Vec<MEdge> = outer_pairs.iter().map(|(edge, _)| edge.clone()).collect();
+        let inner_edges: Vec<MEdge> = inner_pairs.iter().map(|(edge, _)| edge.clone()).collect();
+        if spec.selected.iter().all(|flag| *flag) {
+            let outer_wire = MWire::from(outer_edges);
+            let inner_wire = MWire::from(inner_edges);
+            let skin =
+                builder::try_skin_wires::<ModelCurve, ModelSurface>(&[outer_wire, inner_wire])
+                    .map_err(|_| ShellError::WallTooThick)?;
+            new_faces.extend(skin);
+            continue;
+        }
+        let selected: Vec<bool> = outer_pairs.iter().map(|(_, keep)| *keep).collect();
+        let count = selected.len();
+        let mut visited = vec![false; count];
+        for start in 0..count {
+            let previous = (start + count.saturating_sub(1)) % count;
+            let flag_at = |index: usize| selected.get(index).is_some_and(|value| value);
+            if !flag_at(start) || visited.get(start).is_some_and(|value| value) || flag_at(previous)
+            {
+                continue;
             }
+            let mut run = Vec::new();
+            let mut current = start;
+            while flag_at(current) && !visited.get(current).is_some_and(|value| value) {
+                if let Some(slot) = visited.get_mut(current) {
+                    *slot = true;
+                }
+                run.push(current);
+                current = (current + 1) % count;
+            }
+            let Some(&first_idx) = run.first() else {
+                continue;
+            };
+            let Some(&last_idx) = run.last() else {
+                continue;
+            };
+            let Some(first_outer) = outer_edges.get(first_idx) else {
+                return Err(ShellError::InvalidOpenFaces);
+            };
+            let Some(last_outer) = outer_edges.get(last_idx) else {
+                return Err(ShellError::InvalidOpenFaces);
+            };
+            let Some(first_inner) = inner_edges.get(first_idx) else {
+                return Err(ShellError::InvalidOpenFaces);
+            };
+            let Some(last_inner) = inner_edges.get(last_idx) else {
+                return Err(ShellError::InvalidOpenFaces);
+            };
+            let outer_start = first_outer.front();
+            let outer_end = last_outer.back();
+            let inner_start = first_inner.front();
+            let inner_end = last_inner.back();
+            let mut effective = Vec::new();
+            for &idx in &run {
+                let Some(edge) = outer_edges.get(idx) else {
+                    return Err(ShellError::InvalidOpenFaces);
+                };
+                effective.push(edge.clone());
+            }
+            effective.push(connector_edge(&mut connectors, outer_end, inner_end)?);
+            for &idx in run.iter().rev() {
+                let Some(edge) = inner_edges.get(idx) else {
+                    return Err(ShellError::InvalidOpenFaces);
+                };
+                effective.push(edge.inverse());
+            }
+            effective.push(connector_edge(&mut connectors, outer_start, inner_start)?.inverse());
+            let effective_wire = MWire::from(effective);
+            let stored_wire = if face.orientation() {
+                effective_wire
+            } else {
+                effective_wire.inverse()
+            };
+            let mut rim = Face::new_unchecked(vec![stored_wire], face.surface());
+            if !face.orientation() {
+                rim.invert();
+            }
+            new_faces.push(rim);
         }
     }
     Ok(())
@@ -3201,6 +3381,8 @@ fn shell_solid_offset_impl(
         })?;
         return Ok(result);
     }
+    let (rim_specs, split_chains) =
+        prepare_open_face_rims(&faces, &open_set, &outer_layer, &inner_layer, scale)?;
     let mut new_faces: Vec<MFace> = Vec::new();
     // External shell faces keep the original face orientation.
     for (face_idx, face) in faces.iter().enumerate() {
@@ -3212,8 +3394,14 @@ fn shell_solid_offset_impl(
             .and_then(|surface| surface.as_ref())
             .ok_or(ShellError::WallTooThick)?;
         new_faces.push(
-            build_layer_face(face, surface, &outer_layer, face.orientation())
-                .map_err(|_| ShellError::WallTooThick)?,
+            build_layer_face_with_chains(
+                face,
+                surface,
+                &outer_layer,
+                face.orientation(),
+                &split_chains,
+            )
+            .map_err(|_| ShellError::WallTooThick)?,
         );
     }
     // Cavity faces are the inner layer with reversed orientation.
@@ -3226,18 +3414,18 @@ fn shell_solid_offset_impl(
             .and_then(|surface| surface.as_ref())
             .ok_or(ShellError::WallTooThick)?;
         new_faces.push(
-            build_layer_face(face, surface, &inner_layer, !face.orientation())
-                .map_err(|_| ShellError::WallTooThick)?,
+            build_layer_face_with_chains(
+                face,
+                surface,
+                &inner_layer,
+                !face.orientation(),
+                &split_chains,
+            )
+            .map_err(|_| ShellError::WallTooThick)?,
         );
     }
     // Rim strips on removed faces span the outer and inner boundary loops.
-    append_open_face_rims(
-        &faces,
-        &open_set,
-        &outer_layer,
-        &inner_layer,
-        &mut new_faces,
-    )?;
+    append_open_face_rims(&faces, &rim_specs, &split_chains, scale, &mut new_faces)?;
     if new_faces.is_empty() {
         return Err(ShellError::WallTooThick);
     }
