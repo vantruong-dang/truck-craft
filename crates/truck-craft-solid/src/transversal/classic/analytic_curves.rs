@@ -10,6 +10,7 @@
 
 use truck_craft_geometry::analytic_ssi::AnalyticIntersection;
 use truck_craft_geometry::analytic_ssi::CanonicalSurface;
+use truck_craft_geometry::analytic_ssi::Cylinder;
 use truck_craft_geometry::analytic_ssi::IntersectionBranch;
 use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
@@ -24,7 +25,19 @@ pub(super) struct ClippedCurve<S> {
 }
 
 const BOUNDARY_CHORD_TOLERANCE: f64 = 2.0e-5;
+const EDGE_NEAREST_COARSE_SAMPLES: usize = 16;
+const TRANSVERSE_BOUNDARY_CROSSING_SINE_FLOOR: f64 = 1.0e-2;
+const SINGULAR_SURFACE_TOLERANCE_FACTOR: f64 = 2.0;
 const OPEN_LINE_SAMPLES: usize = 256;
+const LINE_SEED_PROXIMITY_FACTOR: f64 = 1.0e-3;
+const ENDPOINT_OUT_OF_TRIM_WEIGHT: f64 = 2.0;
+const CROSS_SEAM_BISECTION_STEPS: usize = 40;
+const STRICT_TRIM_UV_TOL: f64 = 1.0e-9;
+const SHORT_BRIDGE_MIN_LENGTH_FACTOR: f64 = 2.0;
+const SHORT_BRIDGE_AUDIT_LENGTH_FACTOR: f64 = 100.0;
+const MIDPOINT_WORLD_VIOLATION_FACTOR: f64 = 2.0;
+const GENERAL_MIDPOINT_WORLD_VIOLATION_FACTOR: f64 = 10.0;
+const VERTEX_WORLD_VIOLATION_FACTOR: f64 = 4.0;
 
 fn wrapping_period(
     polygon: &[Point2],
@@ -648,12 +661,37 @@ where
                     }
                     points
                 });
+                // INVARIANT (WHY): Verify that `parameter_boundary_2d` agrees
+                // with `surface.evaluate` at the edge endpoints and midpoint
+                // before trusting it in `FaceTrim`. Trimmed rational quadratic
+                // extrusion arcs can return linear-angle parameters (`theta/pi`)
+                // instead of the carrier's rational B-spline `u`, skewing the
+                // UV trim polygon by >0.3 units and detaching cylinder-cylinder
+                // cross-bore intersections (`acid-4`). Guarded by
+                // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+                let exact_verify_tol = chord_tol.max(TOLERANCE * 10.0);
                 let exact = allow_exact_boundaries
                     .then(|| {
-                        edge.with_curve(|curve| curve.parameter_boundary_2d(surface, chord_tol))
+                        edge.with_curve(|curve| {
+                            let uv_pts = curve.parameter_boundary_2d(surface, chord_tol)?;
+                            if uv_pts.len() < 2 {
+                                return None;
+                            }
+                            let (t0, t1) = curve.range_tuple();
+                            let first_uv = uv_pts[0];
+                            let last_uv = uv_pts[uv_pts.len() - 1];
+                            let front_ok = surface
+                                .evaluate(first_uv.x, first_uv.y)
+                                .distance(curve.evaluate(t0))
+                                <= exact_verify_tol;
+                            let back_ok = surface
+                                .evaluate(last_uv.x, last_uv.y)
+                                .distance(curve.evaluate(t1))
+                                <= exact_verify_tol;
+                            (front_ok && back_ok).then_some(uv_pts)
+                        })
                     })
-                    .flatten()
-                    .filter(|points| points.len() >= 2);
+                    .flatten();
                 if let Some(mut exact) = exact {
                     if !edge.orientation() {
                         exact.reverse();
@@ -1022,6 +1060,7 @@ fn branch_samples(
     branch: &IntersectionBranch,
     trim0: &FaceTrim,
     trim1: &FaceTrim,
+    extra_seed_points: &[Point3],
 ) -> Option<(Vec<Point3>, bool)> {
     if branch.closed {
         return Some((branch.points.clone(), true));
@@ -1050,11 +1089,48 @@ fn branch_samples(
     }
     let (a, b) =
         clip_segment_to_bounds(p0, p1, min, max, 1.0e-7 * (1.0 + max.to_vec().magnitude()))?;
-    let mut points = Vec::with_capacity(OPEN_LINE_SAMPLES);
-    for index in 0..=OPEN_LINE_SAMPLES {
-        let t = index as f64 / OPEN_LINE_SAMPLES as f64;
-        points.push(a + (b - a) * t);
+    let ab = b - a;
+    let ab_len2 = ab.magnitude2();
+    let mut ts: Vec<f64> = (0..=OPEN_LINE_SAMPLES)
+        .map(|index| index as f64 / OPEN_LINE_SAMPLES as f64)
+        .collect();
+    // INVARIANT (WHY): When a straight intersection line (e.g. parallel
+    // cylinder-cylinder or plane-cylinder) crosses a narrow trim sliver
+    // bounded by existing face vertices narrower than `1 / OPEN_LINE_SAMPLES`
+    // (such as the `2e-5` quadruple-bore sliver in `acid-4`), projecting near-
+    // line face vertices onto `a..b` and sampling their midpoints guarantees
+    // at least one sample lands inside the sliver. Guarded by
+    // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+    if ab_len2 > TOLERANCE * TOLERANCE && !extra_seed_points.is_empty() {
+        let near_tol = (trim0.bounds.diameter().max(trim1.bounds.diameter())
+            * LINE_SEED_PROXIMITY_FACTOR)
+            .max(TOLERANCE * 100.0);
+        let mut vertex_ts: Vec<f64> = Vec::new();
+        for &pt in extra_seed_points {
+            let t = (pt - a).dot(ab) / ab_len2;
+            if (0.0..=1.0).contains(&t) {
+                let proj = a + ab * t;
+                if proj.distance(pt) <= near_tol {
+                    vertex_ts.push(t);
+                }
+            }
+        }
+        if !vertex_ts.is_empty() {
+            vertex_ts.sort_by(f64::total_cmp);
+            let step = (TOLERANCE * 2.0 / ab_len2.sqrt()).min(1.0e-4);
+            for &vt in &vertex_ts {
+                ts.push((vt - step).clamp(0.0, 1.0));
+                ts.push(vt);
+                ts.push((vt + step).clamp(0.0, 1.0));
+            }
+            for pair in vertex_ts.windows(2) {
+                ts.push(0.5 * (pair[0] + pair[1]));
+            }
+            ts.sort_by(f64::total_cmp);
+            ts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-12);
+        }
     }
+    let points = ts.into_iter().map(|t| a + ab * t).collect();
     Some((points, false))
 }
 
@@ -1229,13 +1305,14 @@ fn clip_branch<S>(
     surface0: &S,
     surface1: &S,
     open_surface_tol: f64,
+    extra_seed_points: &[Point3],
 ) -> Vec<Vec<Point3>>
 where
     S: ParametricSurface3D<Point = Point3>
         + SearchParameter<SurfaceParameter, Point = Point3>
         + SearchNearestParameter<SurfaceParameter, Point = Point3>,
 {
-    let Some((points, closed)) = branch_samples(branch, trim0, trim1) else {
+    let Some((points, closed)) = branch_samples(branch, trim0, trim1, extra_seed_points) else {
         return Vec::new();
     };
     if points.len() < 2 {
@@ -1255,17 +1332,18 @@ where
         }
         _ => (None, None),
     };
-    let inside = points
+    let inside_pair: Vec<(bool, bool)> = points
         .iter()
         .enumerate()
         .map(|(idx, &point)| {
             let known0 = uv0_slice.map(|s| s[idx]);
             let known1 = uv1_slice.map(|s| s[idx]);
-            inside_trim_with_uv(trim0, surface0, point, known0, &mut hint00, surface_tol)
-                && inside_trim_with_uv(trim1, surface1, point, known1, &mut hint01, surface_tol)
+            let in0 = inside_trim_with_uv(trim0, surface0, point, known0, &mut hint00, surface_tol);
+            let in1 = inside_trim_with_uv(trim1, surface1, point, known1, &mut hint01, surface_tol);
+            (in0, in1)
         })
-        .collect::<Vec<_>>();
-    let all_inside = inside.iter().all(|flag| *flag);
+        .collect();
+    let all_inside = inside_pair.iter().all(|&(in0, in1)| in0 && in1);
     if all_inside {
         if closed {
             let mut loop_points = points;
@@ -1275,7 +1353,7 @@ where
         return vec![points];
     }
     if closed {
-        let Some(start) = inside.iter().position(|flag| !*flag) else {
+        let Some(start) = inside_pair.iter().position(|&(in0, in1)| !(in0 && in1)) else {
             return Vec::new();
         };
         let n = points.len();
@@ -1284,7 +1362,7 @@ where
         for step in 0..=n {
             let index = (start + step) % n;
             ordered_points.push(points[index]);
-            ordered_inside.push(inside[index]);
+            ordered_inside.push(inside_pair[index]);
         }
         return clip_open_sequence(
             &ordered_points,
@@ -1300,7 +1378,7 @@ where
     }
     clip_open_sequence(
         &points,
-        &inside,
+        &inside_pair,
         trim0,
         trim1,
         surface0,
@@ -1311,10 +1389,133 @@ where
     )
 }
 
+/// Checks whether a point lies strictly inside `trim` (with tight UV tolerance)
+/// after projecting onto `surface`.
+fn strict_inside_trim<S>(
+    trim: &FaceTrim,
+    surface: &S,
+    point: Point3,
+    hint: &mut Option<(f64, f64)>,
+) -> bool
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    if trim.full {
+        return true;
+    }
+    let Some(parameter) =
+        point_parameter_fast(surface, trim.fast.as_ref(), point, *hint, TOLERANCE * 100.0)
+    else {
+        return false;
+    };
+    *hint = Some((parameter.x, parameter.y));
+    if surface.evaluate(parameter.x, parameter.y).distance(point)
+        > TOLERANCE * MIDPOINT_WORLD_VIOLATION_FACTOR
+    {
+        return false;
+    }
+    let tight = Point2::new(STRICT_TRIM_UV_TOL, STRICT_TRIM_UV_TOL);
+    let inside = point_in_polygon(
+        &trim.loops,
+        &trim.loop_bounds,
+        parameter,
+        tight,
+        trim.period_u,
+        trim.period_v,
+    );
+    if trim.complement { !inside } else { inside }
+}
+
+/// Recovers a short intersection run spanning `[t_enter, t_exit]` inside a
+/// single branch segment `[p0, p1]` when `trim0` and `trim1` transition in
+/// opposite directions across the segment (for example two cylinder seams
+/// offset by `1e-5` whose overlap band is narrower than the branch sample
+/// spacing).
+#[allow(clippy::too_many_arguments)]
+fn recover_cross_seam_overlap<S>(
+    p0: Point3,
+    p1: Point3,
+    in0_start: bool,
+    in1_start: bool,
+    trim0: &FaceTrim,
+    trim1: &FaceTrim,
+    surface0: &S,
+    surface1: &S,
+    hint00: &mut Option<(f64, f64)>,
+    hint01: &mut Option<(f64, f64)>,
+) -> Option<Vec<Point3>>
+where
+    S: ParametricSurface3D<Point = Point3>
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let eval_on_curve =
+        |t: f64, h0: &mut Option<(f64, f64)>, h1: &mut Option<(f64, f64)>| -> Point3 {
+            let seed = p0 + (p1 - p0) * t;
+            project_to_surface_intersection(
+                seed,
+                trim0,
+                trim1,
+                surface0,
+                surface1,
+                h0,
+                h1,
+                TOLERANCE * 10.0,
+            )
+        };
+    let bisect_transition = |use_trim0: bool,
+                             start_val: bool,
+                             h0: &mut Option<(f64, f64)>,
+                             h1: &mut Option<(f64, f64)>|
+     -> f64 {
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        for _ in 0..CROSS_SEAM_BISECTION_STEPS {
+            let mid = 0.5 * (lo + hi);
+            let pt = eval_on_curve(mid, h0, h1);
+            let flag = if use_trim0 {
+                strict_inside_trim(trim0, surface0, pt, h0)
+            } else {
+                strict_inside_trim(trim1, surface1, pt, h1)
+            };
+            if flag == start_val {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let t0 = bisect_transition(true, in0_start, hint00, hint01);
+    let t1 = bisect_transition(false, in1_start, hint00, hint01);
+    let (t_enter, t_exit) = if !in0_start && in1_start {
+        (t0, t1)
+    } else {
+        (t1, t0)
+    };
+    if t_exit <= t_enter {
+        return None;
+    }
+    let start_pt = eval_on_curve(t_enter, hint00, hint01);
+    let end_pt = eval_on_curve(t_exit, hint00, hint01);
+    if start_pt.distance(end_pt) <= TOLERANCE {
+        return None;
+    }
+    let mid_pt = eval_on_curve(0.5 * (t_enter + t_exit), hint00, hint01);
+    if !strict_inside_trim(trim0, surface0, mid_pt, hint00)
+        || !strict_inside_trim(trim1, surface1, mid_pt, hint01)
+    {
+        return None;
+    }
+    Some(vec![start_pt, mid_pt, end_pt])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clip_open_sequence<S>(
     points: &[Point3],
-    inside: &[bool],
+    inside_pair: &[(bool, bool)],
     trim0: &FaceTrim,
     trim1: &FaceTrim,
     surface0: &S,
@@ -1330,11 +1531,17 @@ where
 {
     let mut runs = Vec::new();
     let mut current: Option<Vec<Point3>> = None;
-    if inside.first().copied().unwrap_or(false) {
+    if inside_pair
+        .first()
+        .copied()
+        .is_some_and(|(in0, in1)| in0 && in1)
+    {
         current = Some(vec![points[0]]);
     }
     for index in 0..points.len().saturating_sub(1) {
-        let (a, b) = (inside[index], inside[index + 1]);
+        let (in0_a, in1_a) = inside_pair[index];
+        let (in0_b, in1_b) = inside_pair[index + 1];
+        let (a, b) = (in0_a && in1_a, in0_b && in1_b);
         match (a, b) {
             (true, true) => {
                 if let Some(run) = &mut current {
@@ -1374,7 +1581,33 @@ where
                 );
                 current = Some(vec![start, points[index + 1]]);
             }
-            (false, false) => {}
+            (false, false) => {
+                // INVARIANT (WHY): When `trim0` and `trim1` flip in opposite
+                // directions across one coarse branch segment (e.g. cylinder
+                // seams offset by `1e-5` in `acid-4`), a real overlap bridge
+                // narrower than the sample spacing can sit strictly inside the
+                // segment; bisecting both trim transitions recovers the bridge
+                // while rejecting disjoint faces. Guarded by
+                // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+                if in0_a != in0_b
+                    && in1_a != in1_b
+                    && in0_a != in1_a
+                    && let Some(bridge) = recover_cross_seam_overlap(
+                        points[index],
+                        points[index + 1],
+                        in0_a,
+                        in1_a,
+                        trim0,
+                        trim1,
+                        surface0,
+                        surface1,
+                        &mut *hint00,
+                        &mut *hint01,
+                    )
+                {
+                    runs.push(bridge);
+                }
+            }
         }
     }
     if let Some(run) = current
@@ -1483,6 +1716,8 @@ where
             .unwrap_or(best_prox.1)
             .clamp(t_lo, t_hi);
         let fd_step = ((t_hi - t_lo) * 1.0e-7).max(1.0e-9);
+        let mut neg_bracket: Option<(f64, f64, Point3)> = None;
+        let mut pos_bracket: Option<(f64, f64, Point3)> = None;
         for _ in 0..32 {
             let q = curve.evaluate(t);
             let parameter2 = if let Some(map) = other_fast {
@@ -1501,6 +1736,20 @@ where
             };
             let projected = other_surface.evaluate(parameter2.x, parameter2.y);
             let normal = other_surface.normal(parameter2.x, parameter2.y);
+            let signed_error = (projected - q).dot(normal);
+            if signed_error < 0.0
+                && neg_bracket.is_none_or(|(tn, _, _)| {
+                    pos_bracket.is_none_or(|(tp, _, _)| (t - tp).abs() < (tn - tp).abs())
+                })
+            {
+                neg_bracket = Some((t, signed_error, q));
+            } else if signed_error > 0.0
+                && pos_bracket.is_none_or(|(tp, _, _)| {
+                    neg_bracket.is_none_or(|(tn, _, _)| (t - tn).abs() < (tp - tn).abs())
+                })
+            {
+                pos_bracket = Some((t, signed_error, q));
+            }
             let raw_tangent = curve.derivative(t);
             let tangent = if raw_tangent.x.is_finite()
                 && raw_tangent.y.is_finite()
@@ -1523,34 +1772,109 @@ where
             if !denominator.is_finite() || denominator.abs() <= 1.0e-14 {
                 break;
             }
-            let delta = (projected - q).dot(normal) / denominator;
+            let delta = signed_error / denominator;
             if !delta.is_finite() {
                 break;
             }
-            let next = (t + delta).clamp(t_lo, t_hi);
+            let mut next = (t + delta).clamp(t_lo, t_hi);
+            // INVARIANT (WHY): When Newton oscillates across a sign change
+            // (for example an endpoint-snap discontinuity of `SurfaceCurve`
+            // within `TOLERANCE` of `t_lo`/`t_hi` in `acid-4`), bisect the
+            // opposite-sign bracket so convergence is guaranteed without a
+            // 2-cycle. Guarded by
+            // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+            if let (Some((tn, _, _)), Some((tp, _, _))) = (neg_bracket, pos_bracket) {
+                let (b_lo, b_hi) = if tn < tp { (tn, tp) } else { (tp, tn) };
+                if next <= b_lo || next >= b_hi {
+                    next = 0.5 * (b_lo + b_hi);
+                }
+            }
             if (next - t).abs() <= 1.0e-13 {
                 t = next;
                 break;
             }
             t = next;
         }
-        let q = curve.evaluate(t);
-        let parameter = if let Some(map) = other_fast {
-            match fast_nearest_parameter(map, q, None).or_else(|| {
+        let mut q = curve.evaluate(t);
+        let other_dist = |cand: Point3| -> Option<f64> {
+            let parameter = if let Some(map) = other_fast {
+                fast_nearest_parameter(map, cand, None).or_else(|| {
+                    other_surface
+                        .search_nearest_parameter(cand, None, 100)
+                        .map(Into::into)
+                })?
+            } else {
                 other_surface
-                    .search_nearest_parameter(q, None, 100)
-                    .map(Into::into)
-            }) {
-                Some(parameter) => parameter,
-                None => continue,
-            }
-        } else {
-            let Some(parameter) = other_surface.search_nearest_parameter(q, None, 100) else {
-                continue;
+                    .search_nearest_parameter(cand, None, 100)?
+                    .into()
             };
-            parameter.into()
+            Some(
+                other_surface
+                    .evaluate(parameter.x, parameter.y)
+                    .distance(cand),
+            )
         };
-        if other_surface.evaluate(parameter.x, parameter.y).distance(q) > TOLERANCE {
+        let Some(mut surface_dist) = other_dist(q) else {
+            continue;
+        };
+        // INVARIANT (WHY): A `SurfaceCurve` edge can snap `evaluate(t)` to its
+        // endpoint for `|t - t_end| <= TOLERANCE`, creating a step jump across
+        // `other_surface` where no `t` satisfies `dist <= TOLERANCE` even
+        // though the curve genuinely crosses `other_surface` right beside the
+        // endpoint vertex (`acid-4` quadruple bore intersection). When a
+        // converged opposite-sign bracket straddles that endpoint jump,
+        // linearly interpolate along the jump chord `qn -> qp` and project onto
+        // `other_surface` along that chord so the crossing lies within
+        // `TOLERANCE` of BOTH carrier surfaces (passing strict
+        // `Face::is_geometric_consistent`). Guarded by
+        // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+        if surface_dist > TOLERANCE
+            && let (Some((tn, err_n, qn)), Some((tp, err_p, qp))) = (neg_bracket, pos_bracket)
+            && (tp - tn).abs() <= TOLERANCE * 2.0
+            && (err_p - err_n).abs() > 1.0e-18
+        {
+            let chord = qp - qn;
+            let chord_len = chord.magnitude();
+            if chord_len > 1.0e-15 {
+                let chord_dir = chord / chord_len;
+                let alpha = (-err_n / (err_p - err_n)).clamp(0.0, 1.0);
+                let mut cand = qn + chord * alpha;
+                for _ in 0..4 {
+                    let param = if let Some(map) = other_fast {
+                        fast_nearest_parameter(map, cand, None).or_else(|| {
+                            other_surface
+                                .search_nearest_parameter(cand, None, 100)
+                                .map(Into::into)
+                        })
+                    } else {
+                        other_surface
+                            .search_nearest_parameter(cand, None, 100)
+                            .map(Into::into)
+                    };
+                    let Some(param) = param else {
+                        break;
+                    };
+                    let proj = other_surface.evaluate(param.x, param.y);
+                    let nrm = other_surface.normal(param.x, param.y);
+                    let denom = chord_dir.dot(nrm);
+                    if !denom.is_finite() || denom.abs() <= 1.0e-12 {
+                        break;
+                    }
+                    let step = (proj - cand).dot(nrm) / denom;
+                    if !step.is_finite() {
+                        break;
+                    }
+                    cand += chord_dir * step;
+                }
+                if let Some(cand_dist) = other_dist(cand)
+                    && cand_dist <= TOLERANCE
+                {
+                    q = cand;
+                    surface_dist = cand_dist;
+                }
+            }
+        }
+        if surface_dist > TOLERANCE {
             continue;
         }
         let distance = q.distance(point);
@@ -1624,7 +1948,22 @@ where
     else {
         return f64::INFINITY;
     };
-    let tight = Point2::new(1.0e-9, 1.0e-9);
+    // INVARIANT (WHY): On bounded partial surfaces (such as half-cylinder
+    // `ExtrudedCurve` faces in `acid-4`), `search_nearest_parameter` clamps
+    // exterior points to the domain edge `u = 0` or `u = 1` where
+    // `point_in_polygon` reports `inside == true`. Include the 3D residual
+    // `surface_dist` so points past a bounded domain seam are never reported as
+    // zero-violation interior points. Guarded by
+    // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+    let surface_dist = surface.evaluate(parameter.x, parameter.y).distance(point);
+    let world_tol =
+        (BOUNDARY_CHORD_TOLERANCE * trim.bounds.diameter().max(1.0e-6)).max(TOLERANCE) * 4.0;
+    let clamped_violation = if surface_dist > TOLERANCE {
+        surface_dist / world_tol
+    } else {
+        0.0
+    };
+    let tight = Point2::new(STRICT_TRIM_UV_TOL, STRICT_TRIM_UV_TOL);
     let inside = point_in_polygon(
         &trim.loops,
         &trim.loop_bounds,
@@ -1635,7 +1974,7 @@ where
     );
     let inside = if trim.complement { !inside } else { inside };
     if inside {
-        return 0.0;
+        return clamped_violation;
     }
     trim.loops
         .iter()
@@ -1656,6 +1995,7 @@ where
             })
         })
         .fold(f64::INFINITY, f64::min)
+        .max(clamped_violation)
 }
 
 /// World-space distance from `point` to the nearest trim boundary segment when
@@ -1674,7 +2014,13 @@ where
     else {
         return f64::INFINITY;
     };
-    let tight = Point2::new(1.0e-9, 1.0e-9);
+    let surface_dist = surface.evaluate(parameter.x, parameter.y).distance(point);
+    let clamped_world = if surface_dist > TOLERANCE {
+        surface_dist
+    } else {
+        0.0
+    };
+    let tight = Point2::new(STRICT_TRIM_UV_TOL, STRICT_TRIM_UV_TOL);
     let inside = point_in_polygon(
         &trim.loops,
         &trim.loop_bounds,
@@ -1685,7 +2031,7 @@ where
     );
     let inside = if trim.complement { !inside } else { inside };
     if inside {
-        return 0.0;
+        return clamped_world;
     }
     trim.loops
         .iter()
@@ -1710,6 +2056,7 @@ where
         })
         .filter(|distance| distance.is_finite())
         .fold(f64::INFINITY, f64::min)
+        .max(clamped_world)
 }
 
 #[derive(Clone, Copy)]
@@ -1787,9 +2134,15 @@ where
             0.0
         };
         let distance = candidate.distance(point);
+        // INVARIANT (WHY): Weight out-of-trim world violation by
+        // `ENDPOINT_OUT_OF_TRIM_WEIGHT = 2.0` so, by the triangle inequality,
+        // snapping `w` units outside one face onto a nearby offset seam (e.g.
+        // `1e-5` Z-offset in `acid-4`) can never beat the exact in-trim
+        // boundary crossing while distant interior seams still lose. Guarded
+        // by `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
         let key = EndpointCandidateRank {
             excess: (violation0 - 1.0).max(0.0) + (violation1 - 1.0).max(0.0),
-            correction: distance + world0 + world1,
+            correction: distance + ENDPOINT_OUT_OF_TRIM_WEIGHT * (world0 + world1),
             violation_sum: violation0 + violation1,
             distance,
         };
@@ -2444,10 +2797,16 @@ where
         };
         surface.evaluate(parameter.x, parameter.y).distance(vertex) <= TOLERANCE * 4.0
             && trim_violation(surface, trim, vertex) <= 4.0
+            && trim_boundary_world_violation(surface, trim, vertex)
+                <= TOLERANCE * VERTEX_WORLD_VIOLATION_FACTOR
     };
     let mut snap_vertices: Vec<Point3> = Vec::new();
     let face0_vertices: Vec<Point3> = face0.vertex_iter().map(|vertex| vertex.point()).collect();
     let face1_vertices: Vec<Point3> = face1.vertex_iter().map(|vertex| vertex.point()).collect();
+    let mut all_face_vertices: Vec<Point3> =
+        Vec::with_capacity(face0_vertices.len() + face1_vertices.len());
+    all_face_vertices.extend_from_slice(&face0_vertices);
+    all_face_vertices.extend_from_slice(&face1_vertices);
     for vertex in face0_vertices
         .into_iter()
         .filter(|vertex| on_other_surface(surface1, trim1, *vertex))
@@ -2484,12 +2843,13 @@ where
                 surface0,
                 surface1,
                 open_surface_tol,
+                &all_face_vertices,
             ) {
                 if run.len() < 2 {
                     continue;
                 }
                 let run_length: f64 = run.windows(2).map(|pair| pair[0].distance(pair[1])).sum();
-                if run_length <= TOLERANCE * 100.0 {
+                if run_length <= TOLERANCE * SHORT_BRIDGE_MIN_LENGTH_FACTOR {
                     continue;
                 }
                 let closed_run = run.len() > 2 && run[0].distance(*run.last().unwrap()) <= 1.0e-9;
@@ -2551,17 +2911,59 @@ where
                         run = cleaned;
                     }
                 }
-                // INVARIANT (WHY): Test candidate intersection runs directly
-                // against actual face edges instead of coarse trim polygons so
-                // curved seam/boundary contacts are not misclassified as
-                // interior cuts or dropped. Guarded by
-                // `stage2f_1b_boolean_seam::root_a_acid1_acid11_revolve_ring_seam_notch`.
-                let all_on_boundary = |face: &Face<Point3, C, S>, trim: &FaceTrim| {
-                    if trim.full {
-                        return false;
+                if !closed_run {
+                    // INVARIANT (WHY): When two face trims are disjoint across
+                    // a `1e-5` offset smaller than `trim.param_tol`, coarse
+                    // clipping can emit a phantom run whose endpoints snap to
+                    // opposite seams while its midpoint lies outside at least
+                    // one face. Reject short runs whose projected midpoint
+                    // violates either face trim in world space, while keeping
+                    // genuine micro-bridge runs whose midpoint lies inside
+                    // both faces. Guarded by
+                    // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+                    let mid_probe = if run.len() > 2 {
+                        run[run.len() / 2]
+                    } else {
+                        let raw_mid = run[0].midpoint(run[1]);
+                        let mut hint0 = None;
+                        let mut hint1 = None;
+                        project_to_surface_intersection(
+                            raw_mid,
+                            trim0,
+                            trim1,
+                            surface0,
+                            surface1,
+                            &mut hint0,
+                            &mut hint1,
+                            TOLERANCE * 10.0,
+                        )
+                    };
+                    let max_mid_world_violation =
+                        trim_boundary_world_violation(surface0, trim0, mid_probe)
+                            .max(trim_boundary_world_violation(surface1, trim1, mid_probe));
+                    let final_length: f64 =
+                        run.windows(2).map(|pair| pair[0].distance(pair[1])).sum();
+                    let short_violation = max_mid_world_violation
+                        > TOLERANCE * MIDPOINT_WORLD_VIOLATION_FACTOR
+                        && (final_length <= TOLERANCE * SHORT_BRIDGE_AUDIT_LENGTH_FACTOR
+                            || run.len() == 2);
+                    let exterior_grazing_violation = max_mid_world_violation
+                        > TOLERANCE * GENERAL_MIDPOINT_WORLD_VIOLATION_FACTOR;
+                    if short_violation || exterior_grazing_violation {
+                        continue;
                     }
-                    let exact_tol = TOLERANCE * 2.0;
-                    let on_face_edges = |point: Point3, tol: f64| -> bool {
+                }
+                // INVARIANT (WHY): Test candidate intersection runs directly
+                // against actual face edges instead of coarse trim polygons,
+                // seeding `search_nearest_parameter` with a coarse uniform
+                // bracket when unseeded search fails on long meridian edges
+                // (`acid-8`), so curved seam/boundary contacts are never
+                // misclassified as interior cuts. Guarded by
+                // `stage2f_1b_boolean_seam::root_a_acid1_acid11_revolve_ring_seam_notch`
+                // and `stage3a_boolean_deep_cuts::radial_hole_drum_then_secondary_cut`.
+                let exact_tol = TOLERANCE * 2.0;
+                let on_face_edges =
+                    |face: &Face<Point3, C, S>, trim: &FaceTrim, point: Point3, tol: f64| -> bool {
                         face.edge_iter().enumerate().any(|(edge_index, edge)| {
                             if let Some((min, max)) = trim.edge_bounds.get(edge_index)
                                 && (point.x < min.x - tol
@@ -2574,13 +2976,53 @@ where
                                 return false;
                             }
                             edge.with_curve(|curve| {
-                                curve
+                                if curve
                                     .search_nearest_parameter(point, None, 32)
+                                    .is_some_and(|t| curve.evaluate(t).distance(point) <= tol)
+                                {
+                                    return true;
+                                }
+                                let (t0, t1) = curve.range_tuple();
+                                let mut prev_pt = curve.evaluate(t0);
+                                let mut prev_t = t0;
+                                let mut best = (prev_pt.distance(point), t0);
+                                for step in 1..=EDGE_NEAREST_COARSE_SAMPLES {
+                                    let t = t0
+                                        + (t1 - t0) * step as f64
+                                            / EDGE_NEAREST_COARSE_SAMPLES as f64;
+                                    let pt = curve.evaluate(t);
+                                    let seg = pt - prev_pt;
+                                    let len2 = seg.magnitude2();
+                                    let ratio = if len2 > 0.0 {
+                                        ((point - prev_pt).dot(seg) / len2).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let t_proj = prev_t + (t - prev_t) * ratio;
+                                    let dist = (prev_pt + seg * ratio).distance(point);
+                                    if dist < best.0 {
+                                        best = (dist, t_proj);
+                                    }
+                                    prev_pt = pt;
+                                    prev_t = t;
+                                }
+                                if curve.evaluate(best.1).distance(point) <= tol {
+                                    return true;
+                                }
+                                curve
+                                    .search_nearest_parameter(point, Some(best.1), 32)
                                     .is_some_and(|t| curve.evaluate(t).distance(point) <= tol)
                             })
                         })
                     };
-                    if !run.iter().all(|&point| on_face_edges(point, exact_tol)) {
+                let all_on_boundary = |face: &Face<Point3, C, S>, trim: &FaceTrim| {
+                    if trim.full {
+                        return false;
+                    }
+                    if !run
+                        .iter()
+                        .all(|&point| on_face_edges(face, trim, point, exact_tol))
+                    {
                         return false;
                     }
                     let curved = run.len() > 2;
@@ -2591,13 +3033,121 @@ where
                         } else {
                             exact_tol
                         };
-                        on_face_edges(mid, mid_tol)
+                        on_face_edges(face, trim, mid, mid_tol)
                     })
                 };
                 let on_b0 = all_on_boundary(face0, trim0);
                 let on_b1 = all_on_boundary(face1, trim1);
                 if on_b0 && on_b1 {
                     continue;
+                }
+                // INVARIANT (WHY): An open run lying entirely on one face's
+                // boundary (`on_b0 ^ on_b1`) is a genuine 1D edge-in-face cut
+                // only if both endpoints terminate at a vertex of that boundary
+                // face, on the opposing face's boundary, or at a transversal
+                // crossing of a boundary edge with the opposing surface (such
+                // as the `2e-5` quadruple-bore bridge in `acid-4`); an endpoint
+                // strictly inside both the boundary edge and the opposing face
+                // where the edge is tangent to the opposing surface proves the
+                // curve only grazed the edge from the face's exterior (0D
+                // contact, e.g. `acid-8` radial hole tangent to a meridian
+                // seam) and must be discarded. Guarded by
+                // `stage3a_boolean_deep_cuts::radial_hole_drum_then_secondary_cut`
+                // and `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+                if !closed_run && (on_b0 != on_b1) {
+                    let (b_face, b_trim, o_face, o_trim, o_surface) = if on_b0 {
+                        (face0, trim0, face1, trim1, surface1)
+                    } else {
+                        (face1, trim1, face0, trim0, surface0)
+                    };
+                    let is_transverse_edge_crossing = |pt: Point3| -> bool {
+                        let Some(o_param) = point_parameter_fast(
+                            o_surface,
+                            o_trim.fast.as_ref(),
+                            pt,
+                            None,
+                            TOLERANCE * 10.0,
+                        ) else {
+                            return false;
+                        };
+                        let o_normal = o_surface.normal(o_param.x, o_param.y);
+                        let o_norm_len = o_normal.magnitude();
+                        if !o_norm_len.is_finite() || o_norm_len <= 1.0e-12 {
+                            return false;
+                        }
+                        let o_normal_unit = o_normal / o_norm_len;
+                        b_face.edge_iter().enumerate().any(|(edge_index, edge)| {
+                            if let Some((min, max)) = b_trim.edge_bounds.get(edge_index)
+                                && (pt.x < min.x - exact_tol
+                                    || pt.x > max.x + exact_tol
+                                    || pt.y < min.y - exact_tol
+                                    || pt.y > max.y + exact_tol
+                                    || pt.z < min.z - exact_tol
+                                    || pt.z > max.z + exact_tol)
+                            {
+                                return false;
+                            }
+                            edge.with_curve(|curve| {
+                                let (t0, t1) = curve.range_tuple();
+                                let hit_t = curve
+                                    .search_nearest_parameter(pt, None, 32)
+                                    .filter(|&t| curve.evaluate(t).distance(pt) <= exact_tol)
+                                    .or_else(|| {
+                                        let mut prev_pt = curve.evaluate(t0);
+                                        let mut prev_t = t0;
+                                        let mut best = (prev_pt.distance(pt), t0);
+                                        for step in 1..=EDGE_NEAREST_COARSE_SAMPLES {
+                                            let t = t0
+                                                + (t1 - t0) * step as f64
+                                                    / EDGE_NEAREST_COARSE_SAMPLES as f64;
+                                            let cur = curve.evaluate(t);
+                                            let seg = cur - prev_pt;
+                                            let len2 = seg.magnitude2();
+                                            let ratio = if len2 > 0.0 {
+                                                ((pt - prev_pt).dot(seg) / len2).clamp(0.0, 1.0)
+                                            } else {
+                                                0.0
+                                            };
+                                            let t_proj = prev_t + (t - prev_t) * ratio;
+                                            let dist = (prev_pt + seg * ratio).distance(pt);
+                                            if dist < best.0 {
+                                                best = (dist, t_proj);
+                                            }
+                                            prev_pt = cur;
+                                            prev_t = t;
+                                        }
+                                        curve
+                                            .search_nearest_parameter(pt, Some(best.1), 32)
+                                            .or(Some(best.1))
+                                            .filter(|&t| {
+                                                curve.evaluate(t).distance(pt) <= exact_tol
+                                            })
+                                    });
+                                let Some(t) = hit_t else {
+                                    return false;
+                                };
+                                let raw_tan = curve.derivative(t);
+                                let tan_len = raw_tan.magnitude();
+                                if !tan_len.is_finite() || tan_len <= 1.0e-12 {
+                                    return false;
+                                }
+                                (raw_tan / tan_len).dot(o_normal_unit).abs()
+                                    > TRANSVERSE_BOUNDARY_CROSSING_SINE_FLOOR
+                            })
+                        })
+                    };
+                    let endpoint_valid = |pt: Point3| {
+                        b_face
+                            .vertex_iter()
+                            .any(|vertex| vertex.point().distance(pt) <= exact_tol)
+                            || (!o_trim.full && on_face_edges(o_face, o_trim, pt, exact_tol))
+                            || is_transverse_edge_crossing(pt)
+                    };
+                    let first_ok = run.first().is_some_and(|&pt| endpoint_valid(pt));
+                    let last_ok = run.last().is_some_and(|&pt| endpoint_valid(pt));
+                    if !first_ok || !last_ok {
+                        continue;
+                    }
                 }
 
                 let polyline = PolylineCurve(run);
@@ -3040,7 +3590,49 @@ where
     // analytically in the torus `CanonicalFrame`, so rotated tori never fall
     // back to 4D NURBS subdivision. Guarded by
     // `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`.
-    let result = intersect_canonical(canonical0, canonical1)?;
+    // INVARIANT (WHY): `intersect_canonical` scales its cylinder-cylinder
+    // quadratic discriminant tolerance by `(|a.origin - b.origin| + r_a + r_b)`
+    // and `|q_0|^2`. When two non-parallel cylinders have origins far along
+    // their axes from the intersection zone (e.g. `x = +10` vs `x = -10` in
+    // `acid-4` or any SE(3)-translated part), `|q_0|^3` inflates the tolerance
+    // past a `1e-5` skew offset and falsely collapses smooth hyperbolic arches
+    // into a singular point. Translating each cylinder origin along its own
+    // axis to the exact pair of closest-approach points `(p_a, p_b)` leaves
+    // both infinite cylinders identical while minimizing `|q_0|` to the true
+    // skew distance (100% SE(3)- and translation-invariant). Guarded by
+    // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+    let (centered0, centered1) = match (canonical0, canonical1) {
+        (CanonicalSurface::Cylinder(cyl0), CanonicalSurface::Cylinder(cyl1)) => {
+            let axis0 = cyl0.axis();
+            let axis1 = cyl1.axis();
+            let dot = axis0.dot(axis1);
+            let denom = 1.0 - dot * dot;
+            if denom > 1.0e-12 {
+                let w0 = cyl0.origin() - cyl1.origin();
+                let d0 = axis0.dot(w0);
+                let d1 = axis1.dot(w0);
+                let s = (dot * d1 - d0) / denom;
+                let t = (d1 - dot * d0) / denom;
+                let p0 = cyl0.origin() + axis0 * s;
+                let p1 = cyl1.origin() + axis1 * t;
+                match (
+                    Cylinder::new(p0, axis0, cyl0.radius()),
+                    Cylinder::new(p1, axis1, cyl1.radius()),
+                ) {
+                    (Some(c0), Some(c1)) => (
+                        CanonicalSurface::Cylinder(c0),
+                        CanonicalSurface::Cylinder(c1),
+                    ),
+                    _ => (canonical0, canonical1),
+                }
+            } else {
+                (canonical0, canonical1)
+            }
+        }
+        other => other,
+    };
+    let result = intersect_canonical(centered0, centered1)
+        .or_else(|| intersect_canonical(canonical0, canonical1))?;
     if result.branches.is_empty() && result.singular_points.is_empty() {
         return Some(ClippedSsiResult {
             curves: Vec::new(),
@@ -3051,6 +3643,27 @@ where
         branches,
         singular_points,
     } = result;
+    // INVARIANT (WHY): Equal-radius orthogonal cylinders offset by a micro-gap
+    // (such as `dz = 1e-5` in `acid-4`) have two smooth disjoint hyperbolic
+    // arches rather than an X-crossing, yet `intersect_canonical` can report an
+    // approximate saddle point whose distance to one cylinder exceeds
+    // `TOLERANCE`. Splitting smooth branches at a phantom off-surface singular
+    // point introduces open `0.07`-unit gaps when `clip_branch` rejects the
+    // off-surface node. Retain only singular points that genuinely lie on both
+    // carrier surfaces within `TOLERANCE * SINGULAR_SURFACE_TOLERANCE_FACTOR`.
+    // Guarded by `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+    let singular_tol = TOLERANCE * SINGULAR_SURFACE_TOLERANCE_FACTOR;
+    let on_carrier = |surface: &S, trim: &FaceTrim, point: Point3| -> bool {
+        point_parameter_fast(surface, trim.fast.as_ref(), point, None, singular_tol)
+            .is_some_and(|uv| surface.evaluate(uv.x, uv.y).distance(point) <= singular_tol)
+            || surface
+                .search_nearest_parameter(point, None, 100)
+                .is_some_and(|(u, v)| surface.evaluate(u, v).distance(point) <= singular_tol)
+    };
+    let singular_points: Vec<Point3> = singular_points
+        .into_iter()
+        .filter(|&sp| on_carrier(surface0, trim0, sp) && on_carrier(surface1, trim1, sp))
+        .collect();
     let branches =
         refine_grazing_cylinder_plane_branches(canonical0, canonical1, trim0, trim1, branches);
     let curves = clipped_branches_to_curves(
