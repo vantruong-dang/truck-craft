@@ -366,6 +366,16 @@ pub trait StepSurface {
         false
     }
 
+    /// Returns `true` when the surface is a closed periodic analytic surface
+    /// (sphere or torus).
+    ///
+    /// Flat boundary-loop fan triangulation is invalid on solids containing
+    /// these faces, so [`StepModel`] must never flip their orientation.
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        false
+    }
+
     /// Closed periodic analytic surface placement when this surface is exported
     /// as a single closed `SPHERICAL_SURFACE` or `TOROIDAL_SURFACE` face.
     #[doc(hidden)]
@@ -387,6 +397,11 @@ impl<T: StepSurface> StepSurface for &T {
     }
 
     #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        (*self).is_closed_periodic()
+    }
+
+    #[inline(always)]
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         (*self).periodic_surface()
     }
@@ -401,6 +416,11 @@ impl<T: StepSurface> StepSurface for Box<T> {
     #[inline(always)]
     fn is_planar(&self) -> bool {
         self.as_ref().is_planar()
+    }
+
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        self.as_ref().is_closed_periodic()
     }
 
     #[inline(always)]

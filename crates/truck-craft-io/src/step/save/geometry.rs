@@ -1071,6 +1071,11 @@ impl StepSurface for Processor<Sphere, Matrix4> {
         self.orientation()
     }
 
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
+    }
+
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         let sphere = *self.entity();
         let transform = self.transform();
@@ -1108,6 +1113,11 @@ impl StepFormat for Sphere {
 }
 impl_const_step_length!(Sphere, 5);
 impl StepSurface for Sphere {
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
+    }
+
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         Processor::new(*self).periodic_surface()
     }
@@ -1147,6 +1157,11 @@ impl StepSurface for Processor<Torus, Matrix4> {
     #[inline(always)]
     fn same_sense(&self) -> bool {
         self.orientation()
+    }
+
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
     }
 
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
@@ -1189,6 +1204,11 @@ impl StepFormat for Torus {
 }
 impl_const_step_length!(Torus, 5);
 impl StepSurface for Torus {
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
+    }
+
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         Processor::new(*self).periodic_surface()
     }
@@ -1818,6 +1838,13 @@ impl StepSurface for ModelingSurface {
 
     fn is_planar(&self) -> bool {
         matches!(self, ModelingSurface::Plane(_))
+    }
+
+    fn is_closed_periodic(&self) -> bool {
+        matches!(
+            self,
+            ModelingSurface::SphericalSurface(_) | ModelingSurface::ToroidalSurface(_)
+        )
     }
 
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
