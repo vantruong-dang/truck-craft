@@ -12,13 +12,17 @@ use truck_craft_core::tolerance::TOLERANCE;
 use truck_craft_geometry::prelude::*;
 use truck_craft_geometry::spine::{ComputeBudget, ScratchVec, try_reserve_budgeted};
 use truck_craft_meshing::prelude::*;
-use truck_craft_modeling::{Curve as ModelCurve, Surface as ModelSurface};
+use truck_craft_modeling::{
+    AnalyticCurveKind, Curve as ModelCurve, Surface as ModelSurface, edge_analytic_curve,
+};
 use truck_craft_topology::{shell::ShellCondition, *};
 
 use crate::ShellError;
+use crate::direct_edit::SolidError;
 use crate::post_audit::{
-    AuditFailure, AuditPolicy, UnauditedSolid, signed_volume_from_triangulated,
-    surface_area_from_triangulated, winding_field_defect_from_triangulated,
+    AuditFailure, AuditPolicy, UnauditedSolid, shell_surface_bounds,
+    signed_volume_from_triangulated, solid_surface_bounds, surface_area_from_triangulated,
+    winding_field_defect_from_triangulated,
 };
 use crate::shelling_rim::{
     SplitChains, SplitMap, build_planar_rim_faces, build_split_chains, detect_rim_crossing,
@@ -77,8 +81,6 @@ fn seal_shell_solid(solid: MSolid) -> ShellResult<MSolid> {
             })
         })
 }
-use truck_craft_modeling::builder;
-
 type MSolid = Solid<Point3, ModelCurve, ModelSurface>;
 type MShell = Shell<Point3, ModelCurve, ModelSurface>;
 type MFace = Face<Point3, ModelCurve, ModelSurface>;
@@ -294,11 +296,18 @@ fn offset_recognized_carrier(source: &ModelSurface, distance: f64) -> OffsetResu
                 } else {
                     -1.0
                 };
+                // INVARIANT (WHY): Offsetting a cone along its normal shifts both
+                // the apex along `axis` and the offset sample axially by
+                // `-sign * distance * sin(half_angle)`. Subtracting only `shift`
+                // leaves the generatrix parameter range offset from the mapped
+                // boundary circles. Guarded by
+                // `stage3a_thicken_shell::cone_frustum_thicken_exact_1e9`.
                 let shift = -sign * distance / half_angle.sin();
                 let new_apex = apex + axis * shift;
                 let (height_min, height_max) = cone.height_range().unwrap_or((0.0, 1.0));
-                let new_min = height_min - shift;
-                let new_max = height_max - shift;
+                let axial_shift = shift + sign * distance * half_angle.sin();
+                let new_min = height_min - axial_shift;
+                let new_max = height_max - axial_shift;
                 if !shift.is_finite()
                     || !new_max.is_finite()
                     || new_max <= TOLERANCE
@@ -1000,7 +1009,26 @@ fn solve_point(constraints: &[&Constraint], guess: Point3, scale: f64) -> Offset
         return Ok(guess);
     }
     let mut point = guess;
-    let tolerance = 1.0e-9 * scale.max(1.0);
+    let has_generic = constraints
+        .iter()
+        .any(|constraint| matches!(constraint, Constraint::Generic { .. }));
+    let base_scale = scale.max(1.0);
+    // INVARIANT (WHY): `Sphere::search_parameter` checks `(R^2).near(&r^2)` with
+    // absolute `TOLERANCE = 1e-6`, requiring radial error `<= 1e-6 / (2 * R)`.
+    // Stopping purely analytic Newton at `1e-9 * scale` leaves `~4e-8` radial
+    // error on `R = 50` and `~4e-7` on `R = 500`, dropping the trimmed sphere
+    // face in tessellation (`non-positive volume`). Tightening analytic
+    // convergence keeps `|R^2 - r^2| << 1e-6` across scales while leaving
+    // `accept_tolerance` unchanged for tangent/generic fallbacks. Guarded by
+    // `stage3a_thicken_shell::closed_void_shell_large_curved_solid`.
+    let stop_tolerance = if has_generic {
+        1.0e-9 * base_scale
+    } else {
+        (1.0e-13 * base_scale)
+            .min(1.0e-8 / base_scale)
+            .max(1.0e-14 * base_scale)
+    };
+    let accept_tolerance = 1.0e-9 * base_scale * 1024.0;
     let mut hints = vec![None; constraints.len()];
     for _iteration in 0..48 {
         let count = constraints.len();
@@ -1019,7 +1047,7 @@ fn solve_point(constraints: &[&Constraint], guess: Point3, scale: f64) -> Offset
             residuals.push(value);
             gradients.push(gradient);
         }
-        if max_residual <= tolerance {
+        if max_residual <= stop_tolerance {
             return Ok(point);
         }
         let mut matrix = vec![vec![0.0; count + 1]; count];
@@ -1064,7 +1092,7 @@ fn solve_point(constraints: &[&Constraint], guess: Point3, scale: f64) -> Offset
             residual = residual.max(value.abs());
         }
     }
-    if residual <= tolerance * 1024.0 {
+    if residual <= accept_tolerance {
         Ok(point)
     } else {
         Err(OffsetError::TopologyCollapsed)
@@ -1142,21 +1170,11 @@ struct MappedLayer {
 }
 
 fn solid_scale(shell: &MShell) -> f64 {
-    let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for vertex in shell.vertex_iter() {
-        let point = vertex.point();
-        min.x = min.x.min(point.x);
-        min.y = min.y.min(point.y);
-        min.z = min.z.min(point.z);
-        max.x = max.x.max(point.x);
-        max.y = max.y.max(point.y);
-        max.z = max.z.max(point.z);
-    }
-    if !(min.x.is_finite() && max.x.is_finite()) {
+    let bounds = shell_surface_bounds(shell);
+    if bounds.is_empty() {
         return 1.0;
     }
-    (max - min).magnitude().max(1.0)
+    bounds.diameter().max(1.0)
 }
 
 fn collect_edge_records(faces: &[MFace]) -> (Vec<EdgeRecord>, HashMap<EdgeId<ModelCurve>, usize>) {
@@ -1452,18 +1470,24 @@ fn map_edge_curve_with_scratch(
         // INVARIANT (WHY): On a single-face boundary (`active.len() == 1`, e.g.
         // `thicken_surface`), `chord` flattens planar circular holes into lines
         // and turns spherical/toroidal small-circle boundaries into great-circle
-        // or inner-tube arcs. Starting Newton from `original` projects each
-        // sample orthogonally onto the offset carrier. For multi-face
-        // intersections (`active.len() > 1`), `chord` keeps Newton on the
-        // intersection branch inside `[start, end]`. Guarded by
-        // `thicken_surface_generalized_3axis` and
-        // `stage2g_3_chaining_acid_audit::chain_c_spline_draft_shell_generalized_3axis`.
+        // or inner-tube arcs. On multi-face intersections (`active.len() > 1`),
+        // linear `chord` collapses closed circles (`start == end`) to a single
+        // point and pulls 180-degree semicircles across the cylinder/sphere axis.
+        // Adding the curve's sagitta (`original - linear_original`) to `chord`
+        // keeps Newton on the true curved branch while preserving endpoint
+        // shifts. Guarded by `thicken_surface_generalized_3axis` and
+        // `stage3a_thicken_shell::closed_void_shell_large_curved_solid`.
         let chord = start + (end - start) * fraction;
         let original = evaluate(fraction);
+        let orig_start = evaluate(0.0);
+        let orig_end = evaluate(1.0);
+        let guided = chord + (original - (orig_start + (orig_end - orig_start) * fraction));
         let point = if active.len() == 1 {
             solve_point(active, original, scale).or_else(|_| solve_point(active, chord, scale))?
         } else {
-            solve_point(active, chord, scale).or_else(|_| solve_point(active, original, scale))?
+            solve_point(active, guided, scale)
+                .or_else(|_| solve_point(active, original, scale))
+                .or_else(|_| solve_point(active, chord, scale))?
         };
         if points
             .as_slice()
@@ -1835,6 +1859,159 @@ fn build_single_face_layer(
     Ok((layer, None, Some(target_surface), false))
 }
 
+fn rim_connector_edge(
+    connectors: &mut HashMap<(VertexId<Point3>, VertexId<Point3>), MEdge>,
+    low_vertex: &Vertex<Point3>,
+    high_vertex: &Vertex<Point3>,
+) -> OffsetResult<MEdge> {
+    let key = (low_vertex.id(), high_vertex.id());
+    if let Some(existing) = connectors.get(&key) {
+        return Ok(existing.clone());
+    }
+    if low_vertex.point().distance(high_vertex.point()) <= TOLERANCE {
+        return Err(OffsetError::InvalidOutput("degenerate rim connector"));
+    }
+    let curve = ModelCurve::Line(Line(low_vertex.point(), high_vertex.point()));
+    let edge = Edge::try_new(low_vertex, high_vertex, curve)
+        .map_err(|_| OffsetError::InvalidOutput("rim connector edge failed"))?;
+    connectors.insert(key, edge.clone());
+    Ok(edge)
+}
+
+fn analytic_circle_of_kind(kind: AnalyticCurveKind) -> Option<AnalyticCircle> {
+    match kind {
+        AnalyticCurveKind::Circle(circle) | AnalyticCurveKind::Arc(circle) => Some(circle),
+        _ => None,
+    }
+}
+
+fn analytic_rim_surface(low_edge: &MEdge, high_edge: &MEdge, scale: f64) -> ModelSurface {
+    let low_curve = low_edge.oriented_curve();
+    let high_curve = high_edge.oriented_curve();
+    let (lt0, lt1) = low_curve.range_tuple();
+    let (ht0, ht1) = high_curve.range_tuple();
+    let lmid = 0.5 * (lt0 + lt1);
+    let hmid = 0.5 * (ht0 + ht1);
+    let p_low_mid = low_curve.evaluate(lmid);
+    let p_high_mid = high_curve.evaluate(hmid);
+    let tang = low_curve.derivative(lmid);
+    let v_dir = p_high_mid - p_low_mid;
+    let expected_normal = tang.cross(v_dir);
+    let tol = 1.0e-5 * scale.max(1.0);
+
+    if let (Some(c0), Some(c1)) = (
+        edge_analytic_curve(low_edge).and_then(analytic_circle_of_kind),
+        edge_analytic_curve(high_edge).and_then(analytic_circle_of_kind),
+    ) {
+        let axis_mag = c0.axis.magnitude();
+        let axis1_mag = c1.axis.magnitude();
+        if axis_mag > TOLERANCE && axis1_mag > TOLERANCE && expected_normal.magnitude() > TOLERANCE
+        {
+            let axis = c0.axis / axis_mag;
+            let axis1 = c1.axis / axis1_mag;
+            let dc = c1.center - c0.center;
+            let dc_perp = dc - axis * dc.dot(axis);
+            if axis.dot(axis1).abs() >= 1.0 - 1.0e-5 && dc_perp.magnitude() <= tol * 10.0 {
+                let p_low_front = low_edge.front().point();
+                let p_high_front = high_edge.front().point();
+                if dc.dot(axis).abs() <= tol * 0.1 {
+                    let radial = p_low_front - c0.center;
+                    if radial.magnitude() > TOLERANCE {
+                        let u_dir = radial.normalize();
+                        let exp_unit = expected_normal.normalize();
+                        let v_plane = exp_unit.cross(u_dir);
+                        if v_plane.magnitude() > 0.5 {
+                            let plane = Plane::new(
+                                c0.center,
+                                c0.center + u_dir,
+                                c0.center + v_plane.normalize(),
+                            );
+                            return ModelSurface::Plane(plane);
+                        }
+                    }
+                } else {
+                    // INVARIANT (WHY): Two coaxial circles at distinct axial
+                    // positions span an exact coaxial conical or cylindrical
+                    // `RevolutionSurface` whose generatrix connects
+                    // corresponding meridian points without `HomotopySurface`
+                    // parameter-skew distortion. Guarded by
+                    // `stage3a_thicken_shell::cone_frustum_thicken_exact_1e9`.
+                    let candidate = RevolutionSurface::by_revolution(
+                        ModelCurve::Line(Line(p_low_front, p_high_front)),
+                        c0.center,
+                        axis,
+                    );
+                    let probe = Point3::from_vec(0.5 * (p_low_mid.to_vec() + p_high_mid.to_vec()));
+                    let flip = candidate
+                        .search_nearest_parameter(probe, None, 32)
+                        .is_some_and(|(u, v)| candidate.normal(u, v).dot(expected_normal) < 0.0);
+                    let revolution = if flip {
+                        RevolutionSurface::by_revolution(
+                            ModelCurve::Line(Line(p_high_front, p_low_front)),
+                            c0.center,
+                            axis,
+                        )
+                    } else {
+                        candidate
+                    };
+                    return ModelSurface::RevolutionSurface(Processor::new(revolution));
+                }
+            }
+        }
+    }
+
+    if let (Some(AnalyticCurveKind::Line(_)), Some(AnalyticCurveKind::Line(_))) = (
+        edge_analytic_curve(low_edge),
+        edge_analytic_curve(high_edge),
+    ) {
+        let p00 = low_edge.front().point();
+        let p01 = low_edge.back().point();
+        let p11 = high_edge.back().point();
+        let p10 = high_edge.front().point();
+        let e_u = p01 - p00;
+        let e_v = p10 - p00;
+        let n_vec = e_u.cross(e_v);
+        if n_vec.magnitude() > TOLERANCE * scale.max(1.0) {
+            let n_unit = n_vec.normalize();
+            if n_unit.dot(p11 - p00).abs() <= tol && e_u.magnitude() > TOLERANCE {
+                let u_dir = e_u.normalize();
+                let v_dir = n_unit.cross(u_dir);
+                if v_dir.magnitude() > 0.5 {
+                    let plane = Plane::new(p00, p00 + u_dir, p00 + v_dir.normalize());
+                    return ModelSurface::Plane(plane);
+                }
+            }
+        }
+    }
+
+    HomotopySurface::new(low_curve, high_curve).to_same_geometry()
+}
+
+fn skin_rim_wire(
+    low_wire: &MWire,
+    high_wire: &MWire,
+    scale: f64,
+    connectors: &mut HashMap<(VertexId<Point3>, VertexId<Point3>), MEdge>,
+) -> OffsetResult<Vec<MFace>> {
+    if low_wire.len() != high_wire.len() {
+        return Err(OffsetError::InvalidOutput("rim wire edge count mismatch"));
+    }
+    let mut faces = Vec::with_capacity(low_wire.len());
+    for (low_edge, high_edge) in low_wire.edge_iter().zip(high_wire.edge_iter()) {
+        let conn_start = rim_connector_edge(connectors, low_edge.front(), high_edge.front())?;
+        let conn_end = rim_connector_edge(connectors, low_edge.back(), high_edge.back())?;
+        let surface = analytic_rim_surface(low_edge, high_edge, scale);
+        let wire = wire![
+            low_edge.clone(),
+            conn_end,
+            high_edge.inverse(),
+            conn_start.inverse()
+        ];
+        faces.push(Face::new_unchecked(vec![wire], surface));
+    }
+    Ok(faces)
+}
+
 /// Thickens an open surface patch or a closed single-face carrier into a solid.
 ///
 /// `Inward` grows opposite to the face outward normal, `Outward` grows along
@@ -1864,7 +2041,7 @@ fn thicken_surface_impl<P: ThickenInput + ?Sized>(
     }
     let face = &faces[0];
     let scale = {
-        let bounds: BoundingBox<Point3> = face.vertex_iter().map(|vertex| vertex.point()).collect();
+        let bounds = crate::post_audit::face_surface_bounds(face);
         if bounds.is_empty() {
             1.0
         } else {
@@ -1916,17 +2093,20 @@ fn thicken_surface_impl<P: ThickenInput + ?Sized>(
         return Ok(solid);
     }
     // INVARIANT (WHY): Every boundary loop (outer perimeter and all inner
-    // holes) of the source face must produce a closed ruled rim wall so inner
-    // holes are never dropped or left open before `audit_and_seal`. Guarded by
-    // `thicken_surface_generalized_3axis`.
+    // holes) of the source face must produce a closed rim wall using exact
+    // analytic coaxial conical/planar carriers when the boundary edges are
+    // coaxial circles (preventing parameter-skew distortion between `UnitCircle`
+    // and NURBS arcs on `cone-frustum`). Guarded by
+    // `thicken_surface_generalized_3axis` and
+    // `stage3a_thicken_shell::cone_frustum_thicken_exact_1e9`.
     let expected_loops = face.boundaries().len();
     let mut faces_out = vec![high_face, low_face];
     let mut rim_loops_built = 0usize;
+    let mut connectors: HashMap<(VertexId<Point3>, VertexId<Point3>), MEdge> = HashMap::default();
     for wire in face.boundaries() {
         let high_wire = mapped_wire(&wire, &high_layer.edges)?;
         let low_wire = mapped_wire(&wire, &low_layer.edges)?;
-        let skin = builder::try_skin_wires::<ModelCurve, ModelSurface>(&[low_wire, high_wire])
-            .map_err(|_| OffsetError::InvalidOutput("rim skin failed"))?;
+        let skin = skin_rim_wire(&low_wire, &high_wire, scale, &mut connectors)?;
         faces_out.extend(skin);
         rim_loops_built += 1;
     }
@@ -1988,6 +2168,15 @@ fn check_opposing_closed_planes(
 }
 
 fn validate_output_solid(solid: &MSolid, scale: f64, max_volume: Option<f64>) -> OffsetResult<()> {
+    validate_output_solid_with_cap(solid, scale, max_volume, None)
+}
+
+fn validate_output_solid_with_cap(
+    solid: &MSolid,
+    scale: f64,
+    max_volume: Option<f64>,
+    max_tol_cap: Option<f64>,
+) -> OffsetResult<()> {
     if solid.boundaries().is_empty() {
         return Err(OffsetError::InvalidOutput("no boundary shells"));
     }
@@ -2000,9 +2189,17 @@ fn validate_output_solid(solid: &MSolid, scale: f64, max_volume: Option<f64>) ->
     // with `scale` without a hard `1e-2` upper clamp prevents quadratic
     // triangle and RAM blowups (`157 MiB` on `scale = 100x` spherical
     // thickening) while maintaining uniform relative accuracy across scales.
-    // Guarded by
-    // `stage2g_2a_ram_and_transversal::thicken_surface_multiscale_and_rotated_bounded`.
-    let validate_tol = (scale * 2.0e-3).max(1.0e-5);
+    // When `max_tol_cap` is provided (for thin-walled closed voids on large
+    // spheres), capping below a fraction of wall thickness keeps outer and
+    // inner meshes cleanly separated. Guarded by
+    // `stage2g_2a_ram_and_transversal::thicken_surface_multiscale_and_rotated_bounded`
+    // and `stage3a_thicken_shell::closed_void_shell_large_curved_solid`.
+    let raw_tol = scale * 2.0e-3;
+    let capped = match max_tol_cap {
+        Some(cap) => raw_tol.min(cap),
+        None => raw_tol,
+    };
+    let validate_tol = capped.max(1.0e-5);
     let triangulated = solid.triangulation_with_options(TessellationOptions {
         tolerance: validate_tol,
         repair_collapsed_poles: false,
@@ -2025,8 +2222,7 @@ fn validate_output_solid(solid: &MSolid, scale: f64, max_volume: Option<f64>) ->
             "non-finite or degenerate surface area",
         ));
     }
-    let out_bounds: BoundingBox<Point3> =
-        solid.vertex_iter().map(|vertex| vertex.point()).collect();
+    let out_bounds = solid_surface_bounds(solid);
     let extent = if out_bounds.is_empty() {
         1.0e-9
     } else {
@@ -3001,9 +3197,8 @@ fn append_open_face_rims(
         if spec.selected.iter().all(|flag| *flag) {
             let outer_wire = MWire::from(outer_edges);
             let inner_wire = MWire::from(inner_edges);
-            let skin =
-                builder::try_skin_wires::<ModelCurve, ModelSurface>(&[outer_wire, inner_wire])
-                    .map_err(|_| ShellError::WallTooThick)?;
+            let skin = skin_rim_wire(&outer_wire, &inner_wire, scale, &mut connectors)
+                .map_err(|_| ShellError::WallTooThick)?;
             new_faces.extend(skin);
             continue;
         }
@@ -3454,9 +3649,12 @@ fn shell_solid_offset_impl(
         };
         check_opposing_closed_planes(&faces, &open_set, effective_inward, scale)?;
     }
+    let wall_tol = (thickness * 0.25).max(1.0e-4);
+    let wall_tol_cap = Some(wall_tol);
     let original_volume = if matches!(side, OffsetSide::Inward) {
+        let orig_tol = (scale * 2.0e-3).min(wall_tol).max(1.0e-5);
         let tri = solid.triangulation_with_options(TessellationOptions {
-            tolerance: (scale * 2.0e-3).max(1.0e-5),
+            tolerance: orig_tol,
             repair_collapsed_poles: false,
             ..Default::default()
         });
@@ -3492,6 +3690,7 @@ fn shell_solid_offset_impl(
     }
     if closed_void {
         let mut outer_faces: Vec<MFace> = Vec::with_capacity(faces.len());
+        let mut inner_faces_unflipped: Vec<MFace> = Vec::with_capacity(faces.len());
         let mut inner_faces: Vec<MFace> = Vec::with_capacity(faces.len());
         for (face_idx, face) in faces.iter().enumerate() {
             let outer_surface = outer_targets
@@ -3506,11 +3705,22 @@ fn shell_solid_offset_impl(
                 .get(face_idx)
                 .and_then(|surface| surface.as_ref())
                 .ok_or(ShellError::WallTooThick)?;
+            inner_faces_unflipped.push(
+                build_layer_face(face, inner_surface, &inner_layer, face.orientation())
+                    .map_err(|_| ShellError::WallTooThick)?,
+            );
             inner_faces.push(
                 build_layer_face(face, inner_surface, &inner_layer, !face.orientation())
                     .map_err(|_| ShellError::WallTooThick)?,
             );
         }
+        // INVARIANT (WHY): An inward closed-void layer whose holes expand past
+        // a cut flat cap or whose planar faces invert must fail closed with
+        // `ShellError::WallTooThick` rather than producing an inverted inner
+        // shell that triggers `shelled volume exceeds input volume`. Guarded by
+        // `stage3a_thicken_shell::closed_void_shell_large_curved_solid`.
+        validate_layer_non_inversion(&faces, &inner_faces_unflipped, &inner_layer, scale)
+            .map_err(|_| ShellError::WallTooThick)?;
         let outer_faces = merge_spherical_sector_faces(outer_faces);
         let inner_faces = merge_spherical_sector_faces(inner_faces);
         let outer_shell = MShell::from(outer_faces);
@@ -3524,10 +3734,12 @@ fn shell_solid_offset_impl(
         }
         let result = MSolid::try_new(vec![outer_shell, inner_shell])
             .map_err(|_| ShellError::InvalidOutput("closed void solid is invalid"))?;
-        validate_output_solid(&result, scale, original_volume).map_err(|error| match error {
-            OffsetError::InvalidOutput(reason) => ShellError::InvalidOutput(reason),
-            _ => ShellError::WallTooThick,
-        })?;
+        validate_output_solid_with_cap(&result, scale, original_volume, wall_tol_cap).map_err(
+            |error| match error {
+                OffsetError::InvalidOutput(reason) => ShellError::InvalidOutput(reason),
+                _ => ShellError::WallTooThick,
+            },
+        )?;
         return Ok(result);
     }
     let (rim_specs, split_chains) =
@@ -3847,4 +4059,1580 @@ fn assemble_loops(edges: Vec<MEdge>) -> OffsetResult<Vec<MWire>> {
         loops.push(MWire::from(wire));
     }
     Ok(loops)
+}
+
+const ROUND_CORNER_DOT_THRESHOLD: f64 = 1.0 - 1.0e-5;
+const ROUND_CONVEXITY_THRESHOLD: f64 = 1.0e-6;
+const ROUND_MAX_INTERIOR_CORNER_STEPS: usize = 64;
+
+/// Corner join strategy for [`thicken_shell`] across sharp interior edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinMode {
+    /// Extend adjacent offset surfaces to intersect along sharp miter edges.
+    Sharp,
+    /// Insert rolling-ball cylindrical and spherical blends across diverging sharp edges.
+    Round,
+}
+
+#[derive(Clone)]
+struct OpenHalfEdge {
+    face_idx: usize,
+    orig_edge: MEdge,
+}
+
+type OpenEdgeMap = HashMap<(usize, EdgeId<ModelCurve>), Option<(bool, MEdge)>>;
+type CornerArcCache = HashMap<(VertexId<Point3>, VertexId<Point3>, VertexId<Point3>), MEdge>;
+
+struct ThickenedLayer {
+    faces: Vec<MFace>,
+    open_edge_map: OpenEdgeMap,
+    corner_vertex_map: HashMap<(usize, VertexId<Point3>), Vertex<Point3>>,
+    round_vertex_arcs: HashMap<(VertexId<Point3>, usize, usize), Vec<MEdge>>,
+}
+
+fn map_solid_audit_error(failure: AuditFailure) -> SolidError {
+    SolidError::InvalidOutput(match failure {
+        AuditFailure::OpenBoundary(_) => "thicken_shell output has open boundary edges",
+        AuditFailure::NonManifold(_) => "thicken_shell output has non-manifold edges",
+        AuditFailure::TJunction(_) => "thicken_shell output has T-junction defects",
+        AuditFailure::GeometricInconsistent => {
+            "thicken_shell output is not geometrically consistent"
+        }
+        AuditFailure::EdgeSurfaceDeviation { .. } => {
+            "thicken_shell output edge deviates from adjacent face carriers"
+        }
+        AuditFailure::NonPositiveVolume(_) => "thicken_shell output has non-positive volume",
+    })
+}
+
+fn seal_thicken_shell_solid(solid: MSolid) -> std::result::Result<MSolid, SolidError> {
+    UnauditedSolid::new(solid)
+        .audit_and_seal(&AuditPolicy::strict())
+        .map_err(map_solid_audit_error)
+}
+
+fn map_offset_to_solid_error(error: OffsetError) -> SolidError {
+    match error {
+        OffsetError::InvalidDistance => SolidError::InvalidParameter("invalid offset distance"),
+        OffsetError::SelfIntersectingOffset => {
+            SolidError::IntersectionFailed("offset surface self-intersects")
+        }
+        OffsetError::TopologyCollapsed => {
+            SolidError::IntersectionFailed("offset topology collapsed")
+        }
+        OffsetError::UnsupportedSurface => {
+            SolidError::UnsupportedSurface("surface geometry is not supported for thickening")
+        }
+        OffsetError::InvalidOutput(reason) => SolidError::InvalidOutput(reason),
+    }
+}
+
+fn collect_open_boundary_loops(
+    faces: &[MFace],
+) -> std::result::Result<Vec<Vec<OpenHalfEdge>>, SolidError> {
+    let mut counts: HashMap<EdgeId<ModelCurve>, (usize, usize)> = HashMap::default();
+    let mut ordered_edges: Vec<OpenHalfEdge> = Vec::new();
+    for (face_idx, face) in faces.iter().enumerate() {
+        for wire in face.boundaries() {
+            for edge in wire.iter() {
+                let entry = counts.entry(edge.id()).or_insert((0, 0));
+                if edge.orientation() {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
+                ordered_edges.push(OpenHalfEdge {
+                    face_idx,
+                    orig_edge: edge.clone(),
+                });
+            }
+        }
+    }
+    for &(forward, backward) in counts.values() {
+        let total = forward + backward;
+        if total > 2 || (total == 2 && (forward == 0 || backward == 0)) {
+            return Err(SolidError::InvalidParameter(
+                "input shell has non-manifold or incompatibly oriented edges",
+            ));
+        }
+    }
+    let mut open_edges: Vec<OpenHalfEdge> = ordered_edges
+        .into_iter()
+        .filter(|half| {
+            counts
+                .get(&half.orig_edge.id())
+                .is_some_and(|&(f, b)| f + b == 1)
+        })
+        .collect();
+    let mut loops = Vec::new();
+    let mut budget = ComputeBudget::meshing_default();
+    let mut guard = budget
+        .enter_depth()
+        .map_err(|_| SolidError::InvalidOutput("open loop budget depth exceeded"))?;
+    while !open_edges.is_empty() {
+        let first = open_edges.remove(0);
+        let start_vertex = first.orig_edge.front().id();
+        let mut current_end = first.orig_edge.back().id();
+        let mut current_face = first.face_idx;
+        let mut chain = vec![first];
+        while current_end != start_vertex {
+            guard
+                .charge_step()
+                .map_err(|_| SolidError::InvalidOutput("open loop step budget exceeded"))?;
+            let next_pos = open_edges
+                .iter()
+                .position(|candidate| {
+                    candidate.orig_edge.front().id() == current_end
+                        && candidate.face_idx == current_face
+                })
+                .or_else(|| {
+                    open_edges
+                        .iter()
+                        .position(|candidate| candidate.orig_edge.front().id() == current_end)
+                });
+            let Some(pos) = next_pos else {
+                return Err(SolidError::InvalidParameter(
+                    "open shell boundary loops are not closed",
+                ));
+            };
+            let next = open_edges.remove(pos);
+            current_end = next.orig_edge.back().id();
+            current_face = next.face_idx;
+            chain.push(next);
+        }
+        loops.push(chain);
+    }
+    Ok(loops)
+}
+
+fn build_thicken_identity_layer(faces: &[MFace], is_pos: bool) -> ThickenedLayer {
+    let mut open_edge_map: OpenEdgeMap = HashMap::default();
+    let mut corner_vertex_map: HashMap<(usize, VertexId<Point3>), Vertex<Point3>> =
+        HashMap::default();
+    let mut out_faces = Vec::with_capacity(faces.len());
+    for (face_idx, face) in faces.iter().enumerate() {
+        for wire in face.boundaries() {
+            for edge in wire.iter() {
+                open_edge_map
+                    .entry((face_idx, edge.id()))
+                    .or_insert_with(|| Some((edge.orientation(), edge.clone())));
+                for vertex in [edge.front(), edge.back()] {
+                    corner_vertex_map
+                        .entry((face_idx, vertex.id()))
+                        .or_insert_with(|| vertex.clone());
+                }
+            }
+        }
+        let mut copied = face.clone();
+        if !is_pos {
+            copied.invert();
+        }
+        out_faces.push(copied);
+    }
+    ThickenedLayer {
+        faces: out_faces,
+        open_edge_map,
+        corner_vertex_map,
+        round_vertex_arcs: HashMap::default(),
+    }
+}
+
+fn build_thicken_sharp_layer(
+    faces: &[MFace],
+    constraints: Vec<Option<Constraint>>,
+    targets: Vec<Option<ModelSurface>>,
+    scale: f64,
+    is_pos: bool,
+) -> std::result::Result<ThickenedLayer, SolidError> {
+    let optional = vec![false; faces.len()];
+    let layer =
+        build_layer(faces, constraints, optional, scale).map_err(map_offset_to_solid_error)?;
+    let mut unflipped_faces = Vec::with_capacity(faces.len());
+    let mut out_faces = Vec::with_capacity(faces.len());
+    for (face_idx, face) in faces.iter().enumerate() {
+        let surface = targets
+            .get(face_idx)
+            .and_then(|s| s.as_ref())
+            .ok_or(SolidError::IntersectionFailed("offset surface vanished"))?;
+        let unflipped = build_layer_face(face, surface, &layer, face.orientation())
+            .map_err(map_offset_to_solid_error)?;
+        let oriented = if is_pos {
+            unflipped.clone()
+        } else {
+            let mut inv = unflipped.clone();
+            inv.invert();
+            inv
+        };
+        unflipped_faces.push(unflipped);
+        out_faces.push(oriented);
+    }
+    validate_layer_non_inversion(faces, &unflipped_faces, &layer, scale)
+        .map_err(map_offset_to_solid_error)?;
+    let mut open_edge_map: OpenEdgeMap = HashMap::default();
+    let mut corner_vertex_map: HashMap<(usize, VertexId<Point3>), Vertex<Point3>> =
+        HashMap::default();
+    for (face_idx, face) in faces.iter().enumerate() {
+        for wire in face.boundaries() {
+            for edge in wire.iter() {
+                let mapped = layer.edges.get(&edge.id()).copied_edge_entry();
+                if let Some((stored_ori, mapped_edge)) = mapped {
+                    open_edge_map.insert(
+                        (face_idx, edge.id()),
+                        Some((stored_ori, mapped_edge.clone())),
+                    );
+                    let aligned = if edge.orientation() == stored_ori {
+                        mapped_edge
+                    } else {
+                        mapped_edge.inverse()
+                    };
+                    corner_vertex_map
+                        .entry((face_idx, edge.front().id()))
+                        .or_insert_with(|| aligned.front().clone());
+                    corner_vertex_map
+                        .entry((face_idx, edge.back().id()))
+                        .or_insert_with(|| aligned.back().clone());
+                }
+            }
+        }
+    }
+    Ok(ThickenedLayer {
+        faces: out_faces,
+        open_edge_map,
+        corner_vertex_map,
+        round_vertex_arcs: HashMap::default(),
+    })
+}
+
+trait EdgeEntryExt {
+    fn copied_edge_entry(&self) -> Option<(bool, MEdge)>;
+}
+
+impl EdgeEntryExt for Option<&(bool, MEdge)> {
+    fn copied_edge_entry(&self) -> Option<(bool, MEdge)> {
+        self.map(|(ori, edge)| (*ori, edge.clone()))
+    }
+}
+
+fn build_thicken_collapsed_layer(
+    faces: &[MFace],
+    constraints: &[Option<Constraint>],
+    targets: &[Option<ModelSurface>],
+    vanished: &[bool],
+    scale: f64,
+    is_pos: bool,
+) -> std::result::Result<ThickenedLayer, SolidError> {
+    let collapse_tol = (1.0e-5 * scale.max(1.0)).max(TOLERANCE * 100.0);
+    let mut projectors: Vec<Option<VanishedProjector>> = vec![None; faces.len()];
+    for (face_idx, face) in faces.iter().enumerate() {
+        if vanished[face_idx] {
+            projectors[face_idx] =
+                Some(vanished_projector(&face.surface()).map_err(map_offset_to_solid_error)?);
+        }
+    }
+
+    let mut vertex_list: Vec<Vertex<Point3>> = Vec::new();
+    let mut vertex_lookup: HashMap<VertexId<Point3>, usize> = HashMap::default();
+    for face in faces {
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                for vertex in [edge.front(), edge.back()] {
+                    vertex_lookup.entry(vertex.id()).or_insert_with(|| {
+                        let idx = vertex_list.len();
+                        vertex_list.push(vertex.clone());
+                        idx
+                    });
+                }
+            }
+        }
+    }
+
+    let mut parent: Vec<usize> = (0..vertex_list.len()).collect();
+    for (face_idx, face) in faces.iter().enumerate() {
+        let Some(projector) = projectors[face_idx] else {
+            continue;
+        };
+        let mut face_vertices: Vec<usize> = Vec::new();
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                for vertex in [edge.front(), edge.back()] {
+                    if let Some(&idx) = vertex_lookup.get(&vertex.id())
+                        && !face_vertices.contains(&idx)
+                    {
+                        face_vertices.push(idx);
+                    }
+                }
+            }
+        }
+        let projected: Vec<Option<Point3>> = face_vertices
+            .iter()
+            .map(|&idx| projector.project(vertex_list[idx].point()))
+            .collect();
+        for a in 0..face_vertices.len() {
+            let Some(pa) = projected[a] else {
+                continue;
+            };
+            for b in (a + 1)..face_vertices.len() {
+                let Some(pb) = projected[b] else {
+                    continue;
+                };
+                if pa.distance(pb) <= collapse_tol {
+                    uf_union(&mut parent, face_vertices[a], face_vertices[b]);
+                }
+            }
+        }
+    }
+
+    let roots: Vec<usize> = (0..vertex_list.len())
+        .map(|idx| uf_find(&mut parent, idx))
+        .collect();
+
+    let mut root_faces: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let mut root_vertices: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (face_idx, face) in faces.iter().enumerate() {
+        if vanished[face_idx] {
+            continue;
+        }
+        for wire in face.absolute_boundaries() {
+            for edge in wire.iter() {
+                for vertex in [edge.front(), edge.back()] {
+                    if let Some(&idx) = vertex_lookup.get(&vertex.id()) {
+                        let root = roots[idx];
+                        let f_list = root_faces.entry(root).or_default();
+                        if !f_list.contains(&face_idx) {
+                            f_list.push(face_idx);
+                        }
+                        let v_list = root_vertices.entry(root).or_default();
+                        if !v_list.contains(&idx) {
+                            v_list.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let optional = vec![false; faces.len()];
+    let mut mapped_vertices: HashMap<usize, Vertex<Point3>> = HashMap::default();
+    for (&root, f_list) in &root_faces {
+        let v_list = root_vertices
+            .get(&root)
+            .ok_or(SolidError::IntersectionFailed("collapsed root missing"))?;
+        let sum = v_list.iter().fold(Vector3::zero(), |acc, &idx| {
+            acc + vertex_list[idx].point().to_vec()
+        });
+        let guess = Point3::from_vec(sum / v_list.len() as f64);
+        let active = gather_constraints(f_list, constraints, &optional, true);
+        let solved = solve_point(&active, guess, scale).map_err(map_offset_to_solid_error)?;
+        mapped_vertices.insert(root, Vertex::new(solved));
+    }
+
+    let (edge_records, _) = collect_edge_records(faces);
+    let mut collapsed_edges: HashMap<EdgeId<ModelCurve>, ()> = HashMap::default();
+    let mut mapped_edges: HashMap<EdgeId<ModelCurve>, (bool, MEdge)> = HashMap::default();
+
+    struct OpenBoundaryStub {
+        record_idx: usize,
+        u: usize,
+        w: usize,
+        surv_faces: Vec<usize>,
+        proj_mid: Option<Point3>,
+        tangent: Vector3,
+    }
+    let mut stubs: Vec<OpenBoundaryStub> = Vec::new();
+
+    for (record_idx, record) in edge_records.iter().enumerate() {
+        let surv_faces: Vec<usize> = record
+            .faces
+            .iter()
+            .copied()
+            .filter(|&fi| !vanished[fi])
+            .collect();
+        if surv_faces.is_empty() {
+            collapsed_edges.insert(record.canonical.id(), ());
+            continue;
+        }
+        let van_faces: Vec<usize> = record
+            .faces
+            .iter()
+            .copied()
+            .filter(|&fi| vanished[fi])
+            .collect();
+        let edge = &record.canonical;
+        let &u_orig = vertex_lookup
+            .get(&edge.front().id())
+            .ok_or(SolidError::InvalidOutput("edge front vertex missing"))?;
+        let &w_orig = vertex_lookup
+            .get(&edge.back().id())
+            .ok_or(SolidError::InvalidOutput("edge back vertex missing"))?;
+        let u = roots[u_orig];
+        let w = roots[w_orig];
+
+        let ordered_curve = edge.oriented_curve();
+        let (mid, tangent) =
+            curve_midpoint_and_tangent(&ordered_curve).map_err(map_offset_to_solid_error)?;
+
+        if u == w {
+            if u_orig != w_orig {
+                collapsed_edges.insert(edge.id(), ());
+                continue;
+            }
+            let closed_collapsed = van_faces.iter().any(|&fi| {
+                projectors[fi].is_some_and(|proj| {
+                    matches!(
+                        (proj.project(edge.front().point()), proj.project(mid)),
+                        (Some(pf), Some(pm)) if pf.distance(pm) <= collapse_tol
+                    )
+                })
+            });
+            if closed_collapsed {
+                collapsed_edges.insert(edge.id(), ());
+                continue;
+            }
+        }
+
+        if van_faces.is_empty() {
+            let active = gather_constraints(&surv_faces, constraints, &optional, true);
+            let start_v = mapped_vertices
+                .get(&u)
+                .ok_or(SolidError::InvalidOutput("mapped start vertex missing"))?;
+            let end_v = mapped_vertices
+                .get(&w)
+                .ok_or(SolidError::InvalidOutput("mapped end vertex missing"))?;
+            let mapped_curve = map_edge_curve(
+                &ordered_curve,
+                &active,
+                start_v.point(),
+                end_v.point(),
+                scale,
+            )
+            .map_err(map_offset_to_solid_error)?;
+            let mapped_edge = Edge::new_unchecked(start_v, end_v, mapped_curve);
+            mapped_edges.insert(edge.id(), (record.orientation, mapped_edge));
+        } else {
+            let proj_mid = van_faces
+                .iter()
+                .find_map(|&fi| projectors[fi].and_then(|proj| proj.project(mid)));
+            stubs.push(OpenBoundaryStub {
+                record_idx,
+                u,
+                w,
+                surv_faces,
+                proj_mid,
+                tangent,
+            });
+        }
+    }
+
+    let mut paired = vec![false; stubs.len()];
+    for i in 0..stubs.len() {
+        if paired[i] {
+            continue;
+        }
+        let key_i = (stubs[i].u.min(stubs[i].w), stubs[i].u.max(stubs[i].w));
+        let mut best_match: Option<(usize, f64)> = None;
+        for j in (i + 1)..stubs.len() {
+            if paired[j] {
+                continue;
+            }
+            let key_j = (stubs[j].u.min(stubs[j].w), stubs[j].u.max(stubs[j].w));
+            if key_i != key_j {
+                continue;
+            }
+            let dist = match (stubs[i].proj_mid, stubs[j].proj_mid) {
+                (Some(pi), Some(pj)) => pi.distance(pj),
+                _ => 0.0,
+            };
+            if best_match.is_none_or(|(_, best_dist)| dist < best_dist) {
+                best_match = Some((j, dist));
+            }
+        }
+        let Some((j, dist)) = best_match else {
+            return Err(SolidError::IntersectionFailed(
+                "unpaired collapsed bend boundary stub",
+            ));
+        };
+        if stubs[i].proj_mid.is_some() && stubs[j].proj_mid.is_some() && dist > collapse_tol * 16.0
+        {
+            return Err(SolidError::IntersectionFailed(
+                "collapsed bend stubs do not meet within tolerance",
+            ));
+        }
+        paired[i] = true;
+        paired[j] = true;
+
+        let mut combined_faces = stubs[i].surv_faces.clone();
+        for &fi in &stubs[j].surv_faces {
+            if !combined_faces.contains(&fi) {
+                combined_faces.push(fi);
+            }
+        }
+        combined_faces.sort_unstable();
+        let active = gather_constraints(&combined_faces, constraints, &optional, true);
+
+        let rec_i = &edge_records[stubs[i].record_idx];
+        let rec_j = &edge_records[stubs[j].record_idx];
+        let start_v = mapped_vertices
+            .get(&stubs[i].u)
+            .ok_or(SolidError::InvalidOutput("mapped stitch start missing"))?;
+        let end_v = mapped_vertices
+            .get(&stubs[i].w)
+            .ok_or(SolidError::InvalidOutput("mapped stitch end missing"))?;
+        let guide_curve = rec_i.canonical.oriented_curve();
+        let mapped_curve =
+            map_edge_curve(&guide_curve, &active, start_v.point(), end_v.point(), scale)
+                .map_err(map_offset_to_solid_error)?;
+        let shared_edge = Edge::new_unchecked(start_v, end_v, mapped_curve);
+
+        mapped_edges.insert(
+            rec_i.canonical.id(),
+            (rec_i.orientation, shared_edge.clone()),
+        );
+        let same_dir = if stubs[i].u != stubs[i].w {
+            stubs[j].u == stubs[i].u && stubs[j].w == stubs[i].w
+        } else {
+            stubs[i].tangent.dot(stubs[j].tangent) >= 0.0
+        };
+        let j_orientation = if same_dir {
+            rec_j.orientation
+        } else {
+            !rec_j.orientation
+        };
+        mapped_edges.insert(rec_j.canonical.id(), (j_orientation, shared_edge));
+    }
+
+    let edge_tol = (scale * 1.0e-7).max(TOLERANCE);
+    let area_tol = edge_tol * edge_tol;
+    let mut out_faces = Vec::with_capacity(faces.len());
+    for (face_idx, face) in faces.iter().enumerate() {
+        if vanished[face_idx] {
+            continue;
+        }
+        let target_surface = targets
+            .get(face_idx)
+            .and_then(|s| s.as_ref())
+            .ok_or(SolidError::IntersectionFailed("collapsed target missing"))?;
+        let mut wires: Vec<MWire> = Vec::new();
+        for wire in face.absolute_boundaries() {
+            let mut new_edges: Vec<MEdge> = Vec::with_capacity(wire.len());
+            for edge in wire.iter() {
+                if collapsed_edges.contains_key(&edge.id()) {
+                    continue;
+                }
+                let (stored_orientation, mapped) = mapped_edges
+                    .get(&edge.id())
+                    .ok_or(SolidError::InvalidOutput("collapsed edge missing"))?;
+                new_edges.push(if edge.orientation() == *stored_orientation {
+                    mapped.clone()
+                } else {
+                    mapped.inverse()
+                });
+            }
+            if !new_edges.is_empty() {
+                wires.push(MWire::from(new_edges));
+            }
+        }
+        if wires.is_empty() {
+            return Err(SolidError::IntersectionFailed(
+                "surviving face lost all edges after bend collapse",
+            ));
+        }
+        let mut unflipped = Face::new_unchecked(wires, target_surface.clone());
+        if !face.orientation() {
+            unflipped.invert();
+        }
+        if let (Some(orig_area), Some(mapped_area)) = (
+            planar_face_twice_signed_area(face),
+            planar_face_twice_signed_area(&unflipped),
+        ) && (!mapped_area.is_finite()
+            || mapped_area.abs() <= area_tol
+            || orig_area * mapped_area <= 0.0)
+        {
+            return Err(SolidError::IntersectionFailed(
+                "surviving planar face inverted after bend collapse",
+            ));
+        }
+        if !is_pos {
+            unflipped.invert();
+        }
+        out_faces.push(unflipped);
+    }
+
+    let mut open_edge_map: OpenEdgeMap = HashMap::default();
+    let mut corner_vertex_map: HashMap<(usize, VertexId<Point3>), Vertex<Point3>> =
+        HashMap::default();
+    for (face_idx, face) in faces.iter().enumerate() {
+        for wire in face.boundaries() {
+            for edge in wire.iter() {
+                if collapsed_edges.contains_key(&edge.id()) {
+                    open_edge_map.insert((face_idx, edge.id()), None);
+                } else if let Some((ori, mapped)) = mapped_edges.get(&edge.id()) {
+                    open_edge_map.insert((face_idx, edge.id()), Some((*ori, mapped.clone())));
+                }
+                for vertex in [edge.front(), edge.back()] {
+                    if let Some(&orig_idx) = vertex_lookup.get(&vertex.id())
+                        && let Some(mapped_v) = mapped_vertices.get(&roots[orig_idx])
+                    {
+                        corner_vertex_map.insert((face_idx, vertex.id()), mapped_v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ThickenedLayer {
+        faces: out_faces,
+        open_edge_map,
+        corner_vertex_map,
+        round_vertex_arcs: HashMap::default(),
+    })
+}
+
+fn face_normal_at_point(face: &MFace, point: Point3) -> Option<Vector3> {
+    let surface = face.oriented_surface();
+    let (u, v) = surface.search_nearest_parameter(point, None, 64)?;
+    let normal = surface.normal(u, v);
+    let mag = normal.magnitude();
+    (mag.is_finite() && mag > TOLERANCE).then(|| normal / mag)
+}
+
+fn round_arc_edge(
+    center: Point3,
+    sweep_axis: Vector3,
+    radius: f64,
+    start_vertex: &Vertex<Point3>,
+    end_vertex: &Vertex<Point3>,
+) -> std::result::Result<MEdge, SolidError> {
+    let r_start = start_vertex.point() - center;
+    let r_end = end_vertex.point() - center;
+    let mag_s = r_start.magnitude();
+    let mag_e = r_end.magnitude();
+    if mag_s <= TOLERANCE || mag_e <= TOLERANCE {
+        return Err(SolidError::IntersectionFailed(
+            "degenerate round corner radius",
+        ));
+    }
+    let u = r_start / mag_s;
+    let v = sweep_axis.cross(u);
+    let v_mag = v.magnitude();
+    if v_mag <= TOLERANCE {
+        return Err(SolidError::IntersectionFailed(
+            "degenerate round corner sweep",
+        ));
+    }
+    let v = v / v_mag;
+    let end_u = r_end / mag_e;
+    let mut angle = end_u.dot(v).atan2(end_u.dot(u));
+    if angle <= 0.0 {
+        angle += std::f64::consts::TAU;
+    }
+    if !angle.is_finite() || angle <= TOLERANCE || angle >= std::f64::consts::PI + 1.0e-3 {
+        return Err(SolidError::IntersectionFailed(
+            "round corner angle out of convex range",
+        ));
+    }
+    let curve = truck_craft_modeling::ellipse_arc(center, u, v, radius, radius, 0.0, angle);
+    Edge::try_new(start_vertex, end_vertex, curve)
+        .map_err(|_| SolidError::InvalidOutput("round arc edge failed"))
+}
+
+fn build_round_open_shell_layer(
+    faces: &[MFace],
+    constraints: Vec<Option<Constraint>>,
+    targets: Vec<Option<ModelSurface>>,
+    effective_distance: f64,
+    scale: f64,
+    is_pos: bool,
+) -> std::result::Result<ThickenedLayer, SolidError> {
+    #[derive(Clone)]
+    struct EdgeSlot {
+        orig_edge: MEdge,
+        uses: Vec<(usize, bool)>,
+    }
+    let mut edge_slots: Vec<EdgeSlot> = Vec::new();
+    let mut edge_slot_idx: HashMap<EdgeId<ModelCurve>, usize> = HashMap::default();
+    for (face_idx, face) in faces.iter().enumerate() {
+        for wire in face.boundaries() {
+            for edge in wire.iter() {
+                let idx = match edge_slot_idx.get(&edge.id()) {
+                    Some(&i) => i,
+                    None => {
+                        let i = edge_slots.len();
+                        edge_slot_idx.insert(edge.id(), i);
+                        edge_slots.push(EdgeSlot {
+                            orig_edge: edge.clone(),
+                            uses: Vec::new(),
+                        });
+                        i
+                    }
+                };
+                edge_slots[idx].uses.push((face_idx, edge.orientation()));
+            }
+        }
+    }
+
+    struct DivergingEdge {
+        face_a: usize,
+        face_b: usize,
+        edge_in_a: MEdge,
+        axis: Vector3,
+        sweep_axis: Vector3,
+        outward_hint: Vector3,
+    }
+    let mut is_diverging = vec![false; edge_slots.len()];
+    let mut diverging_edges: Vec<DivergingEdge> = Vec::new();
+    for (slot_idx, slot) in edge_slots.iter().enumerate() {
+        if slot.uses.len() != 2 {
+            continue;
+        }
+        let (fa, ori_a) = slot.uses[0];
+        let (fb, _ori_b) = slot.uses[1];
+        let edge_in_a = if ori_a == slot.orig_edge.orientation() {
+            slot.orig_edge.clone()
+        } else {
+            slot.orig_edge.inverse()
+        };
+        let curve = edge_in_a.oriented_curve();
+        let (t0, t1) = curve.range_tuple();
+        let mid_t = 0.5 * (t0 + t1);
+        let mid = curve.evaluate(mid_t);
+        let tang_raw = curve.derivative(mid_t);
+        let tang_mag = tang_raw.magnitude();
+        if tang_mag <= TOLERANCE {
+            continue;
+        }
+        let tang = tang_raw / tang_mag;
+        let Some(na) = face_normal_at_point(&faces[fa], mid) else {
+            continue;
+        };
+        let Some(nb) = face_normal_at_point(&faces[fb], mid) else {
+            continue;
+        };
+        let dot_n = na.dot(nb);
+        let convexity = na.cross(nb).dot(tang);
+        if dot_n < ROUND_CORNER_DOT_THRESHOLD
+            && effective_distance * convexity > ROUND_CONVEXITY_THRESHOLD
+        {
+            if !matches!(
+                edge_analytic_curve(&edge_in_a),
+                Some(AnalyticCurveKind::Line(_))
+            ) {
+                return Err(SolidError::UnsupportedSurface(
+                    "round join mode currently supports linear sharp interior edges",
+                ));
+            }
+            let sweep_axis = if convexity >= 0.0 { tang } else { -tang };
+            let outward_raw = na + nb;
+            let outward_hint = if outward_raw.magnitude() > TOLERANCE {
+                outward_raw.normalize()
+            } else {
+                na
+            };
+            is_diverging[slot_idx] = true;
+            diverging_edges.push(DivergingEdge {
+                face_a: fa,
+                face_b: fb,
+                edge_in_a,
+                axis: tang,
+                sweep_axis,
+                outward_hint,
+            });
+        }
+    }
+
+    if diverging_edges.is_empty() {
+        return build_thicken_sharp_layer(faces, constraints, targets, scale, is_pos);
+    }
+
+    // Union-find `(face_idx, vertex_id)` corner instances across non-diverging edges.
+    let mut corner_keys: Vec<(usize, VertexId<Point3>)> = Vec::new();
+    let mut corner_points: Vec<Point3> = Vec::new();
+    let mut corner_lookup: HashMap<(usize, VertexId<Point3>), usize> = HashMap::default();
+    for (face_idx, face) in faces.iter().enumerate() {
+        for wire in face.boundaries() {
+            for edge in wire.iter() {
+                for vertex in [edge.front(), edge.back()] {
+                    let key = (face_idx, vertex.id());
+                    corner_lookup.entry(key).or_insert_with(|| {
+                        let idx = corner_keys.len();
+                        corner_keys.push(key);
+                        corner_points.push(vertex.point());
+                        idx
+                    });
+                }
+            }
+        }
+    }
+    let mut parent: Vec<usize> = (0..corner_keys.len()).collect();
+    for (slot_idx, slot) in edge_slots.iter().enumerate() {
+        if slot.uses.len() == 2 && !is_diverging[slot_idx] {
+            let (fa, _) = slot.uses[0];
+            let (fb, _) = slot.uses[1];
+            for vertex in [slot.orig_edge.front(), slot.orig_edge.back()] {
+                if let (Some(&ia), Some(&ib)) = (
+                    corner_lookup.get(&(fa, vertex.id())),
+                    corner_lookup.get(&(fb, vertex.id())),
+                ) {
+                    uf_union(&mut parent, ia, ib);
+                }
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..corner_keys.len())
+        .map(|i| uf_find(&mut parent, i))
+        .collect();
+
+    let mut root_faces: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, &(face_idx, _)) in corner_keys.iter().enumerate() {
+        let root = roots[idx];
+        let list = root_faces.entry(root).or_default();
+        if !list.contains(&face_idx) {
+            list.push(face_idx);
+        }
+    }
+
+    let optional = vec![false; faces.len()];
+    let mut root_vertices: HashMap<usize, Vertex<Point3>> = HashMap::default();
+    for (idx, &root) in roots.iter().enumerate() {
+        if let std::collections::hash_map::Entry::Vacant(slot) = root_vertices.entry(root) {
+            let f_list = root_faces.get(&root).ok_or(SolidError::IntersectionFailed(
+                "round corner face list missing",
+            ))?;
+            let active = gather_constraints(f_list, &constraints, &optional, true);
+            let solved = solve_point(&active, corner_points[idx], scale)
+                .map_err(map_offset_to_solid_error)?;
+            slot.insert(Vertex::new(solved));
+        }
+    }
+
+    let mut face_mapped_edges: HashMap<(usize, EdgeId<ModelCurve>), (bool, MEdge)> =
+        HashMap::default();
+    let mut shared_non_div: HashMap<(usize, EdgeId<ModelCurve>), (bool, MEdge)> =
+        HashMap::default();
+    for (slot_idx, slot) in edge_slots.iter().enumerate() {
+        if !is_diverging[slot_idx] {
+            let surv_faces: Vec<usize> = slot.uses.iter().map(|&(fi, _)| fi).collect();
+            let active = gather_constraints(&surv_faces, &constraints, &optional, true);
+            let first_face = surv_faces[0];
+            let r_front = roots[corner_lookup[&(first_face, slot.orig_edge.front().id())]];
+            let r_back = roots[corner_lookup[&(first_face, slot.orig_edge.back().id())]];
+            let start_v = &root_vertices[&r_front];
+            let end_v = &root_vertices[&r_back];
+            let ordered_curve = slot.orig_edge.oriented_curve();
+            let mapped_curve = map_edge_curve(
+                &ordered_curve,
+                &active,
+                start_v.point(),
+                end_v.point(),
+                scale,
+            )
+            .map_err(map_offset_to_solid_error)?;
+            let mapped_edge = Edge::new_unchecked(start_v, end_v, mapped_curve);
+            shared_non_div.insert(
+                (slot_idx, slot.orig_edge.id()),
+                (slot.orig_edge.orientation(), mapped_edge.clone()),
+            );
+            for &(fi, _) in &slot.uses {
+                face_mapped_edges.insert(
+                    (fi, slot.orig_edge.id()),
+                    (slot.orig_edge.orientation(), mapped_edge.clone()),
+                );
+            }
+        } else {
+            for &(fi, _) in &slot.uses {
+                let active = gather_constraints(&[fi], &constraints, &optional, true);
+                let r_front = roots[corner_lookup[&(fi, slot.orig_edge.front().id())]];
+                let r_back = roots[corner_lookup[&(fi, slot.orig_edge.back().id())]];
+                let start_v = &root_vertices[&r_front];
+                let end_v = &root_vertices[&r_back];
+                let ordered_curve = slot.orig_edge.oriented_curve();
+                let mapped_curve = map_edge_curve(
+                    &ordered_curve,
+                    &active,
+                    start_v.point(),
+                    end_v.point(),
+                    scale,
+                )
+                .map_err(map_offset_to_solid_error)?;
+                let mapped_edge = Edge::new_unchecked(start_v, end_v, mapped_curve);
+                face_mapped_edges.insert(
+                    (fi, slot.orig_edge.id()),
+                    (slot.orig_edge.orientation(), mapped_edge),
+                );
+            }
+        }
+    }
+    let _ = shared_non_div;
+
+    let mut out_faces: Vec<MFace> = Vec::with_capacity(faces.len() + diverging_edges.len() * 2);
+    for (face_idx, face) in faces.iter().enumerate() {
+        let raw_surface = targets.get(face_idx).and_then(|s| s.as_ref()).ok_or(
+            SolidError::IntersectionFailed("round offset surface missing"),
+        )?;
+        let mut oriented_surface = raw_surface.clone();
+        if !face.orientation() {
+            oriented_surface.invert();
+        }
+        let mut new_wires: Vec<MWire> = Vec::new();
+        for wire in face.boundaries() {
+            let mut new_edges = Vec::with_capacity(wire.len());
+            for edge in wire.iter() {
+                let (stored_ori, mapped) = face_mapped_edges
+                    .get(&(face_idx, edge.id()))
+                    .ok_or(SolidError::InvalidOutput("round mapped edge missing"))?;
+                new_edges.push(if edge.orientation() == *stored_ori {
+                    mapped.clone()
+                } else {
+                    mapped.inverse()
+                });
+            }
+            new_wires.push(MWire::from(new_edges));
+        }
+        let mut built = Face::new_unchecked(new_wires, oriented_surface);
+        if !is_pos {
+            built.invert();
+        }
+        out_faces.push(built);
+    }
+
+    let radius = effective_distance.abs();
+    let mut arc_cache: CornerArcCache = HashMap::default();
+    let mut vertex_arc_uses: HashMap<VertexId<Point3>, Vec<(usize, usize, MEdge)>> =
+        HashMap::default();
+
+    for div in &diverging_edges {
+        let (stored_a, mapped_a) = face_mapped_edges
+            .get(&(div.face_a, div.edge_in_a.id()))
+            .ok_or(SolidError::InvalidOutput("round face_a edge missing"))?;
+        let edge_a = if div.edge_in_a.orientation() == *stored_a {
+            mapped_a.clone()
+        } else {
+            mapped_a.inverse()
+        };
+        let (stored_b, mapped_b) = face_mapped_edges
+            .get(&(div.face_b, div.edge_in_a.id()))
+            .ok_or(SolidError::InvalidOutput("round face_b edge missing"))?;
+        let edge_b = if div.edge_in_a.orientation() == *stored_b {
+            mapped_b.clone()
+        } else {
+            mapped_b.inverse()
+        };
+
+        let orig_front = div.edge_in_a.front();
+        let orig_back = div.edge_in_a.back();
+        let va0 = edge_a.front();
+        let va1 = edge_a.back();
+        let vb0 = edge_b.front();
+        let vb1 = edge_b.back();
+
+        let key0 = (orig_front.id(), va0.id(), vb0.id());
+        let arc0 = match arc_cache.get(&key0) {
+            Some(existing) => existing.clone(),
+            None => {
+                let arc = round_arc_edge(orig_front.point(), div.sweep_axis, radius, va0, vb0)?;
+                arc_cache.insert(key0, arc.clone());
+                arc
+            }
+        };
+        let key1 = (orig_back.id(), va1.id(), vb1.id());
+        let arc1 = match arc_cache.get(&key1) {
+            Some(existing) => existing.clone(),
+            None => {
+                let arc = round_arc_edge(orig_back.point(), div.sweep_axis, radius, va1, vb1)?;
+                arc_cache.insert(key1, arc.clone());
+                arc
+            }
+        };
+
+        let candidate = RevolutionSurface::by_revolution(
+            ModelCurve::Line(Line(va0.point(), va1.point())),
+            orig_front.point(),
+            div.axis,
+        );
+        let probe = Point3::from_vec(
+            0.25 * (va0.point().to_vec()
+                + va1.point().to_vec()
+                + vb0.point().to_vec()
+                + vb1.point().to_vec()),
+        );
+        // INVARIANT (WHY): When `!is_pos`, `cyl_face.invert()` flips the
+        // surface normal to match the `-d_neg` solid outward normal, so before
+        // `.invert()` the unflipped revolution surface must always align with
+        // `+div.outward_hint` rather than double-flipping. Guarded by
+        // `stage3a_thicken_shell::open_box_and_v_bracket_thicken_sharp_and_round`.
+        let flip = candidate
+            .search_nearest_parameter(probe, None, 32)
+            .is_some_and(|(u, v)| candidate.normal(u, v).dot(div.outward_hint) < 0.0);
+        let rev = if flip {
+            RevolutionSurface::by_revolution(
+                ModelCurve::Line(Line(va1.point(), va0.point())),
+                orig_front.point(),
+                div.axis,
+            )
+        } else {
+            candidate
+        };
+        let cyl_wire = wire![edge_a.inverse(), arc0.clone(), edge_b, arc1.inverse()];
+        let mut cyl_face = Face::new_unchecked(
+            vec![cyl_wire],
+            ModelSurface::RevolutionSurface(Processor::new(rev)),
+        );
+        if !is_pos {
+            cyl_face.invert();
+        }
+        out_faces.push(cyl_face);
+
+        // In `cyl_face`, `arc0` is used forward (`va0 -> vb0`), so the corner
+        // cap at `orig_front` needs `arc0.inverse()` (`vb0 -> va0`). In `cyl_face`,
+        // `arc1` is used as `arc1.inverse()` (`vb1 -> va1`), so the corner cap
+        // at `orig_back` needs `arc1` forward (`va1 -> vb1`).
+        vertex_arc_uses.entry(orig_front.id()).or_default().push((
+            div.face_b,
+            div.face_a,
+            arc0.inverse(),
+        ));
+        vertex_arc_uses
+            .entry(orig_back.id())
+            .or_default()
+            .push((div.face_a, div.face_b, arc1));
+    }
+
+    let mut open_vertices: HashMap<VertexId<Point3>, ()> = HashMap::default();
+    for (slot_idx, slot) in edge_slots.iter().enumerate() {
+        if slot.uses.len() == 1 {
+            open_vertices.insert(slot.orig_edge.front().id(), ());
+            open_vertices.insert(slot.orig_edge.back().id(), ());
+        }
+        let _ = slot_idx;
+    }
+
+    let mut round_vertex_arcs: HashMap<(VertexId<Point3>, usize, usize), Vec<MEdge>> =
+        HashMap::default();
+    for (orig_v_id, arcs) in vertex_arc_uses {
+        if arcs.is_empty() {
+            continue;
+        }
+        if !open_vertices.contains_key(&orig_v_id) {
+            // Interior corner vertex: chain directed arcs into a closed spherical loop.
+            let mut remaining: Vec<MEdge> = arcs.into_iter().map(|(_, _, e)| e).collect();
+            while !remaining.is_empty() {
+                let first = remaining.remove(0);
+                let start_id = first.front().id();
+                let mut end_id = first.back().id();
+                let mut loop_edges = vec![first];
+                let mut steps = 0usize;
+                while end_id != start_id {
+                    steps += 1;
+                    if steps > ROUND_MAX_INTERIOR_CORNER_STEPS {
+                        return Err(SolidError::InvalidOutput(
+                            "interior round corner loop failed to close",
+                        ));
+                    }
+                    let Some(pos) = remaining.iter().position(|e| e.front().id() == end_id) else {
+                        return Err(SolidError::InvalidOutput("open spherical corner arc loop"));
+                    };
+                    let next = remaining.remove(pos);
+                    end_id = next.back().id();
+                    loop_edges.push(next);
+                }
+                let center_idx = corner_keys
+                    .iter()
+                    .position(|(_, vid)| *vid == orig_v_id)
+                    .ok_or(SolidError::InvalidOutput("corner center vertex missing"))?;
+                let center = corner_points[center_idx];
+                let sum_dir = loop_edges
+                    .iter()
+                    .fold(Vector3::zero(), |acc, e| acc + (e.front().point() - center));
+                let radial_mid = if sum_dir.magnitude() > TOLERANCE {
+                    sum_dir.normalize()
+                } else {
+                    Vector3::unit_x()
+                };
+                // INVARIANT (WHY): Placing the spherical corner blend's polar
+                // axis perpendicular to `radial_mid` keeps the corner triangle
+                // around the equator (`u = pi/2`) instead of near a singular
+                // pole (`u = 0` or `u = pi`), eliminating pole-fan triangle
+                // overlaps (`SI == 0`). Guarded by
+                // `stage3a_thicken_shell::open_box_and_v_bracket_thicken_sharp_and_round`.
+                let helper = if radial_mid.x.abs() < 0.9 {
+                    Vector3::unit_x()
+                } else {
+                    Vector3::unit_y()
+                };
+                let pole_axis = radial_mid.cross(helper).normalize();
+                let third_axis = pole_axis.cross(radial_mid).normalize();
+                let transform = Matrix4::from_cols(
+                    radial_mid.extend(0.0),
+                    third_axis.extend(0.0),
+                    pole_axis.extend(0.0),
+                    center.to_homogeneous(),
+                );
+                let mut sphere_proc =
+                    Processor::with_transform(Sphere::new(Point3::origin(), radius), transform);
+                let probe = center + radial_mid * radius;
+                let expected_sphere_dir = if is_pos { sum_dir } else { -sum_dir };
+                if let Some((u, v)) = sphere_proc.search_nearest_parameter(probe, None, 32)
+                    && sphere_proc.normal(u, v).dot(expected_sphere_dir) < 0.0
+                {
+                    sphere_proc.invert();
+                }
+                let mut sphere_face = Face::new_unchecked(
+                    vec![MWire::from(loop_edges)],
+                    ModelSurface::SphericalSurface(sphere_proc),
+                );
+                if !is_pos {
+                    sphere_face.invert();
+                }
+                out_faces.push(sphere_face);
+            }
+        } else {
+            // Open boundary corner: record ordered chains between face pairs so
+            // the rim builder closes the corner sectors.
+            for (fa, fb, arc) in &arcs {
+                round_vertex_arcs
+                    .entry((orig_v_id, *fa, *fb))
+                    .or_default()
+                    .push(arc.clone());
+            }
+        }
+    }
+
+    let mut open_edge_map: OpenEdgeMap = HashMap::default();
+    let mut corner_vertex_map: HashMap<(usize, VertexId<Point3>), Vertex<Point3>> =
+        HashMap::default();
+    for (face_idx, face) in faces.iter().enumerate() {
+        for wire in face.boundaries() {
+            for edge in wire.iter() {
+                if let Some((ori, mapped)) = face_mapped_edges.get(&(face_idx, edge.id())) {
+                    open_edge_map.insert((face_idx, edge.id()), Some((*ori, mapped.clone())));
+                    let aligned = if edge.orientation() == *ori {
+                        mapped.clone()
+                    } else {
+                        mapped.inverse()
+                    };
+                    corner_vertex_map
+                        .entry((face_idx, edge.front().id()))
+                        .or_insert_with(|| aligned.front().clone());
+                    corner_vertex_map
+                        .entry((face_idx, edge.back().id()))
+                        .or_insert_with(|| aligned.back().clone());
+                }
+            }
+        }
+    }
+
+    Ok(ThickenedLayer {
+        faces: out_faces,
+        open_edge_map,
+        corner_vertex_map,
+        round_vertex_arcs,
+    })
+}
+
+fn build_thicken_shell_layer(
+    faces: &[MFace],
+    effective_distance: f64,
+    join_mode: JoinMode,
+    scale: f64,
+    is_pos: bool,
+) -> std::result::Result<ThickenedLayer, SolidError> {
+    if effective_distance.abs() <= f64::EPSILON {
+        return Ok(build_thicken_identity_layer(faces, is_pos));
+    }
+    let mut constraints = Vec::with_capacity(faces.len());
+    let mut targets = Vec::with_capacity(faces.len());
+    let mut vanished = Vec::with_capacity(faces.len());
+    for face in faces {
+        let orientation_sign = if face.orientation() { 1.0 } else { -1.0 };
+        let carrier_distance = effective_distance * orientation_sign;
+        match offset_carrier(&face.surface(), carrier_distance)
+            .map_err(map_offset_to_solid_error)?
+        {
+            CarrierOutcome::Vanished => {
+                constraints.push(None);
+                targets.push(None);
+                vanished.push(true);
+            }
+            CarrierOutcome::Target(target) => {
+                let OffsetTarget {
+                    surface,
+                    constraint,
+                    representation: _,
+                } = *target;
+                constraints.push(Some(constraint));
+                targets.push(Some(surface));
+                vanished.push(false);
+            }
+        }
+    }
+    if vanished.iter().all(|v| *v) {
+        return Err(SolidError::IntersectionFailed("all shell faces vanished"));
+    }
+    if vanished.iter().any(|v| *v) {
+        return build_thicken_collapsed_layer(
+            faces,
+            &constraints,
+            &targets,
+            &vanished,
+            scale,
+            is_pos,
+        );
+    }
+    match join_mode {
+        JoinMode::Sharp => build_thicken_sharp_layer(faces, constraints, targets, scale, is_pos),
+        JoinMode::Round => build_round_open_shell_layer(
+            faces,
+            constraints,
+            targets,
+            effective_distance,
+            scale,
+            is_pos,
+        ),
+    }
+}
+
+fn plane_from_three_points(p0: Point3, p1: Point3, p2: Point3, scale: f64) -> Option<ModelSurface> {
+    let u = p1 - p0;
+    let v = p2 - p0;
+    let normal = u.cross(v);
+    let tol = 1.0e-7 * scale.max(1.0);
+    if normal.magnitude() <= tol * tol || u.magnitude() <= TOLERANCE {
+        return None;
+    }
+    let u_dir = u.normalize();
+    let v_dir = normal.normalize().cross(u_dir);
+    (v_dir.magnitude() > 0.5)
+        .then(|| ModelSurface::Plane(Plane::new(p0, p0 + u_dir, p0 + v_dir.normalize())))
+}
+
+fn build_triangle_rim_face(
+    e0: MEdge,
+    e1: MEdge,
+    e2: MEdge,
+    scale: f64,
+) -> std::result::Result<MFace, SolidError> {
+    let p0 = e0.front().point();
+    let p1 = e0.back().point();
+    let p2 = e1.back().point();
+    let surface = plane_from_three_points(p0, p1, p2, scale)
+        .ok_or(SolidError::InvalidOutput("degenerate triangular rim face"))?;
+    Ok(Face::new_unchecked(vec![wire![e0, e1, e2]], surface))
+}
+
+fn ordered_round_arc_chain(
+    arcs: &HashMap<(VertexId<Point3>, usize, usize), Vec<MEdge>>,
+    orig_v: VertexId<Point3>,
+    from_face: usize,
+    to_face: usize,
+    start_vertex_id: VertexId<Point3>,
+    end_vertex_id: VertexId<Point3>,
+) -> Option<Vec<MEdge>> {
+    if let Some(direct) = arcs.get(&(orig_v, from_face, to_face))
+        && direct
+            .first()
+            .is_some_and(|e| e.front().id() == start_vertex_id)
+        && direct
+            .last()
+            .is_some_and(|e| e.back().id() == end_vertex_id)
+    {
+        return Some(direct.clone());
+    }
+    // Collect any arcs at `orig_v` and chain from `start_vertex_id` to `end_vertex_id`.
+    let mut pool: Vec<MEdge> = arcs
+        .iter()
+        .filter(|((vid, _, _), _)| *vid == orig_v)
+        .flat_map(|(_, edges)| edges.iter().cloned())
+        .collect();
+    let mut chain = Vec::new();
+    let mut curr = start_vertex_id;
+    let mut steps = 0usize;
+    while curr != end_vertex_id {
+        steps += 1;
+        if steps > ROUND_MAX_INTERIOR_CORNER_STEPS {
+            return None;
+        }
+        let pos = pool.iter().position(|e| e.front().id() == curr)?;
+        let edge = pool.remove(pos);
+        curr = edge.back().id();
+        chain.push(edge);
+    }
+    (!chain.is_empty()).then_some(chain)
+}
+
+/// Thickens an open or closed shell by `+d_pos` along face outward normals and
+/// `-d_neg` opposite face outward normals, joining sharp corners according to
+/// `join_mode` and stitching closed rim walls along every open boundary loop.
+///
+/// # Errors
+///
+/// Returns [`SolidError`] when distances are invalid, the shell is empty or
+/// non-manifold, a surface carrier is unsupported, all faces collapse, or the
+/// resulting solid fails [`AuditPolicy::strict`].
+pub fn thicken_shell(
+    shell: &MShell,
+    d_pos: f64,
+    d_neg: f64,
+    join_mode: JoinMode,
+) -> std::result::Result<MSolid, SolidError> {
+    if !d_pos.is_finite()
+        || !d_neg.is_finite()
+        || d_pos < 0.0
+        || d_neg < 0.0
+        || d_pos + d_neg <= TOLERANCE
+    {
+        return Err(SolidError::InvalidParameter(
+            "thicken_shell distances must be finite, non-negative, and sum above TOLERANCE",
+        ));
+    }
+    if shell.is_empty() {
+        return Err(SolidError::InvalidParameter("input shell is empty"));
+    }
+    let faces: Vec<MFace> = shell.face_iter().cloned().collect();
+    let scale = shell_surface_bounds(shell).diameter().max(1.0);
+    let open_loops = collect_open_boundary_loops(&faces)?;
+
+    if open_loops.is_empty() {
+        let pos_layer = build_thicken_shell_layer(&faces, d_pos, join_mode, scale, true)?;
+        let neg_layer = build_thicken_shell_layer(&faces, -d_neg, join_mode, scale, false)?;
+        let outer_shell = MShell::from(pos_layer.faces);
+        let inner_shell = MShell::from(neg_layer.faces);
+        let solid = MSolid::try_new(vec![outer_shell, inner_shell])
+            .map_err(|_| SolidError::InvalidOutput("closed thickened shell solid is invalid"))?;
+        return seal_thicken_shell_solid(solid);
+    }
+
+    if faces.len() == 1 {
+        let face = &faces[0];
+        let (neg_layer, neg_copy, neg_surface, neg_vanished) =
+            build_single_face_layer(face, -d_neg, scale).map_err(map_offset_to_solid_error)?;
+        let (pos_layer, pos_copy, pos_surface, pos_vanished) =
+            build_single_face_layer(face, d_pos, scale).map_err(map_offset_to_solid_error)?;
+        if neg_vanished || pos_vanished {
+            return Err(SolidError::IntersectionFailed("single-face shell vanished"));
+        }
+        let neg_surface =
+            neg_surface.ok_or(SolidError::IntersectionFailed("missing neg surface"))?;
+        let pos_surface =
+            pos_surface.ok_or(SolidError::IntersectionFailed("missing pos surface"))?;
+        let high_face = match pos_copy {
+            Some(face_copy) => face_copy,
+            None => build_layer_face(face, &pos_surface, &pos_layer, face.orientation())
+                .map_err(map_offset_to_solid_error)?,
+        };
+        let low_face = match neg_copy {
+            Some(mut face_copy) => {
+                if face_copy.orientation() == face.orientation() {
+                    face_copy.invert();
+                }
+                face_copy
+            }
+            None => build_layer_face(face, &neg_surface, &neg_layer, !face.orientation())
+                .map_err(map_offset_to_solid_error)?,
+        };
+        let mut faces_out = vec![high_face, low_face];
+        let mut connectors: HashMap<(VertexId<Point3>, VertexId<Point3>), MEdge> =
+            HashMap::default();
+        let mut rim_loops = 0usize;
+        for wire in face.boundaries() {
+            let high_wire =
+                mapped_wire(&wire, &pos_layer.edges).map_err(map_offset_to_solid_error)?;
+            let low_wire =
+                mapped_wire(&wire, &neg_layer.edges).map_err(map_offset_to_solid_error)?;
+            let skin = skin_rim_wire(&low_wire, &high_wire, scale, &mut connectors)
+                .map_err(map_offset_to_solid_error)?;
+            faces_out.extend(skin);
+            rim_loops += 1;
+        }
+        if rim_loops != open_loops.len() {
+            return Err(SolidError::InvalidOutput(
+                "thickened rim loop count mismatch",
+            ));
+        }
+        let out_shell = MShell::from(faces_out);
+        let solid = MSolid::try_new(vec![out_shell])
+            .map_err(|_| SolidError::InvalidOutput("single-face thickened shell is invalid"))?;
+        return seal_thicken_shell_solid(solid);
+    }
+
+    let pos_layer = build_thicken_shell_layer(&faces, d_pos, join_mode, scale, true)?;
+    let neg_layer = build_thicken_shell_layer(&faces, -d_neg, join_mode, scale, false)?;
+
+    let mut all_faces: Vec<MFace> =
+        Vec::with_capacity(pos_layer.faces.len() + neg_layer.faces.len() + open_loops.len() * 4);
+    all_faces.extend(pos_layer.faces);
+    all_faces.extend(neg_layer.faces);
+
+    let mut connectors: HashMap<(VertexId<Point3>, VertexId<Point3>), MEdge> = HashMap::default();
+    let mut rim_loops = 0usize;
+    for open_loop in &open_loops {
+        let len = open_loop.len();
+        for idx in 0..len {
+            let curr = &open_loop[idx];
+            let next = &open_loop[(idx + 1) % len];
+            let pos_opt = pos_layer
+                .open_edge_map
+                .get(&(curr.face_idx, curr.orig_edge.id()))
+                .and_then(|entry| entry.as_ref())
+                .map(|(stored_ori, mapped)| {
+                    if curr.orig_edge.orientation() == *stored_ori {
+                        mapped.clone()
+                    } else {
+                        mapped.inverse()
+                    }
+                });
+            let neg_opt = neg_layer
+                .open_edge_map
+                .get(&(curr.face_idx, curr.orig_edge.id()))
+                .and_then(|entry| entry.as_ref())
+                .map(|(stored_ori, mapped)| {
+                    if curr.orig_edge.orientation() == *stored_ori {
+                        mapped.clone()
+                    } else {
+                        mapped.inverse()
+                    }
+                });
+
+            match (neg_opt, pos_opt) {
+                (Some(neg_edge), Some(pos_edge)) => {
+                    let conn_start =
+                        rim_connector_edge(&mut connectors, neg_edge.front(), pos_edge.front())
+                            .map_err(map_offset_to_solid_error)?;
+                    let conn_end =
+                        rim_connector_edge(&mut connectors, neg_edge.back(), pos_edge.back())
+                            .map_err(map_offset_to_solid_error)?;
+                    let surface = analytic_rim_surface(&neg_edge, &pos_edge, scale);
+                    let wire = wire![neg_edge, conn_end, pos_edge.inverse(), conn_start.inverse()];
+                    all_faces.push(Face::new_unchecked(vec![wire], surface));
+                }
+                (None, Some(pos_edge)) => {
+                    let neg_v = neg_layer
+                        .corner_vertex_map
+                        .get(&(curr.face_idx, curr.orig_edge.front().id()))
+                        .ok_or(SolidError::InvalidOutput("collapsed neg corner missing"))?;
+                    let conn_start = rim_connector_edge(&mut connectors, neg_v, pos_edge.front())
+                        .map_err(map_offset_to_solid_error)?;
+                    let conn_end = rim_connector_edge(&mut connectors, neg_v, pos_edge.back())
+                        .map_err(map_offset_to_solid_error)?;
+                    all_faces.push(build_triangle_rim_face(
+                        conn_start,
+                        pos_edge.inverse(),
+                        conn_end.inverse(),
+                        scale,
+                    )?);
+                }
+                (Some(neg_edge), None) => {
+                    let pos_v = pos_layer
+                        .corner_vertex_map
+                        .get(&(curr.face_idx, curr.orig_edge.front().id()))
+                        .ok_or(SolidError::InvalidOutput("collapsed pos corner missing"))?;
+                    let conn_start = rim_connector_edge(&mut connectors, neg_edge.front(), pos_v)
+                        .map_err(map_offset_to_solid_error)?;
+                    let conn_end = rim_connector_edge(&mut connectors, neg_edge.back(), pos_v)
+                        .map_err(map_offset_to_solid_error)?;
+                    all_faces.push(build_triangle_rim_face(
+                        neg_edge,
+                        conn_end,
+                        conn_start.inverse(),
+                        scale,
+                    )?);
+                }
+                (None, None) => {
+                    return Err(SolidError::IntersectionFailed(
+                        "both offset sides collapsed on an open boundary edge",
+                    ));
+                }
+            }
+
+            // Close any round corner arc gaps at the transition `curr -> next`.
+            let orig_v = curr.orig_edge.back();
+            let pos_curr_v = pos_layer
+                .corner_vertex_map
+                .get(&(curr.face_idx, orig_v.id()))
+                .ok_or(SolidError::InvalidOutput(
+                    "pos transition end vertex missing",
+                ))?;
+            let pos_next_v = pos_layer
+                .corner_vertex_map
+                .get(&(next.face_idx, orig_v.id()))
+                .ok_or(SolidError::InvalidOutput(
+                    "pos transition start vertex missing",
+                ))?;
+            let neg_curr_v = neg_layer
+                .corner_vertex_map
+                .get(&(curr.face_idx, orig_v.id()))
+                .ok_or(SolidError::InvalidOutput(
+                    "neg transition end vertex missing",
+                ))?;
+            let neg_next_v = neg_layer
+                .corner_vertex_map
+                .get(&(next.face_idx, orig_v.id()))
+                .ok_or(SolidError::InvalidOutput(
+                    "neg transition start vertex missing",
+                ))?;
+
+            if pos_curr_v.id() != pos_next_v.id()
+                && neg_curr_v.id() == neg_next_v.id()
+                && let Some(arcs) = ordered_round_arc_chain(
+                    &pos_layer.round_vertex_arcs,
+                    orig_v.id(),
+                    next.face_idx,
+                    curr.face_idx,
+                    pos_next_v.id(),
+                    pos_curr_v.id(),
+                )
+            {
+                for arc in arcs {
+                    let conn_a = rim_connector_edge(&mut connectors, neg_curr_v, arc.back())
+                        .map_err(map_offset_to_solid_error)?;
+                    let conn_b = rim_connector_edge(&mut connectors, neg_curr_v, arc.front())
+                        .map_err(map_offset_to_solid_error)?;
+                    all_faces.push(build_triangle_rim_face(
+                        conn_a.inverse(),
+                        conn_b,
+                        arc,
+                        scale,
+                    )?);
+                }
+            } else if neg_curr_v.id() != neg_next_v.id()
+                && pos_curr_v.id() == pos_next_v.id()
+                && let Some(arcs) = ordered_round_arc_chain(
+                    &neg_layer.round_vertex_arcs,
+                    orig_v.id(),
+                    next.face_idx,
+                    curr.face_idx,
+                    neg_next_v.id(),
+                    neg_curr_v.id(),
+                )
+            {
+                for arc in arcs {
+                    let conn_a = rim_connector_edge(&mut connectors, arc.back(), pos_curr_v)
+                        .map_err(map_offset_to_solid_error)?;
+                    let conn_b = rim_connector_edge(&mut connectors, arc.front(), pos_curr_v)
+                        .map_err(map_offset_to_solid_error)?;
+                    all_faces.push(build_triangle_rim_face(
+                        arc.inverse(),
+                        conn_b,
+                        conn_a.inverse(),
+                        scale,
+                    )?);
+                }
+            }
+        }
+        rim_loops += 1;
+    }
+
+    if rim_loops != open_loops.len() {
+        return Err(SolidError::InvalidOutput(
+            "thickened rim loop count mismatch",
+        ));
+    }
+    let out_shell = MShell::from(all_faces);
+    if out_shell.shell_condition() != ShellCondition::Closed {
+        return Err(SolidError::InvalidOutput("thickened shell is not closed"));
+    }
+    let solid = MSolid::try_new(vec![out_shell])
+        .map_err(|_| SolidError::InvalidOutput("thickened shell solid is invalid"))?;
+    seal_thicken_shell_solid(solid)
 }
