@@ -315,7 +315,15 @@ pub(super) fn solid_signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     super::deterministic::deterministic_sum(solid.boundaries().iter().map(|shell| {
         shell
             .triangulation_with_options(TessellationOptions {
-                tolerance: tol,
+                // INVARIANT (WHY): Orientation measurement must use the same
+                // extent-relative tessellation floor as Boolean mesh
+                // classification so a tight micro-feature retry cannot
+                // tessellate a freeform operand into millions of triangles.
+                // Guarded by
+                // `stage2g_3_chaining_acid_audit::chaining_memory_stays_bounded`
+                // and
+                // `stage2f_1b_boolean_seam::root_b_acid10_micro_penetration_2e5_union`.
+                tolerance: shell_classification_tolerance(shell, tol),
                 repair_collapsed_poles: false,
                 ..Default::default()
             })
@@ -418,11 +426,20 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
     let skip_polygon_shells = !has_curved_overlap
         && ((flat && all_planar)
             || (!flat && loops_store::can_skip_polygon_shells(shell0, shell1, tol)));
+    // INVARIANT (WHY): The Boolean classifier tessellates both operands and
+    // divided-face probes only to the extent-relative classification floor;
+    // the marching tolerance stays at `tol` so micro-penetrations still
+    // resolve while a tiny retry tolerance cannot blow up RSS on freeform
+    // NURBS operands. Guarded by
+    // `stage2g_3_chaining_acid_audit::chaining_memory_stays_bounded` and
+    // `stage2f_1b_boolean_seam::root_b_acid10_micro_penetration_2e5_union`.
+    let poly_tol0 = shell_classification_tolerance(shell0, tol);
+    let poly_tol1 = shell_classification_tolerance(shell1, tol);
     let mut poly_shell0 = (!skip_polygon_shells).then(|| {
         triangulate_with_spans_with_options(
             shell0,
             TessellationOptions {
-                tolerance: tol,
+                tolerance: poly_tol0,
                 repair_collapsed_poles: false,
                 ..Default::default()
             },
@@ -433,7 +450,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
         triangulate_with_spans_with_options(
             shell1,
             TessellationOptions {
-                tolerance: tol,
+                tolerance: poly_tol1,
                 repair_collapsed_poles: false,
                 ..Default::default()
             },
@@ -463,7 +480,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                 triangulate_with_spans_with_options(
                     shell0,
                     TessellationOptions {
-                        tolerance: tol,
+                        tolerance: poly_tol0,
                         repair_collapsed_poles: false,
                         ..Default::default()
                     },
@@ -474,7 +491,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                 triangulate_with_spans_with_options(
                     shell1,
                     TessellationOptions {
-                        tolerance: tol,
+                        tolerance: poly_tol1,
                         repair_collapsed_poles: false,
                         ..Default::default()
                     },
@@ -736,8 +753,8 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                 .cloned()
                 .collect();
             (
-                batch_probe_clouds(&need_probes0, tol),
-                batch_probe_clouds(&need_probes1, tol),
+                batch_probe_clouds(&need_probes0, poly_tol0),
+                batch_probe_clouds(&need_probes1, poly_tol1),
             )
         } else {
             (HashMap::default(), HashMap::default())
@@ -762,7 +779,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                 batch_probes0
                     .get(&face.id())
                     .cloned()
-                    .unwrap_or_else(|| face_probe_candidates(&face, tol, mesh))
+                    .unwrap_or_else(|| face_probe_candidates(&face, poly_tol0, mesh))
             } else {
                 Vec::new()
             };
@@ -828,7 +845,7 @@ fn process_one_pair_of_shells_classified<C: ShapeOpsCurve<S>, S: ShapeOpsSurface
                 batch_probes1
                     .get(&face.id())
                     .cloned()
-                    .unwrap_or_else(|| face_probe_candidates(&face, tol, mesh))
+                    .unwrap_or_else(|| face_probe_candidates(&face, poly_tol1, mesh))
             } else {
                 Vec::new()
             };

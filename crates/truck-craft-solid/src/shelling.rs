@@ -160,6 +160,13 @@ fn seal_legacy_shell(solid: ModelSolid) -> ShellResult<ModelSolid> {
                 AuditFailure::GeometricInconsistent => {
                     "shell output is not geometrically consistent"
                 }
+                // INVARIANT (WHY): Edge-surface drift from a legacy shell
+                // output must map to a typed invalid-output error instead of
+                // leaking as a silent wrong solid. Guarded by
+                // `stage2g_3_chaining_acid_audit::chaining_memory_stays_bounded`.
+                AuditFailure::EdgeSurfaceDeviation { .. } => {
+                    "shell output edge deviates from adjacent face carriers"
+                }
                 AuditFailure::NonPositiveVolume(_) => "shell output has non-positive signed volume",
             })
         })
