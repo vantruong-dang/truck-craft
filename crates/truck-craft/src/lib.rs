@@ -148,8 +148,8 @@ pub use truck_craft_modeling as modeling;
 
 #[cfg(feature = "modeling")]
 pub use truck_craft_modeling::{
-    CornerMode, LoftOptions, LoftSection, SweepOptions, fill_boundary_wire, loft_sections,
-    sweep_profile_along_path, sweep_solid_linear,
+    CornerMode, LoftOptions, LoftSeamAlignment, LoftSection, SweepOptions, fill_boundary_wire,
+    loft_sections, sweep_profile_along_path, sweep_solid_linear,
 };
 
 #[cfg(feature = "meshing")]

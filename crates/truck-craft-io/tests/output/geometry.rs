@@ -244,6 +244,7 @@ fn geometry() {
 #5 = DIRECTION('', (0.0, 0.0, 1.0));\n",
         5,
     );
+    // INVARIANT (WHY): Processor<Sphere/Torus, Matrix4> must apply full affine transform.transform_point(center), not translation-only.
     step_test::<Processor<Sphere, Matrix4>>(
         Processor::new(Sphere::new(Point3::new(1.0, 2.0, 3.0), 5.0)).transformed(
             Matrix4::from_cols(
@@ -256,11 +257,12 @@ fn geometry() {
         "\
 #1 = SPHERICAL_SURFACE('', #2, 15.0);
 #2 = AXIS2_PLACEMENT_3D('', #3, #4, #5);
-#3 = CARTESIAN_POINT('', (3.0, 3.0, 6.0));
+#3 = CARTESIAN_POINT('', (-4.0, 4.0, 12.0));
 #4 = DIRECTION('', (0.0, 0.0, 1.0));
 #5 = DIRECTION('', (0.0, 1.0, 0.0));\n",
         5,
     );
+    // INVARIANT (WHY): Processor<Sphere/Torus, Matrix4> must apply full affine transform.transform_point(center), not translation-only.
     step_test::<Processor<Torus, Matrix4>>(
         Processor::new(Torus::new(Point3::new(1.0, 2.0, 3.0), 5.0, 3.0)).transformed(
             Matrix4::from_cols(
@@ -273,7 +275,7 @@ fn geometry() {
         "\
 #1 = TOROIDAL_SURFACE('', #2, 15.0, 9.0);
 #2 = AXIS2_PLACEMENT_3D('', #3, #4, #5);
-#3 = CARTESIAN_POINT('', (3.0, 3.0, 6.0));
+#3 = CARTESIAN_POINT('', (-4.0, 4.0, 12.0));
 #4 = DIRECTION('', (0.0, 0.0, 1.0));
 #5 = DIRECTION('', (0.0, 1.0, 0.0));\n",
         5,

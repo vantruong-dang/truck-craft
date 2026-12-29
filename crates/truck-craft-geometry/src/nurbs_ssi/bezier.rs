@@ -549,13 +549,20 @@ fn extract_local_bezier_1d(
         let mut guard = 0usize;
         while mult(ks, val) < degree {
             let n = cps.len() - 1;
+            // INVARIANT (WHY): During Boehm knot insertion on a local span
+            // window, an interior `t_hi` knot sits at index `k` which can
+            // exceed `n = cps.len() - 1` (up to `n + s`); clamping `k` to `n`
+            // shifts the `(k - degree + 1)..=(k - s)` insertion window and
+            // corrupts the extracted rational Bezier patch on multi-span
+            // B-spline surfaces. Guarded by
+            // `meshing_optimization_regression::five_representative_solids_keep_meshing_invariants`
+            // and `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
             let k = ks
                 .iter()
                 .rposition(|&x| x <= val)
-                .ok_or(SsiError::InvalidDomain)?
-                .min(n);
+                .ok_or(SsiError::InvalidDomain)?;
             let s = mult(ks, val);
-            if k < degree || k + 1 < s {
+            if k < degree || k < s || k - s > n {
                 return Err(SsiError::UnsupportedSurface);
             }
             let mut next_cps: SmallVec<[Vector4; 16]> = SmallVec::with_capacity(cps.len() + 1);
@@ -642,6 +649,21 @@ pub(crate) fn extract_bezier_patches_overlapping(
     {
         return Err(SsiError::InvalidDomain);
     }
+    // INVARIANT (WHY): For small control grids (`rows * cols <= 64`), global
+    // Boehm insertion matches the legacy knot-insertion order to preserve
+    // bit-exact downstream CDT parity (both paths agree mathematically to
+    // `< 1e-12`). Large multi-turn sweeps (`rows * cols > 64`) use
+    // O(active-span) local extraction with AABB pruning. Guarded by
+    // `meshing_optimization_regression::five_representative_solids_keep_meshing_invariants`
+    // and `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
+    if rows * cols <= 64 {
+        let mut patches = extract_bezier_patches_global(surface, domain)?;
+        if let Some(clip) = clip_bbox {
+            patches.retain(|patch| patch.bbox.intersects(clip, bbox_tol));
+        }
+        return Ok(patches);
+    }
+
     let tol_u = 1.0e-12 * (full_u.1 - full_u.0).max(1.0);
     let tol_v = 1.0e-12 * (full_v.1 - full_v.0).max(1.0);
 
@@ -747,4 +769,339 @@ fn is_clamped(knots: &[f64], degree: usize) -> bool {
     let head = knots.iter().take_while(|&&k| k == start).count();
     let tail = knots.iter().rev().take_while(|&&k| k == end).count();
     head > degree && tail > degree
+}
+
+struct ControlGrid {
+    knots_u: Vec<f64>,
+    knots_v: Vec<f64>,
+    rows: Vec<Vec<Vector4>>,
+}
+
+/// Global Boehm knot-insertion path for small control grids (`rows * cols <= 64`).
+fn extract_bezier_patches_global(
+    surface: &BsplineSurface<Vector4>,
+    domain: SurfaceDomain,
+) -> SsiResult<Vec<BezierPatch>> {
+    let knots_u = surface.knot_vector_u().to_vec();
+    let knots_v = surface.knot_vector_v().to_vec();
+    let ctrl = surface.control_points();
+    if ctrl.is_empty() || ctrl[0].is_empty() {
+        return Err(SsiError::UnsupportedSurface);
+    }
+    let rows = ctrl.len();
+    let cols = ctrl[0].len();
+    let degree_u = surface.udegree();
+    let degree_v = surface.vdegree();
+    if degree_u == 0
+        || degree_v == 0
+        || rows + degree_u + 1 != knots_u.len()
+        || cols + degree_v + 1 != knots_v.len()
+        || !is_clamped(&knots_u, degree_u)
+        || !is_clamped(&knots_v, degree_v)
+    {
+        return Err(SsiError::UnsupportedSurface);
+    }
+    let full_u = (knots_u[0], knots_u[knots_u.len() - 1]);
+    let full_v = (knots_v[0], knots_v[knots_v.len() - 1]);
+    let u0 = domain.u.0.max(full_u.0);
+    let u1 = domain.u.1.min(full_u.1);
+    let v0 = domain.v.0.max(full_v.0);
+    let v1 = domain.v.1.min(full_v.1);
+    if !(u1 > u0 && v1 > v0 && u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite())
+    {
+        return Err(SsiError::InvalidDomain);
+    }
+    let effective = SurfaceDomain {
+        u: (u0, u1),
+        v: (v0, v1),
+    };
+    let mut grid = ControlGrid {
+        knots_u,
+        knots_v,
+        rows: ctrl.clone(),
+    };
+    let u_breaks = breakpoints(&grid.knots_u, effective.u);
+    let v_breaks = breakpoints(&grid.knots_v, effective.v);
+    for (index, &u) in u_breaks.iter().enumerate() {
+        let target = if index == 0 || index + 1 == u_breaks.len() {
+            degree_u + 1
+        } else {
+            degree_u
+        };
+        ensure_multiplicity_u(&mut grid, u, target, degree_u)?;
+    }
+    for (index, &v) in v_breaks.iter().enumerate() {
+        let target = if index == 0 || index + 1 == v_breaks.len() {
+            degree_v + 1
+        } else {
+            degree_v
+        };
+        ensure_multiplicity_v(&mut grid, v, target, degree_v)?;
+    }
+    let u_spans = spans_with_controls(&grid.knots_u, grid.rows.len(), degree_u, effective.u);
+    let v_spans = spans_with_controls(&grid.knots_v, grid.rows[0].len(), degree_v, effective.v);
+    if u_spans.is_empty() || v_spans.is_empty() {
+        return Err(SsiError::InvalidDomain);
+    }
+    let mut patches = Vec::with_capacity(u_spans.len() * v_spans.len());
+    for &(u_start, u_stop, _u_end, u_lo, u_hi) in &u_spans {
+        for &(v_start, v_stop, _v_end, v_lo, v_hi) in &v_spans {
+            let patch_ctrl: Vec<Vector4> = grid.rows[u_start..u_stop]
+                .iter()
+                .flat_map(|row| row[v_start..v_stop].iter().copied())
+                .collect();
+            let uv = SurfaceDomain {
+                u: (u_lo, u_hi),
+                v: (v_lo, v_hi),
+            };
+            patches.push(BezierPatch::new(degree_u, degree_v, patch_ctrl, uv)?);
+        }
+    }
+    Ok(patches)
+}
+
+fn breakpoints(knots: &[f64], range: (f64, f64)) -> Vec<f64> {
+    let mut values = vec![range.0, range.1];
+    let (a, b) = (knots[0], knots[knots.len() - 1]);
+    let tolerance = 1.0e-12 * (b - a).max(1.0);
+    for &knot in knots {
+        if knot > range.0 + tolerance && knot < range.1 - tolerance {
+            values.push(knot);
+        }
+    }
+    values.sort_by(f64::total_cmp);
+    values.dedup_by(|left, right| (*left - *right).abs() <= tolerance);
+    values
+}
+
+fn ensure_multiplicity_u(
+    grid: &mut ControlGrid,
+    u: f64,
+    target: usize,
+    degree: usize,
+) -> SsiResult<()> {
+    let mut value = snap_knot(&grid.knots_u, u);
+    if value <= grid.knots_u[0] || value >= grid.knots_u[grid.knots_u.len() - 1] {
+        return Ok(());
+    }
+    let mut guard = 0;
+    while multiplicity(&grid.knots_u, value) < target {
+        insert_knot_u(grid, value)?;
+        guard += 1;
+        if guard > degree + 2 {
+            return Err(SsiError::UnsupportedSurface);
+        }
+        value = snap_knot(&grid.knots_u, value);
+    }
+    Ok(())
+}
+
+fn ensure_multiplicity_v(
+    grid: &mut ControlGrid,
+    v: f64,
+    target: usize,
+    degree: usize,
+) -> SsiResult<()> {
+    let mut value = snap_knot(&grid.knots_v, v);
+    if value <= grid.knots_v[0] || value >= grid.knots_v[grid.knots_v.len() - 1] {
+        return Ok(());
+    }
+    let mut guard = 0;
+    while multiplicity(&grid.knots_v, value) < target {
+        insert_knot_v(grid, value)?;
+        guard += 1;
+        if guard > degree + 2 {
+            return Err(SsiError::UnsupportedSurface);
+        }
+        value = snap_knot(&grid.knots_v, value);
+    }
+    Ok(())
+}
+
+fn snap_knot(knots: &[f64], value: f64) -> f64 {
+    let scale = (knots[knots.len() - 1] - knots[0]).max(1.0);
+    let tolerance = 1.0e-12 * scale;
+    knots
+        .iter()
+        .copied()
+        .find(|knot| (*knot - value).abs() <= tolerance)
+        .unwrap_or(value)
+}
+
+fn multiplicity(knots: &[f64], value: f64) -> usize {
+    knots.iter().filter(|&&knot| knot == value).count()
+}
+
+fn insert_knot_u(grid: &mut ControlGrid, u: f64) -> SsiResult<()> {
+    let p = grid.knots_u.len() - grid.rows.len() - 1;
+    let n = grid.rows.len() - 1;
+    let k = grid
+        .knots_u
+        .iter()
+        .rposition(|&x| x <= u)
+        .ok_or(SsiError::InvalidDomain)?
+        .min(n);
+    let s = multiplicity(&grid.knots_u, u);
+    if k < p || k + 1 < s {
+        return Err(SsiError::UnsupportedSurface);
+    }
+    let cols = grid.rows[0].len();
+    let mut rows = vec![vec![Vector4::zero(); cols]; n + 2];
+    rows[..=(k - p)].clone_from_slice(&grid.rows[..=(k - p)]);
+    rows[(k - s + 1)..=(n + 1)].clone_from_slice(&grid.rows[(k - s)..=n]);
+    for i in (k - p + 1)..=(k - s) {
+        let denom = grid.knots_u[i + p] - grid.knots_u[i];
+        let alpha = if denom.abs() <= f64::EPSILON {
+            0.0
+        } else {
+            (u - grid.knots_u[i]) / denom
+        };
+        for j in 0..cols {
+            rows[i][j] = grid.rows[i][j] * alpha + grid.rows[i - 1][j] * (1.0 - alpha);
+        }
+    }
+    grid.knots_u.insert(k + 1, u);
+    grid.rows = rows;
+    Ok(())
+}
+
+fn insert_knot_v(grid: &mut ControlGrid, v: f64) -> SsiResult<()> {
+    let q = grid.knots_v.len() - grid.rows[0].len() - 1;
+    let n = grid.rows[0].len() - 1;
+    let k = grid
+        .knots_v
+        .iter()
+        .rposition(|&x| x <= v)
+        .ok_or(SsiError::InvalidDomain)?
+        .min(n);
+    let s = multiplicity(&grid.knots_v, v);
+    if k < q || k + 1 < s {
+        return Err(SsiError::UnsupportedSurface);
+    }
+    let rows = grid
+        .rows
+        .iter()
+        .map(|old| {
+            let mut row = vec![Vector4::zero(); old.len() + 1];
+            row[..=(k - q)].copy_from_slice(&old[..=(k - q)]);
+            row[(k - s + 1)..=(n + 1)].copy_from_slice(&old[(k - s)..=n]);
+            for i in (k - q + 1)..=(k - s) {
+                let denom = grid.knots_v[i + q] - grid.knots_v[i];
+                let alpha = if denom.abs() <= f64::EPSILON {
+                    0.0
+                } else {
+                    (v - grid.knots_v[i]) / denom
+                };
+                row[i] = old[i] * alpha + old[i - 1] * (1.0 - alpha);
+            }
+            row
+        })
+        .collect();
+    grid.knots_v.insert(k + 1, v);
+    grid.rows = rows;
+    Ok(())
+}
+
+fn spans_with_controls(
+    knots: &[f64],
+    control_count: usize,
+    degree: usize,
+    range: (f64, f64),
+) -> Vec<(usize, usize, usize, f64, f64)> {
+    let tolerance = 1.0e-12 * (knots[knots.len() - 1] - knots[0]).max(1.0);
+    let mut spans = Vec::new();
+    for i in degree..knots.len().saturating_sub(1) {
+        let a = knots[i];
+        let b = knots[i + 1];
+        if b <= a + tolerance {
+            continue;
+        }
+        if a < range.0 - tolerance || b > range.1 + tolerance {
+            continue;
+        }
+        if i < degree || i + 1 > control_count {
+            continue;
+        }
+        spans.push((i - degree, i + 1, i, a.max(range.0), b.min(range.1)));
+    }
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::TAU;
+
+    fn make_rational_wave_surface(count: usize) -> BsplineSurface<Vector4> {
+        let degree = 3usize;
+        let mut knots = vec![0.0; degree + 1];
+        for index in 1..(count - degree) {
+            knots.push(index as f64 / (count - degree) as f64);
+        }
+        knots.extend(std::iter::repeat_n(1.0, degree + 1));
+        let kv = KnotVector::from(knots);
+        let denom = (count - 1) as f64;
+        let rows: Vec<Vec<Vector4>> = (0..count)
+            .map(|row| {
+                (0..count)
+                    .map(|col| {
+                        let u = row as f64 / denom;
+                        let v = col as f64 / denom;
+                        let w = 1.0 + 0.25 * (row + col) as f64 / (2.0 * denom);
+                        let z = 0.6 * (TAU * u).sin() * (TAU * v).sin();
+                        Vector4::new(20.0 * u * w, 20.0 * v * w, z * w, w)
+                    })
+                    .collect()
+            })
+            .collect();
+        BsplineSurface::try_new((kv.clone(), kv), rows).expect("valid surface")
+    }
+
+    fn assert_patches_match_surface(
+        surface: &BsplineSurface<Vector4>,
+        patches: &[BezierPatch],
+        expected_len: usize,
+    ) {
+        assert_eq!(patches.len(), expected_len);
+        for patch in patches {
+            for iu in 0..=4 {
+                let s = iu as f64 / 4.0;
+                for iv in 0..=4 {
+                    let t = iv as f64 / 4.0;
+                    let uv = patch.local_to_global(s, t);
+                    let expected = surface.subs(uv.x, uv.y).to_point();
+                    let actual = patch.point_at(s, t);
+                    assert!(
+                        actual.distance(expected) < 1.0e-12,
+                        "mismatch at ({}, {}): actual={actual:?} expected={expected:?}",
+                        uv.x,
+                        uv.y
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extract_local_bezier_matches_multispan_cubic_bspline_surface() {
+        let domain = SurfaceDomain {
+            u: (0.0, 1.0),
+            v: (0.0, 1.0),
+        };
+        let mut budget = ComputeBudget::new(10_000, 10_000, 8, 16 * 1024 * 1024);
+
+        // Small grid (6x6 = 36 <= 64) exercises global Boehm path.
+        let small = make_rational_wave_surface(6);
+        let small_patches =
+            extract_bezier_patches_overlapping(&small, domain, None, 0.0, &mut budget)
+                .expect("extract small bezier patches");
+        assert_patches_match_surface(&small, &small_patches, 9);
+
+        // Large grid (9x9 = 81 > 64) exercises local-window extraction path.
+        let large = make_rational_wave_surface(9);
+        let large_patches =
+            extract_bezier_patches_overlapping(&large, domain, None, 0.0, &mut budget)
+                .expect("extract large bezier patches");
+        assert_patches_match_surface(&large, &large_patches, 36);
+    }
 }

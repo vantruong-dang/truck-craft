@@ -455,12 +455,42 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let vb_signed =
         fast_planar_signed_volume(solid1).unwrap_or_else(|| solid_signed_volume(solid1, op_tol));
     let mut va = va_signed.abs();
-    let vb = vb_signed.abs();
+    let mut vb = vb_signed.abs();
     let mut slack = 2.0e-2 * va.max(vb).max(1.0e-12);
-    let overlap_eps = 1.0e-3 * va.min(vb).max(1.0e-12);
+    let mut overlap_eps = 1.0e-3 * va.min(vb).max(1.0e-12);
 
     match op {
         BooleanOp::Or => {
+            if v_out > va + vb + slack || v_out + slack < va.max(vb) {
+                return Err(ShapeOpsError::InvalidOutputGeometry {
+                    operation,
+                    reason: "union volume violates inclusion-exclusion bounds",
+                });
+            }
+            if v_out >= va + vb - overlap_eps && operands_share_interior(solid0, solid1, op_tol) {
+                // INVARIANT (WHY): Re-measure `va` and `vb` at a matched finer
+                // chord tolerance before rejecting a union as non-overlapping:
+                // `v_out` is measured at `audit_tol` (~`extent * 1e-3`) while
+                // `va`/`vb` start at `op_tol` (~`extent * 2e-3`). On multi-face
+                // curved unions (such as a ring of spheres), the 2x coarser
+                // inscribed tessellation underestimates `va + vb` by more than
+                // a small sphere-sphere overlap, falsely firing
+                // "union volume equals sum of overlapping operands". Matches
+                // the existing `BooleanOp::Difference` refinement below.
+                // Guarded by
+                // `analytic_primitives_and_revolve::ring_of_balls_12_exact_union`.
+                let refined_tol = audit_tol.max(combined_extent * 2.0e-4).min(op_tol);
+                if refined_tol < op_tol {
+                    va = fast_planar_signed_volume(solid0)
+                        .unwrap_or_else(|| solid_signed_volume(solid0, refined_tol))
+                        .abs();
+                    vb = fast_planar_signed_volume(solid1)
+                        .unwrap_or_else(|| solid_signed_volume(solid1, refined_tol))
+                        .abs();
+                    overlap_eps = 1.0e-3 * va.min(vb).max(1.0e-12);
+                    slack = 2.0e-2 * va.max(vb).max(1.0e-12);
+                }
+            }
             if v_out > va + vb + slack || v_out + slack < va.max(vb) {
                 return Err(ShapeOpsError::InvalidOutputGeometry {
                     operation,
