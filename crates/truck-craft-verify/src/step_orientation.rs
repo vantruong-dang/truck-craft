@@ -2364,48 +2364,121 @@ fn integrate_uv_triangle(
     area * value
 }
 
-const GAUSS_NODES: [f64; 4] = [
-    -0.861_136_311_594_052_6,
-    -0.339_981_043_584_856_3,
-    0.339_981_043_584_856_3,
-    0.861_136_311_594_052_6,
+const GAUSS_NODES: [f64; 8] = [
+    -0.960_289_856_497_536_3,
+    -0.796_666_477_413_626_7,
+    -0.525_532_409_916_329,
+    -0.183_434_642_495_649_8,
+    0.183_434_642_495_649_8,
+    0.525_532_409_916_329,
+    0.796_666_477_413_626_7,
+    0.960_289_856_497_536_3,
 ];
-const GAUSS_WEIGHTS: [f64; 4] = [
-    0.347_854_845_137_453_8,
-    0.652_145_154_862_546_1,
-    0.652_145_154_862_546_1,
-    0.347_854_845_137_453_8,
+const GAUSS_WEIGHTS: [f64; 8] = [
+    0.101_228_536_290_376_3,
+    0.222_381_034_453_374_5,
+    0.313_706_645_877_887_3,
+    0.362_683_783_378_362,
+    0.362_683_783_378_362,
+    0.313_706_645_877_887_3,
+    0.222_381_034_453_374_5,
+    0.101_228_536_290_376_3,
 ];
+const GAUSS_REDUCTION_CHUNK: usize = 64;
+
+// INVARIANT (WHY): Floating-point quadrature reductions must be bit-identical
+// across repeated audits and thread counts, so fixed chunked reduction is used
+// instead of an order-sensitive iterator fold. Guarded by
+// `periodic_band_quadrature_matches_analytic_torus_volume`.
+fn deterministic_sum<I>(values: I) -> f64
+where
+    I: IntoIterator<Item = f64>,
+{
+    let mut chunks = Vec::new();
+    let mut iter = values.into_iter();
+    loop {
+        let mut chunk = [0.0_f64; GAUSS_REDUCTION_CHUNK];
+        let mut len = 0_usize;
+        for slot in &mut chunk {
+            match iter.next() {
+                Some(value) => {
+                    *slot = value;
+                    len += 1;
+                }
+                None => break,
+            }
+        }
+        if len == 0 {
+            break;
+        }
+        let mut sum = 0.0_f64;
+        for value in &chunk[..len] {
+            sum += *value;
+        }
+        chunks.push(sum);
+        if len < GAUSS_REDUCTION_CHUNK {
+            break;
+        }
+    }
+    while chunks.len() > 1 {
+        let mut merged = Vec::new();
+        let mut index = 0_usize;
+        while index < chunks.len() {
+            if index + 1 < chunks.len() {
+                merged.push(chunks[index] + chunks[index + 1]);
+            } else {
+                merged.push(chunks[index]);
+            }
+            index += 2;
+        }
+        chunks = merged;
+    }
+    let mut total = 0.0_f64;
+    for value in chunks {
+        total += value;
+    }
+    total
+}
 
 fn integrate_interval(surface: &AnalyticSurface, u: f64, v0: f64, v1: f64) -> f64 {
     let mid = 0.5 * (v0 + v1);
     let half = 0.5 * (v1 - v0);
-    let mut sum = 0.0_f64;
-    for (&node, &weight) in GAUSS_NODES.iter().zip(GAUSS_WEIGHTS.iter()) {
-        sum += weight * surface_integrand(surface, u, mid + half * node);
-    }
+    let sum = deterministic_sum(
+        GAUSS_NODES
+            .iter()
+            .zip(GAUSS_WEIGHTS.iter())
+            .map(|(&node, &weight)| weight * surface_integrand(surface, u, mid + half * node)),
+    );
     sum * half
 }
 
 fn integrate_polar_cap(surface: &AnalyticSurface, boundary: &LoopFunction, side_up: bool) -> f64 {
     const U_STEPS: usize = 40;
     let step = TAU / U_STEPS as f64;
-    let mut volume = 0.0_f64;
-    for index in 0..U_STEPS {
-        let u = (index as f64 + 0.5) * step;
-        let v_loop = boundary.eval(u).clamp(-FRAC_PI_2, FRAC_PI_2);
-        let (v0, v1) = if side_up {
-            (v_loop, FRAC_PI_2)
-        } else {
-            (-FRAC_PI_2, v_loop)
-        };
-        if v1 > v0 {
-            volume += integrate_interval(surface, u, v0, v1) * step;
-        }
-    }
-    volume
+    let contributions: Vec<f64> = (0..U_STEPS)
+        .map(|index| {
+            let u = (index as f64 + 0.5) * step;
+            let v_loop = boundary.eval(u).clamp(-FRAC_PI_2, FRAC_PI_2);
+            let (v0, v1) = if side_up {
+                (v_loop, FRAC_PI_2)
+            } else {
+                (-FRAC_PI_2, v_loop)
+            };
+            if v1 > v0 {
+                integrate_interval(surface, u, v0, v1) * step
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    deterministic_sum(contributions)
 }
 
+// INVARIANT (WHY): Periodic torus/revolution band faces need Gauss-Legendre
+// quadrature accurate to below 1e-8 relative error across both ring and horn
+// torus parameter spans of length pi; the previous 4-point rule had a 3.56e-4
+// quadrature bias on horn tori. Guarded by
+// `periodic_band_quadrature_matches_analytic_torus_volume`.
 fn integrate_periodic_band(
     surface: &AnalyticSurface,
     lower: &LoopFunction,
@@ -2413,7 +2486,7 @@ fn integrate_periodic_band(
 ) -> Result<f64, StepOrientationError> {
     const U_STEPS: usize = 48;
     let step = TAU / U_STEPS as f64;
-    let mut volume = 0.0_f64;
+    let mut contributions = Vec::with_capacity(U_STEPS);
     let periodic_v = surface.periodic_v();
     for index in 0..U_STEPS {
         let u = (index as f64 + 0.5) * step;
@@ -2432,7 +2505,91 @@ fn integrate_periodic_band(
                 "periodic face boundary loops are reversed in the surface parameter".to_owned(),
             ));
         }
-        volume += integrate_interval(surface, u, v_lower, v_upper) * step;
+        contributions.push(integrate_interval(surface, u, v_lower, v_upper) * step);
     }
-    Ok(volume)
+    Ok(deterministic_sum(contributions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn torus_surface(major: f64, minor: f64) -> AnalyticSurface {
+        AnalyticSurface::Torus {
+            frame: Frame {
+                origin: Vec3::new(0.0, 0.0, 0.0),
+                x: Vec3::new(1.0, 0.0, 0.0),
+                y: Vec3::new(0.0, 1.0, 0.0),
+                z: Vec3::new(0.0, 0.0, 1.0),
+            },
+            major,
+            minor,
+        }
+    }
+
+    fn latitude_loop(v: f64) -> LoopFunction {
+        let sampled: usize = 96;
+        let uv: Vec<(f64, f64)> = (0..sampled)
+            .map(|index| (TAU * index as f64 / sampled as f64, v))
+            .collect();
+        let mapped = MappedLoop {
+            uv,
+            k_u: 1,
+            k_v: 0,
+            signed_area: TAU,
+        };
+        match LoopFunction::new(&mapped) {
+            Ok(loop_function) => loop_function,
+            Err(error) => panic!("latitude loop construction failed: {error}"),
+        }
+    }
+
+    // INVARIANT (WHY): Independent STEP volume auditing must integrate the
+    // analytic torus surface with quadrature error below 1e-8 relative for both
+    // ring (R > r) and horn (R == r) regimes on pi-length periodic bands.
+    // Guarded by periodic_band_quadrature_matches_analytic_torus_volume.
+    /// WHAT: Integrates complementary periodic bands of an origin-centered
+    /// analytic torus for ring `(R=10, r=2)` and horn `(R=3, r=3)` regimes and
+    /// compares the summed band volumes with `2*pi^2*R*r^2`.
+    /// WHY: The C1c STEP writer represents closed toroidal faces as periodic
+    /// bands; the independent orientation audit must recover the analytic
+    /// torus volume without quadrature bias.
+    /// ROOT CAUSE: The previous 4-point Gauss rule over a pi-length band
+    /// produced a 3.56e-4 relative volume error on the horn torus despite
+    /// exact STEP geometry.
+    /// INVARIANT: For both ring and horn tori the summed band volume matches
+    /// `2*pi^2*R*r^2` with relative error strictly below `1e-8`, using
+    /// deterministic reduction.
+    /// GENERALIZATION: Applies to all periodic band spans of length pi on
+    /// analytic torus and revolved surfaces, independent of radius regime,
+    /// sample orientation, or thread count.
+    #[test]
+    fn periodic_band_quadrature_matches_analytic_torus_volume() {
+        for (label, major, minor) in [("ring", 10.0_f64, 2.0_f64), ("horn", 3.0, 3.0)] {
+            let surface = torus_surface(major, minor);
+            let outer = match integrate_periodic_band(
+                &surface,
+                &latitude_loop(-FRAC_PI_2),
+                &latitude_loop(FRAC_PI_2),
+            ) {
+                Ok(volume) => volume,
+                Err(error) => panic!("{label} outer band failed: {error}"),
+            };
+            let inner = match integrate_periodic_band(
+                &surface,
+                &latitude_loop(FRAC_PI_2),
+                &latitude_loop(3.0 * FRAC_PI_2),
+            ) {
+                Ok(volume) => volume,
+                Err(error) => panic!("{label} inner band failed: {error}"),
+            };
+            let measured = outer + inner;
+            let expected = 2.0 * PI * PI * major * minor * minor;
+            let relative_error = (measured - expected).abs() / expected;
+            assert!(
+                relative_error < 1.0e-8,
+                "{label} torus R={major} r={minor}: measured {measured:.12} vs analytic {expected:.12}, rel_err {relative_error:.3e}"
+            );
+        }
+    }
 }

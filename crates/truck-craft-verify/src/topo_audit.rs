@@ -219,6 +219,7 @@ pub fn topo_audit<P, C, S>(
         let loop_count = boundary_iters.len();
         boundary_wires += loop_count;
         face_euler += 2_i128 - loop_count as i128;
+        let mut face_slot: Option<usize> = None;
         boundary_iters.into_iter().for_each(|wire_iter| {
             let mut first_front: Option<VertexId<P>> = None;
             let mut previous_back: Option<VertexId<P>> = None;
@@ -246,6 +247,16 @@ pub fn topo_audit<P, C, S>(
                 let front_slot = vertex_slot(&mut vertex_indices, &mut components, front_id);
                 let back_slot = vertex_slot(&mut vertex_indices, &mut components, back_id);
                 components.union(front_slot, back_slot);
+                // INVARIANT (WHY): Every boundary loop of the same face lies on
+                // one connected surface patch, so all loop vertices must share
+                // a single DSU component even when boundary circles are
+                // edge-disjoint (for example a torus strip with two boundary
+                // loops). Guarded by
+                // `topo_audit_counts_two_strip_torus_as_one_component_and_genus_one`.
+                match face_slot {
+                    Some(slot) => components.union(slot, front_slot),
+                    None => face_slot = Some(front_slot),
+                }
             });
             if edge_count == 0 || first_front != previous_back {
                 broken = true;
@@ -439,6 +450,69 @@ mod tests {
         assert_eq!(torus_report.euler_characteristic, 0);
         assert_eq!(torus_report.genus, Some(1));
         assert!(torus_report.passed(1.0e-6), "{torus_report:?}");
+    }
+
+    // INVARIANT (WHY): Connectedness of a closed B-Rep surface must be derived
+    // from face membership as well as edge incidence; a valid torus represented
+    // by two strip faces with disjoint boundary circles is one component and
+    // must derive genus 1 instead of inflating to genus 2.
+    // Guarded by topo_audit_counts_two_strip_torus_as_one_component_and_genus_one.
+    /// WHAT: Builds a closed torus shell from two strip faces whose four
+    /// boundary circles use disjoint vertex pairs and runs `topo_audit` with
+    /// `expected_genus = Some(1)`.
+    /// WHY: The C1c STEP writer splits closed toroidal faces into strip faces
+    /// bounded by two disjoint meridian/latitude circles; topological genus
+    /// must remain 1 for both ring and horn torus regimes.
+    /// ROOT CAUSE: The DSU only unioned vertices across shared edges, so two
+    /// edge-disjoint boundary circles on the same face were counted as two
+    /// connected components and `(2 * components - chi) / 2` returned genus 2.
+    /// INVARIANT: `connected_components == 1`, `euler_characteristic == 0`,
+    /// `genus == Some(1)`, `is_closed_manifold()` is true, and the report
+    /// passes with no `TOPO_GENUS_MISMATCH`.
+    /// GENERALIZATION: Applies to any multi-loop face representation of a
+    /// connected closed surface, independent of the number of boundary loops
+    /// or tessellation strip count.
+    #[test]
+    fn topo_audit_counts_two_strip_torus_as_one_component_and_genus_one() {
+        let vertices = Vertex::from_points([(); 4]);
+        let first_circle = [
+            Edge::new(&vertices[0], &vertices[1], ()),
+            Edge::new(&vertices[1], &vertices[0], ()),
+        ];
+        let second_circle = [
+            Edge::new(&vertices[2], &vertices[3], ()),
+            Edge::new(&vertices[3], &vertices[2], ()),
+        ];
+        let first_face = Face::new(
+            vec![
+                wire![&first_circle[0], &first_circle[1]],
+                wire![&second_circle[0], &second_circle[1]],
+            ],
+            (),
+        );
+        let second_face = Face::new(
+            vec![
+                wire![&first_circle[0].inverse(), &first_circle[1].inverse()],
+                wire![&second_circle[0].inverse(), &second_circle[1].inverse()],
+            ],
+            (),
+        );
+        let torus: Shell<(), (), ()> = vec![first_face, second_face].into();
+        let report = topo_audit(std::slice::from_ref(&torus), Some(1));
+        assert_eq!(report.vertices, 4, "{report:?}");
+        assert_eq!(report.edges, 4, "{report:?}");
+        assert_eq!(report.faces, 2, "{report:?}");
+        assert_eq!(report.boundary_wires, 4, "{report:?}");
+        assert_eq!(report.connected_components, 1, "{report:?}");
+        assert_eq!(report.euler_characteristic, 0, "{report:?}");
+        assert_eq!(report.genus, Some(1), "{report:?}");
+        assert!(report.is_closed_manifold(), "{report:?}");
+        assert!(report.passed(1.0e-6), "{report:?}");
+        assert!(report.primary_signature().is_none(), "{report:?}");
+        assert!(
+            report.failure_message("two_strip_torus").is_none(),
+            "{report:?}"
+        );
     }
 
     #[test]
