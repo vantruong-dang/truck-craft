@@ -4,14 +4,18 @@ use std::env;
 use crate::HashSet;
 
 use smallvec::SmallVec;
-use truck_craft_geometry::prelude::{InnerSpace, NurbsSurface, Point3, Vector4};
+use truck_craft_geometry::prelude::{
+    BoundingBox, BsplineCurve, InnerSpace, KnotVector, NurbsCurve, NurbsSurface, Point3, Vector3,
+    Vector4,
+};
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_traits::{
     BoundedCurve, BoundedSurface, ParametricCurve, ParametricSurface, SearchNearestParameter,
 };
 
 use super::convert::{
-    FilletableCurve, FilletableSurface, convert_shell_in_with_options, convert_shell_out,
+    FilletableCurve, FilletableSurface, approximate_curve_to_nurbs, convert_shell_in_with_options,
+    convert_shell_out,
 };
 use super::error::FilletError;
 use super::ops;
@@ -1078,6 +1082,223 @@ where
     let (mut internal_shell, internal_edge_ids, originals) =
         convert_shell_in_with_options(shell, edges, options.allow_curve_approximation)?;
     fillet_edges(&mut internal_shell, &internal_edge_ids, Some(options))?;
+    // INVARIANT (WHY): Intersection edges whose leader is a parameter curve
+    // must leave the fillet as NURBS curves; external modeling surfaces such
+    // as planes reject parameter-curve intersection leaders in
+    // `IncludeCurve` even when the edge lies on the carrier, so returning one
+    // would leak a shell failing `is_geometric_consistent`. Guarded by
+    // `stage2g_3_chaining_acid_audit::chain_b_twisted_loft_drill_fillet_consistent`.
+    normalize_exit_intersection_curves(&mut internal_shell)?;
     *shell = convert_shell_out(&internal_shell, &originals)?;
+    Ok(())
+}
+
+/// Interpolates a smooth intersection edge at uniform source parameters.
+// INVARIANT (WHY): Uniform source-parameter cubic interpolation keeps every
+// span inside the external surface tolerance while avoiding the chord-length
+// reparameterization error that breaks dense `IncludeCurve` validation at
+// large model scales. Guarded by
+// `stage2g_2b_fillet_chamfer_roots::twisted_loft_nonplanar_edge_fillet_matrix`
+// and
+// `stage2g_3_chaining_acid_audit::chain_b_twisted_loft_drill_fillet_consistent`.
+fn interpolate_exit_intersection_curve(
+    curve: &super::convert::FilletIntersectionCurve,
+) -> Option<NurbsCurve<Vector4>> {
+    const SEGMENTS: usize = 2048;
+    if let Some(exact) = approximate_curve_to_nurbs(curve, 1.0e-9)
+        && exact.control_points().len() <= 32
+    {
+        return Some(exact);
+    }
+    let (t0, t1) = curve.range_tuple();
+    if !(t0.is_finite() && t1.is_finite() && (t1 - t0).abs() > 1.0e-15) {
+        return None;
+    }
+    let points: Vec<Point3> = (0..=SEGMENTS)
+        .map(|index| {
+            let ratio = index as f64 / SEGMENTS as f64;
+            let mut point = curve.evaluate(t0 + (t1 - t0) * ratio);
+            let mut hint0 = None;
+            let mut hint1 = None;
+            for _ in 0..4 {
+                if let Some((u, v)) = curve.surface0().search_nearest_parameter(point, hint0, 16) {
+                    point = curve.surface0().evaluate(u, v);
+                    hint0 = Some((u, v));
+                }
+                if let Some((u, v)) = curve.surface1().search_nearest_parameter(point, hint1, 16) {
+                    point = curve.surface1().evaluate(u, v);
+                    hint1 = Some((u, v));
+                }
+            }
+            point
+        })
+        .collect();
+    if points
+        .iter()
+        .any(|point| !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()))
+    {
+        return None;
+    }
+    let params: Vec<f64> = (0..=SEGMENTS)
+        .map(|index| index as f64 / SEGMENTS as f64)
+        .collect();
+    let degree = 3usize;
+    let interior = points.len() - 1 - degree;
+    let mut knots = vec![0.0_f64; degree + 1];
+    knots.extend((1..=interior).map(|index| {
+        let sum: f64 = params[index..index + degree].iter().sum();
+        sum / degree as f64
+    }));
+    knots.extend(vec![1.0_f64; degree + 1]);
+    let knot_vector = KnotVector::try_from(knots).ok()?;
+    let parameter_points: Vec<(f64, Point3)> =
+        params.into_iter().zip(points.iter().copied()).collect();
+    BsplineCurve::try_interpolate(knot_vector, parameter_points)
+        .ok()
+        .map(NurbsCurve::from)
+}
+
+/// Returns the geometric plane of a coplanar bilinear NURBS surface patch.
+// INVARIANT (WHY): Only exact 2x2 bilinear planar patches created from source
+// planes are treated as planar faces for exit-curve normalization; curved
+// fillet or side patches must keep their intersection curves untouched.
+// Guarded by
+// `stage2g_2b_fillet_chamfer_roots::twisted_loft_nonplanar_edge_fillet_matrix`
+// and
+// `stage2g_3_chaining_acid_audit::chain_b_twisted_loft_drill_fillet_consistent`.
+fn planar_nurbs_surface(surface: &NurbsSurface<Vector4>) -> Option<(Point3, Vector3)> {
+    if surface.control_points().len() != 2
+        || surface.control_points().iter().any(|row| row.len() != 2)
+    {
+        return None;
+    }
+    let points: Vec<Point3> = surface
+        .control_points()
+        .iter()
+        .flatten()
+        .filter(|value| value.w.abs() > 1.0e-12)
+        .map(|value| Point3::new(value.x / value.w, value.y / value.w, value.z / value.w))
+        .collect();
+    let origin = *points.first()?;
+    let farthest = points
+        .iter()
+        .max_by(|lhs, rhs| {
+            (*lhs - origin)
+                .magnitude2()
+                .total_cmp(&(*rhs - origin).magnitude2())
+        })
+        .copied()?;
+    let mut normal = Vector3::new(0.0, 0.0, 0.0);
+    let mut best_area = 0.0_f64;
+    for point in points.iter().skip(1) {
+        let candidate = (farthest - origin).cross(*point - origin);
+        let area = candidate.magnitude2();
+        if area > best_area {
+            best_area = area;
+            normal = candidate;
+        }
+    }
+    let normal_len = normal.magnitude();
+    if !normal_len.is_finite() || normal_len <= 1.0e-12 {
+        return None;
+    }
+    let bounds: BoundingBox<Point3> = points.iter().copied().collect();
+    let extent = bounds.diameter().max(1.0);
+    let tolerance = 1.0e-11 * normal_len * extent;
+    points
+        .iter()
+        .all(|point| (*point - origin).dot(normal).abs() <= tolerance)
+        .then_some((origin, normal))
+}
+
+/// Keeps a planar intersection approximation's control points on its plane so
+/// exact planar `IncludeCurve` checks remain satisfied at every model scale.
+// INVARIANT (WHY): Interpolated NURBS control points carry rounding drift off
+// a support plane; projecting them onto the exact support plane preserves the
+// curve within `1e-10` while keeping planar control-point inclusion exact.
+// Guarded by
+// `stage2g_2b_fillet_chamfer_roots::twisted_loft_nonplanar_edge_fillet_matrix`
+// and
+// `stage2g_3_chaining_acid_audit::chain_b_twisted_loft_drill_fillet_consistent`.
+fn project_planar_curve_control_points(
+    curve: &mut NurbsCurve<Vector4>,
+    origin: Point3,
+    normal: Vector3,
+) {
+    let axis = if normal.x.abs() >= normal.y.abs() && normal.x.abs() >= normal.z.abs() {
+        0usize
+    } else if normal.y.abs() >= normal.z.abs() {
+        1usize
+    } else {
+        2usize
+    };
+    let component = match axis {
+        0 => normal.x,
+        1 => normal.y,
+        _ => normal.z,
+    };
+    if component.abs() <= 1.0e-12 {
+        return;
+    }
+    for value in curve.control_points_mut() {
+        if value.w.abs() <= 1.0e-12 {
+            continue;
+        }
+        let mut point = Point3::new(value.x / value.w, value.y / value.w, value.z / value.w);
+        for _ in 0..2 {
+            let residual = (point - origin).dot(normal);
+            match axis {
+                0 => point.x -= residual / component,
+                1 => point.y -= residual / component,
+                _ => point.z -= residual / component,
+            }
+        }
+        value.x = point.x * value.w;
+        value.y = point.y * value.w;
+        value.z = point.z * value.w;
+    }
+}
+
+/// Converts internal intersection edges to `1e-9`-accurate NURBS curves on the
+/// public fillet exit path when an incident face is planar.
+// INVARIANT (WHY): Intersection edges adjacent to planar faces carry a
+// parameter-curve leader that external planar `IncludeCurve` checks reject;
+// an approximation within `1e-9` with planar control-point projection keeps
+// the geometric carrier while making the returned shell externally
+// consistent. Curved-only intersections keep their exact intersection curve.
+// Guarded by
+// `stage2g_3_chaining_acid_audit::chain_b_twisted_loft_drill_fillet_consistent`
+// and
+// `stage2g_2b_fillet_chamfer_roots::twisted_loft_nonplanar_edge_fillet_matrix`.
+fn normalize_exit_intersection_curves(shell: &mut Shell) -> Result<()> {
+    let mut planar_edges: HashSet<EdgeId> = HashSet::default();
+    for face in shell.iter() {
+        if planar_nurbs_surface(&face.surface()).is_some() {
+            for edge in face.edge_iter() {
+                planar_edges.insert(edge.id());
+            }
+        }
+    }
+    let mut seen: HashSet<EdgeId> = HashSet::default();
+    let edges: Vec<Edge> = shell
+        .edge_iter()
+        .filter(|edge| planar_edges.contains(&edge.id()) && seen.insert(edge.id()))
+        .collect();
+    for edge in edges {
+        let curve = edge.curve();
+        if let Curve::IntersectionCurve(intersection) = curve {
+            let mut nurbs = interpolate_exit_intersection_curve(&intersection).ok_or(
+                FilletError::GeometryFailed {
+                    context: "could not convert fillet intersection edge to NURBS curve",
+                },
+            )?;
+            if let Some((origin, normal)) = planar_nurbs_surface(intersection.surface0())
+                .or_else(|| planar_nurbs_surface(intersection.surface1()))
+            {
+                project_planar_curve_control_points(&mut nurbs, origin, normal);
+            }
+            edge.set_curve(Curve::NurbsCurve(nurbs));
+        }
+    }
     Ok(())
 }

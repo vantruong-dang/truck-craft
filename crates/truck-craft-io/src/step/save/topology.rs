@@ -373,12 +373,17 @@ where
     } else {
         1.0
     };
-    // A curved face bounded only by circles shared with its neighbours has a
-    // loop estimate that cancels exactly in exact arithmetic. Keep the sign
-    // only when cancellation did not swallow the volume, and ignore estimates
-    // whose total magnitude is numerical noise relative to the shell scale
-    // (for example a curved cap whose vertices all lie on one boundary plane).
-    if absolute <= 1.0e-12 * scale.powi(3) || (absolute > 0.0 && total.abs() <= 1.0e-9 * absolute) {
+    let volume_floor = 1.0e-12 * scale.powi(3);
+    // Flat boundary-loop fan triangulation is only valid for all-planar shells.
+    // Keep the sign only when both operands are finite, cancellation did not
+    // swallow the volume, and the total magnitude clears the scale-relative
+    // floor.
+    if !total.is_finite()
+        || !absolute.is_finite()
+        || absolute <= volume_floor
+        || total.abs() <= volume_floor
+        || total.abs() <= 1.0e-9 * absolute
+    {
         None
     } else {
         Some(total)
@@ -1109,11 +1114,31 @@ where
     C: StepFormat + StepLength + StepCurve,
     S: StepFormat + StepLength + StepSurface,
 {
+    // INVARIANT (WHY): Flat boundary-loop fan triangulation is invalid for
+    // closed periodic analytic faces (sphere/torus, e.g. `offset-hole-sphere`)
+    // and for non-planar faces with 0 or >= 2 boundary loops, because omitted
+    // surface curvature and non-planar intersection loops leave residuals that
+    // depend on loop starting vertex and can falsely invert every
+    // `ADVANCED_FACE` and `FACE_BOUND` in the exported STEP solid. Preserve the
+    // centroid-shifted, scale-floored `signed_volume_of_loops` check only for
+    // all-planar shells and single-loop non-periodic patches (such as
+    // `inward_revolved_solids_still_export_positive_signed_volume`).
+    // Guarded by step_curved_solid_orientation_generalized_3axis and
+    // inward_revolved_solids_still_export_positive_signed_volume.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let StepSolid { idx, boundaries } = self;
         let mut total = 0.0;
         let mut orientation_known = true;
         for shell in boundaries {
+            let has_unsafe_curved_face = shell.faces.iter().any(|face| {
+                face.surface.is_closed_periodic()
+                    || (!face.surface.is_planar()
+                        && (face.boundaries.is_empty() || face.boundaries.len() >= 2))
+            });
+            if has_unsafe_curved_face {
+                orientation_known = false;
+                break;
+            }
             let faces = shell
                 .faces
                 .iter()

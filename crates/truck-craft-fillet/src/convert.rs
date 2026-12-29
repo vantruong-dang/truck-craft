@@ -302,7 +302,7 @@ fn interpolate_cubic_bspline(params: &[f64], points: &[Point3]) -> Option<Bsplin
 ///
 /// Detects exact straight lines and circular arcs first, then applies adaptive
 /// `C2` cubic B-spline interpolation.
-fn approximate_curve_to_nurbs<C: ParametricCurve<Point = Point3> + BoundedCurve>(
+pub(super) fn approximate_curve_to_nurbs<C: ParametricCurve<Point = Point3> + BoundedCurve>(
     curve: &C,
     tol: f64,
 ) -> Option<NurbsCurve<Vector4>> {

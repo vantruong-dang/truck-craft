@@ -869,7 +869,13 @@ fn circle_data_for_modeling_curve(curve: &ModelingCurve) -> Option<CircleData> {
     if radius > scale * 1.0e2 {
         return None;
     }
-    let tolerance = 1.0e-7 * radius.max(scale).max(1.0);
+    // INVARIANT (WHY): Never promote a B-spline to a STEP `CIRCLE` whose fit
+    // residual exceeds `TOLERANCE * 0.25` in world space; at `100x` scale an
+    // un-capped relative tolerance (`1e-7 * scale ~ 1e-4`) promotes drifted
+    // circles that fail `Edge::is_geometric_consistent` and
+    // `Sphere::search_parameter` upon STEP reload. Guarded by
+    // `sphere_chain_halfcut_generalized_3axis`.
+    let tolerance = (1.0e-7 * radius.max(scale).max(1.0)).min(TOLERANCE * 0.25);
     let planar_and_round = points.iter().all(|&point| {
         let offset = point - center;
         ((offset.magnitude() - radius).abs() <= tolerance) && (offset.dot(axis).abs() <= tolerance)
@@ -1029,7 +1035,12 @@ impl StepFormat for Plane {
 }
 impl_const_step_length!(Plane, 5);
 
-impl StepSurface for Plane {}
+impl StepSurface for Plane {
+    #[inline(always)]
+    fn is_planar(&self) -> bool {
+        true
+    }
+}
 
 impl StepFormat for Processor<Sphere, Matrix4> {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
@@ -1039,7 +1050,11 @@ impl StepFormat for Processor<Sphere, Matrix4> {
         let location_idx = idx + 2;
         let axis_idx = idx + 3;
         let ref_direction_idx = idx + 4;
-        let location = transform[3].to_point() + sphere.center().to_vec();
+        // INVARIANT (WHY): Applying `transform` to `sphere.center()` places
+        // off-origin rotated/scaled spheres at their true world center rather
+        // than adding the unrotated local center to the translation column.
+        // Guarded by `sphere_chain_halfcut_generalized_3axis`.
+        let location = transform.transform_point(sphere.center());
         let axis = VectorAsDirection(transform[2].truncate().normalize());
         let r0 = transform[0].magnitude();
         let r1 = transform[1].magnitude();
@@ -1066,6 +1081,11 @@ impl StepSurface for Processor<Sphere, Matrix4> {
         self.orientation()
     }
 
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
+    }
+
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         let sphere = *self.entity();
         let transform = self.transform();
@@ -1077,7 +1097,11 @@ impl StepSurface for Processor<Sphere, Matrix4> {
         }
         let axis = transform[2].truncate().normalize();
         let ref_direction = transform[0].truncate() / r0;
-        let center = transform[3].to_point() + sphere.center().to_vec();
+        // INVARIANT (WHY): Match `StepFormat` by transforming the sphere's
+        // local center through the full matrix so SE(3) periodic seams sit on
+        // the transformed sphere. Guarded by
+        // `sphere_chain_halfcut_generalized_3axis`.
+        let center = transform.transform_point(sphere.center());
         let radius = r0 * sphere.radius();
         if !(radius.is_finite() && radius > 0.0)
             || !(axis.x.is_finite() && axis.y.is_finite() && axis.z.is_finite())
@@ -1103,6 +1127,11 @@ impl StepFormat for Sphere {
 }
 impl_const_step_length!(Sphere, 5);
 impl StepSurface for Sphere {
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
+    }
+
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         Processor::new(*self).periodic_surface()
     }
@@ -1116,7 +1145,10 @@ impl StepFormat for Processor<Torus, Matrix4> {
         let location_idx = idx + 2;
         let axis_idx = idx + 3;
         let ref_direction_idx = idx + 4;
-        let location = transform[3].to_point() + torus.center().to_vec();
+        // INVARIANT (WHY): Transform `torus.center()` through the full matrix
+        // so rotated/scaled off-origin tori keep their exact world center in
+        // STEP export. Guarded by `sphere_chain_halfcut_generalized_3axis`.
+        let location = transform.transform_point(torus.center());
         let axis = VectorAsDirection(transform[2].truncate().normalize());
         let r0 = transform[0].magnitude();
         let r1 = transform[1].magnitude();
@@ -1144,6 +1176,11 @@ impl StepSurface for Processor<Torus, Matrix4> {
         self.orientation()
     }
 
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
+    }
+
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         let torus = *self.entity();
         let transform = self.transform();
@@ -1155,7 +1192,7 @@ impl StepSurface for Processor<Torus, Matrix4> {
         }
         let axis = transform[2].truncate().normalize();
         let ref_direction = transform[0].truncate() / r0;
-        let center = transform[3].to_point() + torus.center().to_vec();
+        let center = transform.transform_point(torus.center());
         let major_radius = r0 * torus.large_radius();
         let minor_radius = r0 * torus.small_radius();
         if !(major_radius.is_finite() && major_radius > 0.0)
@@ -1184,6 +1221,11 @@ impl StepFormat for Torus {
 }
 impl_const_step_length!(Torus, 5);
 impl StepSurface for Torus {
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
+    }
+
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         Processor::new(*self).periodic_surface()
     }
@@ -1809,6 +1851,17 @@ impl StepSurface for ModelingSurface {
             ModelingSurface::ToroidalSurface(surface) => StepSurface::same_sense(surface),
             _ => true,
         }
+    }
+
+    fn is_planar(&self) -> bool {
+        matches!(self, ModelingSurface::Plane(_))
+    }
+
+    fn is_closed_periodic(&self) -> bool {
+        matches!(
+            self,
+            ModelingSurface::SphericalSurface(_) | ModelingSurface::ToroidalSurface(_)
+        )
     }
 
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
