@@ -109,12 +109,23 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let edge_objects: Vec<Edge<Point3, C>> = edges
         .iter()
         .map(|edge| {
-            Edge::try_new(
-                &vertex_objects[edge.vertices.0],
-                &vertex_objects[edge.vertices.1],
-                edge.curve.clone(),
-            )
-            .ok()
+            let v0 = &vertex_objects[edge.vertices.0];
+            let v1 = &vertex_objects[edge.vertices.1];
+            let mut curve = edge.curve.clone();
+            let d0 = curve.front().distance(v0.point());
+            let d1 = curve.back().distance(v1.point());
+            let max_d = d0.max(d1);
+            // INVARIANT (WHY): When vertex welding merges two coincident
+            // triple-intersection vertices separated by more than `TOLERANCE`
+            // (for example `4e-6 < local_tol` at `100x` scale), snapping the
+            // welded edge's curve endpoints to the surviving vertices keeps
+            // `Edge::is_geometric_consistent` exact without disturbing edges
+            // already within `TOLERANCE`. Guarded by
+            // `sphere_chain_halfcut_generalized_3axis`.
+            if max_d > TOLERANCE * 0.5 && max_d <= tol * 4.0 {
+                curve.snap_endpoints(v0.point(), v1.point());
+            }
+            Edge::try_new(v0, v1, curve).ok()
         })
         .collect::<Option<Vec<_>>>()?;
     let face_objects: Vec<Face<Point3, C, S>> = faces

@@ -4,6 +4,7 @@
 // glob.
 #[cfg(feature = "marching-ssi")]
 use super::classic;
+use rustc_hash::FxHashSet;
 use std::iter::{once, repeat};
 use thiserror::Error;
 use truck_craft_geometry::prelude::*;
@@ -362,6 +363,37 @@ where
     }
 }
 
+fn snap_solid_edge_endpoints<C, S>(solid: &Solid<Point3, C, S>, max_snap: f64)
+where
+    C: BoundedCurve<Point = Point3> + SnapCurveEndpoints + Clone,
+{
+    let mut seen: FxHashSet<EdgeId<C>> = FxHashSet::default();
+    for edge in solid.edge_iter() {
+        if !seen.insert(edge.id()) {
+            continue;
+        }
+        let front = edge.absolute_front().point();
+        let back = edge.absolute_back().point();
+        let mut curve = edge.curve();
+        let max_d = curve
+            .front()
+            .distance(front)
+            .max(curve.back().distance(back));
+        // INVARIANT (WHY): `boolean_scale_invariant_once` scales large-extent
+        // solids (`extent > 1000`) down to unit size, runs Booleans, and
+        // scales back up by `extent`; sub-`TOLERANCE` unit-space endpoint
+        // residuals (`~1e-9`) get magnified past absolute `TOLERANCE`
+        // (`~4e-6`) and fail `Edge::is_geometric_consistent`. Snapping bounded
+        // endpoint residuals onto the exact vertices restores strict
+        // conformance across `100x` scales. Guarded by
+        // `sphere_chain_halfcut_generalized_3axis`.
+        if max_d > TOLERANCE * 0.5 && max_d <= max_snap {
+            curve.snap_endpoints(front, back);
+            edge.set_curve(curve);
+        }
+    }
+}
+
 fn transformed_solid<C, S>(solid: &Solid<Point3, C, S>, transform: Matrix4) -> Solid<Point3, C, S>
 where
     C: Transformed<Matrix4>,
@@ -374,18 +406,21 @@ where
     )
 }
 
-/// Bounds of the solid's vertices plus the exact extent of every closed
-/// analytic face without boundary wires (such faces own no vertices).
-// INVARIANT (WHY): Boundary-free closed analytic faces (1-face spheres and
-// tori) own no vertices; include their exact center +/- radius bounds so
-// half-space clipping never computes an empty bounding box. Guarded by
-// `stage2f_1b_boolean_seam::root_b_acid6_sphere_1000_micro_cap_clip`.
+/// Bounds of the solid's vertices plus the exact carrier extent of closed
+/// analytic surfaces (1-face and trimmed spheres/tori whose boundary vertices
+/// need not reach the outer poles or extrema).
+// INVARIANT (WHY): Boundary-free closed analytic faces own no vertices, and
+// trimmed/complement 1-face spheres or tori (such as a sphere-chain union
+// whose vertices lie only on internal intersection circles) bulge beyond their
+// boundary vertices; including their exact carrier extent keeps the clip
+// cuboid enclosing the whole solid instead of slicing through its sides.
+// Guarded by `stage2f_1b_boolean_seam::root_b_acid6_sphere_1000_micro_cap_clip`
+// and `sphere_chain_halfcut_generalized_3axis`.
 fn solid_bounds<C, S: TryIntoAnalyticSurfaceKind + Clone>(
     solid: &Solid<Point3, C, S>,
 ) -> BoundingBox<Point3> {
-    let closed_faces = solid
+    let analytic_extents = solid
         .face_iter()
-        .filter(|face| face.boundaries().is_empty())
         .filter_map(
             |face| match face.surface().try_into_analytic_surface_kind() {
                 Some(AnalyticSurfaceKind::Spherical(sphere)) => {
@@ -406,7 +441,7 @@ fn solid_bounds<C, S: TryIntoAnalyticSurfaceKind + Clone>(
     solid
         .vertex_iter()
         .map(|vertex| vertex.point())
-        .chain(closed_faces)
+        .chain(analytic_extents)
         .collect()
 }
 
@@ -622,15 +657,12 @@ where
         tol
     };
     let clip_cuboid = finite_half_space_cuboid(bounds, keep_positive_z, tol)?;
-    let clipped = and_with_orientation_hints(
-        &clip_solid,
-        &clip_cuboid,
-        ShellOrientationHints {
-            first_inverted: false,
-            second_inverted: false,
-        },
-        tol,
-    )?;
+    // INVARIANT (WHY): Route `clip_half_space_z` through
+    // `boolean_scale_invariant` (just like `and`/`difference`) instead of raw
+    // `and_with_orientation_hints` so `0.01x` and `100x` sphere chains
+    // normalize before classic SSI while normal scales stay on the raw path.
+    // Guarded by `sphere_chain_halfcut_generalized_3axis`.
+    let clipped = boolean_scale_invariant(BooleanKind::And, &clip_solid, &clip_cuboid, tol)?;
     Ok(transformed_solid(&clipped, clip_to_world))
 }
 
@@ -983,7 +1015,9 @@ where
         BooleanKind::Or => or_raw(&unit0, &unit1, unit_tol),
         BooleanKind::Difference => difference_raw(&unit0, &unit1, unit_tol),
     }?;
-    Ok(transformed_solid(&unit_result, from_unit))
+    let result = transformed_solid(&unit_result, from_unit);
+    snap_solid_edge_endpoints(&result, (extent * TOLERANCE * 4.0).max(tol));
+    Ok(result)
 }
 
 fn signed_volume<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
