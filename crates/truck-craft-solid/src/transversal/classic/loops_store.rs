@@ -942,21 +942,57 @@ impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
         self.iter_mut()
             .for_each(|loops| loops.swap_edge_into_wire(edge_id, new_wire))
     }
+}
 
+/// Splits a [`PolylineCurve`] edge at `t` without snapping near-integer
+/// parameters onto an existing vertex when `vertex.point()` is strictly
+/// distinct from both endpoints in world space (`> TOLERANCE`).
+// INVARIANT (WHY): `PolylineCurve::cut(t)` snaps `t` to `n = t as usize` when
+// `t.near(&(n as f64))`, which collapses a `2e-5` micro-overlap on a `50`-unit
+// edge (`t = 4e-7 < TOLERANCE`) to a zero-span curve and makes
+// `cut_edge_at_parameter` reject the split. Returning `None` from
+// `add_polygon_vertex` prevents `geom_loops_store` from attaching and cutting
+// the corresponding B-rep side face, leaving an open shell. Splitting the
+// polyline point list directly preserves both micro-segments and downstream
+// exact surface cuts. Guarded by
+// `stage2g_2a_ram_and_transversal::micro_offset_2e5_union_closes_cleanly`.
+fn cut_polyline_edge_at_parameter(
+    edge: &Edge<Point3, PolylineCurve>,
+    vertex: &Vertex<Point3>,
+    t: f64,
+) -> Option<(Edge<Point3, PolylineCurve>, Edge<Point3, PolylineCurve>)> {
+    let curve = edge.curve();
+    let pts = &curve.0;
+    if pts.len() < 2 {
+        return None;
+    }
+    let pt = vertex.point();
+    if pt.distance(edge.absolute_front().point()) <= TOLERANCE
+        || pt.distance(edge.absolute_back().point()) <= TOLERANCE
+    {
+        return None;
+    }
+    let k = (t.floor().max(0.0) as usize).min(pts.len() - 2);
+    let head: PolylineCurve = pts[..=k]
+        .iter()
+        .copied()
+        .chain(std::iter::once(pt))
+        .collect();
+    let tail: PolylineCurve = std::iter::once(pt)
+        .chain(pts[(k + 1)..].iter().copied())
+        .collect();
+    let edge0 = Edge::try_new(edge.absolute_front(), vertex, head).ok()?;
+    let edge1 = Edge::try_new(vertex, edge.absolute_back(), tail).ok()?;
+    Some((edge0, edge1))
+}
+
+impl LoopsStore<Point3, PolylineCurve> {
     fn add_polygon_vertex(
         &mut self,
         loops_index: usize,
-        v: &Vertex<P>,
-        emap: &mut HashMap<EdgeId<C>, Edge<P, C>>,
-    ) -> Option<(usize, usize, ParameterKind)>
-    where
-        P: Tolerance,
-        C: Clone
-            + BoundedCurve<Point = P>
-            + Cut<Point = P>
-            + SearchParameter<CurveParameter, Point = P>
-            + SearchNearestParameter<CurveParameter, Point = P>,
-    {
+        v: &Vertex<Point3>,
+        emap: &mut HashMap<EdgeId<PolylineCurve>, Edge<Point3, PolylineCurve>>,
+    ) -> Option<(usize, usize, ParameterKind)> {
         let pt = v.point();
         let (wire_index, edge_index, kind) = self[loops_index].search_parameter(pt)?;
         match kind {
@@ -977,7 +1013,8 @@ impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
                 let edge_id = edge.id();
                 let (t0, t1) = edge.curve().range_tuple();
                 let t = t0 + (t1 - t0) * fraction;
-                let (edge0, edge1) = cut_edge_at_parameter(&edge, v, t)?;
+                let (edge0, edge1) = cut_edge_at_parameter(&edge, v, t)
+                    .or_else(|| cut_polyline_edge_at_parameter(&edge, v, t))?;
                 let new_wire: Wire<_, _> = vec![edge0, edge1].into();
                 self.swap_edge_into_wire(edge_id, &new_wire);
             }
