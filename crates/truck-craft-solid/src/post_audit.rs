@@ -66,6 +66,22 @@ pub enum AuditFailure {
     /// One or more vertices, edges, or faces failed geometric consistency checks.
     #[error("solid failed geometric consistency verification.")]
     GeometricInconsistent,
+    /// An edge curve deviates from its endpoint vertices or adjacent face carriers.
+    #[error(
+        "edge-surface conformance failed ({kind}) at edge {edge} sample {sample}: distance {distance:.6e} exceeds tolerance {tolerance:.6e}."
+    )]
+    EdgeSurfaceDeviation {
+        /// Deterministic first-seen edge ordinal.
+        edge: usize,
+        /// Sample index within the edge (0/1 are curve endpoints).
+        sample: usize,
+        /// Measured endpoint or edge-face distance.
+        distance: f64,
+        /// Scale-relative conformance tolerance.
+        tolerance: f64,
+        /// Short diagnosis of the violated conformance check.
+        kind: &'static str,
+    },
     /// The solid has non-positive, non-finite, or inverted signed volume.
     #[error("solid has non-positive signed volume ({0}).")]
     NonPositiveVolume(f64),
@@ -169,6 +185,178 @@ fn count_shell_t_junctions(open_edges: &[Edge], tol: f64) -> usize {
         }
     }
     t_junctions
+}
+
+// INVARIANT (WHY): A sealed solid must have every edge curve meet its endpoint
+// vertices and remain on both adjacent face carriers within a scale-relative
+// tolerance, and every shell edge must have exactly two oppositely oriented
+// half-edges; otherwise topology can close while tessellation opens cracks.
+// Guarded by
+// `stage2g_3_chaining_acid_audit::audit_and_seal_rejects_shifted_edge_surface_seam`
+// and `post_audit_seal::audit_and_seal_accepts_valid_closed_solid`.
+#[optimize(speed)]
+fn audit_edge_surface_conformance(solid: &Solid, extent: f64) -> StdResult<(), AuditFailure> {
+    const SAMPLE_COUNT: usize = 5;
+    let geom_tol = (extent * 1.0e-5).max(TOLERANCE);
+    let mut budget = ComputeBudget::ssi_default();
+    let mut _depth_guard = budget
+        .enter_depth()
+        .map_err(|_| edge_surface_failure(0, 0, 0.0, geom_tol, "budget depth"))?;
+
+    let mut edge_incidences: Vec<(EdgeId<Curve>, usize, usize)> = Vec::new();
+    let mut edge_indices: FxHashMap<EdgeId<Curve>, usize> = FxHashMap::default();
+    let mut edge_occurrences = 0_usize;
+    for shell in solid.boundaries() {
+        for face in shell.face_iter() {
+            for edge in face.edge_iter() {
+                edge_occurrences += 1;
+                let id = edge.id();
+                let index = match edge_indices.get(&id) {
+                    Some(&index) => index,
+                    None => {
+                        let index = edge_incidences.len();
+                        edge_indices.insert(id, index);
+                        edge_incidences.push((id, 0, 0));
+                        index
+                    }
+                };
+                if edge.orientation() {
+                    edge_incidences[index].1 += 1;
+                } else {
+                    edge_incidences[index].2 += 1;
+                }
+            }
+        }
+    }
+    for (ordinal, (_, forward, backward)) in edge_incidences.iter().enumerate() {
+        if *forward != 1 || *backward != 1 {
+            return Err(edge_surface_failure(
+                ordinal,
+                0,
+                (*forward + *backward) as f64,
+                2.0,
+                "manifold edge incidence",
+            ));
+        }
+    }
+
+    let mut samples: Vec<Point3> = Vec::new();
+    samples
+        .try_reserve_exact(edge_occurrences.saturating_mul(SAMPLE_COUNT))
+        .map_err(|_| edge_surface_failure(0, 0, 0.0, geom_tol, "sample allocation"))?;
+    let mut edge_ordinal = 0_usize;
+    for shell in solid.boundaries() {
+        for face in shell.face_iter() {
+            let surface = face.surface();
+            for edge in face.edge_iter() {
+                _depth_guard.charge_step().map_err(|_| {
+                    edge_surface_failure(edge_ordinal, 0, 0.0, geom_tol, "budget steps")
+                })?;
+                let curve = edge.oriented_curve();
+                let (t0, t1) = curve.range_tuple();
+                if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+                    return Err(edge_surface_failure(
+                        edge_ordinal,
+                        0,
+                        t1 - t0,
+                        geom_tol,
+                        "edge curve parameter range",
+                    ));
+                }
+                let front = edge.front().point();
+                let back = edge.back().point();
+                let p0 = curve.evaluate(t0);
+                let p1 = curve.evaluate(t1);
+                let measured_endpoint = p0
+                    .distance(front)
+                    .max(p1.distance(back))
+                    .min(p0.distance(back).max(p1.distance(front)));
+                if !(measured_endpoint.is_finite() && measured_endpoint <= geom_tol) {
+                    return Err(edge_surface_failure(
+                        edge_ordinal,
+                        0,
+                        measured_endpoint,
+                        geom_tol,
+                        "vertex-curve endpoint",
+                    ));
+                }
+                samples.clear();
+                for sample in 0..SAMPLE_COUNT {
+                    let ratio = 0.5
+                        * (1.0
+                            - (std::f64::consts::PI * (sample as f64 + 1.0)
+                                / (SAMPLE_COUNT as f64 + 1.0))
+                                .cos());
+                    let point = curve.evaluate(t0 + (t1 - t0) * ratio);
+                    samples.push(point);
+                }
+                let span_from_start = samples
+                    .iter()
+                    .map(|point| point.distance(front))
+                    .fold(0.0_f64, f64::max)
+                    .max(p1.distance(front));
+                if !(span_from_start.is_finite() && span_from_start > geom_tol * 1.0e-3) {
+                    return Err(edge_surface_failure(
+                        edge_ordinal,
+                        0,
+                        span_from_start,
+                        geom_tol * 1.0e-3,
+                        "zero-length edge",
+                    ));
+                }
+                let mut hint: Option<(f64, f64)> = None;
+                for (sample_index, point) in samples.iter().enumerate() {
+                    let projection = surface
+                        .search_nearest_parameter(*point, hint, 32)
+                        .or_else(|| surface.search_nearest_parameter(*point, None, 128));
+                    let Some(uv) = projection else {
+                        return Err(edge_surface_failure(
+                            edge_ordinal,
+                            sample_index + 2,
+                            f64::INFINITY,
+                            geom_tol,
+                            "edge-face projection",
+                        ));
+                    };
+                    hint = Some(uv);
+                    let distance = point.distance(surface.evaluate(uv.0, uv.1));
+                    if !(distance.is_finite() && distance <= geom_tol) {
+                        return Err(edge_surface_failure(
+                            edge_ordinal,
+                            sample_index + 2,
+                            distance,
+                            geom_tol,
+                            "edge-face conformance",
+                        ));
+                    }
+                }
+                edge_ordinal += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+// INVARIANT (WHY): Constructing conformance failures through one helper keeps
+// sample indices, measured distances, tolerance, and diagnosis strings
+// consistent across endpoint, range, length, projection, and carrier checks.
+// Guarded by
+// `stage2g_3_chaining_acid_audit::audit_and_seal_rejects_shifted_edge_surface_seam`.
+#[optimize(size)]
+fn edge_surface_failure(
+    edge: usize,
+    sample: usize,
+    distance: f64,
+    tolerance: f64,
+    kind: &'static str,
+) -> AuditFailure {
+    AuditFailure::EdgeSurfaceDeviation {
+        edge,
+        sample,
+        distance,
+        tolerance,
+        kind,
+    }
 }
 
 fn inspect_shell_topology(shell: &Shell, tol: f64) -> (usize, usize, usize, usize) {
@@ -282,8 +470,16 @@ impl UnauditedSolid {
             }
         }
 
-        if policy.check_geometric_consistent && !self.0.is_geometric_consistent() {
-            return Err(AuditFailure::GeometricInconsistent);
+        // INVARIANT (WHY): Edge-surface conformance runs before the coarse
+        // `is_geometric_consistent` include check so a closed manifold with
+        // interior edge drift is rejected with `EdgeSurfaceDeviation` instead
+        // of being sealed as a cracked shell. Guarded by
+        // `stage2g_3_chaining_acid_audit::audit_and_seal_rejects_shifted_edge_surface_seam`.
+        if policy.check_geometric_consistent {
+            audit_edge_surface_conformance(&self.0, extent)?;
+            if !self.0.is_geometric_consistent() {
+                return Err(AuditFailure::GeometricInconsistent);
+            }
         }
 
         if policy.check_volume_positive {

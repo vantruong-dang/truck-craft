@@ -636,6 +636,13 @@ fn seal_draft_solid(solid: ModelSolid) -> SolidResult<ModelSolid> {
                 AuditFailure::GeometricInconsistent => {
                     "drafted solid is not geometrically consistent"
                 }
+                // INVARIANT (WHY): Edge-surface drift from a drafted solid
+                // must map to a typed solid error instead of leaking as a
+                // silent wrong solid. Guarded by
+                // `stage2g_3_chaining_acid_audit::chain_c_spline_draft_shell_generalized_3axis`.
+                AuditFailure::EdgeSurfaceDeviation { .. } => {
+                    "drafted solid edge deviates from adjacent face carriers"
+                }
                 AuditFailure::NonPositiveVolume(_) => {
                     "drafted solid has non-positive signed volume"
                 }

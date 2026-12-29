@@ -41,6 +41,13 @@ fn seal_offset_solid(solid: MSolid) -> OffsetResult<MSolid> {
                 AuditFailure::GeometricInconsistent => {
                     "offset output is not geometrically consistent"
                 }
+                // INVARIANT (WHY): Edge-surface drift from an offset output
+                // must map to a typed invalid-output error instead of leaking
+                // as a silent wrong solid. Guarded by
+                // `stage2g_3_chaining_acid_audit::chaining_memory_stays_bounded`.
+                AuditFailure::EdgeSurfaceDeviation { .. } => {
+                    "offset output edge deviates from adjacent face carriers"
+                }
                 AuditFailure::NonPositiveVolume(_) => {
                     "offset output has non-positive signed volume"
                 }
@@ -58,6 +65,13 @@ fn seal_shell_solid(solid: MSolid) -> ShellResult<MSolid> {
                 AuditFailure::TJunction(_) => "shell output has T-junction defects",
                 AuditFailure::GeometricInconsistent => {
                     "shell output is not geometrically consistent"
+                }
+                // INVARIANT (WHY): Edge-surface drift from a shell output must
+                // map to a typed invalid-output error instead of leaking as a
+                // silent wrong solid. Guarded by
+                // `stage2g_3_chaining_acid_audit::chain_c_spline_draft_shell_generalized_3axis`.
+                AuditFailure::EdgeSurfaceDeviation { .. } => {
+                    "shell output edge deviates from adjacent face carriers"
                 }
                 AuditFailure::NonPositiveVolume(_) => "shell output has non-positive signed volume",
             })
@@ -1216,17 +1230,50 @@ fn build_layer(
             .ok_or(OffsetError::InvalidOutput("mapped edge vertex missing"))?
             .clone();
         let ordered_curve = edge.oriented_curve();
-        let mapped_curve = match map_edge_curve_with_scratch(
-            &ordered_curve,
-            &active,
-            start_vertex.point(),
-            back_vertex.point(),
-            scale,
-            &mut curve_scratch,
-            &mut budget,
-        ) {
-            Ok(curve) => curve,
-            Err(error) => map_edge_curve_with_scratch(
+        let endpoints_satisfy = |constraints: &[&Constraint]| -> bool {
+            let tolerance = 1.0e-7 * scale.max(1.0);
+            [start_vertex.point(), back_vertex.point()]
+                .into_iter()
+                .all(|point| {
+                    constraints.iter().all(|constraint| {
+                        let mut hint = None;
+                        constraint
+                            .value_and_gradient(point, &mut hint)
+                            .is_ok_and(|(value, _)| value.abs() <= tolerance)
+                    })
+                })
+        };
+        // INVARIANT (WHY): Edge interior samples must satisfy the same
+        // constraint subset as the already-solved endpoints; mixing active
+        // optional open-face constraints with endpoints that fell back to the
+        // reduced solver creates a boundary-layer jump and pathological
+        // rim-surface tessellation. Guarded by
+        // `stage2g_3_chaining_acid_audit::chain_c_spline_draft_shell_generalized_3axis`
+        // and `shell_acid_fillet_3edge::acid_fillet_3edge_shell`.
+        let mapped_curve = if endpoints_satisfy(&active) {
+            match map_edge_curve_with_scratch(
+                &ordered_curve,
+                &active,
+                start_vertex.point(),
+                back_vertex.point(),
+                scale,
+                &mut curve_scratch,
+                &mut budget,
+            ) {
+                Ok(curve) => curve,
+                Err(error) => map_edge_curve_with_scratch(
+                    &ordered_curve,
+                    &reduced,
+                    start_vertex.point(),
+                    back_vertex.point(),
+                    scale,
+                    &mut curve_scratch,
+                    &mut budget,
+                )
+                .map_err(|_| error)?,
+            }
+        } else {
+            map_edge_curve_with_scratch(
                 &ordered_curve,
                 &reduced,
                 start_vertex.point(),
@@ -1235,7 +1282,7 @@ fn build_layer(
                 &mut curve_scratch,
                 &mut budget,
             )
-            .map_err(|_| error)?,
+            .map_err(|_| OffsetError::TopologyCollapsed)?
         };
         let mapped_edge = Edge::new_unchecked(&start_vertex, &back_vertex, mapped_curve);
         mapped_edges.insert(edge.id(), (record.orientation, mapped_edge));
@@ -1326,8 +1373,17 @@ fn map_edge_curve_with_scratch(
     points.push(start);
     for sample in 1..SAMPLES - 1 {
         let fraction = sample as f64 / (SAMPLES - 1) as f64;
+        // INVARIANT (WHY): The mapped edge must connect its mapped endpoint
+        // vertices without bulging past vertex constraints solved from
+        // adjacent planes. Starting from the chord between mapped endpoints
+        // keeps Newton on the intersection branch inside `[start, end]`;
+        // starting from the unshifted source point can overshoot below
+        // offset-trimmed boundaries. Guarded by
+        // `stage2g_3_chaining_acid_audit::chain_c_spline_draft_shell_generalized_3axis`.
+        let chord = start + (end - start) * fraction;
         let original = evaluate(fraction);
-        let point = solve_point(active, original, scale)?;
+        let point =
+            solve_point(active, chord, scale).or_else(|_| solve_point(active, original, scale))?;
         if points
             .as_slice()
             .last()

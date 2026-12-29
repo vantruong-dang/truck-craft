@@ -58,6 +58,13 @@ fn seal_feature_solid(solid: ModelSolid) -> SolidResult<ModelSolid> {
                 AuditFailure::GeometricInconsistent => {
                     "feature output is not geometrically consistent"
                 }
+                // INVARIANT (WHY): Edge-surface drift from a feature output
+                // must map to a typed solid error instead of leaking as a
+                // silent wrong solid. Guarded by
+                // `stage2g_3_chaining_acid_audit::chaining_memory_stays_bounded`.
+                AuditFailure::EdgeSurfaceDeviation { .. } => {
+                    "feature output edge deviates from adjacent face carriers"
+                }
                 AuditFailure::NonPositiveVolume(_) => {
                     "feature output has non-positive signed volume"
                 }
