@@ -19,6 +19,18 @@ pub enum LoftSection {
     Point(Point3),
 }
 
+/// Seam vertex alignment strategy between consecutive wire sections in [`loft_sections`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoftSeamAlignment {
+    /// Preserves vertex index order (`i -> i`) when consecutive wires have the same
+    /// edge count, avoiding sudden vertex jumps at twist angles past `pi / N`.
+    #[default]
+    PreserveOrder,
+    /// Rotates each wire cyclically to minimize the sum of squared vertex distances
+    /// to the previous wire.
+    MinTwist,
+}
+
 /// Configuration for [`loft_sections`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoftOptions {
@@ -30,6 +42,8 @@ pub struct LoftOptions {
     pub closed: bool,
     /// Tolerance for breakpoint merging and degeneracy checks.
     pub tolerance: f64,
+    /// Seam vertex alignment strategy between consecutive wire sections.
+    pub seam_alignment: LoftSeamAlignment,
 }
 
 impl Default for LoftOptions {
@@ -39,6 +53,7 @@ impl Default for LoftOptions {
             cap_ends: true,
             closed: false,
             tolerance: 1.0e-6,
+            seam_alignment: LoftSeamAlignment::PreserveOrder,
         }
     }
 }
@@ -475,9 +490,15 @@ pub fn loft_sections(
                         .as_ref()
                         .ok_or(ModelingError::InvalidSection("missing parsed wire"))?;
                     let raw_pts = aw.vertices();
-                    let rot = prev_pts
-                        .as_deref()
-                        .map_or(0, |prev| best_cyclic_rotation(prev, &raw_pts));
+                    // INVARIANT (WHY): Preserve explicit vertex order (`i -> i`) by default
+                    // for same-edge-count wires so twists past `pi / N` do not jump to an
+                    // adjacent vertex. Guarded by twisted_loft_large_angles_past_half_symmetry_3axis.
+                    let rot = match options.seam_alignment {
+                        LoftSeamAlignment::PreserveOrder => 0,
+                        LoftSeamAlignment::MinTwist => prev_pts
+                            .as_deref()
+                            .map_or(0, |prev| best_cyclic_rotation(prev, &raw_pts)),
+                    };
                     let aligned_pts: Vec<Point3> = (0..common_count)
                         .map(|k| raw_pts[(k + rot) % common_count])
                         .collect();
