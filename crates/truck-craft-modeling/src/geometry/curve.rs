@@ -457,58 +457,79 @@ fn snap_parameter_curve_endpoints(
     }
 }
 
-impl SnapCurveEndpoints for Curve {
-    fn snap_endpoints(&mut self, front: Point3, back: Point3) {
-        match self {
-            Curve::Line(line) => {
+fn snap_curve_endpoints_with_limit(
+    curve: &mut Curve,
+    front: Point3,
+    back: Point3,
+    max_snap: Option<f64>,
+) {
+    let within_limit = |current: Point3, target: Point3| {
+        max_snap.is_none_or(|lim| current.distance(target) <= lim)
+    };
+    match curve {
+        Curve::Line(line) => {
+            if within_limit(line.0, front) {
                 line.0 = front;
+            }
+            if within_limit(line.1, back) {
                 line.1 = back;
             }
-            Curve::BsplineCurve(curve) => {
-                // INVARIANT (WHY): Clamped B-spline leaders of welded
-                // intersection edges must snap their end control points to the
-                // welded vertices so `Edge::is_geometric_consistent` holds
-                // across multiscale (`100x`) Booleans. Guarded by
-                // `sphere_chain_halfcut_generalized_3axis`.
-                let len = curve.control_points().len();
-                if len >= 2 {
-                    if curve.front().near(&curve.control_points()[0]) {
-                        *curve.control_point_mut(0) = front;
-                    }
-                    if curve.back().near(&curve.control_points()[len - 1]) {
-                        *curve.control_point_mut(len - 1) = back;
-                    }
-                }
-            }
-            Curve::NurbsCurve(curve) => {
-                let len = curve.control_points().len();
-                if len >= 2 {
-                    if curve.front().near(&curve.control_points()[0].to_point()) {
-                        let point = curve.control_point_mut(0);
-                        let weight = point.w;
-                        *point = (front.to_vec() * weight).extend(weight);
-                    }
-                    if curve
-                        .back()
-                        .near(&curve.control_points()[len - 1].to_point())
-                    {
-                        let point = curve.control_point_mut(len - 1);
-                        let weight = point.w;
-                        *point = (back.to_vec() * weight).extend(weight);
-                    }
-                }
-            }
-            Curve::IntersectionCurve(curve) => {
-                curve.leader_mut().snap_endpoints(front, back);
-                if let Some(boundary) = curve.boundary0_mut() {
-                    snap_parameter_curve_endpoints(boundary, front, back);
-                }
-                if let Some(boundary) = curve.boundary1_mut() {
-                    snap_parameter_curve_endpoints(boundary, front, back);
-                }
-            }
-            Curve::ParameterCurve(curve) => snap_parameter_curve_endpoints(curve, front, back),
         }
+        Curve::BsplineCurve(curve) => {
+            // INVARIANT (WHY): Clamped B-spline leaders of welded intersection
+            // edges must snap their end control points to the welded vertices
+            // so `Edge::is_geometric_consistent` holds across multiscale
+            // (`100x`) Booleans, while standalone B-spline curves must only
+            // snap tiny numerical residuals (`<= TOLERANCE * 100`) so naked-edge
+            // healing never silently erases macroscopic pre-existing curve end
+            // gaps (`4e-3`, `0.015`). Guarded by
+            // `sphere_chain_halfcut_generalized_3axis` and
+            // `a_curve_end_gap_that_exists_before_the_weld_is_not_blamed_on_it`.
+            let len = curve.control_points().len();
+            if len >= 2 {
+                let c0 = curve.control_points()[0];
+                if curve.front().near(&c0) && within_limit(c0, front) {
+                    *curve.control_point_mut(0) = front;
+                }
+                let cn = curve.control_points()[len - 1];
+                if curve.back().near(&cn) && within_limit(cn, back) {
+                    *curve.control_point_mut(len - 1) = back;
+                }
+            }
+        }
+        Curve::NurbsCurve(curve) => {
+            let len = curve.control_points().len();
+            if len >= 2 {
+                let c0 = curve.control_points()[0].to_point();
+                if curve.front().near(&c0) && within_limit(c0, front) {
+                    let point = curve.control_point_mut(0);
+                    let weight = point.w;
+                    *point = (front.to_vec() * weight).extend(weight);
+                }
+                let cn = curve.control_points()[len - 1].to_point();
+                if curve.back().near(&cn) && within_limit(cn, back) {
+                    let point = curve.control_point_mut(len - 1);
+                    let weight = point.w;
+                    *point = (back.to_vec() * weight).extend(weight);
+                }
+            }
+        }
+        Curve::IntersectionCurve(curve) => {
+            snap_curve_endpoints_with_limit(curve.leader_mut(), front, back, None);
+            if let Some(boundary) = curve.boundary0_mut() {
+                snap_parameter_curve_endpoints(boundary, front, back);
+            }
+            if let Some(boundary) = curve.boundary1_mut() {
+                snap_parameter_curve_endpoints(boundary, front, back);
+            }
+        }
+        Curve::ParameterCurve(curve) => snap_parameter_curve_endpoints(curve, front, back),
+    }
+}
+
+impl SnapCurveEndpoints for Curve {
+    fn snap_endpoints(&mut self, front: Point3, back: Point3) {
+        snap_curve_endpoints_with_limit(self, front, back, Some(TOLERANCE * 100.0));
     }
 }
 

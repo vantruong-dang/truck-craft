@@ -22,7 +22,8 @@ mod singular;
 mod trace;
 
 use crate::prelude::*;
-use bezier::extract_bezier_patches;
+use crate::spine::ComputeBudget;
+use bezier::{Aabb3, domain_control_bbox, extract_bezier_patches_overlapping};
 use eval::PreparedSurface;
 use rustc_hash::FxHashMap;
 use search::SearchOptions;
@@ -470,8 +471,36 @@ pub fn intersect_surface_patches_with_budget(
     let stop_diagonal = (prepared_a.scale.min(prepared_b.scale) / 8.0).max(scene_scale * 1.0e-7);
     let coincident_tolerance = (scene_scale * 1.0e-12).max(1.0e-13);
 
-    let patches_a = extract_bezier_patches(&prepared_a.surface, patch_a.domain)?;
-    let patches_b = extract_bezier_patches(&prepared_b.surface, patch_b.domain)?;
+    let bbox_a = domain_control_bbox(&prepared_a.surface, patch_a.domain);
+    let bbox_b = domain_control_bbox(&prepared_b.surface, patch_b.domain);
+    if let (Some(ba), Some(bb)) = (bbox_a.as_ref(), bbox_b.as_ref())
+        && !ba.intersects(bb, bbox_tolerance)
+    {
+        return Ok(NurbsIntersection::default());
+    }
+    let mut extract_budget = ComputeBudget::new(
+        budget.max_subdivision_cells,
+        budget.max_subdivision_cells.max(65_536),
+        usize::from(budget.max_depth).max(1),
+        64 * 1024 * 1024,
+    );
+    let patches_a = extract_bezier_patches_overlapping(
+        &prepared_a.surface,
+        patch_a.domain,
+        bbox_b.as_ref(),
+        bbox_tolerance,
+        &mut extract_budget,
+    )?;
+    let patches_b = extract_bezier_patches_overlapping(
+        &prepared_b.surface,
+        patch_b.domain,
+        bbox_a.as_ref(),
+        bbox_tolerance,
+        &mut extract_budget,
+    )?;
+    if patches_a.is_empty() || patches_b.is_empty() {
+        return Ok(NurbsIntersection::default());
+    }
     let search = search::search_intersections(
         &patches_a,
         &patches_b,
@@ -498,6 +527,7 @@ pub fn intersect_surface_patches_with_budget(
     });
 
     let mut raw_branches = Vec::new();
+    let mut branch_bboxes: Vec<BranchAabbIndex> = Vec::new();
     let mut isolated = Vec::new();
     let mut singular = Vec::new();
     let mut has_coincident_region = search.coincident;
@@ -507,19 +537,25 @@ pub fn intersect_surface_patches_with_budget(
             continue;
         }
         let skip_tolerance = (seed.cell_size * 0.02).max(accept_tolerance * 100.0);
-        if branch_covers_seed(&raw_branches, &tracer, seed, skip_tolerance) {
+        if branch_covers_seed(&raw_branches, &branch_bboxes, &tracer, seed, skip_tolerance) {
             continue;
         }
         let outcome = tracer.trace_seed(seed.state, seed.cell_size);
         match outcome {
-            SeedOutcome::Branch(branch) => raw_branches.push(branch),
+            SeedOutcome::Branch(branch) => {
+                branch_bboxes.push(BranchAabbIndex::from_nodes(&branch.nodes));
+                raw_branches.push(branch);
+            }
             SeedOutcome::SingularBranches(point, state, branches) => {
                 singular.push(NurbsIntersectionPoint {
                     point,
                     uv_a: Point2::new(state[0], state[1]),
                     uv_b: Point2::new(state[2], state[3]),
                 });
-                raw_branches.extend(branches);
+                for branch in branches {
+                    branch_bboxes.push(BranchAabbIndex::from_nodes(&branch.nodes));
+                    raw_branches.push(branch);
+                }
             }
             SeedOutcome::Isolated(point, state) => {
                 isolated.push(NurbsIntersectionPoint {
@@ -1162,11 +1198,112 @@ fn stitch_branches(
     merged
 }
 
+const BRANCH_CHUNK_LEN: usize = 16;
+
+/// Hierarchical chunked AABB index for a traced branch so seed deduplication
+/// and branch redundancy pruning skip disjoint turns in O(1).
+// INVARIANT (WHY): Multi-turn helical SSI curves contain thousands of traced
+// nodes and thousands of subdivision seeds; indexing each branch into 16-node
+// AABB chunks eliminates O(seeds * nodes) quadratic scans while producing
+// identical seed-skip and redundancy decisions. Guarded by
+// `stage2g_4a_acid3_acid6_timeouts::helical_thread_cut_3axis_matrix`.
+struct BranchAabbIndex {
+    overall: Aabb3,
+    chunks: Vec<(usize, usize, Aabb3)>,
+}
+
+impl BranchAabbIndex {
+    fn from_nodes(nodes: &[trace::TraceNode]) -> Self {
+        let mut overall = Aabb3 {
+            min: Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            max: Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+        };
+        let mut chunks = Vec::new();
+        if nodes.len() < 2 {
+            if let Some(first) = nodes.first() {
+                overall = Aabb3 {
+                    min: first.point,
+                    max: first.point,
+                };
+            }
+            return Self { overall, chunks };
+        }
+        let seg_count = nodes.len() - 1;
+        let mut start = 0usize;
+        while start < seg_count {
+            let end = (start + BRANCH_CHUNK_LEN).min(seg_count);
+            let mut chunk_bb = Aabb3 {
+                min: nodes[start].point,
+                max: nodes[start].point,
+            };
+            for node in &nodes[(start + 1)..=end] {
+                chunk_bb.min.x = chunk_bb.min.x.min(node.point.x);
+                chunk_bb.min.y = chunk_bb.min.y.min(node.point.y);
+                chunk_bb.min.z = chunk_bb.min.z.min(node.point.z);
+                chunk_bb.max.x = chunk_bb.max.x.max(node.point.x);
+                chunk_bb.max.y = chunk_bb.max.y.max(node.point.y);
+                chunk_bb.max.z = chunk_bb.max.z.max(node.point.z);
+            }
+            overall.min.x = overall.min.x.min(chunk_bb.min.x);
+            overall.min.y = overall.min.y.min(chunk_bb.min.y);
+            overall.min.z = overall.min.z.min(chunk_bb.min.z);
+            overall.max.x = overall.max.x.max(chunk_bb.max.x);
+            overall.max.y = overall.max.y.max(chunk_bb.max.y);
+            overall.max.z = overall.max.z.max(chunk_bb.max.z);
+            chunks.push((start, end, chunk_bb));
+            start = end;
+        }
+        Self { overall, chunks }
+    }
+
+    #[inline]
+    fn aabb_contains_point(aabb: &Aabb3, point: Point3, tolerance: f64) -> bool {
+        point.x >= aabb.min.x - tolerance
+            && point.x <= aabb.max.x + tolerance
+            && point.y >= aabb.min.y - tolerance
+            && point.y <= aabb.max.y + tolerance
+            && point.z >= aabb.min.z - tolerance
+            && point.z <= aabb.max.z + tolerance
+    }
+
+    fn within_distance(
+        &self,
+        nodes: &[trace::TraceNode],
+        point: Point3,
+        tolerance: f64,
+    ) -> Option<usize> {
+        if !Self::aabb_contains_point(&self.overall, point, tolerance) {
+            return None;
+        }
+        for &(start, end, ref chunk_bb) in &self.chunks {
+            if !Self::aabb_contains_point(chunk_bb, point, tolerance) {
+                continue;
+            }
+            for index in start..end {
+                let a = nodes[index].point;
+                let b = nodes[index + 1].point;
+                if point_segment_distance(point, a, b) <= tolerance {
+                    return Some(if a.distance(point) <= b.distance(point) {
+                        index
+                    } else {
+                        index + 1
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
 fn remove_redundant_branches(branches: Vec<RawBranch>, scene_scale: f64) -> Vec<RawBranch> {
     if branches.len() < 2 {
         return branches;
     }
     let tolerance = scene_scale * 8.0e-4;
+    let indices: Vec<BranchAabbIndex> = branches
+        .iter()
+        .map(|branch| BranchAabbIndex::from_nodes(&branch.nodes))
+        .collect();
     let mut redundant = vec![false; branches.len()];
     for (index, branch) in branches.iter().enumerate() {
         if branch.nodes.is_empty() {
@@ -1180,7 +1317,9 @@ fn remove_redundant_branches(branches: Vec<RawBranch>, scene_scale: f64) -> Vec<
                 branches.iter().enumerate().any(|(other_index, other)| {
                     other_index != index
                         && !redundant[other_index]
-                        && polyline_distance(node.point, &other.nodes) <= tolerance
+                        && indices[other_index]
+                            .within_distance(&other.nodes, node.point, tolerance)
+                            .is_some()
                 })
             })
             .count();
@@ -1197,6 +1336,7 @@ fn remove_redundant_branches(branches: Vec<RawBranch>, scene_scale: f64) -> Vec<
 
 fn branch_covers_seed(
     branches: &[RawBranch],
+    branch_bboxes: &[BranchAabbIndex],
     tracer: &Tracer<'_>,
     seed: search::Seed,
     tolerance: f64,
@@ -1207,30 +1347,40 @@ fn branch_covers_seed(
     let seed_tangent = tracer.tangent_set(seed.state);
     if seed_tangent.directions.len() != 1 {
         if seed_tangent.directions.is_empty() {
-            return branches.iter().any(|branch| {
-                branch.nodes.windows(2).any(|pair| {
-                    point_segment_distance(seed.point, pair[0].point, pair[1].point)
-                        <= tolerance * 0.25
-                })
-            });
+            return branches
+                .iter()
+                .zip(branch_bboxes.iter())
+                .any(|(branch, idx)| {
+                    idx.within_distance(&branch.nodes, seed.point, tolerance * 0.25)
+                        .is_some()
+                });
         }
         return false;
     }
     let seed_direction = seed_tangent.directions[0].1;
-    for branch in branches {
-        for (index, pair) in branch.nodes.windows(2).enumerate() {
-            if point_segment_distance(seed.point, pair[0].point, pair[1].point) <= tolerance {
-                let node_index =
-                    if pair[0].point.distance(seed.point) <= pair[1].point.distance(seed.point) {
+    for (branch, idx) in branches.iter().zip(branch_bboxes.iter()) {
+        if !BranchAabbIndex::aabb_contains_point(&idx.overall, seed.point, tolerance) {
+            continue;
+        }
+        for &(start, end, ref chunk_bb) in &idx.chunks {
+            if !BranchAabbIndex::aabb_contains_point(chunk_bb, seed.point, tolerance) {
+                continue;
+            }
+            for index in start..end {
+                let a = branch.nodes[index].point;
+                let b = branch.nodes[index + 1].point;
+                if point_segment_distance(seed.point, a, b) <= tolerance {
+                    let node_index = if a.distance(seed.point) <= b.distance(seed.point) {
                         index
                     } else {
                         index + 1
                     };
-                let tangent = tracer.tangent_set(branch.nodes[node_index].state);
-                if tangent.directions.len() == 1
-                    && tangent.directions[0].1.dot(seed_direction).abs() > 0.95
-                {
-                    return true;
+                    let tangent = tracer.tangent_set(branch.nodes[node_index].state);
+                    if tangent.directions.len() == 1
+                        && tangent.directions[0].1.dot(seed_direction).abs() > 0.95
+                    {
+                        return true;
+                    }
                 }
             }
         }

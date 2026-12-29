@@ -6,8 +6,8 @@ use rustc_hash::FxHashMap;
 use std::f64::consts::TAU;
 use truck_craft_modeling::{
     BoundedCurve, BoundedSurface, Curve, EuclideanSpace, Face, InnerSpace, LoftOptions,
-    LoftSection, ParametricCurve, ParametricSurface, Point3, Shell, Solid, Surface, Wire, builder,
-    loft_sections,
+    LoftSeamAlignment, LoftSection, ParametricCurve, ParametricSurface, Point3, Shell, Solid,
+    Surface, Wire, builder, loft_sections,
 };
 use truck_craft_topology::shell::ShellCondition;
 
@@ -293,11 +293,14 @@ fn twisted_loft_general_angles_and_polygons() {
             let theta = deg.to_radians();
             let bottom = rotated_ngon_wire(n, radius, 0.0, 0.0);
             let top = rotated_ngon_wire(n, radius, height, theta);
-            let solid = loft_sections(
-                &[LoftSection::Wire(bottom), LoftSection::Wire(top)],
-                LoftOptions::default(),
-            )
-            .unwrap_or_else(|e| panic!("twisted {n}-gon at {deg} deg failed: {e}"));
+            // INVARIANT (WHY): This test specifically validates minimum-twist cyclic
+            // correspondence wrapping `theta` into `[-step/2, step/2]`.
+            let opts = LoftOptions {
+                seam_alignment: LoftSeamAlignment::MinTwist,
+                ..LoftOptions::default()
+            };
+            let solid = loft_sections(&[LoftSection::Wire(bottom), LoftSection::Wire(top)], opts)
+                .unwrap_or_else(|e| panic!("twisted {n}-gon at {deg} deg failed: {e}"));
             let shell = &solid.boundaries()[0];
             assert_eq!(shell.shell_condition(), ShellCondition::Closed);
             assert_eq!(boundary_defect_counts(shell), (0, 0, 0));

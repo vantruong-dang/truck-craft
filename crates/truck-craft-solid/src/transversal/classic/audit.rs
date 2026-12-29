@@ -47,31 +47,14 @@ impl BooleanOp {
 // `difference volume exceeds base operand` rejections on rotated tori. Guarded
 // by `stage2g_2a_ram_and_transversal::se3_rotated_torus_seam_cut_matches_canonical`
 // and `stage2f_1b_boolean_seam::root_b_acid6_sphere_1000_micro_cap_clip`.
-fn solid_geometric_bounds<C, S: ShapeOpsSurface>(
+fn solid_geometric_bounds<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
 ) -> BoundingBox<Point3> {
     let mut bounds: BoundingBox<Point3> =
         solid.vertex_iter().map(|vertex| vertex.point()).collect();
     for shell in solid.boundaries() {
         for face in shell.face_iter() {
-            if face.edge_iter().next().is_some() {
-                continue;
-            }
-            face.with_surface(|surface| {
-                let (u_range, v_range) = surface.try_range_tuple();
-                let u_range = u_range.unwrap_or((0.0, 1.0));
-                let v_range = v_range.unwrap_or((0.0, 1.0));
-                for iu in 0..5 {
-                    let u = u_range.0 + (u_range.1 - u_range.0) * (iu as f64 / 4.0);
-                    for iv in 0..5 {
-                        let v = v_range.0 + (v_range.1 - v_range.0) * (iv as f64 / 4.0);
-                        let pt = surface.evaluate(u, v);
-                        if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
-                            bounds.push(pt);
-                        }
-                    }
-                }
-            });
+            super::divide_face::extend_trimmed_analytic_bounds(face, &mut bounds);
         }
     }
     bounds
@@ -472,12 +455,42 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let vb_signed =
         fast_planar_signed_volume(solid1).unwrap_or_else(|| solid_signed_volume(solid1, op_tol));
     let mut va = va_signed.abs();
-    let vb = vb_signed.abs();
+    let mut vb = vb_signed.abs();
     let mut slack = 2.0e-2 * va.max(vb).max(1.0e-12);
-    let overlap_eps = 1.0e-3 * va.min(vb).max(1.0e-12);
+    let mut overlap_eps = 1.0e-3 * va.min(vb).max(1.0e-12);
 
     match op {
         BooleanOp::Or => {
+            if v_out > va + vb + slack || v_out + slack < va.max(vb) {
+                return Err(ShapeOpsError::InvalidOutputGeometry {
+                    operation,
+                    reason: "union volume violates inclusion-exclusion bounds",
+                });
+            }
+            if v_out >= va + vb - overlap_eps && operands_share_interior(solid0, solid1, op_tol) {
+                // INVARIANT (WHY): Re-measure `va` and `vb` at a matched finer
+                // chord tolerance before rejecting a union as non-overlapping:
+                // `v_out` is measured at `audit_tol` (~`extent * 1e-3`) while
+                // `va`/`vb` start at `op_tol` (~`extent * 2e-3`). On multi-face
+                // curved unions (such as a ring of spheres), the 2x coarser
+                // inscribed tessellation underestimates `va + vb` by more than
+                // a small sphere-sphere overlap, falsely firing
+                // "union volume equals sum of overlapping operands". Matches
+                // the existing `BooleanOp::Difference` refinement below.
+                // Guarded by
+                // `analytic_primitives_and_revolve::ring_of_balls_12_exact_union`.
+                let refined_tol = audit_tol.max(combined_extent * 2.0e-4).min(op_tol);
+                if refined_tol < op_tol {
+                    va = fast_planar_signed_volume(solid0)
+                        .unwrap_or_else(|| solid_signed_volume(solid0, refined_tol))
+                        .abs();
+                    vb = fast_planar_signed_volume(solid1)
+                        .unwrap_or_else(|| solid_signed_volume(solid1, refined_tol))
+                        .abs();
+                    overlap_eps = 1.0e-3 * va.min(vb).max(1.0e-12);
+                    slack = 2.0e-2 * va.max(vb).max(1.0e-12);
+                }
+            }
             if v_out > va + vb + slack || v_out + slack < va.max(vb) {
                 return Err(ShapeOpsError::InvalidOutputGeometry {
                     operation,

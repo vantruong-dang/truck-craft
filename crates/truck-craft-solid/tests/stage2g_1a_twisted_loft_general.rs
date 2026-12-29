@@ -101,9 +101,15 @@ fn twisted_loft(shape: CrossSection, twist_degrees: f64) -> Solid {
     let points = shape.points();
     let bottom = rotated_polygon_wire(&points, 0.0, 0.0);
     let top = rotated_polygon_wire(&points, shape.height(), twist_degrees.to_radians());
+    // INVARIANT (WHY): `closed_form_volume` evaluates the minimum-twist branch
+    // (`rem_euclid(step)`), whereas `LoftOptions::default()` uses `PreserveOrder`
+    // after L1; pass `MinTwist` explicitly to test the minimum-twist mode.
     loft_sections(
         &[LoftSection::Wire(bottom), LoftSection::Wire(top)],
-        LoftOptions::default(),
+        LoftOptions {
+            seam_alignment: LoftSeamAlignment::MinTwist,
+            ..Default::default()
+        },
     )
     .expect("twisted loft succeeds")
 }
