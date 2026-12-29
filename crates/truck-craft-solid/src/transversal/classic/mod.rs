@@ -263,6 +263,161 @@ fn batch_probe_clouds<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     probes
 }
 
+/// Squared Euclidean distance from `p` to the closed triangle `(a, b, c)`.
+fn point_triangle_distance2(p: Point3, a: Point3, b: Point3, c: Point3) -> f64 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.magnitude2();
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.magnitude2();
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (p - (a + ab * v)).magnitude2();
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.magnitude2();
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (p - (a + ac * w)).magnitude2();
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (p - (b + (c - b) * w)).magnitude2();
+    }
+    let denom = va + vb + vc;
+    if denom.abs() <= 1.0e-30 {
+        return ap.magnitude2().min(bp.magnitude2()).min(cp.magnitude2());
+    }
+    let v = vb / denom;
+    let w = vc / denom;
+    (p - (a + ab * v + ac * w)).magnitude2()
+}
+
+/// Exact curved-surface inside/outside classifier for probes within the
+/// tessellation chord sagitta of a curved face on `other_shell`.
+// INVARIANT (WHY): Coarse classification tessellation (`poly_tol ~ 2e-4 *
+// extent`) inscribes curved faces by up to `poly_tol`, which can invert the
+// polygon winding-number verdict on micro-sliver faces (such as the `2e-5`
+// quadruple-bore corner triangle in `acid-4`) that lie strictly inside a curved
+// cylinder, sphere, cone, torus, or NURBS face within `poly_tol`. Projecting
+// the probe onto the closest trimmed face of `other_shell` and testing
+// `(point - q) . outward_normal` when the closest face is curved restores exact
+// B-rep side classification across all SE(3) frames and scales. Guarded by
+// `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+fn classify_near_curved_surface<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    face: &Face<Point3, C, S>,
+    point: Point3,
+    other_shell: &Shell<Point3, C, S>,
+    other_face_bounds: &HashMap<FaceId<S>, BoundingBox<Point3>>,
+    other_meshes: Option<&HashMap<FaceId<S>, PolygonMesh>>,
+    poly_tol: f64,
+) -> Option<bool> {
+    const CURVED_PROXIMITY_FACTOR: f64 = 2.0;
+    const CURVED_TRIM_MARGIN_FACTOR: f64 = 3.0;
+    const CURVED_NORMAL_ALIGNMENT_MIN: f64 = 0.5;
+    const CURVED_SURFACE_DIST_FLOOR: f64 = TOLERANCE * 1.0e-2;
+    const CURVED_TIE_TOLERANCE: f64 = TOLERANCE * 10.0;
+    const NORMAL_LENGTH_FLOOR: f64 = 1.0e-12;
+    let other_meshes = other_meshes?;
+    let near_tol = (poly_tol * CURVED_PROXIMITY_FACTOR).max(TOLERANCE * 10.0);
+    let face_bb: BoundingBox<Point3> = face.vertex_iter().map(|v| v.point()).collect();
+    if face_bb.is_empty() || face_bb.diameter() > near_tol * 2.0 {
+        return None;
+    }
+    let trim_tol = (poly_tol * CURVED_TRIM_MARGIN_FACTOR).max(TOLERANCE * 20.0);
+    let trim_tol2 = trim_tol * trim_tol;
+    let mut best: Option<(f64, bool, bool)> = None;
+    let mut ambiguous = false;
+    for other_face in other_shell.face_iter() {
+        let Some(mesh) = other_meshes.get(&other_face.id()) else {
+            continue;
+        };
+        if let Some(bb) = other_face_bounds.get(&other_face.id()) {
+            let (min, max) = (bb.min(), bb.max());
+            if point.x < min.x - near_tol
+                || point.x > max.x + near_tol
+                || point.y < min.y - near_tol
+                || point.y > max.y + near_tol
+                || point.z < min.z - near_tol
+                || point.z > max.z + near_tol
+            {
+                continue;
+            }
+        }
+        let surface = other_face.surface();
+        let is_curved = !matches!(
+            surface.try_into_analytic_surface_kind(),
+            Some(AnalyticSurfaceKind::Plane(_))
+        );
+        let Some((u, v)) = surface.search_nearest_parameter(point, None, 100) else {
+            continue;
+        };
+        let q = surface.evaluate(u, v);
+        let dist = point.distance(q);
+        if !dist.is_finite() || dist > near_tol || dist <= CURVED_SURFACE_DIST_FLOOR {
+            continue;
+        }
+        let positions = mesh.positions();
+        let on_trimmed_face = mesh.faces().triangle_iter().any(|tri| {
+            let [a, b, c] = tri.map(|vertex| positions[vertex.pos]);
+            point_triangle_distance2(q, a, b, c) <= trim_tol2
+        });
+        if !on_trimmed_face {
+            continue;
+        }
+        let raw_normal = surface.normal(u, v);
+        let normal_len = raw_normal.magnitude();
+        if !normal_len.is_finite() || normal_len <= NORMAL_LENGTH_FLOOR {
+            continue;
+        }
+        let outward = if other_face.orientation() {
+            raw_normal / normal_len
+        } else {
+            -(raw_normal / normal_len)
+        };
+        let signed = (point - q).dot(outward);
+        if signed.abs() < dist * CURVED_NORMAL_ALIGNMENT_MIN {
+            continue;
+        }
+        let inside = signed < 0.0;
+        match best {
+            Some((known_dist, _, known_inside)) => {
+                if dist + CURVED_TIE_TOLERANCE < known_dist {
+                    best = Some((dist, is_curved, inside));
+                    ambiguous = false;
+                } else if (dist - known_dist).abs() <= CURVED_TIE_TOLERANCE
+                    && inside != known_inside
+                {
+                    ambiguous = true;
+                }
+            }
+            None => {
+                best = Some((dist, is_curved, inside));
+            }
+        }
+    }
+    if ambiguous {
+        return None;
+    }
+    best.and_then(|(_, is_curved, inside)| is_curved.then_some(inside))
+}
+
 /// Majority vote of generalized winding numbers at interior probe points,
 /// with a small normal-offset pair probe for coincident faces.
 fn classify_probe_cloud(
@@ -669,41 +824,49 @@ fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             let pt = probes
                 .first()
                 .map_or_else(|| probe(&face), |(point, _)| *point);
-            let inside = winding1
-                .as_ref()
-                .and_then(|winding| {
+            let inside = classify_near_curved_surface(
+                &face,
+                pt,
+                shell1,
+                &face_bounds1,
+                meshes1.as_ref(),
+                poly_tol1,
+            )
+            .or_else(|| {
+                winding1.as_ref().and_then(|winding| {
                     classify_probe_cloud(winding, shift1, &probes, classifier_extent)
                 })
-                .unwrap_or_else(|| {
-                    let rays = if flat { 5 } else { 1 };
-                    let mut inside = 0;
-                    for k in 0..rays {
-                        let dir = hash::take_one_unit(
-                            pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
-                        );
-                        let count = poly_shell1
-                            .as_ref()
-                            .and_then(|poly1| {
-                                poly1.iter().try_fold(0, |count, face| {
-                                    let poly = face.surface()?;
-                                    let crossed = poly.signed_crossing_faces(pt, dir);
-                                    Some(
-                                        count
-                                            + if face.orientation() {
-                                                crossed
-                                            } else {
-                                                -crossed
-                                            },
-                                    )
-                                })
+            })
+            .unwrap_or_else(|| {
+                let rays = if flat { 5 } else { 1 };
+                let mut inside = 0;
+                for k in 0..rays {
+                    let dir = hash::take_one_unit(
+                        pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
+                    );
+                    let count = poly_shell1
+                        .as_ref()
+                        .and_then(|poly1| {
+                            poly1.iter().try_fold(0, |count, face| {
+                                let poly = face.surface()?;
+                                let crossed = poly.signed_crossing_faces(pt, dir);
+                                Some(
+                                    count
+                                        + if face.orientation() {
+                                            crossed
+                                        } else {
+                                            -crossed
+                                        },
+                                )
                             })
-                            .unwrap_or(0);
-                        if count + shift1 >= 1 {
-                            inside += 1;
-                        }
+                        })
+                        .unwrap_or(0);
+                    if count + shift1 >= 1 {
+                        inside += 1;
                     }
-                    inside * 2 > rays
-                });
+                }
+                inside * 2 > rays
+            });
             if inside {
                 and0.push(face);
             } else {
@@ -735,41 +898,49 @@ fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             let pt = probes
                 .first()
                 .map_or_else(|| probe(&face), |(point, _)| *point);
-            let inside = winding0
-                .as_ref()
-                .and_then(|winding| {
+            let inside = classify_near_curved_surface(
+                &face,
+                pt,
+                shell0,
+                &face_bounds0,
+                meshes0.as_ref(),
+                poly_tol0,
+            )
+            .or_else(|| {
+                winding0.as_ref().and_then(|winding| {
                     classify_probe_cloud(winding, shift0, &probes, classifier_extent)
                 })
-                .unwrap_or_else(|| {
-                    let rays = if flat { 5 } else { 1 };
-                    let mut inside = 0;
-                    for k in 0..rays {
-                        let dir = hash::take_one_unit(
-                            pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
-                        );
-                        let count = poly_shell0
-                            .as_ref()
-                            .and_then(|poly0| {
-                                poly0.iter().try_fold(0, |count, face| {
-                                    let poly = face.surface()?;
-                                    let crossed = poly.signed_crossing_faces(pt, dir);
-                                    Some(
-                                        count
-                                            + if face.orientation() {
-                                                crossed
-                                            } else {
-                                                -crossed
-                                            },
-                                    )
-                                })
+            })
+            .unwrap_or_else(|| {
+                let rays = if flat { 5 } else { 1 };
+                let mut inside = 0;
+                for k in 0..rays {
+                    let dir = hash::take_one_unit(
+                        pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
+                    );
+                    let count = poly_shell0
+                        .as_ref()
+                        .and_then(|poly0| {
+                            poly0.iter().try_fold(0, |count, face| {
+                                let poly = face.surface()?;
+                                let crossed = poly.signed_crossing_faces(pt, dir);
+                                Some(
+                                    count
+                                        + if face.orientation() {
+                                            crossed
+                                        } else {
+                                            -crossed
+                                        },
+                                )
                             })
-                            .unwrap_or(0);
-                        if count + shift0 >= 1 {
-                            inside += 1;
-                        }
+                        })
+                        .unwrap_or(0);
+                    if count + shift0 >= 1 {
+                        inside += 1;
                     }
-                    inside * 2 > rays
-                });
+                }
+                inside * 2 > rays
+            });
             if inside {
                 and1.push(face);
             } else {
@@ -808,8 +979,7 @@ fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     // an already-closed shell when sewing returns `None`. Guarded by
     // `stage3a_boolean_deep_cuts::radial_hole_drum_then_secondary_cut`.
     match needs_sew {
-        true => coplanar::sew(&shell, layers.local_tol)
-            .or_else(|| already_closed.then_some(shell)),
+        true => coplanar::sew(&shell, layers.local_tol).or_else(|| already_closed.then_some(shell)),
         false => Some(shell),
     }
 }
@@ -1355,203 +1525,4 @@ pub(crate) fn symmetric_difference<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let d0 = difference(solid0, solid1, tol)?;
     let d1 = difference(solid1, solid0, tol)?;
     or(&d0, &d1, tol)
-}
-
-#[cfg(test)]
-mod diag_3a_r4 {
-    use super::*;
-    use std::f64::consts::PI;
-    use truck_craft_modeling::{builder, primitive};
-
-    fn perp(axis: Vector3) -> Vector3 {
-        let cand = if axis.z.abs() < 0.9 { Vector3::unit_z() } else { Vector3::unit_x() };
-        axis.cross(cand).normalize()
-    }
-    fn cut_cyl(base: [f64; 3], dir: [f64; 3], r: f64, h: f64) -> truck_craft_modeling::Solid {
-        let axis = Vector3::new(dir[0], dir[1], dir[2]).normalize();
-        let o = Point3::new(base[0], base[1], base[2]);
-        let wire: truck_craft_modeling::Wire = primitive::circle(o + perp(axis) * r, o, axis, 2);
-        let face = builder::try_attach_plane(&[wire]).expect("cap");
-        builder::extrude(&face, axis * h)
-    }
-    fn cyl(base: [f64; 3], dir: [f64; 3], r: f64, h: f64) -> truck_craft_modeling::Solid {
-        let axis = Vector3::new(dir[0], dir[1], dir[2]).normalize();
-        primitive::cone(Point3::new(base[0], base[1], base[2]), axis, r, r, h)
-    }
-    fn blk(min: [f64; 3], size: [f64; 3]) -> truck_craft_modeling::Solid {
-        primitive::cuboid(BoundingBox::from_iter([
-            Point3::new(min[0], min[1], min[2]),
-            Point3::new(min[0] + size[0], min[1] + size[1], min[2] + size[2]),
-        ]))
-    }
-
-    #[test]
-    fn xray_r4() {
-        // 1. acid-4: x0 + y0 + z0 + xm10 + ym10
-        let b4 = blk([-20.0; 3], [40.0; 3]);
-        let x0 = cut_cyl([-21.0, 0.0, 0.0], [1.0, 0.0, 0.0], 9.0, 42.0);
-        let y0 = cut_cyl([0.0, -21.0, 0.0], [0.0, 1.0, 0.0], 9.0, 42.0);
-        let z0 = cut_cyl([0.0, 0.0, -21.0], [0.0, 0.0, 1.0], 9.0, 42.0);
-        let xm10 = cut_cyl([-21.0, -10.0, 0.0], [1.0, 0.0, 0.0], 4.0, 42.0);
-        let ym10 = cut_cyl([-10.0, -21.0, 1.0e-5], [0.0, 1.0, 0.0], 4.0, 42.0);
-        let mut d4 = difference(&b4, &x0, 7.046e-4).expect("x0");
-        d4 = difference(&d4, &y0, 7.046e-4).expect("y0");
-        d4 = difference(&d4, &z0, 7.046e-4).expect("z0");
-        d4 = difference(&d4, &xm10, 7.046e-4).expect("xm10");
-        let mut neg_ym10 = ym10.clone();
-        neg_ym10.not();
-        let out4 = process_one_pair_with_retry(&d4.boundaries()[0], &neg_ym10.boundaries()[0], 7.046e-4, true, "a4").expect("out4");
-        eprintln!("[a4_5] faces={} cond={:?} comps={}", out4.len(), out4.shell_condition(), out4.connected_components().len());
-        let mut counts: std::collections::BTreeMap<usize, (usize, usize, Vec<(usize, bool)>, Point3, Point3, Point3)> = std::collections::BTreeMap::new();
-        let mut ids = HashMap::default();
-        let mut n = 0usize;
-        for (fi, face) in out4.face_iter().enumerate() {
-            for w in face.boundaries() {
-                for e in w.edge_iter() {
-                    let id = *ids.entry(e.id()).or_insert_with(|| { let k = n; n += 1; k });
-                    let c = e.curve();
-                    let (t0, t1) = c.range_tuple();
-                    let pm = c.evaluate(0.5 * (t0 + t1));
-                    let entry = counts.entry(id).or_insert((0, 0, Vec::new(), e.absolute_front().point(), pm, e.absolute_back().point()));
-                    if e.orientation() { entry.0 += 1; } else { entry.1 += 1; }
-                    entry.2.push((fi, e.orientation()));
-                }
-            }
-        }
-        let bad: Vec<_> = counts.into_iter().filter(|(_, (f, b, _, _, _, _))| *f != 1 || *b != 1).collect();
-        eprintln!("  a4_5 bad edges ({}):", bad.len());
-        for (id, (f, b, owners, p0, pm, p1)) in bad.into_iter().take(16) {
-            eprintln!("    e#{id}: f={f} b={b} own={owners:?} ({:.4},{:.4},{:.4})->mid({:.4},{:.4},{:.4})->({:.4},{:.4},{:.4})", p0.x, p0.y, p0.z, pm.x, pm.y, pm.z, p1.x, p1.y, p1.z);
-        }
-        let sh0 = &d4.boundaries()[0];
-        let sh1 = &neg_ym10.boundaries()[0];
-        for fi0 in [9usize, 13, 20, 21] {
-            let f0 = &sh0[fi0];
-            let f1 = &sh1[2];
-            let s0 = f0.surface();
-            let s1 = f1.surface();
-            let t0 = analytic_curves::face_trim(f0, &s0);
-            let t1 = analytic_curves::face_trim(f1, &s1);
-            let c0 = s0.try_into_analytic_surface_kind().and_then(CanonicalSurface::from_analytic_kind);
-            let c1 = s1.try_into_analytic_surface_kind().and_then(CanonicalSurface::from_analytic_kind);
-            let ac = match (&t0, &t1, c0, c1) {
-                (Some(t0), Some(t1), Some(c0), Some(c1)) => analytic_curves::clipped_analytic_curves(f0, f1, t0, t1, &s0, &s1, c0, c1),
-                _ => None,
-            };
-            eprintln!("  a4_5 pair ({fi0}, 2): t0={} t1={} ac={}", t0.is_some(), t1.is_some(), ac.as_ref().map(|r| r.curves.len()).unwrap_or(999));
-            if let Some(res) = ac {
-                for (ci, cc) in res.curves.iter().enumerate() {
-                    let p0 = cc.polyline.front();
-                    let p1 = cc.polyline.back();
-                    let pm = cc.polyline[cc.polyline.len() / 2];
-                    eprintln!(
-                        "    c{ci}: len={} on0={} on1={} ({:.5},{:.5},{:.5})->mid({:.5},{:.5},{:.5})->({:.5},{:.5},{:.5})",
-                        cc.polyline.len(), cc.on_face0_boundary, cc.on_face1_boundary,
-                        p0.x, p0.y, p0.z, pm.x, pm.y, pm.z, p1.x, p1.y, p1.z
-                    );
-                }
-            }
-        }
-        let q4 = loops_store::create_loops_stores(
-            sh0, None, sh1, None,
-            loops_store::LoopsStoreRequest {
-                flat: None,
-                boundary_tol: 7.046e-4,
-                skip_pairs: &rustc_hash::FxHashSet::default(),
-                synchronize_boundary_splits: false,
-            },
-        ).expect("q4");
-        for (fi, l) in q4.geom_loops_store1.iter().enumerate() {
-            if fi == 2 {
-                eprintln!("  a4_5 s1[{fi}] wires={}:", l.len());
-                for (wi, w) in l.iter().enumerate() {
-                    eprintln!("    w{wi} (st={:?} len={} simple={}):", w.status(), w.len(), w.is_simple());
-                    for (ei, e) in w.iter().enumerate() {
-                        let p0 = e.front().point();
-                        let p1 = e.back().point();
-                        eprintln!("      e{ei}: ({:.5},{:.5},{:.5})->({:.5},{:.5},{:.5})", p0.x, p0.y, p0.z, p1.x, p1.y, p1.z);
-                    }
-                }
-            }
-        }
-
-        // 2. acid-8 ring2 hole15
-        let deg = PI / 180.0;
-        let mut drum = cyl([0.0; 3], [0.0, 0.0, 1.0], 50.0, 120.0);
-        'outer: for r in 0..3 {
-            let z = 20.0 + 20.0 * r as f64;
-            for k in 0..24 {
-                let a = 15.0 * k as f64 * deg;
-                let tool = cut_cyl([51.0 * a.cos(), 51.0 * a.sin(), z], [-a.cos(), -a.sin(), 0.0], 3.0, 21.0);
-                match difference(&drum, &tool, 1.854e-3) {
-                    Ok(next) => drum = next,
-                    Err(e) => {
-                        eprintln!("[a8] r={r} k={k} FAILED: {e}");
-                        let mut neg = tool.clone();
-                        neg.not();
-                        let sh0 = &drum.boundaries()[0];
-                        let sh1 = &neg.boundaries()[0];
-                        let quad = loops_store::create_loops_stores(
-                            sh0, None, sh1, None,
-                            loops_store::LoopsStoreRequest {
-                                flat: None,
-                                boundary_tol: 1.854e-3,
-                                skip_pairs: &rustc_hash::FxHashSet::default(),
-                                synchronize_boundary_splits: false,
-                            },
-                        );
-                        eprintln!("  quad_some={}", quad.is_some());
-                        if let Some(q) = quad {
-                            for (fi, l) in q.geom_loops_store0.iter().enumerate() {
-                                let has_changed = l.iter().any(|w| format!("{:?}", w.status()) != "Unknown");
-                                if has_changed {
-                                    eprintln!("  a8 s0[{fi}] wires={}:", l.len());
-                                    for (wi, w) in l.iter().enumerate() {
-                                        if w.len() <= 20 && (format!("{:?}", w.status()) != "Unknown" || wi == 0) {
-                                            eprintln!("    w{wi} (st={:?} len={} simple={}):", w.status(), w.len(), w.is_simple());
-                                            for (ei, e) in w.iter().enumerate() {
-                                                let p0 = e.front().point();
-                                                let p1 = e.back().point();
-                                                if (p0.z - 60.0).abs() < 6.0 || (p1.z - 60.0).abs() < 6.0 {
-                                                    eprintln!("      e{ei}: ({:.5},{:.5},{:.5})->({:.5},{:.5},{:.5})", p0.x, p0.y, p0.z, p1.x, p1.y, p1.z);
-                                                }
-                                            }
-                                        } else {
-                                            eprintln!("    w{wi} (st={:?} len={} simple={})", w.status(), w.len(), w.is_simple());
-                                        }
-                                    }
-                                    let f0 = &sh0[fi];
-                                    let s0 = f0.surface();
-                                    let t0 = analytic_curves::face_trim(f0, &s0);
-                                    let c0 = s0.try_into_analytic_surface_kind().and_then(CanonicalSurface::from_analytic_kind);
-                                    for (fi1, f1) in sh1.face_iter().enumerate() {
-                                        let s1 = f1.surface();
-                                        let t1 = analytic_curves::face_trim(f1, &s1);
-                                        let c1 = s1.try_into_analytic_surface_kind().and_then(CanonicalSurface::from_analytic_kind);
-                                        if let (Some(t0), Some(t1), Some(c0), Some(c1)) = (&t0, &t1, c0, c1)
-                                            && let Some(res) = analytic_curves::clipped_analytic_curves(f0, f1, t0, t1, &s0, &s1, c0, c1)
-                                            && !res.curves.is_empty()
-                                        {
-                                            eprintln!("  a8 pair ({fi}, {fi1}): curves={} singular={}", res.curves.len(), res.singular_points.len());
-                                            for (ci, cc) in res.curves.iter().enumerate() {
-                                                let p0 = cc.polyline.front();
-                                                let p1 = cc.polyline.back();
-                                                let pm = cc.polyline[cc.polyline.len() / 2];
-                                                eprintln!(
-                                                    "    c{ci}: len={} on0={} on1={} ({:.5},{:.5},{:.5})->mid({:.5},{:.5},{:.5})->({:.5},{:.5},{:.5})",
-                                                    cc.polyline.len(), cc.on_face0_boundary, cc.on_face1_boundary,
-                                                    p0.x, p0.y, p0.z, pm.x, pm.y, pm.z, p1.x, p1.y, p1.z
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        break 'outer;
-                    }
-                }
-            }
-        }
-    }
 }

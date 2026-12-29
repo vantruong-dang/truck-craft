@@ -50,7 +50,12 @@ impl BooleanOp {
 fn solid_geometric_bounds<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
 ) -> BoundingBox<Point3> {
-    super::faces_geometric_bounds(solid.boundaries().iter().flat_map(|shell| shell.face_iter()))
+    super::faces_geometric_bounds(
+        solid
+            .boundaries()
+            .iter()
+            .flat_map(|shell| shell.face_iter()),
+    )
 }
 
 fn bounds_disjoint(a: &BoundingBox<Point3>, b: &BoundingBox<Point3>) -> bool {

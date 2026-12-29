@@ -1424,16 +1424,8 @@ where
         }
     }
 
-    if pos_w.len() != neg_w.len() || pos_w.is_empty() {
-        return None;
-    }
     pos_w.sort_by(|a, b| a.0.total_cmp(&b.0));
     neg_w.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (lowers, uppers) = if pos_w[0].0 <= neg_w[0].0 {
-        (pos_w, neg_w)
-    } else {
-        (neg_w, pos_w)
-    };
 
     struct Band<'a, C> {
         low: f64,
@@ -1441,20 +1433,68 @@ where
         wires: Vec<&'a BoundaryWire<Point3, C>>,
     }
     let level_tol = TOLERANCE;
-    let mut bands: Vec<Band<'_, C>> = Vec::with_capacity(lowers.len());
-    for ((low_level, _, low_wire), (high_level, _, high_wire)) in lowers.into_iter().zip(uppers) {
-        if high_level < low_level - level_tol {
-            return None;
-        }
-        if high_level - low_level <= level_tol {
-            // Degenerate zero-height band (e.g. intersection coincident with boundary).
-            continue;
-        }
+    let mut bands: Vec<Band<'_, C>> = Vec::with_capacity(pos_w.len().max(neg_w.len()));
+
+    // INVARIANT (WHY): A pole-bounded periodic face (such as a spherical cap
+    // produced by splitting a sphere with a slab in `acid-6` / multi-component
+    // Booleans) carries one unpaired wrapping boundary whose opposite side
+    // closes at the carrier pole, so `|pos_w.len() - neg_w.len()| == 1` when
+    // cut again. Peel the extreme wire facing the pole into a 1-wire polar-cap
+    // region and pair the remaining equal-count wrapping loops into bands.
+    // Guarded by
+    // `stage3a_boolean_deep_cuts::multi_component_sphere_cut_preserves_all_solids`.
+    let winding_diff = pos_w.len() as isize - neg_w.len() as isize;
+    if winding_diff.abs() > 1 || (pos_w.is_empty() && neg_w.is_empty()) {
+        return None;
+    }
+    if winding_diff != 0 {
+        let unpaired_is_pos = winding_diff > 0;
+        let faces_upper = (winding_axis == 0) == unpaired_is_pos;
+        let polar = if unpaired_is_pos {
+            if faces_upper {
+                pos_w.pop()
+            } else {
+                Some(pos_w.remove(0))
+            }
+        } else if faces_upper {
+            neg_w.pop()
+        } else {
+            Some(neg_w.remove(0))
+        };
+        let (polar_level, _, polar_wire) = polar?;
+        let (low, high) = if faces_upper {
+            (polar_level, f64::INFINITY)
+        } else {
+            (f64::NEG_INFINITY, polar_level)
+        };
         bands.push(Band {
-            low: low_level,
-            high: high_level,
-            wires: vec![low_wire, high_wire],
+            low,
+            high,
+            wires: vec![polar_wire],
         });
+    }
+
+    if !pos_w.is_empty() {
+        let (lowers, uppers) = if pos_w[0].0 <= neg_w[0].0 {
+            (pos_w, neg_w)
+        } else {
+            (neg_w, pos_w)
+        };
+        for ((low_level, _, low_wire), (high_level, _, high_wire)) in lowers.into_iter().zip(uppers)
+        {
+            if high_level < low_level - level_tol {
+                return None;
+            }
+            if high_level - low_level <= level_tol {
+                // Degenerate zero-height band (e.g. intersection coincident with boundary).
+                continue;
+            }
+            bands.push(Band {
+                low: low_level,
+                high: high_level,
+                wires: vec![low_wire, high_wire],
+            });
+        }
     }
 
     // Assign each contractible negative hole either to the smallest containing

@@ -219,6 +219,137 @@ impl ParameterKind {
 // (`L >= 50`). Cutting the underlying curve directly preserves exact endpoint
 // consistency without collapsing micro-steps. Guarded by
 // `stage2g_2a_ram_and_transversal::micro_offset_2e5_union_closes_cleanly`.
+fn endpoint_snap_chord_parameter<C>(curve: &C, pt: Point3) -> Option<f64>
+where
+    C: BoundedCurve<Point = Point3>,
+{
+    let (t0, t1) = curve.range_tuple();
+    let (t_lo, t_hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let span = t_hi - t_lo;
+    if span <= TOLERANCE * 4.0 {
+        return None;
+    }
+    let probes = [
+        (t_lo, t_lo + TOLERANCE * 2.0),
+        (t_hi - TOLERANCE * 2.0, t_hi),
+    ];
+    for (ta, tb) in probes {
+        let pa = curve.subs(ta);
+        let pb = curve.subs(tb);
+        let seg = pb - pa;
+        let len2 = seg.magnitude2();
+        if len2 <= TOLERANCE * TOLERANCE {
+            continue;
+        }
+        let ratio = (pt - pa).dot(seg) / len2;
+        if (0.0..=1.0).contains(&ratio) && (pa + seg * ratio).distance(pt) <= TOLERANCE {
+            return Some(ta + (tb - ta) * ratio);
+        }
+    }
+    None
+}
+
+fn cut_edge_at_parameter_with_surfaces<C, S>(
+    edge: &Edge<Point3, C>,
+    vertex: &Vertex<Point3>,
+    t: f64,
+    own_surface: &S,
+    other_surface: &S,
+) -> Option<(Edge<Point3, C>, Edge<Point3, C>)>
+where
+    C: Clone
+        + BoundedCurve<Point = Point3>
+        + Cut<Point = Point3>
+        + SnapCurveEndpoints
+        + From<
+            SurfaceCurve<
+                BsplineCurve<Point3>,
+                S,
+                S,
+                ParameterCurve<BoundaryCurve2D, S>,
+                ParameterCurve<BoundaryCurve2D, S>,
+            >,
+        >,
+    S: Clone,
+{
+    if let Some((edge0, edge1)) = cut_edge_at_parameter(edge, vertex, t) {
+        // INVARIANT (WHY): Splitting an edge inside `CanonicalFrame`-normalized
+        // coordinates at a vertex within `TOLERANCE` (e.g. `2.5e-7` at `100x`
+        // scale) leaves a sub-`TOLERANCE` curve/vertex offset that magnifies
+        // past `TOLERANCE` (`1e-3`) upon `4000x` unscaling unless both split
+        // halves snap their endpoints to `vertex.point()`. Guarded by
+        // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+        const SPLIT_SNAP_FLOOR: f64 = 1.0e-12;
+        const SPLIT_SNAP_LIMIT: f64 = TOLERANCE * 2.0;
+        let snap_piece = |piece: Edge<Point3, C>| -> Edge<Point3, C> {
+            let mut curve = piece.curve();
+            let fp = piece.absolute_front().point();
+            let bp = piece.absolute_back().point();
+            let max_d = curve.front().distance(fp).max(curve.back().distance(bp));
+            if max_d > SPLIT_SNAP_FLOOR && max_d <= SPLIT_SNAP_LIMIT {
+                curve.snap_endpoints(fp, bp);
+                if let Ok(rebuilt) =
+                    Edge::try_new(piece.absolute_front(), piece.absolute_back(), curve)
+                {
+                    return rebuilt;
+                }
+            }
+            piece
+        };
+        return Some((snap_piece(edge0), snap_piece(edge1)));
+    }
+    // INVARIANT (WHY): When a crossing vertex `V_a` sits inside `BsplineCurve`'s
+    // `TOLERANCE` endpoint-snap zone (`|t - t0| <= TOLERANCE` on a long edge,
+    // e.g. `9.8e-6` from `V0` in `acid-4`), `BsplineCurve::cut(t)` collapses the
+    // short half to `[t0, t0]` while leaving the long half intact. Replace only
+    // the collapsed micro-segment with an exact `[0, 1]` linear `SurfaceCurve`
+    // and snap the surviving long half's endpoint to `vertex`, preserving exact
+    // `Face::is_geometric_consistent` on all adjacent faces. Guarded by
+    // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+    let base = edge.curve();
+    let (t0, t1) = base.range_tuple();
+    let (t_lo, t_hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let pt = vertex.point();
+    let front_pt = edge.absolute_front().point();
+    let back_pt = edge.absolute_back().point();
+    if pt.distance(front_pt) <= TOLERANCE || pt.distance(back_pt) <= TOLERANCE {
+        return None;
+    }
+    let make_linear = |a: Point3, b: Point3| -> C {
+        let leader = BsplineCurve::new(KnotVector::bezier_knot(1), vec![a, b]);
+        SurfaceCurve::with_boundaries(
+            own_surface.clone(),
+            other_surface.clone(),
+            leader,
+            None,
+            None,
+        )
+        .into()
+    };
+    if (t - t_lo).abs() <= TOLERANCE * 2.0 {
+        let head = make_linear(front_pt, pt);
+        let mut tail = base;
+        tail.snap_endpoints(pt, back_pt);
+        let edge0 = Edge::try_new(edge.absolute_front(), vertex, head).ok()?;
+        let edge1 = Edge::try_new(vertex, edge.absolute_back(), tail).ok()?;
+        Some((edge0, edge1))
+    } else if (t_hi - t).abs() <= TOLERANCE * 2.0 {
+        let mut head = base;
+        head.snap_endpoints(front_pt, pt);
+        let tail = make_linear(pt, back_pt);
+        let edge0 = Edge::try_new(edge.absolute_front(), vertex, head).ok()?;
+        let edge1 = Edge::try_new(vertex, edge.absolute_back(), tail).ok()?;
+        Some((edge0, edge1))
+    } else {
+        None
+    }
+}
+
+fn has_positive_parameter_span<C: BoundedCurve>(curve: &C) -> bool {
+    let (t0, t1) = curve.range_tuple();
+    t0.is_finite() && t1.is_finite() && t1 > t0
+}
+
 fn cut_edge_at_parameter<P, C>(
     edge: &Edge<P, C>,
     vertex: &Vertex<P>,
@@ -228,8 +359,10 @@ where
     P: Copy + Tolerance,
     C: Clone + BoundedCurve<Point = P> + Cut<Point = P>,
 {
-    if let Some(pair) = edge.cut_with_parameter(vertex, t) {
-        return Some(pair);
+    if let Some((edge0, edge1)) = edge.cut_with_parameter(vertex, t) {
+        return (has_positive_parameter_span(&edge0.curve())
+            && has_positive_parameter_span(&edge1.curve()))
+        .then_some((edge0, edge1));
     }
     let mut head = edge.curve();
     let (t0, t1) = head.range_tuple();
@@ -242,6 +375,9 @@ where
         return None;
     }
     let tail = head.cut(t);
+    if !has_positive_parameter_span(&head) || !has_positive_parameter_span(&tail) {
+        return None;
+    }
     let edge0 = Edge::try_new(edge.absolute_front(), vertex, head).ok()?;
     let edge1 = Edge::try_new(vertex, edge.absolute_back(), tail).ok()?;
     Some((edge0, edge1))
@@ -352,7 +488,11 @@ impl<C: Clone> Loops<Point3, C> {
                                 }
                             }
                             let t = 0.5 * (a + b);
-                            curve.subs(t).near(&pt).then_some(t)
+                            curve
+                                .subs(t)
+                                .near(&pt)
+                                .then_some(t)
+                                .or_else(|| endpoint_snap_chord_parameter(curve, pt))
                         })?;
                     let kind = ParameterKind::try_new_world(curve, pt, t)?;
                     Some((wire_index, edge_index, kind))
@@ -398,6 +538,79 @@ impl<C: Clone> Loops<Point3, C> {
             candidates.first().copied()
         };
         self.add_edge_with_same_wire(edge0, status, allow_free_back, chosen_same_wire)
+    }
+
+    fn change_vertex_snapped(
+        &mut self,
+        old_vertex: &Vertex<Point3>,
+        new_vertex: &Vertex<Point3>,
+        emap: &mut HashMap<EdgeId<C>, Edge<Point3, C>>,
+    ) where
+        C: BoundedCurve<Point = Point3> + SnapCurveEndpoints,
+    {
+        const SNAP_FLOOR: f64 = 1.0e-12;
+        const SNAP_LIMIT: f64 = TOLERANCE * 10.0;
+        self.iter_mut().for_each(|wire| {
+            let mut rebuilt = Wire::with_capacity(wire.len());
+            let old_wire = std::mem::take(&mut **wire);
+            for edge in old_wire {
+                let front_is_old = edge.absolute_front() == old_vertex;
+                let back_is_old = edge.absolute_back() == old_vertex;
+                if !front_is_old && !back_is_old {
+                    rebuilt.push_back(edge);
+                    continue;
+                }
+                let edge_id = edge.id();
+                let last_use = edge.count() == 1;
+                let mut new_edge = match emap.get(&edge_id) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let front = if front_is_old {
+                            new_vertex
+                        } else {
+                            edge.absolute_front()
+                        };
+                        let back = if back_is_old {
+                            new_vertex
+                        } else {
+                            edge.absolute_back()
+                        };
+                        let mut curve = edge.curve();
+                        let max_d = curve
+                            .front()
+                            .distance(front.point())
+                            .max(curve.back().distance(back.point()));
+                        // INVARIANT (WHY): Merging coincident vertices inside
+                        // `CanonicalFrame`-normalized coordinates can shift an
+                        // edge endpoint by `< TOLERANCE` (`~2.5e-7`), which
+                        // magnifies past `TOLERANCE` after `100x` unscaling if
+                        // the curve endpoint is not snapped to `1e-12`. Guarded
+                        // by `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+                        if max_d > SNAP_FLOOR && max_d <= SNAP_LIMIT {
+                            curve.snap_endpoints(front.point(), back.point());
+                        }
+                        let candidate = Edge::try_new(front, back, curve).ok();
+                        let Some(candidate) = candidate else {
+                            if last_use {
+                                emap.remove(&edge_id);
+                            }
+                            continue;
+                        };
+                        emap.insert(edge_id, candidate.clone());
+                        candidate
+                    }
+                };
+                if !edge.orientation() {
+                    new_edge.invert();
+                }
+                if last_use {
+                    emap.remove(&edge_id);
+                }
+                rebuilt.push_back(new_edge);
+            }
+            **wire = rebuilt;
+        });
+        self.retain(|wire| !wire.is_empty());
     }
 }
 
@@ -774,10 +987,24 @@ impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
 }
 
 impl<C: Clone> LoopsStore<Point3, C> {
+    #[inline(always)]
+    fn change_vertex_snapped(
+        &mut self,
+        old_vertex: &Vertex<Point3>,
+        new_vertex: &Vertex<Point3>,
+        emap: &mut HashMap<EdgeId<C>, Edge<Point3, C>>,
+    ) where
+        C: BoundedCurve<Point = Point3> + SnapCurveEndpoints,
+    {
+        self.iter_mut()
+            .for_each(|loops| loops.change_vertex_snapped(old_vertex, new_vertex, emap));
+    }
+
     fn locate_geom_boundary_vertex<S>(
         &mut self,
         loops_index: usize,
         v: &Vertex<Point3>,
+        own_surface: &S,
         another_surface: &S,
         skip_edges: &HashSet<EdgeId<C>>,
     ) -> Option<Vertex<Point3>>
@@ -787,9 +1014,18 @@ impl<C: Clone> LoopsStore<Point3, C> {
             + TryIntoHomogeneousBsplineCurve
             + ParameterDivision1D<Point = Point3>
             + Cut<Point = Point3, Vector = Vector3>
-            + SearchParameter<CurveParameter, Point = Point3>
+            + SnapCurveEndpoints
+            + From<
+                SurfaceCurve<
+                    BsplineCurve<Point3>,
+                    S,
+                    S,
+                    ParameterCurve<BoundaryCurve2D, S>,
+                    ParameterCurve<BoundaryCurve2D, S>,
+                >,
+            > + SearchParameter<CurveParameter, Point = Point3>
             + SearchNearestParameter<CurveParameter, Point = Point3>,
-        S: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+        S: Clone + ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
     {
         let (wire_index, edge_index, kind) =
             self[loops_index].search_parameter_bounded(v.point(), skip_edges)?;
@@ -797,6 +1033,7 @@ impl<C: Clone> LoopsStore<Point3, C> {
             (loops_index, wire_index, edge_index),
             v,
             kind,
+            own_surface,
             another_surface,
         )
     }
@@ -805,6 +1042,7 @@ impl<C: Clone> LoopsStore<Point3, C> {
         &mut self,
         loops_index: usize,
         v: &Vertex<Point3>,
+        own_surface: &S,
         another_surface: &S,
         max_distance: f64,
     ) -> Option<Vertex<Point3>>
@@ -813,9 +1051,18 @@ impl<C: Clone> LoopsStore<Point3, C> {
             + BoundedCurve<Point = Point3>
             + ParameterDivision1D<Point = Point3>
             + Cut<Point = Point3, Vector = Vector3>
-            + SearchParameter<CurveParameter, Point = Point3>
+            + SnapCurveEndpoints
+            + From<
+                SurfaceCurve<
+                    BsplineCurve<Point3>,
+                    S,
+                    S,
+                    ParameterCurve<BoundaryCurve2D, S>,
+                    ParameterCurve<BoundaryCurve2D, S>,
+                >,
+            > + SearchParameter<CurveParameter, Point = Point3>
             + SearchNearestParameter<CurveParameter, Point = Point3>,
-        S: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+        S: Clone + ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
     {
         let point = v.point();
         let mut candidates: Vec<(f64, usize, usize, f64)> = Vec::new();
@@ -861,6 +1108,7 @@ impl<C: Clone> LoopsStore<Point3, C> {
                 (loops_index, wire_index, edge_index),
                 v,
                 kind,
+                own_surface,
                 another_surface,
             ) {
                 return Some(canonical);
@@ -874,6 +1122,7 @@ impl<C: Clone> LoopsStore<Point3, C> {
         (loops_index, wire_index, edge_index): (usize, usize, usize),
         v: &Vertex<Point3>,
         kind: ParameterKind,
+        own_surface: &S,
         another_surface: &S,
     ) -> Option<Vertex<Point3>>
     where
@@ -881,8 +1130,17 @@ impl<C: Clone> LoopsStore<Point3, C> {
             + BoundedCurve<Point = Point3>
             + ParameterDivision1D<Point = Point3>
             + Cut<Point = Point3, Vector = Vector3>
-            + SearchNearestParameter<CurveParameter, Point = Point3>,
-        S: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+            + SnapCurveEndpoints
+            + From<
+                SurfaceCurve<
+                    BsplineCurve<Point3>,
+                    S,
+                    S,
+                    ParameterCurve<BoundaryCurve2D, S>,
+                    ParameterCurve<BoundaryCurve2D, S>,
+                >,
+            > + SearchNearestParameter<CurveParameter, Point = Point3>,
+        S: Clone + ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
     {
         let valid = self.get(loops_index).is_some_and(|loops| {
             loops
@@ -911,14 +1169,28 @@ impl<C: Clone> LoopsStore<Point3, C> {
                 let curve = self[loops_index][wire_index][edge_index].curve();
                 let (curve_t0, curve_t1) = curve.range_tuple();
                 let t_hint = curve_t0 + (curve_t1 - curve_t0) * fraction;
-                let (pt, t, _) = curve_surface_projection(
+                let (pt, t) = if let Some((pt, t, _)) = curve_surface_projection(
                     &curve,
                     Some(t_hint),
                     another_surface,
                     None,
                     v.point(),
                     100,
-                )?;
+                ) {
+                    (pt, t)
+                } else {
+                    let raw = v.point();
+                    let on_other = another_surface
+                        .search_nearest_parameter(raw, None, 100)
+                        .is_some_and(|(u, v_p)| {
+                            another_surface.evaluate(u, v_p).distance(raw) <= TOLERANCE
+                        });
+                    let t_chord = endpoint_snap_chord_parameter(&curve, raw)?;
+                    if !on_other {
+                        return None;
+                    }
+                    (raw, t_chord)
+                };
                 let edge = self[loops_index][wire_index][edge_index].absolute_clone();
                 let front = edge.absolute_front().point();
                 let back = edge.absolute_back().point();
@@ -935,7 +1207,13 @@ impl<C: Clone> LoopsStore<Point3, C> {
                 } else {
                     v.set_point(pt);
                     let edge_id = edge.id();
-                    let (edge0, edge1) = cut_edge_at_parameter(&edge, v, t)?;
+                    let (edge0, edge1) = cut_edge_at_parameter_with_surfaces(
+                        &edge,
+                        v,
+                        t,
+                        own_surface,
+                        another_surface,
+                    )?;
                     let new_wire: Wire<_, _> = vec![edge0, edge1].into();
                     self.swap_edge_into_wire(edge_id, &new_wire);
                     Some(v.clone())
@@ -1160,9 +1438,26 @@ pub(super) fn sync_boundary_splits<C, S>(
             if t <= rt0 || t >= rt1 {
                 continue;
             }
-            let tail = rest.cut(t);
-            let vertex = Vertex::new(rest.back());
-            let Ok(piece) = Edge::try_new(&from, &vertex, rest.clone()) else {
+            // INVARIANT (WHY): `BsplineCurve::cut(t)` collapses a cut within
+            // `TOLERANCE` of `rt0`/`rt1` into a zero-span `[rt0, rt0]` curve
+            // with endpoints ~`1e-8` apart (e.g. `acid-4` quadruple-bore vertex
+            // splits), which fails strict `audit_and_seal`. Require both
+            // world-space endpoint separation and strictly positive parameter
+            // spans on both split halves before mutating `rest`. Guarded by
+            // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+            let split_pt = rest.subs(t);
+            if split_pt.distance(from.point()) <= TOLERANCE
+                || split_pt.distance(base.absolute_back().point()) <= TOLERANCE
+            {
+                continue;
+            }
+            let mut head = rest.clone();
+            let tail = head.cut(t);
+            if !has_positive_parameter_span(&head) || !has_positive_parameter_span(&tail) {
+                continue;
+            }
+            let vertex = Vertex::new(head.back());
+            let Ok(piece) = Edge::try_new(&from, &vertex, head) else {
                 continue;
             };
             pieces.push(piece);
@@ -1315,6 +1610,94 @@ pub(super) fn split_self_touching_wires<P: Copy, C: Clone>(store: &mut LoopsStor
     });
 }
 
+fn create_independent_geom_loop<C, S>(
+    mut curve0: C,
+    surface0: &S,
+    surface1: &S,
+) -> Option<Wire<Point3, C>>
+where
+    C: Cut<Point = Point3> + SnapCurveEndpoints,
+    S: ParametricSurface3D + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let (t0, t1) = curve0.range_tuple();
+    let t = (t0 + t1) / 2.0;
+    let curve1 = curve0.cut(t);
+    let p0 = curve0.front();
+    let raw_mid = curve1.front();
+    // INVARIANT (WHY): Splitting a closed intersection loop (such as a Ø1000
+    // sphere-plane circle normalized down by `CanonicalFrame` to unit scale)
+    // at `t = 0.5` can place `raw_mid` ~`4e-8` off the normalized carriers,
+    // which scales back up to `4e-5 > TOLERANCE` in world coordinates and fails
+    // strict `audit_and_seal`. Converge the 2-surface projection to machine
+    // precision (`1e-12`) so both split halves lie exact on `surface0 ∩ surface1`
+    // at every uniform scale up to `100x` / Ø1000. Guarded by
+    // `stage3a_boolean_deep_cuts::multi_component_sphere_cut_preserves_all_solids`.
+    const SPLIT_PROJ_EPS: f64 = 1.0e-12;
+    let project_one = |surface: &S, p: Point3| -> Option<(Point3, Vector3)> {
+        let (u, v) = surface.search_nearest_parameter(p, None, 100)?;
+        Some((surface.evaluate(u, v), surface.normal(u, v)))
+    };
+    let mut mid = raw_mid;
+    for _ in 0..8 {
+        let (Some((q0, n0_raw)), Some((q1, n1_raw))) =
+            (project_one(surface0, mid), project_one(surface1, mid))
+        else {
+            break;
+        };
+        if q0.distance(mid) <= SPLIT_PROJ_EPS && q1.distance(mid) <= SPLIT_PROJ_EPS {
+            break;
+        }
+        let l0 = n0_raw.magnitude();
+        let l1 = n1_raw.magnitude();
+        if l0 <= 1.0e-12 || l1 <= 1.0e-12 {
+            break;
+        }
+        let n0 = n0_raw / l0;
+        let n1 = n1_raw / l1;
+        let c = n0.dot(n1);
+        let det = 1.0 - c * c;
+        if det <= 1.0e-8 {
+            mid = q0.midpoint(q1);
+            break;
+        }
+        let r0 = (q0 - mid).dot(n0);
+        let r1 = (q1 - mid).dot(n1);
+        let alpha = (r0 - c * r1) / det;
+        let beta = (r1 - c * r0) / det;
+        let step = n0 * alpha + n1 * beta;
+        if !step.x.is_finite() || !step.y.is_finite() || !step.z.is_finite() {
+            break;
+        }
+        mid += step;
+    }
+    let v0 = Vertex::new(p0);
+    if mid.distance(raw_mid) > SPLIT_PROJ_EPS && mid.distance(raw_mid) <= TOLERANCE * 100.0 {
+        let mut snapped0 = curve0.clone();
+        let mut snapped1 = curve1.clone();
+        let (a0, b0) = curve0.range_tuple();
+        let (a1, b1) = curve1.range_tuple();
+        let orig_m0 = curve0.subs(0.5 * (a0 + b0));
+        let orig_m1 = curve1.subs(0.5 * (a1 + b1));
+        snapped0.snap_endpoints(p0, mid);
+        snapped1.snap_endpoints(mid, p0);
+        let snap_ok = snapped0.subs(0.5 * (a0 + b0)).distance(orig_m0) <= TOLERANCE * 100.0
+            && snapped1.subs(0.5 * (a1 + b1)).distance(orig_m1) <= TOLERANCE * 100.0;
+        if snap_ok {
+            let v1 = Vertex::new(mid);
+            if let (Ok(edge0), Ok(edge1)) = (
+                Edge::try_new(&v0, &v1, snapped0),
+                Edge::try_new(&v1, &v0, snapped1),
+            ) {
+                return Some(wire![edge0, edge1]);
+            }
+        }
+    }
+    let v1 = Vertex::new(raw_mid);
+    let edge0 = Edge::try_new(&v0, &v1, curve0).ok()?;
+    let edge1 = Edge::try_new(&v1, &v0, curve1).ok()?;
+    Some(wire![edge0, edge1])
+}
+
 fn create_independent_loop<P, C, D>(mut poly_curve0: C) -> Option<Wire<P, D>>
 where
     C: Cut<Point = P>,
@@ -1417,13 +1800,15 @@ fn same_polyline_geometry(left: &PolylineCurve, right: &PolylineCurve, tolerance
             .all(|point| point_polyline_distance(point, left) <= tolerance)
 }
 
-fn apply_boundary_vertex<C: Clone>(
+fn apply_boundary_vertex<C>(
     store0: &mut LoopsStore<Point3, C>,
     store1: &mut LoopsStore<Point3, C>,
     current: &mut Vertex<Point3>,
     attached: &mut bool,
     found: Option<Vertex<Point3>>,
-) {
+) where
+    C: Clone + BoundedCurve<Point = Point3> + SnapCurveEndpoints,
+{
     let Some(found) = found else {
         return;
     };
@@ -1437,8 +1822,8 @@ fn apply_boundary_vertex<C: Clone>(
         // forking into two duplicate unwelded edges. Guarded by
         // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
         let mut emap = HashMap::default();
-        store0.change_vertex(&found, current, &mut emap);
-        store1.change_vertex(&found, current, &mut emap);
+        store0.change_vertex_snapped(&found, current, &mut emap);
+        store1.change_vertex_snapped(&found, current, &mut emap);
     }
 }
 
@@ -1752,6 +2137,7 @@ where
     C: SearchNearestParameter<CurveParameter, Point = Point3>
         + SearchParameter<CurveParameter, Point = Point3>
         + Cut<Point = Point3, Vector = Vector3>
+        + SnapCurveEndpoints
         + From<
             SurfaceCurve<
                 BsplineCurve<Point3>,
@@ -2232,9 +2618,9 @@ where
                     poly_loops_store1[face_index1]
                         .add_independent_loop(BoundaryWire::new(poly_wire, status1));
                 }
-                let geom_curve =
+                let geom_curve: C =
                     super::analytic_curves::curve_from_intersection(intersection_curve)?;
-                let geom_wire = create_independent_loop(geom_curve)?;
+                let geom_wire = create_independent_geom_loop(geom_curve, &surface0, &surface1)?;
                 if add_to_face0 {
                     geom_loops_store0[face_index0]
                         .add_independent_loop(BoundaryWire::new(geom_wire.clone(), status0));
@@ -2255,6 +2641,7 @@ where
                 let found0 = geom_loops_store0.locate_geom_boundary_vertex(
                     face_index0,
                     &gv0,
+                    &surface0,
                     &surface1,
                     &intersection_edges,
                 );
@@ -2271,6 +2658,7 @@ where
                 let found1 = geom_loops_store0.locate_geom_boundary_vertex(
                     face_index0,
                     &gv1,
+                    &surface0,
                     &surface1,
                     &intersection_edges,
                 );
@@ -2287,6 +2675,7 @@ where
                 let found2 = geom_loops_store1.locate_geom_boundary_vertex(
                     face_index1,
                     &gv0,
+                    &surface1,
                     &surface0,
                     &intersection_edges,
                 );
@@ -2303,6 +2692,7 @@ where
                 let found3 = geom_loops_store1.locate_geom_boundary_vertex(
                     face_index1,
                     &gv1,
+                    &surface1,
                     &surface0,
                     &intersection_edges,
                 );
@@ -2329,6 +2719,7 @@ where
                         geom_loops_store0.locate_projected_geom_boundary_vertex(
                             face_index0,
                             &gv0,
+                            &surface0,
                             &surface1,
                             max_distance,
                         )
@@ -2337,6 +2728,7 @@ where
                             (face_index0, wire_index, edge_index),
                             &gv0,
                             kind,
+                            &surface0,
                             &surface1,
                         )
                     };
@@ -2354,6 +2746,7 @@ where
                         geom_loops_store0.locate_projected_geom_boundary_vertex(
                             face_index0,
                             &gv1,
+                            &surface0,
                             &surface1,
                             max_distance,
                         )
@@ -2362,6 +2755,7 @@ where
                             (face_index0, wire_index, edge_index),
                             &gv1,
                             kind,
+                            &surface0,
                             &surface1,
                         )
                     };
@@ -2379,6 +2773,7 @@ where
                         geom_loops_store1.locate_projected_geom_boundary_vertex(
                             face_index1,
                             &gv0,
+                            &surface1,
                             &surface0,
                             max_distance,
                         )
@@ -2387,6 +2782,7 @@ where
                             (face_index1, wire_index, edge_index),
                             &gv0,
                             kind,
+                            &surface1,
                             &surface0,
                         )
                     };
@@ -2404,6 +2800,7 @@ where
                         geom_loops_store1.locate_projected_geom_boundary_vertex(
                             face_index1,
                             &gv1,
+                            &surface1,
                             &surface0,
                             max_distance,
                         )
@@ -2412,6 +2809,7 @@ where
                             (face_index1, wire_index, edge_index),
                             &gv1,
                             kind,
+                            &surface1,
                             &surface0,
                         )
                     };
@@ -2459,10 +2857,83 @@ where
                 *leader.first_mut().unwrap() = gv0.point();
                 *leader.last_mut().unwrap() = gv1.point();
             }
-            let geom_curve = super::analytic_curves::curve_from_intersection(intersection_curve)?;
-            let Ok(gedge) = Edge::try_new(&gv0, &gv1, geom_curve) else {
+            // INVARIANT (WHY): If vertex attachment or welding collapses both
+            // endpoints of a tiny open graze segment onto the same vertex,
+            // skip it cleanly instead of letting `curve_from_intersection`
+            // return `None` after deduplicating coincident points and aborting
+            // the whole Boolean operation. Guarded by
+            // `stage3a_boolean_deep_cuts::radial_hole_drum_then_secondary_cut`.
+            if gv0.id() == gv1.id() {
+                continue;
+            }
+            let geom_curve: C =
+                match super::analytic_curves::curve_from_intersection(intersection_curve) {
+                    Some(curve) => curve,
+                    None if gv0.point().near(&gv1.point()) => continue,
+                    None => return None,
+                };
+            let Ok(mut gedge) = Edge::try_new(&gv0, &gv1, geom_curve) else {
                 continue;
             };
+            // INVARIANT (WHY): When an analytic intersection run lies on one
+            // face's boundary (`add_to_face0 != add_to_face1`), reuse the
+            // boundary-owning face's existing `Edge` connecting `(gv0, gv1)`
+            // instead of allocating a duplicate `EdgeId`. This preserves exact
+            // manifold edge sharing on micro-bridges shorter than `local_tol`
+            // (such as the `1.9e-5` quadruple-bore bridge in `acid-4`) without
+            // relying on post-hoc `sew`. Guarded by
+            // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+            if is_analytic && (add_to_face0 != add_to_face1) {
+                let owner_loops = if !add_to_face0 {
+                    &geom_loops_store0[face_index0]
+                } else {
+                    &geom_loops_store1[face_index1]
+                };
+                let (t0, t1) = gedge.curve().range_tuple();
+                let target_mid = gedge.curve().subs(0.5 * (t0 + t1));
+                let mid_tol = boundary_tol.max(TOLERANCE * 10.0);
+                let reused = owner_loops.iter().find_map(|wire| {
+                    wire.iter().find_map(|edge| {
+                        let f_id = edge.absolute_front().id();
+                        let b_id = edge.absolute_back().id();
+                        let (same_dir, aligned) = if f_id == gv0.id() && b_id == gv1.id() {
+                            (true, edge.absolute_clone())
+                        } else if f_id == gv1.id() && b_id == gv0.id() {
+                            (false, edge.absolute_clone().inverse())
+                        } else {
+                            return None;
+                        };
+                        let (et0, et1) = aligned.curve().range_tuple();
+                        let valid_span = et0.is_finite() && et1.is_finite() && et1 > et0;
+                        let emid = aligned.curve().subs(0.5 * (et0 + et1));
+                        if !valid_span || emid.distance(target_mid) <= mid_tol {
+                            Some((edge.id(), same_dir, valid_span, aligned))
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some((existing_id, same_dir, valid_span, existing)) = reused {
+                    if valid_span {
+                        gedge = existing;
+                    } else {
+                        // INVARIANT (WHY): When `BsplineCurve::cut` collapsed a
+                        // near-endpoint micro-cut (`|t - t0| < TOLERANCE`) into
+                        // a zero-span `[t0, t0]` curve on the boundary face,
+                        // replace that degenerate edge across both stores with
+                        // the valid `[0, 1]` intersection curve so strict
+                        // `audit_and_seal` never sees a zero-span edge. Guarded
+                        // by `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+                        let replacement_wire: Wire<_, _> = if same_dir {
+                            vec![gedge.clone()].into()
+                        } else {
+                            vec![gedge.inverse()].into()
+                        };
+                        geom_loops_store0.swap_edge_into_wire(existing_id, &replacement_wire);
+                        geom_loops_store1.swap_edge_into_wire(existing_id, &replacement_wire);
+                    }
+                }
+            }
             intersection_edges.insert(gedge.id());
             if is_analytic {
                 let front_singular = singular_vertices

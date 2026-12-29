@@ -283,6 +283,8 @@ where
     )
 }
 
+type SampledGrazingEdge<C> = (C, Vec<(f64, Point3)>, Vec<Point2>, bool, f64);
+
 /// Detects shallow curved-edge crossings between two coplanar faces that fall
 /// inside the coarse polyline chord sagitta envelope, returning `true` when at
 /// least one verified transverse crossing exists.
@@ -292,7 +294,7 @@ pub(super) fn has_grazing_crossing<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     frame: &Frame,
     tol: f64,
 ) -> bool {
-    let edges_a: Vec<(C, Vec<(f64, Point3)>, Vec<Point2>, bool, f64)> = face_a
+    let edges_a: Vec<SampledGrazingEdge<C>> = face_a
         .edge_iter()
         .map(|edge| {
             let curve = edge.curve();
@@ -302,7 +304,7 @@ pub(super) fn has_grazing_crossing<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             (curve, pts, flat, curved, div_tol)
         })
         .collect();
-    let edges_b: Vec<(C, Vec<(f64, Point3)>, Vec<Point2>, bool, f64)> = face_b
+    let edges_b: Vec<SampledGrazingEdge<C>> = face_b
         .edge_iter()
         .map(|edge| {
             let curve = edge.curve();

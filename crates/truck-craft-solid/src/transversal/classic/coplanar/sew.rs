@@ -21,7 +21,8 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             (p.z * inv_cell).floor() as i64,
         )
     };
-    let mut vertex_wires: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); compressed.vertices.len()];
+    let mut vertex_wires: Vec<SmallVec<[usize; 4]>> =
+        vec![SmallVec::new(); compressed.vertices.len()];
     let mut wire_counter = 0usize;
     for face in &compressed.faces {
         for boundary in &face.boundaries {
@@ -38,7 +39,8 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         }
     }
     let mut vertices: Vec<Point3> = Vec::with_capacity(compressed.vertices.len());
-    let mut cluster_wires: Vec<SmallVec<[usize; 8]>> = Vec::with_capacity(compressed.vertices.len());
+    let mut cluster_wires: Vec<SmallVec<[usize; 8]>> =
+        Vec::with_capacity(compressed.vertices.len());
     let mut vertex_grid: HashMap<(i64, i64, i64), SmallVec<[usize; 4]>> = HashMap::default();
     // INVARIANT (WHY): Never weld two distinct vertices that already belong to
     // the same face wire (for example coincident vertices intentionally split
@@ -52,7 +54,7 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         .map(|(orig_idx, &p)| {
             let (cx, cy, cz) = cell_of(p);
             let my_wires = &vertex_wires[orig_idx];
-            let mut best: Option<usize> = None;
+            let mut best: Option<(f64, usize)> = None;
             for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
@@ -61,11 +63,25 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                                 let shares_wire = my_wires
                                     .iter()
                                     .any(|wire_id| cluster_wires[idx].contains(wire_id));
+                                let dist = vertices[idx].distance(p);
+                                // INVARIANT (WHY): Among non-wire-conflicting
+                                // candidate clusters within `tol`, always weld
+                                // to the nearest vertex (breaking ties by
+                                // lowest cluster index for determinism) so
+                                // coincident vertices on micro-edges shorter
+                                // than `tol` (e.g. `1.9e-5` quadruple-bore
+                                // bridges in `acid-4`) never weld to the wrong
+                                // endpoint of the micro-edge. Guarded by
+                                // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
                                 if !shares_wire
-                                    && vertices[idx].distance(p) < tol
-                                    && best.is_none_or(|known| idx < known)
+                                    && dist < tol
+                                    && best.is_none_or(|(best_d, best_idx)| {
+                                        dist.total_cmp(&best_d)
+                                            .then_with(|| idx.cmp(&best_idx))
+                                            .is_lt()
+                                    })
                                 {
-                                    best = Some(idx);
+                                    best = Some((dist, idx));
                                 }
                             }
                         }
@@ -73,7 +89,7 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 }
             }
             match best {
-                Some(idx) => {
+                Some((_, idx)) => {
                     for &wire_id in my_wires {
                         if !cluster_wires[idx].contains(&wire_id) {
                             cluster_wires[idx].push(wire_id);
@@ -141,25 +157,63 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             face
         })
         .collect();
+    let mut edge_faces: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); edges.len()];
+    for (face_idx, face) in faces.iter().enumerate() {
+        for use_ in face.boundaries.iter().flatten() {
+            if !edge_faces[use_.index].contains(&face_idx) {
+                edge_faces[use_.index].push(face_idx);
+            }
+        }
+    }
     let vertex_objects: Vec<Vertex<Point3>> = vertices.into_iter().map(Vertex::new).collect();
     let edge_objects: Vec<Edge<Point3, C>> = edges
         .iter()
-        .map(|edge| {
+        .enumerate()
+        .map(|(edge_idx, edge)| {
             let v0 = &vertex_objects[edge.vertices.0];
             let v1 = &vertex_objects[edge.vertices.1];
             let mut curve = edge.curve.clone();
-            let d0 = curve.front().distance(v0.point());
-            let d1 = curve.back().distance(v1.point());
-            let max_d = d0.max(d1);
-            // INVARIANT (WHY): When vertex welding merges two coincident
-            // triple-intersection vertices separated by more than `TOLERANCE`
-            // (for example `4e-6 < local_tol` at `100x` scale), snapping the
-            // welded edge's curve endpoints to the surviving vertices keeps
-            // `Edge::is_geometric_consistent` exact without disturbing edges
-            // already within `TOLERANCE`. Guarded by
-            // `sphere_chain_halfcut_generalized_3axis`.
-            if max_d > TOLERANCE * 0.5 && max_d <= tol * 4.0 {
-                curve.snap_endpoints(v0.point(), v1.point());
+            let (t0, t1) = curve.range_tuple();
+            let invalid_span = !(t0.is_finite() && t1.is_finite() && t1 > t0);
+            // INVARIANT (WHY): When `BsplineCurve::cut` splits a long edge
+            // within `TOLERANCE` of `t0`/`t1` in normalized parameter space
+            // while the 3D vertices remain distinct (`> TOLERANCE`, e.g. a
+            // `2e-5` quadruple-bore micro-edge in `acid-4`), the split half can
+            // inherit a collapsed `[t0, t0]` knot range that fails strict
+            // `audit_and_seal`. Rebuild any collapsed micro-edge curve as an
+            // exact `[0, 1]` linear `SurfaceCurve` between its two surviving
+            // endpoints on its incident carrier surfaces. Guarded by
+            // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+            if invalid_span && v0.point().distance(v1.point()) > TOLERANCE {
+                if let Some(&f0) = edge_faces[edge_idx].first() {
+                    let f1 = edge_faces[edge_idx].get(1).copied().unwrap_or(f0);
+                    let leader =
+                        BsplineCurve::new(KnotVector::bezier_knot(1), vec![v0.point(), v1.point()]);
+                    curve = SurfaceCurve::with_boundaries(
+                        faces[f0].surface.clone(),
+                        faces[f1].surface.clone(),
+                        leader,
+                        None,
+                        None,
+                    )
+                    .into();
+                }
+            } else {
+                let d0 = curve.front().distance(v0.point());
+                let d1 = curve.back().distance(v1.point());
+                let max_d = d0.max(d1);
+                // INVARIANT (WHY): When vertex welding merges two coincident
+                // triple-intersection vertices separated by more than
+                // `TOLERANCE * 0.5` (for example `4e-6 < local_tol` at `100x`
+                // scale), snapping the welded edge's curve endpoints to the
+                // surviving vertices keeps `Edge::is_geometric_consistent`
+                // exact without re-projecting periodic `SurfaceCurve` UV trims
+                // that are already well within `TOLERANCE`. Guarded by
+                // `sphere_chain_halfcut_generalized_3axis` and
+                // `stage3a_boolean_deep_cuts::radial_hole_drum_then_secondary_cut`.
+                if max_d > TOLERANCE * 0.5 && max_d <= tol * 4.0 {
+                    curve.snap_endpoints(v0.point(), v1.point());
+                }
             }
             Edge::try_new(v0, v1, curve).ok()
         })
