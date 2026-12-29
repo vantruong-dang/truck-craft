@@ -29,7 +29,7 @@ mod intersection_curve;
 mod loops_store;
 mod planar_faces;
 
-pub(super) use divide_face::extend_trimmed_analytic_bounds;
+pub(super) use divide_face::{extend_trimmed_analytic_bounds, faces_geometric_bounds};
 
 use super::integrate::{ShapeOpsCurve, ShapeOpsError, ShapeOpsSurface};
 use rustc_hash::FxHashMap as HashMap;
@@ -338,13 +338,7 @@ fn shell_classification_tolerance<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell: &Shell<Point3, C, S>,
     tol: f64,
 ) -> f64 {
-    let mut bounds = BoundingBox::<Point3>::new();
-    for vertex in shell.vertex_iter() {
-        bounds.push(vertex.point());
-    }
-    for face in shell.face_iter() {
-        extend_trimmed_analytic_bounds(face, &mut bounds);
-    }
+    let mut bounds = faces_geometric_bounds(shell.face_iter());
     if bounds.is_empty() {
         for face in shell.face_iter() {
             face.with_surface(|surface| {
@@ -473,16 +467,14 @@ fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .as_ref()
             .and_then(shell_mesh_bounds)
             .or_else(|| {
-                let bb: BoundingBox<Point3> =
-                    shell0.vertex_iter().map(|vertex| vertex.point()).collect();
+                let bb = faces_geometric_bounds(shell0.face_iter());
                 (!bb.is_empty()).then_some(bb)
             });
         let bounds1 = poly_shell1
             .as_ref()
             .and_then(shell_mesh_bounds)
             .or_else(|| {
-                let bb: BoundingBox<Point3> =
-                    shell1.vertex_iter().map(|vertex| vertex.point()).collect();
+                let bb = faces_geometric_bounds(shell1.face_iter());
                 (!bb.is_empty()).then_some(bb)
             });
         let face_bounds0 = match poly_shell0.as_ref() {
@@ -807,13 +799,17 @@ fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         shell.append(&mut or0);
         shell
     };
-    let needs_sew = flat
-        || has_curved_overlap
-        || has_singular
-        || loops_need_sew
-        || shell.shell_condition() != ShellCondition::Closed;
+    let already_closed = shell.shell_condition() == ShellCondition::Closed;
+    let needs_sew = flat || has_curved_overlap || has_singular || loops_need_sew || !already_closed;
+    // INVARIANT (WHY): When a shell is already topologically `Closed` (e.g. a
+    // multi-ring radial-hole drum whose singular meridian vertices were split
+    // in a previous step), `coplanar::sew` can return `None` if re-welding
+    // collapses a split vertex pair back into a non-simple wire. Never discard
+    // an already-closed shell when sewing returns `None`. Guarded by
+    // `stage3a_boolean_deep_cuts::radial_hole_drum_then_secondary_cut`.
     match needs_sew {
-        true => coplanar::sew(&shell, layers.local_tol),
+        true => coplanar::sew(&shell, layers.local_tol)
+            .or_else(|| already_closed.then_some(shell)),
         false => Some(shell),
     }
 }
@@ -1212,43 +1208,63 @@ fn and_inner<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let boundaries0 = solid0.boundaries();
     let boundaries1 = solid1.boundaries();
     if boundaries0.len() > 1 || boundaries1.len() > 1 {
-        let operand1_is_complement = solid1
-            .boundaries()
-            .iter()
-            .map(|shell| {
-                shell
-                    .triangulation_with_options(TessellationOptions {
-                        tolerance: tol,
-                        repair_collapsed_poles: false,
-                        ..Default::default()
-                    })
-                    .to_polygon()
-                    .volume()
-            })
-            .sum::<f64>()
-            < 0.0;
+        const BOUNDS_MARGIN_FACTOR: f64 = 1.0e-6;
+        // INVARIANT (WHY): Multi-component Boolean intersection and difference
+        // must compute surface-aware bounds via `faces_geometric_bounds` (so
+        // vertex-less or trimmed closed analytic shells are never dropped),
+        // apply complement shells sequentially rather than duplicating `shell0`
+        // once per tool component, and preserve surviving components when a cut
+        // completely consumes one disconnected piece. Guarded by
+        // `stage3a_boolean_deep_cuts::multi_component_sphere_cut_preserves_all_solids`.
+        let operand1_is_complement = solid_signed_volume(solid1, tol) < 0.0;
         let mut combined = Vec::new();
         for shell0 in boundaries0.iter() {
-            let bounds0: BoundingBox<Point3> =
-                shell0.vertex_iter().map(|vertex| vertex.point()).collect();
-            let mut touched = false;
-            for shell1 in boundaries1.iter() {
-                let bounds1: BoundingBox<Point3> =
-                    shell1.vertex_iter().map(|vertex| vertex.point()).collect();
-                let margin = (bounds0.diameter() + bounds1.diameter()) * 1.0e-6 + tol;
-                if bounds_disjoint(&bounds0, &bounds1, margin) {
-                    continue;
+            if operand1_is_complement {
+                let mut current = vec![shell0.clone()];
+                for shell1 in boundaries1.iter() {
+                    let bounds1 = faces_geometric_bounds(shell1.face_iter());
+                    let mut next = Vec::new();
+                    for piece in current {
+                        let bounds0 = faces_geometric_bounds(piece.face_iter());
+                        let margin =
+                            (bounds0.diameter() + bounds1.diameter()) * BOUNDS_MARGIN_FACTOR + tol;
+                        if bounds_disjoint(&bounds0, &bounds1, margin) {
+                            next.push(piece);
+                            continue;
+                        }
+                        match process_one_pair_with_retry(&piece, shell1, tol, true, operation) {
+                            Ok(part) if part.face_iter().next().is_some() => {
+                                let solid = finalize(operation, part)?;
+                                next.extend(solid.into_boundaries());
+                            }
+                            Ok(_) | Err(ShapeOpsError::EmptyOutputShell { .. }) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    current = next;
+                    if current.is_empty() {
+                        break;
+                    }
                 }
-                touched = true;
-                let part = process_one_pair_with_retry(shell0, shell1, tol, true, operation)?;
-                if part.face_iter().next().is_none() {
-                    continue;
+                combined.extend(current);
+            } else {
+                let bounds0 = faces_geometric_bounds(shell0.face_iter());
+                for shell1 in boundaries1.iter() {
+                    let bounds1 = faces_geometric_bounds(shell1.face_iter());
+                    let margin =
+                        (bounds0.diameter() + bounds1.diameter()) * BOUNDS_MARGIN_FACTOR + tol;
+                    if bounds_disjoint(&bounds0, &bounds1, margin) {
+                        continue;
+                    }
+                    match process_one_pair_with_retry(shell0, shell1, tol, true, operation) {
+                        Ok(part) if part.face_iter().next().is_some() => {
+                            let solid = finalize(operation, part)?;
+                            combined.extend(solid.into_boundaries());
+                        }
+                        Ok(_) | Err(ShapeOpsError::EmptyOutputShell { .. }) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
-                let solid = finalize(operation, part)?;
-                combined.extend(solid.into_boundaries());
-            }
-            if !touched && operand1_is_complement {
-                combined.push(shell0.clone());
             }
         }
         if combined.is_empty() {
@@ -1339,4 +1355,203 @@ pub(crate) fn symmetric_difference<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let d0 = difference(solid0, solid1, tol)?;
     let d1 = difference(solid1, solid0, tol)?;
     or(&d0, &d1, tol)
+}
+
+#[cfg(test)]
+mod diag_3a_r4 {
+    use super::*;
+    use std::f64::consts::PI;
+    use truck_craft_modeling::{builder, primitive};
+
+    fn perp(axis: Vector3) -> Vector3 {
+        let cand = if axis.z.abs() < 0.9 { Vector3::unit_z() } else { Vector3::unit_x() };
+        axis.cross(cand).normalize()
+    }
+    fn cut_cyl(base: [f64; 3], dir: [f64; 3], r: f64, h: f64) -> truck_craft_modeling::Solid {
+        let axis = Vector3::new(dir[0], dir[1], dir[2]).normalize();
+        let o = Point3::new(base[0], base[1], base[2]);
+        let wire: truck_craft_modeling::Wire = primitive::circle(o + perp(axis) * r, o, axis, 2);
+        let face = builder::try_attach_plane(&[wire]).expect("cap");
+        builder::extrude(&face, axis * h)
+    }
+    fn cyl(base: [f64; 3], dir: [f64; 3], r: f64, h: f64) -> truck_craft_modeling::Solid {
+        let axis = Vector3::new(dir[0], dir[1], dir[2]).normalize();
+        primitive::cone(Point3::new(base[0], base[1], base[2]), axis, r, r, h)
+    }
+    fn blk(min: [f64; 3], size: [f64; 3]) -> truck_craft_modeling::Solid {
+        primitive::cuboid(BoundingBox::from_iter([
+            Point3::new(min[0], min[1], min[2]),
+            Point3::new(min[0] + size[0], min[1] + size[1], min[2] + size[2]),
+        ]))
+    }
+
+    #[test]
+    fn xray_r4() {
+        // 1. acid-4: x0 + y0 + z0 + xm10 + ym10
+        let b4 = blk([-20.0; 3], [40.0; 3]);
+        let x0 = cut_cyl([-21.0, 0.0, 0.0], [1.0, 0.0, 0.0], 9.0, 42.0);
+        let y0 = cut_cyl([0.0, -21.0, 0.0], [0.0, 1.0, 0.0], 9.0, 42.0);
+        let z0 = cut_cyl([0.0, 0.0, -21.0], [0.0, 0.0, 1.0], 9.0, 42.0);
+        let xm10 = cut_cyl([-21.0, -10.0, 0.0], [1.0, 0.0, 0.0], 4.0, 42.0);
+        let ym10 = cut_cyl([-10.0, -21.0, 1.0e-5], [0.0, 1.0, 0.0], 4.0, 42.0);
+        let mut d4 = difference(&b4, &x0, 7.046e-4).expect("x0");
+        d4 = difference(&d4, &y0, 7.046e-4).expect("y0");
+        d4 = difference(&d4, &z0, 7.046e-4).expect("z0");
+        d4 = difference(&d4, &xm10, 7.046e-4).expect("xm10");
+        let mut neg_ym10 = ym10.clone();
+        neg_ym10.not();
+        let out4 = process_one_pair_with_retry(&d4.boundaries()[0], &neg_ym10.boundaries()[0], 7.046e-4, true, "a4").expect("out4");
+        eprintln!("[a4_5] faces={} cond={:?} comps={}", out4.len(), out4.shell_condition(), out4.connected_components().len());
+        let mut counts: std::collections::BTreeMap<usize, (usize, usize, Vec<(usize, bool)>, Point3, Point3, Point3)> = std::collections::BTreeMap::new();
+        let mut ids = HashMap::default();
+        let mut n = 0usize;
+        for (fi, face) in out4.face_iter().enumerate() {
+            for w in face.boundaries() {
+                for e in w.edge_iter() {
+                    let id = *ids.entry(e.id()).or_insert_with(|| { let k = n; n += 1; k });
+                    let c = e.curve();
+                    let (t0, t1) = c.range_tuple();
+                    let pm = c.evaluate(0.5 * (t0 + t1));
+                    let entry = counts.entry(id).or_insert((0, 0, Vec::new(), e.absolute_front().point(), pm, e.absolute_back().point()));
+                    if e.orientation() { entry.0 += 1; } else { entry.1 += 1; }
+                    entry.2.push((fi, e.orientation()));
+                }
+            }
+        }
+        let bad: Vec<_> = counts.into_iter().filter(|(_, (f, b, _, _, _, _))| *f != 1 || *b != 1).collect();
+        eprintln!("  a4_5 bad edges ({}):", bad.len());
+        for (id, (f, b, owners, p0, pm, p1)) in bad.into_iter().take(16) {
+            eprintln!("    e#{id}: f={f} b={b} own={owners:?} ({:.4},{:.4},{:.4})->mid({:.4},{:.4},{:.4})->({:.4},{:.4},{:.4})", p0.x, p0.y, p0.z, pm.x, pm.y, pm.z, p1.x, p1.y, p1.z);
+        }
+        let sh0 = &d4.boundaries()[0];
+        let sh1 = &neg_ym10.boundaries()[0];
+        for fi0 in [9usize, 13, 20, 21] {
+            let f0 = &sh0[fi0];
+            let f1 = &sh1[2];
+            let s0 = f0.surface();
+            let s1 = f1.surface();
+            let t0 = analytic_curves::face_trim(f0, &s0);
+            let t1 = analytic_curves::face_trim(f1, &s1);
+            let c0 = s0.try_into_analytic_surface_kind().and_then(CanonicalSurface::from_analytic_kind);
+            let c1 = s1.try_into_analytic_surface_kind().and_then(CanonicalSurface::from_analytic_kind);
+            let ac = match (&t0, &t1, c0, c1) {
+                (Some(t0), Some(t1), Some(c0), Some(c1)) => analytic_curves::clipped_analytic_curves(f0, f1, t0, t1, &s0, &s1, c0, c1),
+                _ => None,
+            };
+            eprintln!("  a4_5 pair ({fi0}, 2): t0={} t1={} ac={}", t0.is_some(), t1.is_some(), ac.as_ref().map(|r| r.curves.len()).unwrap_or(999));
+            if let Some(res) = ac {
+                for (ci, cc) in res.curves.iter().enumerate() {
+                    let p0 = cc.polyline.front();
+                    let p1 = cc.polyline.back();
+                    let pm = cc.polyline[cc.polyline.len() / 2];
+                    eprintln!(
+                        "    c{ci}: len={} on0={} on1={} ({:.5},{:.5},{:.5})->mid({:.5},{:.5},{:.5})->({:.5},{:.5},{:.5})",
+                        cc.polyline.len(), cc.on_face0_boundary, cc.on_face1_boundary,
+                        p0.x, p0.y, p0.z, pm.x, pm.y, pm.z, p1.x, p1.y, p1.z
+                    );
+                }
+            }
+        }
+        let q4 = loops_store::create_loops_stores(
+            sh0, None, sh1, None,
+            loops_store::LoopsStoreRequest {
+                flat: None,
+                boundary_tol: 7.046e-4,
+                skip_pairs: &rustc_hash::FxHashSet::default(),
+                synchronize_boundary_splits: false,
+            },
+        ).expect("q4");
+        for (fi, l) in q4.geom_loops_store1.iter().enumerate() {
+            if fi == 2 {
+                eprintln!("  a4_5 s1[{fi}] wires={}:", l.len());
+                for (wi, w) in l.iter().enumerate() {
+                    eprintln!("    w{wi} (st={:?} len={} simple={}):", w.status(), w.len(), w.is_simple());
+                    for (ei, e) in w.iter().enumerate() {
+                        let p0 = e.front().point();
+                        let p1 = e.back().point();
+                        eprintln!("      e{ei}: ({:.5},{:.5},{:.5})->({:.5},{:.5},{:.5})", p0.x, p0.y, p0.z, p1.x, p1.y, p1.z);
+                    }
+                }
+            }
+        }
+
+        // 2. acid-8 ring2 hole15
+        let deg = PI / 180.0;
+        let mut drum = cyl([0.0; 3], [0.0, 0.0, 1.0], 50.0, 120.0);
+        'outer: for r in 0..3 {
+            let z = 20.0 + 20.0 * r as f64;
+            for k in 0..24 {
+                let a = 15.0 * k as f64 * deg;
+                let tool = cut_cyl([51.0 * a.cos(), 51.0 * a.sin(), z], [-a.cos(), -a.sin(), 0.0], 3.0, 21.0);
+                match difference(&drum, &tool, 1.854e-3) {
+                    Ok(next) => drum = next,
+                    Err(e) => {
+                        eprintln!("[a8] r={r} k={k} FAILED: {e}");
+                        let mut neg = tool.clone();
+                        neg.not();
+                        let sh0 = &drum.boundaries()[0];
+                        let sh1 = &neg.boundaries()[0];
+                        let quad = loops_store::create_loops_stores(
+                            sh0, None, sh1, None,
+                            loops_store::LoopsStoreRequest {
+                                flat: None,
+                                boundary_tol: 1.854e-3,
+                                skip_pairs: &rustc_hash::FxHashSet::default(),
+                                synchronize_boundary_splits: false,
+                            },
+                        );
+                        eprintln!("  quad_some={}", quad.is_some());
+                        if let Some(q) = quad {
+                            for (fi, l) in q.geom_loops_store0.iter().enumerate() {
+                                let has_changed = l.iter().any(|w| format!("{:?}", w.status()) != "Unknown");
+                                if has_changed {
+                                    eprintln!("  a8 s0[{fi}] wires={}:", l.len());
+                                    for (wi, w) in l.iter().enumerate() {
+                                        if w.len() <= 20 && (format!("{:?}", w.status()) != "Unknown" || wi == 0) {
+                                            eprintln!("    w{wi} (st={:?} len={} simple={}):", w.status(), w.len(), w.is_simple());
+                                            for (ei, e) in w.iter().enumerate() {
+                                                let p0 = e.front().point();
+                                                let p1 = e.back().point();
+                                                if (p0.z - 60.0).abs() < 6.0 || (p1.z - 60.0).abs() < 6.0 {
+                                                    eprintln!("      e{ei}: ({:.5},{:.5},{:.5})->({:.5},{:.5},{:.5})", p0.x, p0.y, p0.z, p1.x, p1.y, p1.z);
+                                                }
+                                            }
+                                        } else {
+                                            eprintln!("    w{wi} (st={:?} len={} simple={})", w.status(), w.len(), w.is_simple());
+                                        }
+                                    }
+                                    let f0 = &sh0[fi];
+                                    let s0 = f0.surface();
+                                    let t0 = analytic_curves::face_trim(f0, &s0);
+                                    let c0 = s0.try_into_analytic_surface_kind().and_then(CanonicalSurface::from_analytic_kind);
+                                    for (fi1, f1) in sh1.face_iter().enumerate() {
+                                        let s1 = f1.surface();
+                                        let t1 = analytic_curves::face_trim(f1, &s1);
+                                        let c1 = s1.try_into_analytic_surface_kind().and_then(CanonicalSurface::from_analytic_kind);
+                                        if let (Some(t0), Some(t1), Some(c0), Some(c1)) = (&t0, &t1, c0, c1)
+                                            && let Some(res) = analytic_curves::clipped_analytic_curves(f0, f1, t0, t1, &s0, &s1, c0, c1)
+                                            && !res.curves.is_empty()
+                                        {
+                                            eprintln!("  a8 pair ({fi}, {fi1}): curves={} singular={}", res.curves.len(), res.singular_points.len());
+                                            for (ci, cc) in res.curves.iter().enumerate() {
+                                                let p0 = cc.polyline.front();
+                                                let p1 = cc.polyline.back();
+                                                let pm = cc.polyline[cc.polyline.len() / 2];
+                                                eprintln!(
+                                                    "    c{ci}: len={} on0={} on1={} ({:.5},{:.5},{:.5})->mid({:.5},{:.5},{:.5})->({:.5},{:.5},{:.5})",
+                                                    cc.polyline.len(), cc.on_face0_boundary, cc.on_face1_boundary,
+                                                    p0.x, p0.y, p0.z, pm.x, pm.y, pm.z, p1.x, p1.y, p1.z
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
 }

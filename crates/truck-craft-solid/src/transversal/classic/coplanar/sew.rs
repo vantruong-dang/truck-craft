@@ -21,20 +21,48 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             (p.z * inv_cell).floor() as i64,
         )
     };
+    let mut vertex_wires: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); compressed.vertices.len()];
+    let mut wire_counter = 0usize;
+    for face in &compressed.faces {
+        for boundary in &face.boundaries {
+            let wire_id = wire_counter;
+            wire_counter += 1;
+            for edge_use in boundary {
+                let (v0, v1) = compressed.edges[edge_use.index].vertices;
+                for v in [v0, v1] {
+                    if !vertex_wires[v].contains(&wire_id) {
+                        vertex_wires[v].push(wire_id);
+                    }
+                }
+            }
+        }
+    }
     let mut vertices: Vec<Point3> = Vec::with_capacity(compressed.vertices.len());
+    let mut cluster_wires: Vec<SmallVec<[usize; 8]>> = Vec::with_capacity(compressed.vertices.len());
     let mut vertex_grid: HashMap<(i64, i64, i64), SmallVec<[usize; 4]>> = HashMap::default();
+    // INVARIANT (WHY): Never weld two distinct vertices that already belong to
+    // the same face wire (for example coincident vertices intentionally split
+    // by `split_singular_vertices` on an earlier Boolean cut in `acid-8`), as
+    // re-merging them breaks `wire.is_simple()` and causes `sew` to fail.
+    // Guarded by `stage3a_boolean_deep_cuts::radial_hole_drum_then_secondary_cut`.
     let vertex_map: Vec<usize> = compressed
         .vertices
         .iter()
-        .map(|&p| {
+        .enumerate()
+        .map(|(orig_idx, &p)| {
             let (cx, cy, cz) = cell_of(p);
+            let my_wires = &vertex_wires[orig_idx];
             let mut best: Option<usize> = None;
             for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
                         if let Some(bucket) = vertex_grid.get(&(cx + dx, cy + dy, cz + dz)) {
                             for &idx in bucket {
-                                if vertices[idx].distance(p) < tol
+                                let shares_wire = my_wires
+                                    .iter()
+                                    .any(|wire_id| cluster_wires[idx].contains(wire_id));
+                                if !shares_wire
+                                    && vertices[idx].distance(p) < tol
                                     && best.is_none_or(|known| idx < known)
                                 {
                                     best = Some(idx);
@@ -45,10 +73,18 @@ pub(in super::super) fn sew<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 }
             }
             match best {
-                Some(idx) => idx,
+                Some(idx) => {
+                    for &wire_id in my_wires {
+                        if !cluster_wires[idx].contains(&wire_id) {
+                            cluster_wires[idx].push(wire_id);
+                        }
+                    }
+                    idx
+                }
                 None => {
                     let idx = vertices.len();
                     vertices.push(p);
+                    cluster_wires.push(my_wires.iter().copied().collect());
                     vertex_grid.entry((cx, cy, cz)).or_default().push(idx);
                     idx
                 }

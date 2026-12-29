@@ -51,7 +51,26 @@ where
     let period_v = surface.period_v();
     let vec = wire.edge_iter().try_fold(vec![first], |mut vec, edge| {
         let boundary = polys.entry(edge.id()).or_insert_with(|| {
-            match edge.with_curve(|curve| curve.parameter_boundary_2d(surface, tol)) {
+            let exact_tol = tol.max(TOLERANCE * 10.0);
+            let verified_exact = edge.with_curve(|curve| {
+                let points = curve.parameter_boundary_2d(surface, tol)?;
+                if points.len() < 2 {
+                    return None;
+                }
+                let (t0, t1) = curve.range_tuple();
+                let first_uv = points[0];
+                let last_uv = points[points.len() - 1];
+                let ok = surface
+                    .evaluate(first_uv.x, first_uv.y)
+                    .distance(curve.evaluate(t0))
+                    <= exact_tol
+                    && surface
+                        .evaluate(last_uv.x, last_uv.y)
+                        .distance(curve.evaluate(t1))
+                        <= exact_tol;
+                ok.then_some(points)
+            });
+            match verified_exact {
                 Some(points) => BoundaryPolyline::Exact(points),
                 None => {
                     let div = edge
@@ -337,6 +356,40 @@ pub(crate) fn extend_trimmed_analytic_bounds<C, S>(
             }
         }
     }
+}
+
+/// Computes conservative 3D surface-aware bounds over `faces`, combining
+/// boundary vertices with interior-verified samples on closed/periodic analytic
+/// carriers.
+// INVARIANT (WHY): Consolidates surface-aware bounds into one SSOT helper used
+// across `coplanar::imprint`, `coplanar::tolerance_layers`, `audit`,
+// `and_inner`, and `shell_classification_tolerance` so vertex-less or trimmed
+// closed analytic faces (spheres, tori) never collapse to empty or under-sized
+// broad-phase bounds. Guarded by
+// `stage3a_boolean_deep_cuts::multi_component_sphere_cut_preserves_all_solids`.
+pub(crate) fn faces_geometric_bounds<'a, C, S>(
+    faces: impl IntoIterator<Item = &'a Face<Point3, C, S>>,
+) -> BoundingBox<Point3>
+where
+    C: 'a
+        + BoundedCurve<Point = Point3>
+        + ParameterDivision1D<Point = Point3>
+        + ParameterBoundary2D<S>,
+    S: 'a
+        + Clone
+        + ParametricSurface3D
+        + TryIntoAnalyticSurfaceKind
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let mut bounds = BoundingBox::<Point3>::new();
+    for face in faces {
+        for vertex in face.vertex_iter() {
+            bounds.push(vertex.point());
+        }
+        extend_trimmed_analytic_bounds(face, &mut bounds);
+    }
+    bounds
 }
 
 /// An interior point of `face` in world coordinates, computed in its
@@ -1494,7 +1547,29 @@ where
                 .all(|wire| wire.status() == ShapesOpStatus::Unknown))
             || (force_division && only_original_boundary)
         {
-            Some(vec![(face.clone(), ShapesOpStatus::Unknown)])
+            // INVARIANT (WHY): When a neighboring face splits a shared
+            // boundary edge via `swap_edge_into_wire`, an untouched face whose
+            // loops still carry `Unknown` status must inherit the split wires
+            // instead of returning stale `face.clone()`, preventing open
+            // T-junctions on adjacent caps (e.g. `acid-10` coplanar cylinder
+            // caps). Guarded by
+            // `stage3a_boolean_deep_cuts::micro_penetration_union_general`.
+            if !only_original_boundary
+                && loops.len() == face.absolute_boundaries().len()
+                && loops
+                    .iter()
+                    .all(|wire| !wire.is_empty() && wire.is_closed() && wire.is_simple())
+            {
+                let wires: Vec<Wire<Point3, C>> =
+                    loops.iter().map(|wire| wire.deref().clone()).collect();
+                let mut rebuilt = Face::new_unchecked(wires, face.surface());
+                if !face.orientation() {
+                    rebuilt.invert();
+                }
+                Some(vec![(rebuilt, ShapesOpStatus::Unknown)])
+            } else {
+                Some(vec![(face.clone(), ShapesOpStatus::Unknown)])
+            }
         } else {
             match divide_one_face(face, loops, tol) {
                 Some(divided) if !divided.is_empty() => Some(divided),
@@ -1517,14 +1592,29 @@ where
         use rayon::prelude::*;
         pairs
             .into_par_iter()
-            .map(divide)
+            .map(|(face, loops)| {
+                let original_id = face.id();
+                divide((face, loops)).map(|parts| (original_id, parts))
+            })
             .collect::<Option<Vec<_>>>()?
     };
     #[cfg(target_arch = "wasm32")]
-    let divided: Vec<_> = pairs.into_iter().map(divide).collect::<Option<Vec<_>>>()?;
-    divided
+    let divided: Vec<_> = pairs
         .into_iter()
-        .flatten()
-        .for_each(|(face, status)| res.push(face, status));
+        .map(|(face, loops)| {
+            let original_id = face.id();
+            divide((face, loops)).map(|parts| (original_id, parts))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    divided.into_iter().for_each(|(original_id, parts)| {
+        let single_rebuilt = parts.len() == 1;
+        for (face, status) in parts {
+            if single_rebuilt {
+                res.push_rebuilt(face, original_id, status);
+            } else {
+                res.push(face, status);
+            }
+        }
+    });
     Some(res)
 }

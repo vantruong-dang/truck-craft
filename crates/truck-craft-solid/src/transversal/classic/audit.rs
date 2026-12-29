@@ -50,14 +50,7 @@ impl BooleanOp {
 fn solid_geometric_bounds<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
 ) -> BoundingBox<Point3> {
-    let mut bounds: BoundingBox<Point3> =
-        solid.vertex_iter().map(|vertex| vertex.point()).collect();
-    for shell in solid.boundaries() {
-        for face in shell.face_iter() {
-            super::divide_face::extend_trimmed_analytic_bounds(face, &mut bounds);
-        }
-    }
-    bounds
+    super::faces_geometric_bounds(solid.boundaries().iter().flat_map(|shell| shell.face_iter()))
 }
 
 fn bounds_disjoint(a: &BoundingBox<Point3>, b: &BoundingBox<Point3>) -> bool {
@@ -497,7 +490,20 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                     reason: "union volume violates inclusion-exclusion bounds",
                 });
             }
-            if v_out >= va + vb - overlap_eps && operands_share_interior(solid0, solid1, op_tol) {
+            // INVARIANT (WHY): A valid micro-penetration union (such as a
+            // cylinder dipping `2e-5` or `0.1` into a large cube) genuinely has
+            // `V_overlap < 1e-3 * min(va, vb)` while merging into fewer shells
+            // with a clean winding field (`!has_winding_defect`). Only reject
+            // `v_out >= va + vb - overlap_eps` when the shells failed to merge
+            // (`out.boundaries().len() >= solid0 + solid1`) or the winding
+            // probe was bypassed (`small_curved_cap`). Guarded by
+            // `stage3a_boolean_deep_cuts::micro_penetration_union_general`.
+            let unmerged_shells =
+                out.boundaries().len() >= solid0.boundaries().len() + solid1.boundaries().len();
+            if (unmerged_shells || small_curved_cap)
+                && v_out >= va + vb - overlap_eps
+                && operands_share_interior(solid0, solid1, op_tol)
+            {
                 return Err(ShapeOpsError::InvalidOutputGeometry {
                     operation,
                     reason: "union volume equals sum of overlapping operands",

@@ -41,6 +41,12 @@ impl Frame {
     }
 }
 
+const COPLANAR_SAMPLE_REL_TOL: f64 = 5.0e-5;
+const MICRO_ARC_SUBDIVISION_COUNT: usize = 4;
+const INTERIOR_PROBES_MAX_EDGES: usize = 16;
+const INTERIOR_RAY_MIN_HIT: f64 = 1.0e-15;
+const INTERIOR_TOL_MARGIN_FACTOR: f64 = 4.0;
+
 pub(super) fn samples<C>(curve: &C, tol: f64) -> Vec<(f64, Point3)>
 where
     C: BoundedCurve
@@ -52,8 +58,25 @@ where
     let p1 = curve.evaluate(t1);
     let pm = curve.evaluate((t0 + t1) * 0.5);
     let scale = p0.distance(p1).max(p0.distance(pm)).max(TOLERANCE);
-    let division_tol = tol.max(5.0e-5 * scale).max(TOLERANCE);
+    let division_tol = tol.max(COPLANAR_SAMPLE_REL_TOL * scale).max(TOLERANCE);
     let (params, points) = curve.parameter_division(curve.range_tuple(), division_tol);
+    // INVARIANT (WHY): When a curved micro-arc has sagitta smaller than
+    // `division_tol` (for example a `2e-5` circular segment scaled by `0.01x`),
+    // `parameter_division` collapses it to 2 endpoints and zeros out the lens
+    // area. Retain intermediate curve samples whenever the midpoint deviates
+    // from the chord beyond `tol`. Guarded by
+    // `stage3a_boolean_deep_cuts::micro_penetration_union_general`.
+    if params.len() <= 2 {
+        let chord_mid = p0.midpoint(p1);
+        if pm.distance(chord_mid) > tol {
+            return (0..=MICRO_ARC_SUBDIVISION_COUNT)
+                .map(|index| {
+                    let t = t0 + (t1 - t0) * (index as f64 / MICRO_ARC_SUBDIVISION_COUNT as f64);
+                    (t, curve.evaluate(t))
+                })
+                .collect();
+        }
+    }
     params.into_iter().zip(points).collect()
 }
 
@@ -155,6 +178,32 @@ where
         .collect()
 }
 
+/// Nearest positive distance along ray `origin + dir * t` (`t > 0`) to any
+/// polygon segment, used to normalize interior probes by the true local strip
+/// thickness rather than a fixed fraction of edge length.
+fn nearest_ray_hit(polygons: &[Vec<Point2>], origin: Point2, dir: Vector2) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for polygon in polygons {
+        let n = polygon.len();
+        for i in 0..n {
+            let a = polygon[i];
+            let b = polygon[(i + 1) % n];
+            let seg = b - a;
+            let denom = cross2(dir, seg);
+            if denom.abs() <= 1.0e-15 * seg.magnitude() {
+                continue;
+            }
+            let w = a - origin;
+            let t = cross2(w, seg) / denom;
+            let u = cross2(w, dir) / denom;
+            if t > INTERIOR_RAY_MIN_HIT && (0.0..=1.0).contains(&u) {
+                best = Some(best.map_or(t, |known| known.min(t)));
+            }
+        }
+    }
+    best
+}
+
 pub(in super::super) fn interior_point(polygons: &[Vec<Point2>], tol: f64) -> Option<Point2> {
     let mut candidates: Vec<(f64, Point2, Vector2)> = polygons
         .iter()
@@ -169,15 +218,35 @@ pub(in super::super) fn interior_point(polygons: &[Vec<Point2>], tol: f64) -> Op
     candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
     candidates
         .into_iter()
-        .take(16)
+        .take(INTERIOR_PROBES_MAX_EDGES)
         .find_map(|(length, middle, along)| {
             if length < tol {
                 return None;
             }
             let left = Vector2::new(-along.y, along.x).normalize();
+            // INVARIANT (WHY): Ultra-thin strips and circular lenses (such as
+            // a `2e-5` micro-penetration across a `0.04` chord in `acid-10`)
+            // have aspect ratio below `1e-3`, so fixed fractions of edge length
+            // overshoot the entire region. Probe at half the exact ray-measured
+            // local strip thickness first so any non-degenerate lens/strip
+            // succeeds at every scale. Guarded by
+            // `stage3a_boolean_deep_cuts::micro_penetration_union_general`.
+            for dir in [left, -left] {
+                if let Some(hit) = nearest_ray_hit(polygons, middle, dir) {
+                    let probe = middle + dir * (0.5 * hit);
+                    if inside(polygons, probe) && !on_outline(polygons, probe, tol) {
+                        return Some(probe);
+                    }
+                }
+            }
             [1.0e-3, -1.0e-3, 1.0e-2, -1.0e-2, 1.0e-1, -1.0e-1]
                 .into_iter()
-                .map(|k: f64| middle + left * k.signum() * (length * k.abs()).max(tol * 4.0))
+                .map(|k: f64| {
+                    middle
+                        + left
+                            * k.signum()
+                            * (length * k.abs()).max(tol * INTERIOR_TOL_MARGIN_FACTOR)
+                })
                 .find(|p| inside(polygons, *p) && !on_outline(polygons, *p, tol))
         })
 }

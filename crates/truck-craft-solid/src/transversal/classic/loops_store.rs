@@ -1194,21 +1194,84 @@ pub(super) fn sync_boundary_splits<C, S>(
     });
 }
 
+/// Strips adjacent backtracking edge-inverse pairs `[e, e.inverse()]` from a
+/// cyclic edge sequence, returning the simplified sequence.
+fn strip_backtracking_slits<P: Copy, C: Clone>(mut sequence: Vec<Edge<P, C>>) -> Vec<Edge<P, C>> {
+    let mut changed = true;
+    while changed && sequence.len() >= 2 {
+        changed = false;
+        let n = sequence.len();
+        if let Some(pos) = (0..n).find(|&k| {
+            let next = (k + 1) % n;
+            sequence[k].id() == sequence[next].id()
+                && sequence[k].orientation() != sequence[next].orientation()
+        }) {
+            let next = (pos + 1) % n;
+            if next > pos {
+                sequence.remove(next);
+                sequence.remove(pos);
+            } else {
+                sequence.remove(pos);
+                sequence.remove(0);
+            }
+            changed = true;
+        }
+    }
+    sequence
+}
+
 /// Splits a closed wire that revisits a vertex into simple directed loops.
 ///
-/// When two intersection branches meet tangentially at a singular point, the
-/// edge-stitching pass can produce one figure-8 wire containing the same
-/// vertex twice. `divide_face` expects each wire to bound one simple loop, so
-/// decompose the cyclic edge sequence at repeated vertices before division.
+/// When two intersection branches meet tangentially at a singular point or
+/// when a 2-edge curved hole loop touches an existing seam vertex, the
+/// edge-stitching pass can produce a figure-8 wire containing the same vertex
+/// twice. `divide_face` expects each wire to bound one simple loop, so
+/// decompose the cyclic edge sequence at repeated vertices while preserving
+/// valid 2-edge curved loops (`e0.id() != e1.id()`) and discarding zero-area
+/// backtracking slits (`[e, e.inverse()]`).
+// INVARIANT (WHY): Curved B-rep hole loops (e.g. a radial cylinder hole
+// tangent to a vertical drum meridian seam in `acid-8`, or curved cross-holes
+// in `acid-4`) consist of 2 distinct edges (`e0.id() != e1.id()`); dropping
+// any split piece with `len < 3` silently deletes the hole loop and opens the
+// shell, while failing to strip `[e, e.inverse()]` backtracking spurs leaves
+// non-simple wires that fail face division. Guarded by
+// `stage3a_boolean_deep_cuts::radial_hole_drum_then_secondary_cut` and
+// `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
 fn split_self_touching_wire<P: Copy, C: Clone>(wire: &Wire<P, C>) -> Vec<Wire<P, C>> {
-    let edges: Vec<Edge<P, C>> = wire.iter().cloned().collect();
-    if edges.len() < 3 {
-        return vec![wire.clone()];
+    let edges: Vec<Edge<P, C>> = strip_backtracking_slits(wire.iter().cloned().collect());
+    if edges.is_empty() {
+        return Vec::new();
     }
+    if edges.len() < 3 {
+        if edges.len() == 2 && edges[0].id() == edges[1].id() {
+            return Vec::new();
+        }
+        return vec![Wire::from(edges)];
+    }
+    let mut budget = ComputeBudget::meshing_default();
     let mut pending = vec![edges];
     let mut out = Vec::new();
-    while let Some(sequence) = pending.pop() {
-        if sequence.len() < 3 {
+    while let Some(raw_sequence) = pending.pop() {
+        if budget.charge_step().is_err() {
+            return vec![wire.clone()];
+        }
+        let sequence = strip_backtracking_slits(raw_sequence);
+        if sequence.is_empty() {
+            continue;
+        }
+        if sequence.len() == 1 {
+            if sequence[0].front().id() == sequence[0].back().id() {
+                out.push(Wire::from(sequence));
+            }
+            continue;
+        }
+        if sequence.len() == 2 {
+            if sequence[0].id() != sequence[1].id()
+                && sequence[0].back().id() == sequence[1].front().id()
+                && sequence[1].back().id() == sequence[0].front().id()
+            {
+                out.push(Wire::from(sequence));
+            }
             continue;
         }
         let n = sequence.len();
@@ -1368,9 +1431,13 @@ fn apply_boundary_vertex<C: Clone>(
         *current = found;
         *attached = true;
     } else if found.id() != current.id() {
+        // INVARIANT (WHY): Share one `emap` across `store0` and `store1` so an
+        // intersection edge already present in both stores is rewritten to the
+        // exact same `EdgeId` when a degree-3+ vertex merges later, instead of
+        // forking into two duplicate unwelded edges. Guarded by
+        // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
         let mut emap = HashMap::default();
         store0.change_vertex(&found, current, &mut emap);
-        let mut emap = HashMap::default();
         store1.change_vertex(&found, current, &mut emap);
     }
 }

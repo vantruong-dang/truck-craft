@@ -4,10 +4,20 @@ use super::super::super::integrate::{ShapeOpsCurve, ShapeOpsSurface};
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::HashSet;
 use truck_craft_geometry::prelude::*;
+use truck_craft_geometry::spine::ComputeBudget;
 use truck_craft_topology::*;
 
 use super::plane_of;
 use super::plane2d::*;
+
+const GRAZING_SUBDIV_MAX_STEPS: usize = 2_048;
+const GRAZING_SUBDIV_MAX_DEPTH: usize = 24;
+const GRAZING_SUBDIV_MAX_BYTES: usize = 2 * 1024 * 1024;
+const GRAZING_NEAR_MULTIPLIER: f64 = 4.0;
+const GRAZING_CURVE_REL_TOL: f64 = 5.0e-5;
+const GRAZING_CURVED_SAGITTA_RATIO: f64 = 1.0e-12;
+const GRAZING_REFINED_TOL_FLOOR: f64 = 1.0e-9;
+const TRANSVERSE_SINE_FLOOR: f64 = 1.0e-6;
 
 /// An edge index, its samples with their parameters, and the samples on the plane.
 pub(super) type Sampled = (usize, Vec<(f64, Point3)>, Vec<Point2>);
@@ -98,7 +108,13 @@ where
         let da = frame.flat_vec(curve_a.derivative(u));
         let db = frame.flat_vec(curve_b.derivative(v));
         let det = db.x * da.y - da.x * db.y;
-        if det.abs() <= 2.0e-2 * da.magnitude() * db.magnitude() {
+        // INVARIANT (WHY): Use `TRANSVERSE_SINE_FLOOR = 1e-6` instead of
+        // `2e-2` so shallow micro-penetration crossings (e.g. a `R=10` circle
+        // dipping `2e-5` into a plane has `sin(theta) = 2e-3`) refine to
+        // machine precision while true tangent contacts (`sin(theta) ≈ 0`,
+        // `tangent_sphere_cylinder_inclusion_exclusion`) are still rejected.
+        // Guarded by `stage3a_boolean_deep_cuts::micro_penetration_union_general`.
+        if det.abs() <= TRANSVERSE_SINE_FLOOR * da.magnitude() * db.magnitude() {
             return None;
         }
         let diff = pb - pa;
@@ -119,7 +135,219 @@ where
     let pa = curve_a.evaluate(u);
     let pb = curve_b.evaluate(v);
     let mid = pa.midpoint(pb);
-    (pa.distance(pb) <= tol.max(1.0e-9) && mid.distance(raw_at) <= max_shift).then_some(mid)
+    (pa.distance(pb) <= tol.max(GRAZING_REFINED_TOL_FLOOR) && mid.distance(raw_at) <= max_shift)
+        .then_some(mid)
+}
+
+fn segment_to_segment_distance(a0: Point2, a1: Point2, b0: Point2, b1: Point2) -> f64 {
+    if crossing(a0, a1, b0, b1).is_some() {
+        return 0.0;
+    }
+    segment_distance(a0, b0, b1)
+        .min(segment_distance(a1, b0, b1))
+        .min(segment_distance(b0, a0, a1))
+        .min(segment_distance(b1, a0, a1))
+}
+
+fn chord_sagitta<C>(curve: &C, frame: &Frame, u0: f64, u1: f64) -> (Point2, Point2, Point2, f64)
+where
+    C: ParametricCurve<Point = Point3, Vector = Vector3>,
+{
+    let p0 = frame.flat(curve.evaluate(u0));
+    let p1 = frame.flat(curve.evaluate(u1));
+    let pm = frame.flat(curve.evaluate(0.5 * (u0 + u1)));
+    let sagitta = pm.distance(p0 + (p1 - p0) * 0.5);
+    (p0, p1, pm, sagitta)
+}
+
+/// Adaptively subdivides two near-grazing curve intervals under `ComputeBudget`
+/// and a named `BudgetGuard` to locate shallow transverse crossings missed by
+/// coarse polyline discretization (for example a `R=10` circle dipping `2e-5`
+/// below a planar edge in `acid-10`).
+// INVARIANT (WHY): Coarse polyline chords on curved coplanar faces have
+// sagitta `~5e-5 * scale` (e.g. `1e-3` on a `R=10` circle), which skips over
+// shallow `2e-5` penetrations across a straight edge; adaptive local
+// subdivision around chords within the sagitta envelope recovers exact
+// crossings down to `coplanar_eps` at every scale without refining distant
+// chords. Guarded by
+// `stage3a_boolean_deep_cuts::micro_penetration_union_general`.
+#[allow(clippy::too_many_arguments)]
+fn collect_grazing_crossings<C>(
+    curve_a: &C,
+    curve_b: &C,
+    frame: &Frame,
+    u_seg: (f64, f64),
+    v_seg: (f64, f64),
+    tol: f64,
+    budget: &mut ComputeBudget,
+    out: &mut Vec<Point3>,
+) where
+    C: BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3, Vector = Vector3>,
+{
+    let Ok(mut depth_guard) = budget.enter_depth() else {
+        return;
+    };
+    if depth_guard.charge_step().is_err() {
+        return;
+    }
+    let (a0, a1, _, sag_a) = chord_sagitta(curve_a, frame, u_seg.0, u_seg.1);
+    let (b0, b1, _, sag_b) = chord_sagitta(curve_b, frame, v_seg.0, v_seg.1);
+    let bound = GRAZING_NEAR_MULTIPLIER * (sag_a + sag_b) + tol;
+    let dist = segment_to_segment_distance(a0, a1, b0, b1);
+    if dist > bound {
+        return;
+    }
+    if let Some((s, t)) = crossing(a0, a1, b0, b1) {
+        let u_guess = u_seg.0 + (u_seg.1 - u_seg.0) * s;
+        let v_guess = v_seg.0 + (v_seg.1 - v_seg.0) * t;
+        let raw_at = frame.lift(a0 + (a1 - a0) * s);
+        let max_shift = a0.distance(a1).max(b0.distance(b1)) + sag_a + sag_b;
+        if let Some(refined) = refine_curve_crossing(
+            curve_a, curve_b, frame, u_seg, v_seg, u_guess, v_guess, raw_at, max_shift, tol,
+        ) {
+            if !out
+                .iter()
+                .any(|known| known.distance(refined) <= tol.max(GRAZING_REFINED_TOL_FLOOR))
+            {
+                out.push(refined);
+            }
+            return;
+        }
+    }
+    let min_sag = tol * 0.25;
+    let split_a = sag_a > min_sag && sag_a >= sag_b;
+    let split_b = !split_a && sag_b > min_sag;
+    if split_a {
+        let um = 0.5 * (u_seg.0 + u_seg.1);
+        collect_grazing_crossings(
+            curve_a,
+            curve_b,
+            frame,
+            (u_seg.0, um),
+            v_seg,
+            tol,
+            &mut depth_guard,
+            out,
+        );
+        collect_grazing_crossings(
+            curve_a,
+            curve_b,
+            frame,
+            (um, u_seg.1),
+            v_seg,
+            tol,
+            &mut depth_guard,
+            out,
+        );
+    } else if split_b {
+        let vm = 0.5 * (v_seg.0 + v_seg.1);
+        collect_grazing_crossings(
+            curve_a,
+            curve_b,
+            frame,
+            u_seg,
+            (v_seg.0, vm),
+            tol,
+            &mut depth_guard,
+            out,
+        );
+        collect_grazing_crossings(
+            curve_a,
+            curve_b,
+            frame,
+            u_seg,
+            (vm, v_seg.1),
+            tol,
+            &mut depth_guard,
+            out,
+        );
+    }
+}
+
+fn is_curved_edge<C>(curve: &C, frame: &Frame) -> (bool, f64)
+where
+    C: BoundedCurve<Point = Point3> + ParametricCurve<Point = Point3, Vector = Vector3>,
+{
+    let (t0, t1) = curve.range_tuple();
+    let p0 = frame.flat(curve.evaluate(t0));
+    let p1 = frame.flat(curve.evaluate(t1));
+    let pm = frame.flat(curve.evaluate(0.5 * (t0 + t1)));
+    let pq = frame.flat(curve.evaluate(t0 + 0.25 * (t1 - t0)));
+    let scale = p0.distance(p1).max(p0.distance(pm)).max(TOLERANCE);
+    let dev = pm
+        .distance(p0 + (p1 - p0) * 0.5)
+        .max(pq.distance(p0 + (p1 - p0) * 0.25));
+    (
+        dev > scale * GRAZING_CURVED_SAGITTA_RATIO,
+        (GRAZING_CURVE_REL_TOL * scale).max(TOLERANCE),
+    )
+}
+
+/// Detects shallow curved-edge crossings between two coplanar faces that fall
+/// inside the coarse polyline chord sagitta envelope, returning `true` when at
+/// least one verified transverse crossing exists.
+pub(super) fn has_grazing_crossing<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    face_a: &Face<Point3, C, S>,
+    face_b: &Face<Point3, C, S>,
+    frame: &Frame,
+    tol: f64,
+) -> bool {
+    let edges_a: Vec<(C, Vec<(f64, Point3)>, Vec<Point2>, bool, f64)> = face_a
+        .edge_iter()
+        .map(|edge| {
+            let curve = edge.curve();
+            let pts = samples(&curve, tol);
+            let flat = pts.iter().map(|(_, p)| frame.flat(*p)).collect();
+            let (curved, div_tol) = is_curved_edge(&curve, frame);
+            (curve, pts, flat, curved, div_tol)
+        })
+        .collect();
+    let edges_b: Vec<(C, Vec<(f64, Point3)>, Vec<Point2>, bool, f64)> = face_b
+        .edge_iter()
+        .map(|edge| {
+            let curve = edge.curve();
+            let pts = samples(&curve, tol);
+            let flat = pts.iter().map(|(_, p)| frame.flat(*p)).collect();
+            let (curved, div_tol) = is_curved_edge(&curve, frame);
+            (curve, pts, flat, curved, div_tol)
+        })
+        .collect();
+    let mut budget = ComputeBudget::new(
+        GRAZING_SUBDIV_MAX_STEPS,
+        GRAZING_SUBDIV_MAX_STEPS,
+        GRAZING_SUBDIV_MAX_DEPTH,
+        GRAZING_SUBDIV_MAX_BYTES,
+    );
+    let mut found = Vec::new();
+    for (curve_a, pa, fa, curved_a, tol_a) in &edges_a {
+        for (curve_b, pb, fb, curved_b, tol_b) in &edges_b {
+            if !(*curved_a || *curved_b) {
+                continue;
+            }
+            let near_band = GRAZING_NEAR_MULTIPLIER * (tol_a + tol_b) + tol;
+            for (ka, sa) in fa.windows(2).enumerate() {
+                for (kb, sb) in fb.windows(2).enumerate() {
+                    if segment_to_segment_distance(sa[0], sa[1], sb[0], sb[1]) <= near_band {
+                        found.clear();
+                        collect_grazing_crossings(
+                            curve_a,
+                            curve_b,
+                            frame,
+                            (pa[ka].0, pa[ka + 1].0),
+                            (pb[kb].0, pb[kb + 1].0),
+                            tol,
+                            &mut budget,
+                            &mut found,
+                        );
+                        if !found.is_empty() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn split_points<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -153,10 +381,20 @@ pub(super) fn split_points<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         };
         let a = own(&faces0[i], edges0);
         let b = own(&faces1[j], edges1);
+        let mut grazing_budget = ComputeBudget::new(
+            GRAZING_SUBDIV_MAX_STEPS,
+            GRAZING_SUBDIV_MAX_STEPS,
+            GRAZING_SUBDIV_MAX_DEPTH,
+            GRAZING_SUBDIV_MAX_BYTES,
+        );
+        let mut grazing_hits = Vec::new();
         for (ia, pa, fa) in &a {
             let curve_a = edges0[*ia].curve();
+            let (curved_a, div_tol_a) = is_curved_edge(&curve_a, &frame);
             for (ib, pb, fb) in &b {
                 let curve_b = edges1[*ib].curve();
+                let (curved_b, div_tol_b) = is_curved_edge(&curve_b, &frame);
+                let near_band = GRAZING_NEAR_MULTIPLIER * (div_tol_a + div_tol_b) + tol;
                 for (ka, sa) in fa.windows(2).enumerate() {
                     for (kb, sb) in fb.windows(2).enumerate() {
                         if let Some((s, t)) = crossing(sa[0], sa[1], sb[0], sb[1]) {
@@ -180,11 +418,30 @@ pub(super) fn split_points<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                                 &curve_a, &curve_b, &frame, u_seg, v_seg, u_guess, v_guess, raw_at,
                                 max_shift, tol,
                             ) {
-                                Some(refined) => (refined, tol.max(1.0e-9)),
+                                Some(refined) => (refined, tol.max(GRAZING_REFINED_TOL_FLOOR)),
                                 None => (raw_at, tol),
                             };
                             note_split(&mut splits0, *ia, &edges0[*ia], at, split_tol);
                             note_split(&mut splits1, *ib, &edges1[*ib], at, split_tol);
+                        } else if (curved_a || curved_b)
+                            && segment_to_segment_distance(sa[0], sa[1], sb[0], sb[1]) <= near_band
+                        {
+                            grazing_hits.clear();
+                            collect_grazing_crossings(
+                                &curve_a,
+                                &curve_b,
+                                &frame,
+                                (pa[ka].0, pa[ka + 1].0),
+                                (pb[kb].0, pb[kb + 1].0),
+                                tol,
+                                &mut grazing_budget,
+                                &mut grazing_hits,
+                            );
+                            let split_tol = tol.max(GRAZING_REFINED_TOL_FLOOR);
+                            for &at in &grazing_hits {
+                                note_split(&mut splits0, *ia, &edges0[*ia], at, split_tol);
+                                note_split(&mut splits1, *ib, &edges1[*ib], at, split_tol);
+                            }
                         }
                     }
                 }
