@@ -1029,7 +1029,12 @@ impl StepFormat for Plane {
 }
 impl_const_step_length!(Plane, 5);
 
-impl StepSurface for Plane {}
+impl StepSurface for Plane {
+    #[inline(always)]
+    fn is_planar(&self) -> bool {
+        true
+    }
+}
 
 impl StepFormat for Processor<Sphere, Matrix4> {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
@@ -1064,6 +1069,11 @@ impl StepSurface for Processor<Sphere, Matrix4> {
     #[inline(always)]
     fn same_sense(&self) -> bool {
         self.orientation()
+    }
+
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
     }
 
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
@@ -1103,6 +1113,11 @@ impl StepFormat for Sphere {
 }
 impl_const_step_length!(Sphere, 5);
 impl StepSurface for Sphere {
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
+    }
+
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         Processor::new(*self).periodic_surface()
     }
@@ -1142,6 +1157,11 @@ impl StepSurface for Processor<Torus, Matrix4> {
     #[inline(always)]
     fn same_sense(&self) -> bool {
         self.orientation()
+    }
+
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
     }
 
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
@@ -1184,6 +1204,11 @@ impl StepFormat for Torus {
 }
 impl_const_step_length!(Torus, 5);
 impl StepSurface for Torus {
+    #[inline(always)]
+    fn is_closed_periodic(&self) -> bool {
+        true
+    }
+
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         Processor::new(*self).periodic_surface()
     }
@@ -1809,6 +1834,17 @@ impl StepSurface for ModelingSurface {
             ModelingSurface::ToroidalSurface(surface) => StepSurface::same_sense(surface),
             _ => true,
         }
+    }
+
+    fn is_planar(&self) -> bool {
+        matches!(self, ModelingSurface::Plane(_))
+    }
+
+    fn is_closed_periodic(&self) -> bool {
+        matches!(
+            self,
+            ModelingSurface::SphericalSurface(_) | ModelingSurface::ToroidalSurface(_)
+        )
     }
 
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
