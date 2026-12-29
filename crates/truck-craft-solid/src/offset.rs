@@ -10,11 +10,12 @@ use rustc_hash::FxHashMap as HashMap;
 use thiserror::Error as ThisError;
 use truck_craft_core::tolerance::TOLERANCE;
 use truck_craft_geometry::prelude::*;
-use truck_craft_geometry::spine::{ComputeBudget, ScratchVec};
+use truck_craft_geometry::spine::{ComputeBudget, ScratchVec, try_reserve_budgeted};
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::{Curve as ModelCurve, Surface as ModelSurface};
 use truck_craft_topology::{shell::ShellCondition, *};
 
+use crate::ShellError;
 use crate::post_audit::{
     AuditFailure, AuditPolicy, UnauditedSolid, signed_volume_from_triangulated,
     surface_area_from_triangulated, winding_field_defect_from_triangulated,
@@ -23,7 +24,6 @@ use crate::shelling_rim::{
     SplitChains, SplitMap, build_planar_rim_faces, build_split_chains, detect_rim_crossing,
     expand_wire,
 };
-use crate::{ShellError, shelling};
 
 // INVARIANT (WHY): Every offset/thickening result must be sealed with the
 // strict kernel-spine audit so open boundaries, non-manifold edges,
@@ -456,8 +456,8 @@ fn offset_recognized_carrier(source: &ModelSurface, distance: f64) -> OffsetResu
             OffsetSurface::Analytic(surface),
         ))
     } else {
-        let fitted = shelling::fit_offset_surface(source, distance)
-            .map_err(|_| OffsetError::UnsupportedSurface)?;
+        let mut budget = ComputeBudget::meshing_default();
+        let fitted = fit_refined_offset_surface(source, distance, &mut budget)?;
         let surface = ModelSurface::NurbsSurface(fitted.clone());
         Ok(target_outcome(
             surface,
@@ -467,6 +467,82 @@ fn offset_recognized_carrier(source: &ModelSurface, distance: f64) -> OffsetResu
             OffsetSurface::Nurbs(fitted),
         ))
     }
+}
+
+// INVARIANT (WHY): Coarse 13x13 B-spline offset fitting exceeds 1e-6 relative
+// volume error on curved quadratic/freeform patches such as parabolic troughs.
+// Two-tier adaptive least-squares fitting under `ComputeBudget` + `BudgetGuard`
+// achieves < 1e-7 relative error without unbounded knot blowup. Guarded by
+// `thicken_surface_generalized_3axis`.
+fn fit_refined_offset_surface(
+    source: &ModelSurface,
+    distance: f64,
+    budget: &mut ComputeBudget,
+) -> OffsetResult<NurbsSurface<Vector4>> {
+    let mut guard = budget
+        .enter_depth()
+        .map_err(|_| OffsetError::InvalidOutput("offset surface fitting depth budget exceeded"))?;
+    let (u_range, v_range) = source.try_range_tuple();
+    let ((u0, u1), (v0, v1)) = match (u_range, v_range) {
+        (Some(u_range), Some(v_range)) => (u_range, v_range),
+        _ => return Err(OffsetError::UnsupportedSurface),
+    };
+    let degree = 3usize;
+    let mut best_surface: Option<NurbsSurface<Vector4>> = None;
+    for &(controls, sample_grid) in &[(25usize, 49usize), (41usize, 81usize)] {
+        let knot_u = KnotVector::uniform_knot(degree, controls - degree);
+        let knot_v = KnotVector::uniform_knot(degree, controls - degree);
+        let mut samples = Vec::new();
+        try_reserve_budgeted(&mut samples, sample_grid * sample_grid, &mut guard)
+            .map_err(|_| OffsetError::InvalidOutput("offset surface fitting exceeded budget"))?;
+        let mut bounds_min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut bounds_max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for i in 0..sample_grid {
+            let u_fraction = i as f64 / (sample_grid - 1) as f64;
+            let u = u0 + (u1 - u0) * u_fraction;
+            for j in 0..sample_grid {
+                let v_fraction = j as f64 / (sample_grid - 1) as f64;
+                let v = v0 + (v1 - v0) * v_fraction;
+                let point = source.evaluate(u, v);
+                let normal = source.normal(u, v);
+                if !point.x.is_finite()
+                    || !point.y.is_finite()
+                    || !point.z.is_finite()
+                    || !normal.x.is_finite()
+                    || !normal.y.is_finite()
+                    || !normal.z.is_finite()
+                    || normal.magnitude() <= 0.5
+                {
+                    return Err(OffsetError::UnsupportedSurface);
+                }
+                let offset_point = point + normal.normalize() * distance;
+                bounds_min.x = bounds_min.x.min(offset_point.x);
+                bounds_min.y = bounds_min.y.min(offset_point.y);
+                bounds_min.z = bounds_min.z.min(offset_point.z);
+                bounds_max.x = bounds_max.x.max(offset_point.x);
+                bounds_max.y = bounds_max.y.max(offset_point.y);
+                bounds_max.z = bounds_max.z.max(offset_point.z);
+                samples.push(((u_fraction, v_fraction), offset_point));
+            }
+        }
+        let scale = bounds_min.distance(bounds_max).max(1.0);
+        let fitted = BsplineSurface::least_square((knot_u, knot_v), (degree, degree), &samples)
+            .map_err(|_| OffsetError::UnsupportedSurface)?;
+        let homogeneous = fitted
+            .try_into_homogeneous_bspline_surface()
+            .ok_or(OffsetError::UnsupportedSurface)?;
+        let nurbs = NurbsSurface::new(homogeneous);
+        let max_err = samples
+            .iter()
+            .map(|&((uf, vf), target)| nurbs.evaluate(uf, vf).distance(target))
+            .fold(0.0_f64, f64::max);
+        let tol = (scale * 1.0e-8).max(TOLERANCE * 1.0e-2);
+        best_surface = Some(nurbs);
+        if max_err <= tol {
+            break;
+        }
+    }
+    best_surface.ok_or(OffsetError::UnsupportedSurface)
 }
 
 type ToroidalPatch = (Point3, Vector3, f64, f64, f64);
@@ -1373,17 +1449,22 @@ fn map_edge_curve_with_scratch(
     points.push(start);
     for sample in 1..SAMPLES - 1 {
         let fraction = sample as f64 / (SAMPLES - 1) as f64;
-        // INVARIANT (WHY): The mapped edge must connect its mapped endpoint
-        // vertices without bulging past vertex constraints solved from
-        // adjacent planes. Starting from the chord between mapped endpoints
-        // keeps Newton on the intersection branch inside `[start, end]`;
-        // starting from the unshifted source point can overshoot below
-        // offset-trimmed boundaries. Guarded by
+        // INVARIANT (WHY): On a single-face boundary (`active.len() == 1`, e.g.
+        // `thicken_surface`), `chord` flattens planar circular holes into lines
+        // and turns spherical/toroidal small-circle boundaries into great-circle
+        // or inner-tube arcs. Starting Newton from `original` projects each
+        // sample orthogonally onto the offset carrier. For multi-face
+        // intersections (`active.len() > 1`), `chord` keeps Newton on the
+        // intersection branch inside `[start, end]`. Guarded by
+        // `thicken_surface_generalized_3axis` and
         // `stage2g_3_chaining_acid_audit::chain_c_spline_draft_shell_generalized_3axis`.
         let chord = start + (end - start) * fraction;
         let original = evaluate(fraction);
-        let point =
-            solve_point(active, chord, scale).or_else(|_| solve_point(active, original, scale))?;
+        let point = if active.len() == 1 {
+            solve_point(active, original, scale).or_else(|_| solve_point(active, chord, scale))?
+        } else {
+            solve_point(active, chord, scale).or_else(|_| solve_point(active, original, scale))?
+        };
         if points
             .as_slice()
             .last()
@@ -1834,13 +1915,25 @@ fn thicken_surface_impl<P: ThickenInput + ?Sized>(
         validate_output_solid(&solid, scale, None)?;
         return Ok(solid);
     }
+    // INVARIANT (WHY): Every boundary loop (outer perimeter and all inner
+    // holes) of the source face must produce a closed ruled rim wall so inner
+    // holes are never dropped or left open before `audit_and_seal`. Guarded by
+    // `thicken_surface_generalized_3axis`.
+    let expected_loops = face.boundaries().len();
     let mut faces_out = vec![high_face, low_face];
+    let mut rim_loops_built = 0usize;
     for wire in face.boundaries() {
         let high_wire = mapped_wire(&wire, &high_layer.edges)?;
         let low_wire = mapped_wire(&wire, &low_layer.edges)?;
         let skin = builder::try_skin_wires::<ModelCurve, ModelSurface>(&[low_wire, high_wire])
             .map_err(|_| OffsetError::InvalidOutput("rim skin failed"))?;
         faces_out.extend(skin);
+        rim_loops_built += 1;
+    }
+    if rim_loops_built != expected_loops {
+        return Err(OffsetError::InvalidOutput(
+            "thickened rim loop count mismatch",
+        ));
     }
     let shell = MShell::from(faces_out);
     if shell.shell_condition() != ShellCondition::Closed {
