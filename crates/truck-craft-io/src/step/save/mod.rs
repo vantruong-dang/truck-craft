@@ -357,6 +357,15 @@ pub trait StepSurface {
         true
     }
 
+    /// Returns `true` when the surface is an exact plane.
+    ///
+    /// Defaults to `false` so curved or unknown surfaces never use flat
+    /// boundary-loop fan triangulation to flip solid orientation.
+    #[inline(always)]
+    fn is_planar(&self) -> bool {
+        false
+    }
+
     /// Closed periodic analytic surface placement when this surface is exported
     /// as a single closed `SPHERICAL_SURFACE` or `TOROIDAL_SURFACE` face.
     #[doc(hidden)]
@@ -373,6 +382,11 @@ impl<T: StepSurface> StepSurface for &T {
     }
 
     #[inline(always)]
+    fn is_planar(&self) -> bool {
+        (*self).is_planar()
+    }
+
+    #[inline(always)]
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
         (*self).periodic_surface()
     }
@@ -382,6 +396,11 @@ impl<T: StepSurface> StepSurface for Box<T> {
     #[inline(always)]
     fn same_sense(&self) -> bool {
         self.as_ref().same_sense()
+    }
+
+    #[inline(always)]
+    fn is_planar(&self) -> bool {
+        self.as_ref().is_planar()
     }
 
     #[inline(always)]

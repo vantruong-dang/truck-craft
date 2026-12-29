@@ -1029,7 +1029,12 @@ impl StepFormat for Plane {
 }
 impl_const_step_length!(Plane, 5);
 
-impl StepSurface for Plane {}
+impl StepSurface for Plane {
+    #[inline(always)]
+    fn is_planar(&self) -> bool {
+        true
+    }
+}
 
 impl StepFormat for Processor<Sphere, Matrix4> {
     fn fmt(&self, idx: usize, f: &mut Formatter<'_>) -> Result {
@@ -1809,6 +1814,10 @@ impl StepSurface for ModelingSurface {
             ModelingSurface::ToroidalSurface(surface) => StepSurface::same_sense(surface),
             _ => true,
         }
+    }
+
+    fn is_planar(&self) -> bool {
+        matches!(self, ModelingSurface::Plane(_))
     }
 
     fn periodic_surface(&self) -> Option<StepPeriodicSurface> {
