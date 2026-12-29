@@ -2,10 +2,47 @@ use algo::curve::search_closest_parameter;
 use itertools::Itertools;
 use std::collections::HashMap;
 use truck_craft_geometry::prelude::*;
+use truck_craft_geometry::spine::ComputeBudget;
 
+use super::chamfer::ChamferSpec;
 use super::geometry::*;
 use super::params::FilletProfile;
 use super::types::*;
+
+const MAX_CHAIN_CURVED_DIVISIONS: usize = 64;
+const MIN_CHAIN_CURVED_DIVISIONS: usize = 16;
+const RAIL_MEET_REL_TOL: f64 = 1.0e-3;
+
+/// Estimates the maximum physical O(h^4) Hermite interpolation error along the
+/// rolling-ball rails (`contact0`, `contact1`, `transit`) via 4th finite
+/// differences.
+// INVARIANT (WHY): On curved carriers, `sampled_nurbs_include` passes even when
+// a coarse `division` leaves > `TOLERANCE` tangential/arc error between two
+// adjacent G1 blend surfaces (especially at large scales like `100x`). Driving
+// refinement from the physical 4th-difference error keeps adjacent blend
+// surfaces within `TOLERANCE` across all scales (`0.01x`..`100x`) without
+// wasting subdivisions on small scales. Guarded by
+// `stage3a_fillet_acid::sphere_junction_vertex_blend_consistent`.
+fn max_relay_hermite_error(rs: &[RelaySphere]) -> f64 {
+    if rs.len() < 5 {
+        return 0.0;
+    }
+    let fourth_diff = |pts: &[Point3]| -> f64 {
+        pts.windows(5)
+            .map(|w| {
+                let d4 = (w[0].to_vec() - 4.0 * w[1].to_vec() + 6.0 * w[2].to_vec()
+                    - 4.0 * w[3].to_vec()
+                    + w[4].to_vec())
+                .magnitude();
+                d4 / 32.0
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    let c0: Vec<Point3> = rs.iter().map(|s| s.contact0.0).collect();
+    let c1: Vec<Point3> = rs.iter().map(|s| s.contact1.0).collect();
+    let tr: Vec<Point3> = rs.iter().map(|s| s.transit).collect();
+    fourth_diff(&c0).max(fourth_diff(&c1)).max(fourth_diff(&tr))
+}
 
 pub(super) fn find_adjacent_edge(face: &Face, edge_id: EdgeId) -> Option<(Edge, Edge)> {
     face.boundary_iters()
@@ -69,12 +106,14 @@ pub(super) fn cut_face_by_bezier(
         };
         let p_bez = bezier.subs(t0);
         let p_cur = curve.subs(t1);
+        let front_meet_tol = RAIL_MEET_REL_TOL * approximate_edge_length(&front_edge, 4).max(1.0);
         // INVARIANT (WHY): `search_closest_parameter` always returns a minimum
         // even when a flipped-side fillet contact curve misses `front_edge` by
-        // millimeters. Rejecting gaps above `1e-3` and seating the vertex on
-        // `p_cur` prevents disconnected cuts and inverted chained-fillet faces.
-        // Guarded by `stage2g_2b_fillet_chamfer_roots::chained_fillet_consistency_matrix`.
-        if p_bez.distance(p_cur) > 1.0e-3 {
+        // millimeters. Rejecting gaps above the edge-scaled meeting threshold
+        // and seating the vertex on `p_cur` prevents disconnected cuts and
+        // inverted chained-fillet faces across all model scales. Guarded by
+        // `stage2g_2b_fillet_chamfer_roots::chained_fillet_consistency_matrix`.
+        if p_bez.distance(p_cur) > front_meet_tol {
             cut_debug(|| format!("front rail misses edge by {:.3e}", p_bez.distance(p_cur)));
             return None;
         }
@@ -125,7 +164,8 @@ pub(super) fn cut_face_by_bezier(
         };
         let p_bez = bezier.subs(t0);
         let p_cur = curve.subs(t1);
-        if p_bez.distance(p_cur) > 1.0e-3 {
+        let back_meet_tol = RAIL_MEET_REL_TOL * approximate_edge_length(&back_edge, 4).max(1.0);
+        if p_bez.distance(p_cur) > back_meet_tol {
             cut_debug(|| format!("back rail misses edge by {:.3e}", p_bez.distance(p_cur)));
             return None;
         }
@@ -339,8 +379,41 @@ pub(super) struct Chain<'a, R> {
     pub(super) profile: &'a FilletProfile,
 }
 
+/// Checks that a blend surface's outward normals along `u = u0` and `u = u1`
+/// agree with both carrier surfaces.
+pub(super) fn surface_matches_carrier_normals(
+    blend: &NurbsSurface<Vector4>,
+    surface0: &NurbsSurface<Vector4>,
+    surface1: &NurbsSurface<Vector4>,
+) -> bool {
+    let ((u0, u1), (v0, v1)) = blend.range_tuple();
+    let vm = 0.5 * (v0 + v1);
+    let p0 = blend.subs(u0, vm);
+    let n0 = blend.normal(u0, vm);
+    if let Some((su0, sv0)) = surface0.search_nearest_parameter(p0, None, 50)
+        && n0.dot(surface0.normal(su0, sv0)) < 0.0
+    {
+        return false;
+    }
+    let p1 = blend.subs(u1, vm);
+    let n1 = blend.normal(u1, vm);
+    if let Some((su1, sv1)) = surface1.search_nearest_parameter(p1, None, 50)
+        && n1.dot(surface1.normal(su1, sv1)) < 0.0
+    {
+        return false;
+    }
+    true
+}
+
 /// One blend surface per edge of `chain`, extended past the edge's start or end where
 /// `extensions` says so.
+// INVARIANT (WHY): Hardcoding `flip_side = false` in wire chains produces
+// inverted blend strips on reversed/curved/Boolean carriers whose downstream
+// wire reversal breaks manifold edge parity. Auto-selecting `flip_side` against
+// carrier normals and adaptively refining curved divisions keeps every strip
+// outward-oriented and carrier-conforming before junction construction. Guarded
+// by `stage3a_fillet_acid::sphere_junction_vertex_blend_consistent` and
+// `stage3a_fillet_acid::chained_fillet_then_micro_chamfer`.
 pub(super) fn fillet_surfaces_with_extensions<R: Fn(f64) -> f64>(
     shell: &Shell,
     chain: &Chain<'_, R>,
@@ -360,31 +433,137 @@ pub(super) fn fillet_surfaces_with_extensions<R: Fn(f64) -> f64>(
                 (chain.radius)(global_t)
             };
             let (extend_start, extend_end) = extensions[edge_index];
-            let extend = extend_start || extend_end;
-            let mut rs = relay_spheres(
-                surface0,
-                surface1,
-                curve,
-                chain.division,
-                radius_on_edge,
-                extend,
-                false,
-            )?;
-            if extend && !extend_end {
-                rs.pop();
-            }
-            if extend && !extend_start {
-                rs.remove(0);
-            }
-            let surface = match chain.profile {
-                FilletProfile::Round => expand_fillet(&rs, surface0, surface1),
-                FilletProfile::Chamfer => expand_chamfer(&rs, surface0, surface1),
-                FilletProfile::Ridge => expand_ridge(&rs, surface0, surface1),
-                FilletProfile::Custom(curve) => expand_custom(&rs, surface0, surface1, curve),
+            let curved = surface_is_curved(surface0) || surface_is_curved(surface1);
+            let build_for_side = |flip_side: bool| -> Option<NurbsSurface<Vector4>> {
+                let mut div = if curved {
+                    chain.division.max(MIN_CHAIN_CURVED_DIVISIONS)
+                } else {
+                    chain.division
+                };
+                let mut budget = ComputeBudget::new(1, 6, 1, 0);
+                loop {
+                    let rs = relay_spheres_with_extensions(
+                        surface0,
+                        surface1,
+                        curve,
+                        div,
+                        radius_on_edge,
+                        extend_start,
+                        extend_end,
+                        flip_side,
+                    )?;
+                    let rail_err = max_relay_hermite_error(&rs);
+                    let surface = match chain.profile {
+                        FilletProfile::Round => expand_fillet(&rs, surface0, surface1),
+                        FilletProfile::Chamfer => expand_chamfer(&rs, surface0, surface1),
+                        FilletProfile::Ridge => expand_ridge(&rs, surface0, surface1),
+                        FilletProfile::Custom(profile_curve) => {
+                            expand_custom(&rs, surface0, surface1, profile_curve)
+                        }
+                    };
+                    let last_row = surface.control_points().len() - 1;
+                    let accurate_enough =
+                        !(extend_start || extend_end) || rail_err <= 0.25 * TOLERANCE;
+                    if !curved
+                        || div >= MAX_CHAIN_CURVED_DIVISIONS
+                        || (accurate_enough
+                            && sampled_nurbs_include(surface0, &surface.curve_v(0))
+                            && sampled_nurbs_include(surface1, &surface.curve_v(last_row)))
+                    {
+                        return Some(surface);
+                    }
+                    if budget.charge_step().is_err() {
+                        return Some(surface);
+                    }
+                    div = (div * 2).min(MAX_CHAIN_CURVED_DIVISIONS);
+                }
             };
-            Some(surface)
+            let natural = build_for_side(false);
+            if let Some(ref surface) = natural
+                && surface_matches_carrier_normals(surface, surface0, surface1)
+            {
+                return natural;
+            }
+            let flipped = build_for_side(true);
+            if let Some(ref surface) = flipped
+                && surface_matches_carrier_normals(surface, surface0, surface1)
+            {
+                return flipped;
+            }
+            natural.or(flipped)
         };
     wire_faces_iter.map(create_fillet_surface).collect()
+}
+
+/// Builds one ruled chamfer surface per edge of a wire chain for `spec`,
+/// extending past sharp corners where `extensions` requests it and aligning
+/// outward normals against both carrier surfaces.
+pub(super) fn chamfer_surfaces_with_extensions(
+    shell: &Shell,
+    wire: &Wire,
+    shared_face: FaceBoundaryEdgeIndex,
+    adjacent_faces: &[FaceBoundaryEdgeIndex],
+    spec: ChamferSpec,
+    division: usize,
+    extensions: &[(bool, bool)],
+) -> Option<Vec<NurbsSurface<Vector4>>> {
+    wire.edge_iter()
+        .zip(adjacent_faces)
+        .enumerate()
+        .map(|(edge_index, (edge, face_index))| {
+            let surface0 = &shell[shared_face.face_index].oriented_surface();
+            let surface1 = &shell[face_index.face_index].oriented_surface();
+            let curve = &edge.oriented_curve();
+            let (extend_start, extend_end) = extensions[edge_index];
+            let extend = extend_start || extend_end;
+            let curved = surface_is_curved(surface0) || surface_is_curved(surface1);
+            let build_for_side = |flip_side: bool| -> Option<NurbsSurface<Vector4>> {
+                let mut div = if curved {
+                    division.max(MIN_CHAIN_CURVED_DIVISIONS)
+                } else {
+                    division
+                };
+                let mut budget = ComputeBudget::new(1, 4, 1, 0);
+                loop {
+                    let mut rs = chamfer_relay_pairs(
+                        surface0, surface1, curve, div, spec, extend, flip_side,
+                    )?;
+                    if extend && !extend_end {
+                        rs.pop();
+                    }
+                    if extend && !extend_start {
+                        rs.remove(0);
+                    }
+                    let surface = expand_chamfer(&rs, surface0, surface1);
+                    let last_row = surface.control_points().len() - 1;
+                    if !curved
+                        || div >= MAX_CHAIN_CURVED_DIVISIONS
+                        || (sampled_nurbs_include(surface0, &surface.curve_v(0))
+                            && sampled_nurbs_include(surface1, &surface.curve_v(last_row)))
+                    {
+                        return Some(surface);
+                    }
+                    if budget.charge_step().is_err() {
+                        return Some(surface);
+                    }
+                    div = (div * 2).min(MAX_CHAIN_CURVED_DIVISIONS);
+                }
+            };
+            let natural = build_for_side(false);
+            if let Some(ref surface) = natural
+                && surface_matches_carrier_normals(surface, surface0, surface1)
+            {
+                return natural;
+            }
+            let flipped = build_for_side(true);
+            if let Some(ref surface) = flipped
+                && surface_matches_carrier_normals(surface, surface0, surface1)
+            {
+                return flipped;
+            }
+            natural.or(flipped)
+        })
+        .collect()
 }
 
 #[derive(Default)]

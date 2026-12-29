@@ -143,17 +143,16 @@ pub fn chamfer_shell(
     } else if edge_ids.len() == 1 {
         analytic::chamfer_single_edge(shell, edge_ids[0], spec)?;
     } else {
-        // Sequential chamfering for non-corner multi-edge chains.
-        // Deduplicate preserving deterministic input order.
-        let mut seen = HashSet::<EdgeId>::default();
-        let ordered: Vec<EdgeId> = edge_ids
-            .iter()
-            .copied()
-            .filter(|eid| seen.insert(*eid))
-            .collect();
-        for eid in ordered {
-            analytic::chamfer_single_edge(shell, eid, spec)?;
-        }
+        // Group non-corner multi-edge selections into contiguous face-boundary
+        // chains so chained straight + curved fillet edges (including G1 arcs)
+        // are chamfered together with exact smooth/miter junctions.
+        // INVARIANT (WHY): Sequential per-edge chamfering invalidates shared
+        // neighbor `EdgeId`s after the first edge and cannot join G1 transitions
+        // between old fillet arcs and straight edges. Grouping into chains and
+        // dispatching multi-edge wires to `chamfer_wire_chain` keeps `fillet ->
+        // fillet -> chamfer` sequences watertight and consistent. Guarded by
+        // `stage3a_fillet_acid::chained_fillet_then_micro_chamfer`.
+        chamfer_edge_chains(shell, edge_ids, spec)?;
     }
 
     // INVARIANT (WHY): A chamfer result must never leak open boundaries,
@@ -173,6 +172,132 @@ pub fn chamfer_shell(
         return Err(FilletError::GeometryFailed {
             context: "chamfer produced an open, non-manifold, or inconsistent shell",
         });
+    }
+    Ok(())
+}
+
+fn chamfer_edge_chains(
+    shell: &mut Shell,
+    edge_ids: &[EdgeId],
+    spec: ChamferSpec,
+) -> Result<(), FilletError> {
+    let original_curves: Vec<(EdgeId, crate::types::Curve)> = edge_ids
+        .iter()
+        .copied()
+        .map(|eid| {
+            shell
+                .edge_iter()
+                .find(|edge| edge.id() == eid)
+                .map(|edge| (eid, edge.oriented_curve()))
+                .ok_or(FilletError::EdgeNotFound)
+        })
+        .collect::<Result<_, _>>()?;
+    let chains = crate::edge_select::group_selected_edge_chains(shell, edge_ids)?;
+    let mut processed = HashSet::<EdgeId>::default();
+    for (shared_face_idx, chain_ids) in chains {
+        let edge_face_map = build_edge_face_map(shell);
+        let mut resolved_ids: Vec<EdgeId> = Vec::with_capacity(chain_ids.len());
+        let mut chain_used = HashSet::<EdgeId>::default();
+        for original_eid in &chain_ids {
+            let resolved = if edge_face_map
+                .get(original_eid)
+                .is_some_and(|faces| faces.len() == 2)
+                && !chain_used.contains(original_eid)
+            {
+                Some(*original_eid)
+            } else {
+                original_curves
+                    .iter()
+                    .find(|(id, _)| id == original_eid)
+                    .and_then(|(_, orig_curve)| {
+                        crate::edge_select::rematch_edge_by_curve(shell, orig_curve, &chain_used)
+                    })
+            };
+            let Some(eid) = resolved else {
+                return Err(FilletError::NoFilletApplied);
+            };
+            chain_used.insert(eid);
+            resolved_ids.push(eid);
+        }
+
+        if resolved_ids.len() == 1 {
+            let eid = resolved_ids[0];
+            if processed.insert(eid) {
+                analytic::chamfer_single_edge(shell, eid, spec)?;
+            }
+            continue;
+        }
+
+        let chain_set: HashSet<EdgeId> = resolved_ids.iter().copied().collect();
+        let face_idx = if shared_face_idx < shell.len()
+            && shell[shared_face_idx]
+                .edge_iter()
+                .any(|e| chain_set.contains(&e.id()))
+        {
+            shared_face_idx
+        } else {
+            let Some(faces) = edge_face_map.get(&resolved_ids[0]) else {
+                return Err(FilletError::EdgeNotFound);
+            };
+            faces[0]
+        };
+        let wire_opt: Option<crate::types::Wire> = shell[face_idx]
+            .boundary_iters()
+            .into_iter()
+            .find_map(|boundary| {
+                let mut edges: Vec<crate::types::Edge> =
+                    boundary.filter(|e| chain_set.contains(&e.id())).collect();
+                if edges.len() != resolved_ids.len() {
+                    return None;
+                }
+                let len = edges.len();
+                let continuous_from = |start: usize| {
+                    (0..len - 1).all(|k| {
+                        crate::types::squared_distance(
+                            edges[(start + k) % len].back().point(),
+                            edges[(start + k + 1) % len].front().point(),
+                        ) <= 1.0e-8
+                    })
+                };
+                let start = (0..len).find(|&s| continuous_from(s))?;
+                edges.rotate_left(start);
+                Some(edges.into())
+            });
+
+        let checkpoint = shell.clone();
+        let wire_ok = if let Some(wire) = wire_opt {
+            crate::chain::chamfer_wire_chain(shell, &wire, spec, 5).is_ok()
+                && crate::types::shell_is_geometrically_consistent(shell)
+        } else {
+            false
+        };
+        if wire_ok {
+            processed.extend(resolved_ids.iter().copied());
+            continue;
+        }
+
+        *shell = checkpoint;
+        let mut fallback_used = HashSet::<EdgeId>::default();
+        for original_eid in &chain_ids {
+            let current_map = build_edge_face_map(shell);
+            let resolved = if current_map
+                .get(original_eid)
+                .is_some_and(|faces| faces.len() == 2)
+                && !fallback_used.contains(original_eid)
+            {
+                *original_eid
+            } else {
+                let Some((_, orig_curve)) =
+                    original_curves.iter().find(|(id, _)| id == original_eid)
+                else {
+                    return Err(FilletError::EdgeNotFound);
+                };
+                crate::edge_select::rematch_edge_by_curve(shell, orig_curve, &fallback_used)
+                    .ok_or(FilletError::EdgeNotFound)?
+            };
+            fallback_used.insert(resolved);
+            analytic::chamfer_single_edge(shell, resolved, spec)?;
+        }
     }
     Ok(())
 }
@@ -221,6 +346,7 @@ where
     };
     let (mut internal_shell, internal_edge_ids, originals) = convert_shell_in(outer_shell, edges)?;
     chamfer_shell(&mut internal_shell, &internal_edge_ids, spec)?;
+    crate::edge_select::normalize_exit_intersection_curves(&mut internal_shell)?;
     *outer_shell = convert_shell_out(&internal_shell, &originals)?;
     truck_craft_topology::Solid::try_new(boundaries).map_err(|_| FilletError::GeometryFailed {
         context: "chamfered solid boundary is invalid",
@@ -240,6 +366,7 @@ where
     spec.validate()?;
     let (mut internal_shell, internal_edge_ids, originals) = convert_shell_in(shell, edges)?;
     chamfer_shell(&mut internal_shell, &internal_edge_ids, spec)?;
+    crate::edge_select::normalize_exit_intersection_curves(&mut internal_shell)?;
     *shell = convert_shell_out(&internal_shell, &originals)?;
     Ok(())
 }

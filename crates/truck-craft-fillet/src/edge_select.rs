@@ -105,7 +105,9 @@ fn rematch_selected_edge_id(
     original_curve: &Curve,
     used_ids: &HashSet<EdgeId>,
 ) -> Option<EdgeId> {
-    let tolerance = 1.0e-6;
+    let (t0, t1) = original_curve.range_tuple();
+    let chord = squared_distance(original_curve.subs(t0), original_curve.subs(t1)).sqrt();
+    let tolerance = 1.0e-5 * chord.max(1.0);
     let tolerance_squared = tolerance * tolerance;
     shell
         .edge_iter()
@@ -120,6 +122,29 @@ fn rematch_selected_edge_id(
             approximate_edge_length(left, 8).total_cmp(&approximate_edge_length(right, 8))
         })
         .map(|edge| edge.id())
+}
+
+/// Public crate-internal wrapper around [`rematch_selected_edge_id`] for
+/// multi-chain chamfer dispatching.
+pub(super) fn rematch_edge_by_curve(
+    shell: &Shell,
+    original_curve: &Curve,
+    used_ids: &HashSet<EdgeId>,
+) -> Option<EdgeId> {
+    rematch_selected_edge_id(shell, original_curve, used_ids)
+}
+
+/// Groups selected edges into deterministic face-boundary chains `(shared_face_idx, edge_ids)`.
+pub(super) fn group_selected_edge_chains(
+    shell: &Shell,
+    edge_ids: &[EdgeId],
+) -> Result<Vec<(usize, Vec<EdgeId>)>> {
+    let edge_face_map = build_edge_face_map(shell);
+    let chains = group_edges_into_chains(shell, edge_ids, &edge_face_map)?;
+    Ok(chains
+        .into_iter()
+        .map(|chain| (chain.shared_face_idx, chain.edge_ids))
+        .collect())
 }
 
 fn sampled_curve_surface_max_distance(
@@ -616,83 +641,103 @@ pub fn fillet_edges(
                         }
                         _ => None,
                     };
-                    if options.allow_vertex_blends
-                        && let Some(radius) = uniform_radius
-                    {
-                        // Collect deterministic per-vertex incident edge clusters sorted by vertex coordinates.
-                        let mut seen_vids: Vec<VertexId> = Vec::new();
-                        for &eid in edge_ids {
-                            if let Some(edge) = shell.edge_iter().find(|e| e.id() == eid) {
-                                let (f, b) = edge.ends();
-                                for vid in [f.id(), b.id()] {
-                                    if selected_per_vertex.get(&vid).copied().unwrap_or(0) >= 3
-                                        && !seen_vids.contains(&vid)
-                                    {
-                                        seen_vids.push(vid);
-                                    }
-                                }
-                            }
-                        }
-                        let mut vertex_clusters: Vec<([u64; 3], VertexId, Vec<EdgeId>)> =
-                            Vec::new();
-                        for vid in seen_vids {
-                            let mut cluster_edges: Vec<EdgeId> = Vec::new();
-                            let mut v_pt = Point3::new(0.0, 0.0, 0.0);
+                    if options.allow_vertex_blends {
+                        let checkpoint = shell.clone();
+                        if let Some(radius) = uniform_radius {
+                            // Collect deterministic per-vertex incident edge clusters sorted by vertex coordinates.
+                            let mut seen_vids: Vec<VertexId> = Vec::new();
                             for &eid in edge_ids {
                                 if let Some(edge) = shell.edge_iter().find(|e| e.id() == eid) {
                                     let (f, b) = edge.ends();
-                                    if f.id() == vid {
-                                        v_pt = f.point();
-                                        if !cluster_edges.contains(&eid) {
-                                            cluster_edges.push(eid);
-                                        }
-                                    } else if b.id() == vid {
-                                        v_pt = b.point();
-                                        if !cluster_edges.contains(&eid) {
-                                            cluster_edges.push(eid);
+                                    for vid in [f.id(), b.id()] {
+                                        if selected_per_vertex.get(&vid).copied().unwrap_or(0) >= 3
+                                            && !seen_vids.contains(&vid)
+                                        {
+                                            seen_vids.push(vid);
                                         }
                                     }
                                 }
                             }
-                            vertex_clusters.push((
-                                [v_pt.x.to_bits(), v_pt.y.to_bits(), v_pt.z.to_bits()],
-                                vid,
-                                cluster_edges,
-                            ));
-                        }
-                        vertex_clusters.sort_by_key(|(key, _, _)| *key);
+                            let mut vertex_clusters: Vec<([u64; 3], VertexId, Vec<EdgeId>)> =
+                                Vec::new();
+                            for vid in seen_vids {
+                                let mut cluster_edges: Vec<EdgeId> = Vec::new();
+                                let mut v_pt = Point3::new(0.0, 0.0, 0.0);
+                                for &eid in edge_ids {
+                                    if let Some(edge) = shell.edge_iter().find(|e| e.id() == eid) {
+                                        let (f, b) = edge.ends();
+                                        if f.id() == vid {
+                                            v_pt = f.point();
+                                            if !cluster_edges.contains(&eid) {
+                                                cluster_edges.push(eid);
+                                            }
+                                        } else if b.id() == vid {
+                                            v_pt = b.point();
+                                            if !cluster_edges.contains(&eid) {
+                                                cluster_edges.push(eid);
+                                            }
+                                        }
+                                    }
+                                }
+                                vertex_clusters.push((
+                                    [v_pt.x.to_bits(), v_pt.y.to_bits(), v_pt.z.to_bits()],
+                                    vid,
+                                    cluster_edges,
+                                ));
+                            }
+                            vertex_clusters.sort_by_key(|(key, _, _)| *key);
 
-                        let checkpoint = shell.clone();
-                        let mut handled_edges: HashSet<EdgeId> = HashSet::default();
-                        let mut all_clusters_ok = !vertex_clusters.is_empty();
-                        for (_, _, cluster) in &vertex_clusters {
-                            let res = if cluster.len() >= 4 {
-                                super::vertex_blend::valence_n::fillet_valence_n_vertex_internal(
-                                    shell, cluster, radius,
-                                )
-                            } else {
-                                super::vertex_blend::mixed::fillet_mixed_convex_concave_corner_internal(
-                                    shell, cluster, radius,
-                                )
-                            };
-                            match res {
-                                Ok(()) => {
-                                    handled_edges.extend(cluster.iter().copied());
-                                }
-                                Err(FilletError::VertexBlendUnsupported) => {
-                                    all_clusters_ok = false;
-                                    break;
-                                }
-                                Err(err) => {
-                                    *shell = checkpoint;
-                                    return Err(err);
+                            let mut handled_edges: HashSet<EdgeId> = HashSet::default();
+                            let mut all_clusters_ok = !vertex_clusters.is_empty();
+                            for (_, _, cluster) in &vertex_clusters {
+                                let res = if cluster.len() >= 4 {
+                                    super::vertex_blend::valence_n::fillet_valence_n_vertex_internal(
+                                        shell, cluster, radius,
+                                    )
+                                } else {
+                                    super::vertex_blend::mixed::fillet_mixed_convex_concave_corner_internal(
+                                        shell, cluster, radius,
+                                    )
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        handled_edges.extend(cluster.iter().copied());
+                                    }
+                                    Err(FilletError::VertexBlendUnsupported) => {
+                                        all_clusters_ok = false;
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        *shell = checkpoint;
+                                        return Err(err);
+                                    }
                                 }
                             }
+                            if all_clusters_ok
+                                && handled_edges.len() == selected.len()
+                                && validate_closed_fillet_result(shell, shell_is_closed).is_ok()
+                            {
+                                return Ok(());
+                            }
+                            *shell = checkpoint.clone();
                         }
-                        if all_clusters_ok
-                            && handled_edges.len() == selected.len()
-                            && validate_closed_fillet_result(shell, shell_is_closed).is_ok()
-                        {
+
+                        // INVARIANT (WHY): When 3+ selected edges meet at a vertex
+                        // adjacent to a curved face (sphere/cylinder/ruled loft,
+                        // `acid-9` st.4) and `allow_vertex_blends == true`, planar
+                        // vertex-blend builders return `VertexBlendUnsupported`.
+                        // Staged curved-junction decomposition fillets branch edges
+                        // into the curved face first (forming smooth G1 arcs on the
+                        // curved carrier) and then fillets the closed curved loop,
+                        // validating full closedness and geometric consistency.
+                        // Guarded by
+                        // `stage3a_fillet_acid::sphere_junction_vertex_blend_consistent`.
+                        if try_staged_curved_vertex_blend(
+                            shell,
+                            &entries,
+                            options,
+                            shell_is_closed,
+                        )? {
                             return Ok(());
                         }
                         *shell = checkpoint;
@@ -1020,6 +1065,25 @@ pub fn fillet_edges(
                     ) {
                         Ok(()) => {}
                         Err(FilletError::GeometryFailed { .. }) => {
+                            // INVARIANT (WHY): Multi-edge chains on solids with short
+                            // or consumed adjacent edges (`acid-1` st.4) fall back
+                            // per edge when `fillet_along_wire` fails. Invoking
+                            // `fillet_with_edge_consumption_internal` when
+                            // `allow_edge_consumption == true` prevents silently
+                            // returning `NoFilletApplied` on consumable edges. Guarded
+                            // by `stage3a_fillet_acid::edge_consumption_short_curved_edge_and_full_round`.
+                            if opts.allow_edge_consumption
+                                && let RadiusSpec::Constant(radius) = opts.radius
+                                && super::edge_consumption::fillet_with_edge_consumption_internal(
+                                    shell,
+                                    resolved_eid,
+                                    radius,
+                                    Some(opts),
+                                )
+                                .is_ok()
+                            {
+                                continue;
+                            }
                             chain_failed = true;
                             break;
                         }
@@ -1259,45 +1323,196 @@ fn project_planar_curve_control_points(
     }
 }
 
-/// Converts internal intersection edges to `1e-9`-accurate NURBS curves on the
-/// public fillet exit path when an incident face is planar.
-// INVARIANT (WHY): Intersection edges adjacent to planar faces carry a
-// parameter-curve leader that external planar `IncludeCurve` checks reject;
-// an approximation within `1e-9` with planar control-point projection keeps
-// the geometric carrier while making the returned shell externally
-// consistent. Curved-only intersections keep their exact intersection curve.
-// Guarded by
-// `stage2g_3_chaining_acid_audit::chain_b_twisted_loft_drill_fillet_consistent`
-// and
-// `stage2g_2b_fillet_chamfer_roots::twisted_loft_nonplanar_edge_fillet_matrix`.
-fn normalize_exit_intersection_curves(shell: &mut Shell) -> Result<()> {
-    let mut planar_edges: HashSet<EdgeId> = HashSet::default();
-    for face in shell.iter() {
-        if planar_nurbs_surface(&face.surface()).is_some() {
-            for edge in face.edge_iter() {
-                planar_edges.insert(edge.id());
-            }
+/// Attempts staged curved-surface vertex blending when `allow_vertex_blends`
+/// is enabled and 3+ selected edges meet on a curved face (sphere/cylinder/loft).
+///
+/// Partitions selected edges into a loop lying on a curved face and branch edges
+/// meeting that loop at degree-3+ vertices. Fillets the branch edges first (so
+/// their rolling-ball cylinders intersect the curved face in smooth G1 arcs),
+/// then fillets the resulting closed loop on the curved face (including the new
+/// G1 transition arcs). Fails closed and restores `shell` if the result is not
+/// closed or geometrically consistent.
+fn try_staged_curved_vertex_blend(
+    shell: &mut Shell,
+    entries: &[(EdgeId, f64)],
+    options: &FilletOptions,
+    input_was_closed: bool,
+) -> Result<bool> {
+    let selected: HashSet<EdgeId> = entries.iter().map(|&(eid, _)| eid).collect();
+
+    // Find a curved face whose boundary contains a maximal run of >= 2 selected edges.
+    let mut candidate_curved_faces: Vec<(usize, usize)> = Vec::new();
+    for (face_idx, face) in shell.iter().enumerate() {
+        if face_is_planar(face) {
+            continue;
+        }
+        let count = face
+            .edge_iter()
+            .filter(|e| selected.contains(&e.id()))
+            .count();
+        if count >= 2 {
+            candidate_curved_faces.push((face_idx, count));
         }
     }
+    candidate_curved_faces.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    let Some(&(curved_face_idx, _)) = candidate_curved_faces.first() else {
+        return Ok(false);
+    };
+
+    let curved_loop_set: HashSet<EdgeId> = shell[curved_face_idx]
+        .edge_iter()
+        .filter(|e| selected.contains(&e.id()))
+        .map(|e| e.id())
+        .collect();
+    let branch_entries: Vec<(EdgeId, f64)> = entries
+        .iter()
+        .copied()
+        .filter(|(eid, _)| !curved_loop_set.contains(eid))
+        .collect();
+    let loop_radii: Vec<f64> = entries
+        .iter()
+        .copied()
+        .filter(|(eid, _)| curved_loop_set.contains(eid))
+        .map(|(_, r)| r)
+        .collect();
+    if branch_entries.is_empty() || loop_radii.is_empty() {
+        return Ok(false);
+    }
+    let loop_radius = loop_radii[0];
+    if !loop_radii
+        .iter()
+        .all(|&r| (r - loop_radius).abs() <= truck_craft_geometry::prelude::TOLERANCE)
+    {
+        return Ok(false);
+    }
+    let branch_ids: Vec<EdgeId> = branch_entries.iter().map(|&(eid, _)| eid).collect();
+    let branch_radii: Vec<f64> = branch_entries.iter().map(|&(_, r)| r).collect();
+
+    // Check that branch edges do not themselves form degree-3+ vertices.
+    let mut branch_vertex_counts: HashMap<VertexId, usize> = HashMap::new();
+    for &eid in &branch_ids {
+        if let Some(edge) = shell.edge_iter().find(|e| e.id() == eid) {
+            let (f, b) = edge.ends();
+            *branch_vertex_counts.entry(f.id()).or_default() += 1;
+            *branch_vertex_counts.entry(b.id()).or_default() += 1;
+        }
+    }
+    if branch_vertex_counts.values().any(|&c| c >= 3) {
+        return Ok(false);
+    }
+
+    // Identify the boundary wire index on `curved_face_idx` that hosts the curved loop.
+    let host_wire_idx = shell[curved_face_idx]
+        .boundaries()
+        .iter()
+        .position(|w| w.edge_iter().any(|e| curved_loop_set.contains(&e.id())));
+    let Some(host_wire_idx) = host_wire_idx else {
+        return Ok(false);
+    };
+
+    let checkpoint = shell.clone();
+    let branch_opts = FilletOptions {
+        radius: RadiusSpec::PerEdge(branch_radii),
+        divisions: options.divisions,
+        profile: options.profile.clone(),
+        allow_vertex_blends: false,
+        allow_curve_approximation: true,
+        allow_edge_consumption: options.allow_edge_consumption,
+    };
+    let loop_opts = FilletOptions {
+        radius: RadiusSpec::Constant(loop_radius),
+        divisions: options.divisions,
+        profile: options.profile.clone(),
+        allow_vertex_blends: false,
+        allow_curve_approximation: true,
+        allow_edge_consumption: options.allow_edge_consumption,
+    };
+
+    // Stage 1: fillet the branch edges meeting the curved face, then normalize
+    // exit intersection curves so Stage 2 evaluates clean NURBS tangents on the
+    // newly created G1 corner arcs.
+    if fillet_edges(shell, &branch_ids, Some(&branch_opts)).is_err()
+        || normalize_exit_intersection_curves(shell).is_err()
+    {
+        *shell = checkpoint;
+        return Ok(false);
+    }
+
+    // Stage 2: collect the updated loop edges on `curved_face_idx` (original
+    // curved-loop edges plus any newly inserted G1 transition arcs from Stage 1).
+    let Some(updated_wire) = shell[curved_face_idx]
+        .boundaries()
+        .get(host_wire_idx)
+        .cloned()
+    else {
+        *shell = checkpoint;
+        return Ok(false);
+    };
+    let loop_edge_ids: Vec<EdgeId> = updated_wire.edge_iter().map(|e| e.id()).collect();
+    if loop_edge_ids.is_empty() {
+        *shell = checkpoint;
+        return Ok(false);
+    }
+
+    if fillet_edges(shell, &loop_edge_ids, Some(&loop_opts)).is_err()
+        || validate_closed_fillet_result(shell, input_was_closed).is_err()
+    {
+        *shell = checkpoint;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Converts internal intersection and parameter-curve edges to `1e-9`-accurate
+/// NURBS curves on the public fillet/chamfer exit path so both planar and curved
+/// external surfaces satisfy `IncludeCurve` conformance.
+// INVARIANT (WHY): Parameter-curve and intersection-curve edges emitted by
+// `create_new_side` or `create_pcurve_edge` can be rejected by external
+// `Surface::include` on planar and analytic curved (sphere/cylinder) carriers.
+// Converting them to NURBS with planar projection (for planar carriers) or
+// dual-surface projection (for curved carriers) preserves geometric accuracy
+// while ensuring `shell.is_geometric_consistent() == true` across all surface
+// families. Guarded by
+// `stage2g_3_chaining_acid_audit::chain_b_twisted_loft_drill_fillet_consistent`
+// and `stage3a_fillet_acid::sphere_junction_vertex_blend_consistent`.
+pub(super) fn normalize_exit_intersection_curves(shell: &mut Shell) -> Result<()> {
     let mut seen: HashSet<EdgeId> = HashSet::default();
     let edges: Vec<Edge> = shell
         .edge_iter()
-        .filter(|edge| planar_edges.contains(&edge.id()) && seen.insert(edge.id()))
+        .filter(|edge| seen.insert(edge.id()))
         .collect();
     for edge in edges {
         let curve = edge.curve();
-        if let Curve::IntersectionCurve(intersection) = curve {
-            let mut nurbs = interpolate_exit_intersection_curve(&intersection).ok_or(
-                FilletError::GeometryFailed {
-                    context: "could not convert fillet intersection edge to NURBS curve",
-                },
-            )?;
-            if let Some((origin, normal)) = planar_nurbs_surface(intersection.surface0())
-                .or_else(|| planar_nurbs_surface(intersection.surface1()))
-            {
-                project_planar_curve_control_points(&mut nurbs, origin, normal);
+        match curve {
+            Curve::IntersectionCurve(intersection) => {
+                let mut nurbs = interpolate_exit_intersection_curve(&intersection).ok_or(
+                    FilletError::GeometryFailed {
+                        context: "could not convert fillet intersection edge to NURBS curve",
+                    },
+                )?;
+                if let Some((origin, normal)) = planar_nurbs_surface(intersection.surface0())
+                    .or_else(|| planar_nurbs_surface(intersection.surface1()))
+                {
+                    project_planar_curve_control_points(&mut nurbs, origin, normal);
+                }
+                let (front_pt, back_pt) =
+                    (edge.absolute_front().point(), edge.absolute_back().point());
+                snap_nurbs_curve_endpoints(&mut nurbs, Some(front_pt), Some(back_pt));
+                edge.set_curve(Curve::NurbsCurve(nurbs));
             }
-            edge.set_curve(Curve::NurbsCurve(nurbs));
+            Curve::ParameterCurve(pcurve) => {
+                if let Some(mut nurbs) = approximate_curve_to_nurbs(&pcurve, 1.0e-9) {
+                    if let Some((origin, normal)) = planar_nurbs_surface(pcurve.surface()) {
+                        project_planar_curve_control_points(&mut nurbs, origin, normal);
+                    }
+                    let (front_pt, back_pt) =
+                        (edge.absolute_front().point(), edge.absolute_back().point());
+                    snap_nurbs_curve_endpoints(&mut nurbs, Some(front_pt), Some(back_pt));
+                    edge.set_curve(Curve::NurbsCurve(nurbs));
+                }
+            }
+            Curve::NurbsCurve(_) => {}
         }
     }
     Ok(())

@@ -45,15 +45,64 @@ pub(super) fn chamfer_single_edge(
             planar_face_normal(&shell[f1_idx]),
             planar_face_normal(&shell[f2_idx]),
         )
+        && planar_chamfer_neighborhood_is_straight(shell, f1_idx, f2_idx, &edge, &edge_face_map)
     {
         return chamfer_straight_planar(shell, f1_idx, f2_idx, &edge, (p1, n1), (p2, n2), spec);
     }
 
     if let Some(axis) = detect_coaxial_circle(shell, f1_idx, f2_idx, &edge) {
-        return chamfer_coaxial_revolution(shell, f1_idx, f2_idx, &edge, axis, spec);
+        let checkpoint = shell.clone();
+        match chamfer_coaxial_revolution(shell, f1_idx, f2_idx, &edge, axis, spec) {
+            Ok(()) => return Ok(()),
+            Err(FilletError::GeometryFailed {
+                context: "coaxial revolution chamfer requires pole-terminated meridians",
+            }) => {
+                *shell = checkpoint;
+            }
+            Err(err) => return Err(err),
+        }
     }
 
-    chamfer_general_ruled(shell, f1_idx, f2_idx, &edge, spec)
+    chamfer_general_trimmed(shell, f1_idx, f2_idx, &edge, spec)
+}
+
+/// Checks that all four edges adjacent to `edge` on `f1_idx`/`f2_idx` are
+/// straight and both incident side faces (if present) are planar.
+// INVARIANT (WHY): `chamfer_straight_planar` trims adjacent edges as straight
+// lines and builds straight end caps; when a prior fillet left a curved arc
+// neighbor or cylindrical side face at either endpoint, using the line trimmer
+// detaches the arc from its curved carrier. Routing mixed/curved neighborhoods
+// to `chamfer_general_trimmed` preserves curved arcs and side-face conformance.
+// Guarded by `stage3a_fillet_acid::chained_fillet_then_micro_chamfer`.
+fn planar_chamfer_neighborhood_is_straight(
+    shell: &Shell,
+    f1_idx: usize,
+    f2_idx: usize,
+    edge: &Edge,
+    edge_face_map: &rustc_hash::FxHashMap<EdgeId, smallvec::SmallVec<[usize; 2]>>,
+) -> bool {
+    let Ok((f1_prev, f1_next)) = find_adjacent_edges(&shell[f1_idx], edge.id()) else {
+        return false;
+    };
+    let Ok((f2_prev, f2_next)) = find_adjacent_edges(&shell[f2_idx], edge.id()) else {
+        return false;
+    };
+    if !is_edge_straight(&f1_prev)
+        || !is_edge_straight(&f1_next)
+        || !is_edge_straight(&f2_prev)
+        || !is_edge_straight(&f2_next)
+    {
+        return false;
+    }
+    let (v_front, v_back) = edge.ends();
+    for vid in [v_front.id(), v_back.id()] {
+        if let Some(side_idx) = find_side_face(shell, f1_idx, f2_idx, vid, edge_face_map)
+            && planar_face_normal(&shell[side_idx]).is_none()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Checks if an edge's oriented curve is a straight line segment.
@@ -399,7 +448,10 @@ fn trim_point_on_line_edge(
         let c = u.dot(w0);
         (b * e - c) / denom
     };
-    if !t.is_finite() || t <= TOLERANCE || t >= len - TOLERANCE {
+    let min_clear = (TOLERANCE * 1.0e-3 * len)
+        .min(TOLERANCE * 0.5)
+        .max(1.0e-12 * len.max(1.0));
+    if !t.is_finite() || t <= min_clear || t >= len - min_clear {
         return Err(FilletError::DegenerateEdge);
     }
     Ok(p0 + u * t)
@@ -412,6 +464,10 @@ fn trim_line_edge(
 ) -> Result<Edge> {
     let abs_front = adj.absolute_front();
     let abs_back = adj.absolute_back();
+    let orig_len = abs_front.point().distance(abs_back.point());
+    let min_clear = (TOLERANCE * 1.0e-3 * orig_len)
+        .min(TOLERANCE * 0.5)
+        .max(1.0e-12 * orig_len.max(1.0));
     let (new_front, new_back) = if abs_front.id() == old_vid {
         (new_vertex.clone(), abs_back.clone())
     } else if abs_back.id() == old_vid {
@@ -421,7 +477,7 @@ fn trim_line_edge(
             context: "vertex not found on adjacent edge",
         });
     };
-    if new_front.point().distance(new_back.point()) <= TOLERANCE {
+    if new_front.point().distance(new_back.point()) <= min_clear {
         return Err(FilletError::DegenerateEdge);
     }
     let mut edge = Edge::try_new(
@@ -2115,106 +2171,143 @@ fn chamfer_coaxial_revolution_group(
     Ok(())
 }
 
-/// General ruled chamfer surface builder for arbitrary curved edges.
-fn chamfer_general_ruled(
+/// General trimmed ruled chamfer builder for curved edges and edges adjacent to
+/// curved fillet faces.
+type ChamferGeneralResult = Result<(Face, Face, Face, Option<Face>, Option<Face>)>;
+
+// INVARIANT (WHY): Previously `chamfer_general_ruled` pushed a floating chamfer
+// patch without trimming `f1_idx`, `f2_idx`, or side faces, guaranteeing an
+// open/non-manifold shell on curved or post-fillet edges. Computing a ruled
+// chamfer surface on both carriers and running `cut_face_by_bezier` plus
+// `create_new_side` trims every incident face watertight. Guarded by
+// `stage3a_fillet_acid::chained_fillet_then_micro_chamfer`.
+fn chamfer_general_trimmed(
     shell: &mut Shell,
     f1_idx: usize,
     f2_idx: usize,
     edge: &Edge,
     spec: ChamferSpec,
 ) -> Result<()> {
-    let s1 = shell[f1_idx].oriented_surface();
-    let s2 = shell[f2_idx].oriented_surface();
-    let curve = edge.oriented_curve();
-    let (t0, t1) = curve.range_tuple();
-    let samples = 16;
+    let face0 = shell[f1_idx].clone();
+    let face1 = shell[f2_idx].clone();
+    let edge_id = edge.id();
+    let edge_face_map = build_edge_face_map(shell);
+    let (v_front, v_back) = edge.ends();
+    let side0_idx = find_side_face(shell, f1_idx, f2_idx, v_front.id(), &edge_face_map);
+    let side1_idx = find_side_face(shell, f1_idx, f2_idx, v_back.id(), &edge_face_map);
+    let side0 = side0_idx.map(|idx| shell[idx].clone());
+    let side1 = side1_idx.map(|idx| shell[idx].clone());
 
-    let mut row1: Vec<Point3> = Vec::with_capacity(samples + 1);
-    let mut row2: Vec<Point3> = Vec::with_capacity(samples + 1);
+    let attempt = |flip_side: bool| -> ChamferGeneralResult {
+        let surface0 = face0.oriented_surface();
+        let surface1 = face1.oriented_surface();
+        let curve = edge.oriented_curve();
+        let chamfer_surface = crate::geometry::chamfer_surface_for_spec(
+            &surface0, &surface1, &curve, 5, spec, true, flip_side,
+        )
+        .or_else(|| {
+            crate::geometry::chamfer_surface_for_spec(
+                &surface0, &surface1, &curve, 5, spec, false, flip_side,
+            )
+        })
+        .ok_or(FilletError::GeometryFailed {
+            context: "general chamfer surface computation",
+        })?;
 
-    for i in 0..=samples {
-        let t = t0 + (t1 - t0) * i as f64 / samples as f64;
-        let p = curve.evaluate(t);
-        let der = curve.der(t);
-        let der_len = der.magnitude();
-        if !(der_len.is_finite() && der_len > TOLERANCE) {
-            return Err(FilletError::DegenerateEdge);
+        if !crate::topology::surface_matches_carrier_normals(&chamfer_surface, &surface0, &surface1)
+        {
+            return Err(FilletError::GeometryFailed {
+                context: "general chamfer normal disagrees with carrier faces",
+            });
         }
-        let tangent = der / der_len;
-        let (u1, v1) =
-            s1.search_nearest_parameter(p, None, 50)
-                .ok_or(FilletError::GeometryFailed {
-                    context: "project edge point onto face 1",
-                })?;
-        let (u2, v2) =
-            s2.search_nearest_parameter(p, None, 50)
-                .ok_or(FilletError::GeometryFailed {
-                    context: "project edge point onto face 2",
-                })?;
-        let n1 = s1.normal(u1, v1).normalize();
-        let n2 = s2.normal(u2, v2).normalize();
-        let mut b1 = n1.cross(tangent).normalize();
-        if b1.dot(n2) > 0.0 {
-            b1 = -b1;
+
+        let (new_face0, chamfer_edge0) = {
+            let bezier = chamfer_surface.curve_v(0);
+            crate::topology::cut_face_by_bezier(&face0, bezier, edge_id).ok_or(
+                FilletError::GeometryFailed {
+                    context: "cut face0 for general chamfer",
+                },
+            )?
+        };
+        let (new_face1, chamfer_edge1) = {
+            let last_row = chamfer_surface.control_points().len() - 1;
+            let bezier = chamfer_surface.curve_v(last_row);
+            crate::topology::cut_face_by_bezier(&face1, bezier.inverse(), edge_id).ok_or(
+                FilletError::GeometryFailed {
+                    context: "cut face1 for general chamfer",
+                },
+            )?
+        };
+
+        let ((u0, u1), (v0_p, v1_p)) = chamfer_surface.range_tuple();
+        let ((v0, v1), (v2, v3)) = (chamfer_edge0.ends(), chamfer_edge1.ends());
+        let cap0 = crate::topology::create_pcurve_edge(
+            (v0, (u0, v0_p)),
+            (v3, (u1, v0_p)),
+            &chamfer_surface,
+        )
+        .ok_or(FilletError::GeometryFailed {
+            context: "create general chamfer cap edge0",
+        })?;
+        let cap1 = crate::topology::create_pcurve_edge(
+            (v2, (u1, v1_p)),
+            (v1, (u0, v1_p)),
+            &chamfer_surface,
+        )
+        .ok_or(FilletError::GeometryFailed {
+            context: "create general chamfer cap edge1",
+        })?;
+        let chamfer_face = Face::new_unchecked(
+            vec![[chamfer_edge0.inverse(), cap0, chamfer_edge1.inverse(), cap1].into()],
+            chamfer_surface,
+        );
+
+        let (front_edge0, back_edge0) = crate::topology::find_adjacent_edge(
+            &new_face0,
+            chamfer_face.absolute_boundaries()[0][0].id(),
+        )
+        .ok_or(FilletError::GeometryFailed {
+            context: "adjacent edge in chamfered face0",
+        })?;
+        let (front_edge1, back_edge1) = crate::topology::find_adjacent_edge(
+            &new_face1,
+            chamfer_face.absolute_boundaries()[0][2].id(),
+        )
+        .ok_or(FilletError::GeometryFailed {
+            context: "adjacent edge in chamfered face1",
+        })?;
+
+        let new_side0 = side0.as_ref().and_then(|s0| {
+            let cap = &chamfer_face.absolute_boundaries()[0][1];
+            crate::topology::create_new_side(s0, cap, v_front.id(), &front_edge0, &back_edge1)
+        });
+        let new_side1 = side1.as_ref().and_then(|s1| {
+            let cap = &chamfer_face.absolute_boundaries()[0][3];
+            crate::topology::create_new_side(s1, cap, v_back.id(), &front_edge1, &back_edge0)
+        });
+        if side0_idx.is_some() && new_side0.is_none() {
+            return Err(FilletError::GeometryFailed {
+                context: "update side0 for general chamfer",
+            });
         }
-        let mut b2 = n2.cross(tangent).normalize();
-        if b2.dot(n1) > 0.0 {
-            b2 = -b2;
+        if side1_idx.is_some() && new_side1.is_none() {
+            return Err(FilletError::GeometryFailed {
+                context: "update side1 for general chamfer",
+            });
         }
-        let (d1, d2) = planar_chamfer_distances(tangent, n1, n2, spec)?;
-        let c1_guess = p + b1 * d1;
-        let (cu1, cv1) = s1
-            .search_nearest_parameter(c1_guess, Some((u1, v1)), 50)
-            .ok_or(FilletError::GeometryFailed {
-                context: "project C1 onto face 1",
-            })?;
-        let c2_guess = p + b2 * d2;
-        let (cu2, cv2) = s2
-            .search_nearest_parameter(c2_guess, Some((u2, v2)), 50)
-            .ok_or(FilletError::GeometryFailed {
-                context: "project C2 onto face 2",
-            })?;
-        row1.push(s1.subs(cu1, cv1));
-        row2.push(s2.subs(cu2, cv2));
+        Ok((new_face0, new_face1, chamfer_face, new_side0, new_side1))
+    };
+
+    let (new_face0, new_face1, chamfer_face, new_side0, new_side1) =
+        attempt(false).or_else(|_| attempt(true))?;
+    shell[f1_idx] = new_face0;
+    shell[f2_idx] = new_face1;
+    if let (Some(idx), Some(face)) = (side0_idx, new_side0) {
+        shell[idx] = face;
     }
-
-    let knot_u = KnotVector::bezier_knot(1);
-    let knot_v = KnotVector::uniform_knot(1, samples);
-    let ruled = NurbsSurface::from(BsplineSurface::new(
-        (knot_u, knot_v),
-        vec![row1.clone(), row2.clone()],
-    ));
-    let c1_curve = NurbsCurve::from(BsplineCurve::new(
-        KnotVector::uniform_knot(1, samples),
-        row1.clone(),
-    ));
-    let c2_curve = NurbsCurve::from(BsplineCurve::new(
-        KnotVector::uniform_knot(1, samples),
-        row2.clone(),
-    ));
-    let v1f = Vertex::new(row1[0]);
-    let v1b = Vertex::new(row1[samples]);
-    let v2f = Vertex::new(row2[0]);
-    let v2b = Vertex::new(row2[samples]);
-    let e1 = Edge::new(&v1f, &v1b, Curve::NurbsCurve(c1_curve));
-    let e2 = Edge::new(&v2f, &v2b, Curve::NurbsCurve(c2_curve));
-    let ef = Edge::new(
-        &v1f,
-        &v2f,
-        Curve::NurbsCurve(line_nurbs_curve(row1[0], row2[0])),
-    );
-    let eb = Edge::new(
-        &v1b,
-        &v2b,
-        Curve::NurbsCurve(line_nurbs_curve(row1[samples], row2[samples])),
-    );
-    let face = Face::try_new(
-        vec![Wire::from(vec![e1, eb, e2.inverse(), ef.inverse()])],
-        ruled,
-    )
-    .map_err(|_| FilletError::GeometryFailed {
-        context: "build general ruled chamfer face",
-    })?;
-    shell.push(face);
+    if let (Some(idx), Some(face)) = (side1_idx, new_side1) {
+        shell[idx] = face;
+    }
+    shell.push(chamfer_face);
     Ok(())
 }

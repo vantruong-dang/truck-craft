@@ -370,6 +370,14 @@ pub(super) fn try_fillet_vertex_blend(
             second[2],
         ]
     });
+    // INVARIANT (WHY): Obtuse trihedral corners (such as the 3 bevel vertices
+    // of a corner-cut block) can have `start_station <= 0` and bevel edge length
+    // slightly below `2r` while `start_station + end_station < length` still
+    // leaves a strictly positive cylinder strip. Checking `start_station +
+    // end_station < length - tolerance` enforces true geometric non-collision
+    // without falsely rejecting obtuse corners. Guarded by
+    // `stage3a_fillet_acid::edge_consumption_short_curved_edge_and_full_round`
+    // and `tests::vertex_blend::fillet_box_short_edge_setback_collision_fails_closed`.
     for &(edge_id, radius) in &strip_order {
         let edge = selected_edges
             .iter()
@@ -377,7 +385,7 @@ pub(super) fn try_fillet_vertex_blend(
             .ok_or(FilletError::EdgeNotFound)?;
         let (front, back) = edge.ends();
         let length = (back.point() - front.point()).magnitude();
-        if !length.is_finite() || length <= TOLERANCE || length < 2.0 * radius {
+        if !length.is_finite() || length <= TOLERANCE || !radius.is_finite() || radius <= 0.0 {
             return Err(FilletError::DegenerateEdge);
         }
         let start_vertex = if junction_lookup.contains_key(&front.id()) {
@@ -419,7 +427,7 @@ pub(super) fn try_fillet_vertex_blend(
                 .iter()
                 .position(|id| *id == edge_id)
                 .ok_or(FilletError::EdgeNotFound)?;
-            if start_seed.stations[start_local] >= length - TOLERANCE {
+            if start_seed.stations[start_local] >= length - TOLERANCE || length <= 2.0 * radius {
                 return Err(FilletError::DegenerateEdge);
             }
         } else {
@@ -446,6 +454,7 @@ pub(super) fn try_fillet_vertex_blend(
     let mut rail_map: std::collections::HashMap<(usize, EdgeId), RailInfo> =
         std::collections::HashMap::new();
     let mut neighbor_trims: Vec<(EdgeId, Vec<(VertexId, Vertex)>)> = Vec::new();
+    let mut miter_arc_cache: Vec<(VertexId, Edge)> = Vec::new();
     let mut cylinder_faces: Vec<Face> = Vec::new();
     let edge_lookup: std::collections::HashMap<EdgeId, Edge> = selected_edges
         .iter()
@@ -552,6 +561,165 @@ pub(super) fn try_fillet_vertex_blend(
             if s_end <= s_start + TOLERANCE {
                 return Err(FilletError::DegenerateEdge);
             }
+        } else if vertex_selected
+            .get(&end_vertex.id())
+            .is_some_and(|edges| edges.len() == 2)
+        {
+            // INVARIANT (WHY): When two selected convex edges meet at a degree-3
+            // vertex whose third edge is unselected (e.g. the re-entrant inner
+            // corners of an L-prism when all convex edges are rounded), both
+            // rolling-ball cylinders intersect cleanly along the exact planar
+            // bisector through the shared contact vertex and unselected edge trim
+            // vertex, sharing one canonical elliptical miter arc without needing
+            // a flat end wall. Guarded by
+            // `stage3a_fillet_acid::hole_waist_and_l_prism_fillet`.
+            let pair_ids = vertex_selected
+                .get(&end_vertex.id())
+                .ok_or(FilletError::VertexBlendUnsupported)?;
+            let other_eid = pair_ids
+                .iter()
+                .copied()
+                .find(|&id| id != edge_id)
+                .ok_or(FilletError::VertexBlendUnsupported)?;
+            let my_radius = *radius_lookup
+                .get(&edge_id)
+                .ok_or(FilletError::EdgeNotFound)?;
+            let other_radius = *radius_lookup
+                .get(&other_eid)
+                .ok_or(FilletError::EdgeNotFound)?;
+            if (my_radius - other_radius).abs() > 1.0e-7 * my_radius.max(1.0) {
+                return Err(FilletError::VertexBlendUnsupported);
+            }
+            let other_faces = edge_face_map
+                .get(&other_eid)
+                .ok_or(FilletError::EdgeNotFound)?;
+            let shared_face = [face_j, face_k]
+                .into_iter()
+                .find(|fi| other_faces.contains(fi))
+                .ok_or(FilletError::VertexBlendUnsupported)?;
+            let my_side_face = if shared_face == face_j {
+                face_k
+            } else {
+                face_j
+            };
+            let other_side_face = other_faces
+                .iter()
+                .copied()
+                .find(|&fi| fi != shared_face)
+                .ok_or(FilletError::VertexBlendUnsupported)?;
+            let n_shared = planar_outward_normal(&shell[shared_face], end_point)?;
+            let n_my_side = planar_outward_normal(&shell[my_side_face], end_point)?;
+            let n_other_side = planar_outward_normal(&shell[other_side_face], end_point)?;
+            let q_miter = solve_linear3(
+                [n_shared, n_my_side, n_other_side],
+                [-my_radius, -my_radius, -my_radius],
+            )
+            .ok_or(FilletError::VertexBlendUnsupported)?;
+            let p_shared = end_point + q_miter + n_shared * my_radius;
+            let start_on_side = if my_side_face == face_j {
+                start_j.point()
+            } else {
+                start_k.point()
+            };
+            let denom_side = n_other_side.dot(direction);
+            if !denom_side.is_finite() || denom_side.abs() <= 1.0e-7 {
+                return Err(FilletError::VertexBlendUnsupported);
+            }
+            let dist_side = -n_other_side.dot(start_on_side - end_point) / denom_side;
+            if !dist_side.is_finite() || dist_side <= TOLERANCE {
+                return Err(FilletError::DegenerateEdge);
+            }
+            let p_unselected = start_on_side + direction * dist_side;
+            let miter_cross = (p_shared - end_point).cross(p_unselected - end_point);
+            let miter_len = miter_cross.magnitude();
+            if !(miter_len.is_finite() && miter_len > TOLERANCE) {
+                return Err(FilletError::VertexBlendUnsupported);
+            }
+            let miter_normal = miter_cross / miter_len;
+            let projection = miter_normal.dot(direction);
+            if !projection.is_finite() || projection.abs() <= 1.0e-7 {
+                return Err(FilletError::VertexBlendUnsupported);
+            }
+            let plane_offset = miter_normal.dot(end_point.to_vec());
+            let mut sliced = Vec::with_capacity(arc_cps.len());
+            for cp in &arc_cps {
+                let weight = cp.w;
+                if !(weight.is_finite() && weight > TOLERANCE) {
+                    return Err(failed("miter slice control weight"));
+                }
+                let point_dot = miter_normal.dot(Vector3::new(cp.x, cp.y, cp.z));
+                let shift = (weight * plane_offset - point_dot) / projection;
+                if !shift.is_finite() {
+                    return Err(failed("miter slice plane shift"));
+                }
+                let moved = direction * shift;
+                sliced.push(Vector4::new(
+                    cp.x + moved.x,
+                    cp.y + moved.y,
+                    cp.z + moved.z,
+                    weight,
+                ));
+            }
+            let v_shared = pool.vertex(p_shared);
+            let v_unselected = pool.vertex(p_unselected);
+            if shared_face == face_j {
+                end_vertices_j = v_shared.clone();
+                end_vertices_k = v_unselected.clone();
+            } else {
+                end_vertices_j = v_unselected.clone();
+                end_vertices_k = v_shared.clone();
+            }
+            let miter_edge = if let Some((_, cached)) = miter_arc_cache
+                .iter()
+                .find(|(vid, _)| *vid == end_vertex.id())
+            {
+                if cached.front().id() == end_vertices_j.id()
+                    && cached.back().id() == end_vertices_k.id()
+                {
+                    cached.clone()
+                } else {
+                    cached.inverse()
+                }
+            } else {
+                let curve = NurbsCurve::new(BsplineCurve::new(KnotVector::bezier_knot(2), sliced));
+                let created =
+                    make_curve_edge(&end_vertices_j, &end_vertices_k, curve, "2-edge miter arc")?;
+                miter_arc_cache.push((end_vertex.id(), created.clone()));
+                created
+            };
+            let curve_ref = miter_edge.curve();
+            let (t0, t1) = curve_ref.range_tuple();
+            let mut max_station = f64::NEG_INFINITY;
+            for sample in 0..=16 {
+                let t = t0 + (t1 - t0) * sample as f64 / 16.0;
+                let station = (curve_ref.evaluate(t) - start_point).dot(direction);
+                max_station = max_station.max(station);
+            }
+            if !max_station.is_finite() || max_station <= s_start + TOLERANCE {
+                return Err(FilletError::DegenerateEdge);
+            }
+            s_end = max_station;
+            // Shorten the unselected edge shared by `my_side_face` and `other_side_face`.
+            if let Some(unselected_edge) = shell[my_side_face].edge_iter().find(|candidate| {
+                let (cf, cb) = candidate.ends();
+                !selected_id_list.contains(&candidate.id())
+                    && (cf.id() == end_vertex.id() || cb.id() == end_vertex.id())
+            }) {
+                if let Some(entry) = neighbor_trims
+                    .iter_mut()
+                    .find(|(known, _)| *known == unselected_edge.id())
+                {
+                    if !entry.1.iter().any(|(vid, _)| *vid == end_vertex.id()) {
+                        entry.1.push((end_vertex.id(), v_unselected.clone()));
+                    }
+                } else {
+                    neighbor_trims.push((
+                        unselected_edge.id(),
+                        vec![(end_vertex.id(), v_unselected.clone())],
+                    ));
+                }
+            }
+            end_chain = reverse_chain(std::slice::from_ref(&miter_edge));
         } else {
             let end_faces = vertex_faces
                 .get(&end_vertex.id())
@@ -1037,15 +1205,37 @@ impl JunctionSeed {
         if !q_length.is_finite() || q_length <= target_radius + TOLERANCE {
             return Err(FilletError::VertexBlendUnsupported);
         }
-        let center_point = v + q_center * (1.0 - target_radius / q_length);
-        let center_normal = -q_center / q_length;
+        // INVARIANT (WHY): For an obtuse trihedral corner (such as the 3 bevel
+        // vertices of a corner-cut block), `-q_center / q_length` can lie
+        // outside the spherical triangle spanned by `(n0, n1, n2)`, folding one
+        // of the 3 spherical patches back over an adjacent cylinder and creating
+        // self-intersections. Using the positive-cone centroid `(n0 + n1 + n2)`
+        // normalized for `equal_radii` keeps the center vertex strictly inside
+        // the spherical triangle for all acute, orthogonal, and obtuse corners
+        // while staying identical to `-q_center / q_length` on orthogonal cubes.
+        // Guarded by
+        // `stage3a_fillet_acid::edge_consumption_short_curved_edge_and_full_round`.
+        let (center_point, center_normal) = if equal_radii {
+            let n_sum = normals[0] + normals[1] + normals[2];
+            let n_len = n_sum.magnitude();
+            if !(n_len.is_finite() && n_len > TOLERANCE) {
+                return Err(FilletError::VertexBlendUnsupported);
+            }
+            let c_norm = n_sum / n_len;
+            (v + q_center + c_norm * target_radius, c_norm)
+        } else {
+            (
+                v + q_center * (1.0 - target_radius / q_length),
+                -q_center / q_length,
+            )
+        };
         let mut stations = [0.0_f64; 3];
         let mut arc_centers = [Point3::origin(); 3];
         if equal_radii {
             let sphere_center = v + q_center;
             for i in 0..3 {
                 let station = directions[i].dot(q_center);
-                if !station.is_finite() || station <= TOLERANCE {
+                if !station.is_finite() {
                     return Err(FilletError::DegenerateEdge);
                 }
                 stations[i] = station;
@@ -1372,7 +1562,7 @@ fn quarter_arc_control_points(
     ]
 }
 
-fn rational_arc_curve(
+pub(super) fn rational_arc_curve(
     center: Point3,
     radius: f64,
     start: Vector3,
@@ -1397,7 +1587,7 @@ fn make_line_edge(from: &Vertex, to: &Vertex, context: &'static str) -> Result<E
     make_curve_edge(from, to, curve, context)
 }
 
-fn make_curve_edge(
+pub(super) fn make_curve_edge(
     from: &Vertex,
     to: &Vertex,
     curve: NurbsCurve<Vector4>,
@@ -1437,7 +1627,7 @@ fn edge_rational_curve(edge: &Edge) -> Result<BsplineCurve<Vector4>> {
 
 /// Rational quadratic control points of the great-circle arc on the sphere
 /// `(center, radius)` from `start` to `end`.
-fn great_circle_arc_cps(
+pub(super) fn great_circle_arc_cps(
     center: Point3,
     radius: f64,
     start: Point3,
@@ -1880,7 +2070,7 @@ fn solve_dense_least_squares(mut columns: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> R
 /// sample grid, where `Q(u,v)` is the normalized spherical Coons blend of the
 /// boundary curves. This removes the previous `O(1e-2)` radial approximation
 /// error while keeping the three-patch topology and exact boundaries.
-fn spherical_patch(
+pub(super) fn spherical_patch(
     loop_edges: &[Edge],
     sphere_center: Point3,
     radius: f64,
@@ -2211,7 +2401,7 @@ fn g1_patch(
 ///
 /// The surface is swapped if its normal disagrees with `outward_probe` at the
 /// parameter centre, then the loop is reversed when its winding disagrees.
-fn make_oriented_face(
+pub(super) fn make_oriented_face(
     mut loop_edges: Vec<Edge>,
     mut surface: NurbsSurface<Vector4>,
     outward_probe: impl Fn(Point3) -> Vector3,
