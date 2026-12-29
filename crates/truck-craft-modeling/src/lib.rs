@@ -140,7 +140,7 @@ pub mod fill;
 pub use fill::fill_boundary_wire;
 /// General multi-section loft supporting wire-to-wire and corner-to-side transitions.
 pub mod loft;
-pub use loft::{LoftOptions, LoftSection, loft_sections};
+pub use loft::{LoftOptions, LoftSeamAlignment, LoftSection, loft_sections};
 /// Analytical swept-volume envelope construction for linear and planar-arc motions.
 pub mod swept;
 pub use swept::{sweep_solid_linear, sweep_solid_planar_arc};
