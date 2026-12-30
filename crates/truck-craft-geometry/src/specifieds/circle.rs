@@ -181,11 +181,32 @@ where
     UnitCircle<P>: ParametricCurve<Point = P>,
 {
     type Point = P;
+    // INVARIANT (WHY): A positive finite tolerance below `TOLERANCE` is clamped
+    // up to the floor instead of panicking, while `NaN`, `inf`, and non-positive
+    // tolerances are rejected fail-closed as an empty division (`try_*` returns
+    // `None`) instead of silently clamping an invalid tolerance into a coarse
+    // division. Guarded by `stage3a_hotfix_boolean_audit::circle_tolerance_floor_axis_matrix`.
+    fn try_parameter_division(&self, range: (f64, f64), tol: f64) -> Option<(Vec<f64>, Vec<P>)> {
+        clamp_positive_tolerance(tol, 0.8)?;
+        if !(range.0.is_finite() && range.1.is_finite() && range.1 > range.0) {
+            return None;
+        }
+        Some(self.parameter_division(range, tol))
+    }
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<P>) {
-        nonpositive_tolerance!(tol);
-        let tol = f64::min(tol, 0.8);
+        let Some(tol) = clamp_positive_tolerance(tol, 0.8) else {
+            return (Vec::new(), Vec::new());
+        };
+        if !(range.0.is_finite() && range.1.is_finite() && range.1 > range.0) {
+            return (Vec::new(), Vec::new());
+        }
         let delta = 2.0 * f64::acos(1.0 - tol);
-        let n = 1 + ((range.1 - range.0) / delta) as usize;
+        let span = range.1 - range.0;
+        let steps = span / delta;
+        if !(delta.is_finite() && delta > 0.0 && steps.is_finite() && steps >= 0.0) {
+            return (Vec::new(), Vec::new());
+        }
+        let n = 1usize.saturating_add(steps as usize);
         let params = (0..=n)
             .map(|i| {
                 let t = i as f64 / n as f64;
