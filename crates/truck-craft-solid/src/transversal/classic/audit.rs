@@ -178,6 +178,7 @@ struct WindingOperand {
     triangles: Box<[[usize; 3]]>,
     winding: WindingMesh,
     shift: isize,
+    available: bool,
 }
 
 impl WindingOperand {
@@ -185,6 +186,9 @@ impl WindingOperand {
     /// shell representing a complement. Returns `None` for non-finite or
     /// ambiguous winding values.
     fn inside_at(&self, point: Point3) -> Option<bool> {
+        if !self.available {
+            return None;
+        }
         let winding = self.winding.winding_number(point);
         if !winding.is_finite() {
             return None;
@@ -200,6 +204,9 @@ impl WindingOperand {
     /// regardless of shell orientation; `difference` subtracts this support
     /// even when the cutter shell is inverted.
     fn support_inside_at(&self, point: Point3) -> Option<bool> {
+        if !self.available {
+            return None;
+        }
         let winding = self.winding.winding_number(point);
         if !winding.is_finite() {
             return None;
@@ -216,24 +223,38 @@ fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
     tol: f64,
     weld_tol: f64,
-) -> (WindingAuditMesh, f64) {
+) -> Option<(WindingAuditMesh, f64)> {
+    const MAX_WINDING_TRIANGLES: usize = 131_072;
     let triangulated = solid.triangulation_with_options(TessellationOptions {
         tolerance: tol,
         repair_collapsed_poles: false,
         ..Default::default()
     });
+    let triangle_count = triangulated
+        .boundaries()
+        .iter()
+        .flat_map(|shell| shell.face_iter())
+        .filter_map(|face| face.surface())
+        .map(|mesh| mesh.faces().triangle_iter().count())
+        .try_fold(0usize, |sum, count| {
+            sum.checked_add(count)
+                .filter(|total| *total <= MAX_WINDING_TRIANGLES)
+        })?;
+    if triangle_count == 0 {
+        return None;
+    }
     let signed_volume = signed_volume_from_triangulated(&triangulated);
     let (vertices, triangles, winding, _) =
         build_winding_mesh_from_triangulated(&triangulated, false, weld_tol, 0.0, 0.0);
     // Compact audit triangle buffers in place via `Vec::into_boxed_slice`.
-    (
+    Some((
         (
             vertices.into_boxed_slice(),
             triangles.into_boxed_slice(),
             winding,
         ),
         signed_volume,
-    )
+    ))
 }
 
 fn prepare_winding_operand<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -242,20 +263,32 @@ fn prepare_winding_operand<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     weld_tol: f64,
 ) -> WindingOperand {
     let bounds = solid_geometric_bounds(solid);
-    let ((vertices, triangles, winding), signed_volume) = build_winding_mesh(solid, tol, weld_tol);
-    let shift = isize::from(signed_volume < 0.0);
-    WindingOperand {
-        bounds,
-        vertices,
-        triangles,
-        winding,
-        shift,
+    match build_winding_mesh(solid, tol, weld_tol) {
+        Some(((vertices, triangles, winding), signed_volume)) => WindingOperand {
+            bounds,
+            vertices,
+            triangles,
+            winding,
+            shift: isize::from(signed_volume < 0.0),
+            available: true,
+        },
+        None => WindingOperand {
+            bounds,
+            vertices: Box::new([]),
+            triangles: Box::new([]),
+            winding: WindingMesh::new(&[], &[]),
+            shift: 0,
+            available: false,
+        },
     }
 }
 
 /// Probes whether `solid0` and `solid1` share at least one strictly interior
 /// point using the prebuilt winding meshes reused by the audit.
 fn operands_share_interior_prepared(op0: &WindingOperand, op1: &WindingOperand) -> bool {
+    if !op0.available || !op1.available {
+        return false;
+    }
     if bounds_disjoint(&op0.bounds, &op1.bounds) {
         return false;
     }
@@ -398,6 +431,9 @@ fn set_membership_audit(
     op0: &WindingOperand,
     op1: &WindingOperand,
 ) -> std::result::Result<(), ShapeOpsError> {
+    if !op0.available || !op1.available {
+        return Ok(());
+    }
     let probes = collect_face_probes(triangulated, flipped);
     if probes.is_empty() {
         return Ok(());
