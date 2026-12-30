@@ -326,11 +326,103 @@ fn free_periodic_seam_angles(hole_spans: &[(f64, f64, f64)], period: f64) -> Opt
     Some((p_a, p_b))
 }
 
-/// Splits a ring edge cycle at the given periodic coordinates, recording every
-/// split in `edge_splits` so adjacent faces sharing those edges stay watertight.
+/// Inserts split vertices along a ring edge cycle, projecting every split
+/// vertex onto both incident carrier surfaces (`surface` and the adjacent face
+/// sharing that edge) so curved intersections on large radii (`R = 500`) keep
+/// exact geometric consistency (`<= TOLERANCE`).
+fn project_split_point_on_surfaces<S: ShapeOpsSurface>(
+    surface0: &S,
+    surface1: Option<&S>,
+    raw_pt: Point3,
+) -> Point3 {
+    // INVARIANT (WHY): Splitting a curved periodic ring edge (such as a Ø1000
+    // sphere latitude circle in `acid-6` / multi-component Booleans) at an
+    // interior chord parameter `t` can deviate `2e-5..5e-5` from the exact
+    // analytic carriers; projecting onto only one carrier moves the vertex off
+    // the adjacent planar/curved cap. Project onto the intersection of both
+    // incident surfaces (alternating Newton onto `surface0` and `surface1`) so
+    // both `Edge::is_geometric_consistent` and `Face::is_geometric_consistent`
+    // hold to `< 1e-12`. Guarded by
+    // `stage3a_boolean_deep_cuts::multi_component_sphere_cut_preserves_all_solids`.
+    const SPLIT_PROJ_EPS: f64 = 1.0e-12;
+    let project_one = |s: &S, p: Point3| -> Option<(Point3, Vector3)> {
+        let (u, v) = s.search_nearest_parameter(p, None, 100)?;
+        Some((s.evaluate(u, v), s.normal(u, v)))
+    };
+    let mut pt = raw_pt;
+    match surface1 {
+        Some(s1) => {
+            for _ in 0..8 {
+                let Some((q0, n0_raw)) = project_one(surface0, pt) else {
+                    break;
+                };
+                let Some((q1, n1_raw)) = project_one(s1, pt) else {
+                    break;
+                };
+                if q0.distance(pt) <= SPLIT_PROJ_EPS && q1.distance(pt) <= SPLIT_PROJ_EPS {
+                    break;
+                }
+                let l0 = n0_raw.magnitude();
+                let l1 = n1_raw.magnitude();
+                if l0 <= 1.0e-12 || l1 <= 1.0e-12 {
+                    break;
+                }
+                let n0 = n0_raw / l0;
+                let n1 = n1_raw / l1;
+                let c = n0.dot(n1);
+                let det = 1.0 - c * c;
+                if det <= 1.0e-8 {
+                    pt = q0.midpoint(q1);
+                    break;
+                }
+                let r0 = (q0 - pt).dot(n0);
+                let r1 = (q1 - pt).dot(n1);
+                let alpha = (r0 - c * r1) / det;
+                let beta = (r1 - c * r0) / det;
+                let step = n0 * alpha + n1 * beta;
+                if !step.x.is_finite() || !step.y.is_finite() || !step.z.is_finite() {
+                    break;
+                }
+                pt += step;
+            }
+        }
+        None => {
+            if let Some((q0, _)) = project_one(surface0, pt) {
+                pt = q0;
+            }
+        }
+    }
+    if pt.distance(raw_pt) <= TOLERANCE * 200.0 {
+        pt
+    } else {
+        raw_pt
+    }
+}
+
+fn split_curve_at_surface_point<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    curve: &mut C,
+    t: f64,
+    from_pt: Point3,
+    back_pt: Point3,
+    surface: &S,
+    other_surface: Option<&S>,
+) -> (C, Vertex<Point3>) {
+    let mut tail = curve.cut(t);
+    let raw_pt = curve.back();
+    let exact_pt = project_split_point_on_surfaces(surface, other_surface, raw_pt);
+    if exact_pt.distance(raw_pt) > 1.0e-12 {
+        curve.snap_endpoints(from_pt, exact_pt);
+        tail.snap_endpoints(exact_pt, back_pt);
+    }
+    (tail, Vertex::new(exact_pt))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn insert_ring_split_vertices<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     edges: &[Edge<Point3, C>],
+    face_id: FaceId<S>,
     surface: &S,
+    edge_surfaces: &HashMap<EdgeId<C>, Vec<(FaceId<S>, S)>>,
     periodic_u: bool,
     period: f64,
     target_angles: &[f64],
@@ -384,8 +476,17 @@ fn insert_ring_split_vertices<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             if t <= rt0 || t >= rt1 {
                 continue;
             }
-            let tail = rest.cut(t);
-            let v = Vertex::new(rest.back());
+            let other_surface = edge_surfaces
+                .get(&edge.id())
+                .and_then(|list| list.iter().find(|(fid, _)| *fid != face_id).map(|(_, s)| s));
+            let (tail, v) = split_curve_at_surface_point(
+                &mut rest,
+                t,
+                from.point(),
+                edge.absolute_back().point(),
+                surface,
+                other_surface,
+            );
             let piece = Edge::try_new(&from, &v, rest).ok()?;
             pieces.push(piece);
             from = v;
@@ -411,6 +512,7 @@ fn split_periodic_tube_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     face: &Face<Point3, C, S>,
     wires: &[Wire<Point3, C>],
     surface: &S,
+    edge_surfaces: &HashMap<EdgeId<C>, Vec<(FaceId<S>, S)>>,
     tol: f64,
     edge_splits: &mut HashMap<EdgeId<C>, Vec<Edge<Point3, C>>>,
 ) -> Option<Vec<Face<Point3, C, S>>> {
@@ -504,6 +606,7 @@ fn split_periodic_tube_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             hole_wires[0],
             &hole_spans,
             surface,
+            edge_surfaces,
             periodic_u,
             period,
             edge_splits,
@@ -654,7 +757,9 @@ fn split_periodic_tube_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 let mut local_splits: HashMap<EdgeId<C>, Vec<Edge<Point3, C>>> = HashMap::default();
                 let ring0 = insert_ring_split_vertices(
                     &loops[0],
+                    face.id(),
                     surface,
+                    edge_surfaces,
                     periodic_u,
                     period,
                     &[p_a, p_b],
@@ -662,7 +767,9 @@ fn split_periodic_tube_face<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 )?;
                 let ring1 = insert_ring_split_vertices(
                     &loops[1],
+                    face.id(),
                     surface,
+                    edge_surfaces,
                     periodic_u,
                     period,
                     &[p_a, p_b],
@@ -793,6 +900,7 @@ fn split_punctured_tube_into_two_disks<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     hole_wire: &Wire<Point3, C>,
     hole_spans: &[(f64, f64, f64)],
     surface: &S,
+    edge_surfaces: &HashMap<EdgeId<C>, Vec<(FaceId<S>, S)>>,
     periodic_u: bool,
     period: f64,
     edge_splits: &mut HashMap<EdgeId<C>, Vec<Edge<Point3, C>>>,
@@ -812,9 +920,14 @@ fn split_punctured_tube_into_two_disks<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         let mut curve = edge.curve();
         let (t0, t1) = curve.range_tuple();
         let mid_t = 0.5 * (t0 + t1);
-        let mid_pt = curve.subs(mid_t);
-        let tail = curve.cut(mid_t);
-        let mid_v = Vertex::new(mid_pt);
+        let (tail, mid_v) = split_curve_at_surface_point(
+            &mut curve,
+            mid_t,
+            edge.absolute_front().point(),
+            edge.absolute_back().point(),
+            surface,
+            None,
+        );
         let e0 = Edge::try_new(edge.absolute_front(), &mid_v, curve).ok()?;
         let e1 = Edge::try_new(&mid_v, edge.absolute_back(), tail).ok()?;
         let pieces = vec![e0, e1];
@@ -859,7 +972,9 @@ fn split_punctured_tube_into_two_disks<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let mut local_splits: HashMap<EdgeId<C>, Vec<Edge<Point3, C>>> = HashMap::default();
     let ring0 = insert_ring_split_vertices(
         &rings[0],
+        face.id(),
         surface,
+        edge_surfaces,
         periodic_u,
         period,
         &[p_opp, p_h0],
@@ -867,7 +982,9 @@ fn split_punctured_tube_into_two_disks<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     )?;
     let ring1 = insert_ring_split_vertices(
         &rings[1],
+        face.id(),
         surface,
+        edge_surfaces,
         periodic_u,
         period,
         &[p_opp, p_h1],
@@ -1424,8 +1541,14 @@ fn split_curved_disk_region<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             let mut curve = edge.curve();
             let (t0, t1) = curve.range_tuple();
             let mid_t = 0.5 * (t0 + t1);
-            let tail = curve.cut(mid_t);
-            let mid_v = Vertex::new(curve.back());
+            let (tail, mid_v) = split_curve_at_surface_point(
+                &mut curve,
+                mid_t,
+                edge.absolute_front().point(),
+                edge.absolute_back().point(),
+                surface,
+                None,
+            );
             let e0 = Edge::try_new(edge.absolute_front(), &mid_v, curve).ok()?;
             let e1 = Edge::try_new(&mid_v, edge.absolute_back(), tail).ok()?;
             let pieces = vec![e0, e1];
@@ -1551,8 +1674,14 @@ fn split_curved_disk_region<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 if t <= rt0 || t >= rt1 {
                     continue;
                 }
-                let tail = rest.cut(t);
-                let v = Vertex::new(rest.back());
+                let (tail, v) = split_curve_at_surface_point(
+                    &mut rest,
+                    t,
+                    from.point(),
+                    edge.absolute_back().point(),
+                    surface,
+                    None,
+                );
                 let head = std::mem::replace(&mut rest, tail);
                 let Ok(piece) = Edge::try_new(&from, &v, head) else {
                     split_ok = false;
@@ -1880,6 +2009,17 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         return Ok(shell);
     }
     let mut out = Shell::with_capacity(shell.len());
+    let mut edge_surfaces: HashMap<EdgeId<C>, Vec<(FaceId<S>, S)>> = HashMap::default();
+    for face in shell.face_iter() {
+        let fid = face.id();
+        let surf = face.surface();
+        for edge in face.edge_iter() {
+            let entry = edge_surfaces.entry(edge.id()).or_default();
+            if !entry.iter().any(|(known, _)| *known == fid) {
+                entry.push((fid, surf.clone()));
+            }
+        }
+    }
     let mut edge_splits: HashMap<EdgeId<C>, Vec<Edge<Point3, C>>> = HashMap::default();
     let apply_splits_to_wires = |wires: Vec<Wire<Point3, C>>,
                                  splits: &HashMap<EdgeId<C>, Vec<Edge<Point3, C>>>|
@@ -1951,8 +2091,15 @@ pub(super) fn split_faces_with_holes<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         });
         let Some(plane) = plane else {
             let surface = face.surface();
-            match split_periodic_tube_face(&face, &wires, &surface, tol, &mut edge_splits)
-                .or_else(|| split_curved_disk_with_holes(&face, &wires, &surface, &mut edge_splits))
+            match split_periodic_tube_face(
+                &face,
+                &wires,
+                &surface,
+                &edge_surfaces,
+                tol,
+                &mut edge_splits,
+            )
+            .or_else(|| split_curved_disk_with_holes(&face, &wires, &surface, &mut edge_splits))
             {
                 Some(faces) => out.extend(faces),
                 None => out.push(face),

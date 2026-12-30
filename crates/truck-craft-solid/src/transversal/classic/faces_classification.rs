@@ -14,6 +14,7 @@ use truck_craft_topology::*;
 pub(super) struct FacesClassification<P, C, S> {
     shell: Shell<P, C, S>,
     status: HashMap<FaceId<S>, ShapesOpStatus>,
+    rebuilt_from: HashMap<FaceId<S>, FaceId<S>>,
 }
 
 impl<P, C, S> Default for FacesClassification<P, C, S> {
@@ -21,6 +22,7 @@ impl<P, C, S> Default for FacesClassification<P, C, S> {
         Self {
             shell: Default::default(),
             status: HashMap::default(),
+            rebuilt_from: HashMap::default(),
         }
     }
 }
@@ -31,6 +33,18 @@ impl<P, C, S> FacesClassification<P, C, S> {
         self.shell.push(face);
     }
 
+    pub(super) fn push_rebuilt(
+        &mut self,
+        face: Face<P, C, S>,
+        original_id: FaceId<S>,
+        status: ShapesOpStatus,
+    ) {
+        if face.id() != original_id {
+            self.rebuilt_from.insert(face.id(), original_id);
+        }
+        self.push(face, status);
+    }
+
     pub(super) fn take<T>(&mut self, chosen: &HashMap<FaceId<S>, T>) -> Vec<(Face<P, C, S>, T)>
     where
         T: Copy,
@@ -38,7 +52,12 @@ impl<P, C, S> FacesClassification<P, C, S> {
         let mut taken = Vec::new();
         let mut kept = Shell::new();
         for face in self.shell.iter() {
-            match chosen.get(&face.id()) {
+            let mark = chosen.get(&face.id()).or_else(|| {
+                self.rebuilt_from
+                    .get(&face.id())
+                    .and_then(|original| chosen.get(original))
+            });
+            match mark {
                 Some(mark) => {
                     self.status.remove(&face.id());
                     taken.push((face.clone(), *mark));

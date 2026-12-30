@@ -29,7 +29,7 @@ mod intersection_curve;
 mod loops_store;
 mod planar_faces;
 
-pub(super) use divide_face::extend_trimmed_analytic_bounds;
+pub(super) use divide_face::{extend_trimmed_analytic_bounds, faces_geometric_bounds};
 
 use super::integrate::{ShapeOpsCurve, ShapeOpsError, ShapeOpsSurface};
 use rustc_hash::FxHashMap as HashMap;
@@ -263,6 +263,161 @@ fn batch_probe_clouds<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     probes
 }
 
+/// Squared Euclidean distance from `p` to the closed triangle `(a, b, c)`.
+fn point_triangle_distance2(p: Point3, a: Point3, b: Point3, c: Point3) -> f64 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.magnitude2();
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.magnitude2();
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (p - (a + ab * v)).magnitude2();
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.magnitude2();
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (p - (a + ac * w)).magnitude2();
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (p - (b + (c - b) * w)).magnitude2();
+    }
+    let denom = va + vb + vc;
+    if denom.abs() <= 1.0e-30 {
+        return ap.magnitude2().min(bp.magnitude2()).min(cp.magnitude2());
+    }
+    let v = vb / denom;
+    let w = vc / denom;
+    (p - (a + ab * v + ac * w)).magnitude2()
+}
+
+/// Exact curved-surface inside/outside classifier for probes within the
+/// tessellation chord sagitta of a curved face on `other_shell`.
+// INVARIANT (WHY): Coarse classification tessellation (`poly_tol ~ 2e-4 *
+// extent`) inscribes curved faces by up to `poly_tol`, which can invert the
+// polygon winding-number verdict on micro-sliver faces (such as the `2e-5`
+// quadruple-bore corner triangle in `acid-4`) that lie strictly inside a curved
+// cylinder, sphere, cone, torus, or NURBS face within `poly_tol`. Projecting
+// the probe onto the closest trimmed face of `other_shell` and testing
+// `(point - q) . outward_normal` when the closest face is curved restores exact
+// B-rep side classification across all SE(3) frames and scales. Guarded by
+// `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+fn classify_near_curved_surface<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    face: &Face<Point3, C, S>,
+    point: Point3,
+    other_shell: &Shell<Point3, C, S>,
+    other_face_bounds: &HashMap<FaceId<S>, BoundingBox<Point3>>,
+    other_meshes: Option<&HashMap<FaceId<S>, PolygonMesh>>,
+    poly_tol: f64,
+) -> Option<bool> {
+    const CURVED_PROXIMITY_FACTOR: f64 = 2.0;
+    const CURVED_TRIM_MARGIN_FACTOR: f64 = 3.0;
+    const CURVED_NORMAL_ALIGNMENT_MIN: f64 = 0.5;
+    const CURVED_SURFACE_DIST_FLOOR: f64 = TOLERANCE * 1.0e-2;
+    const CURVED_TIE_TOLERANCE: f64 = TOLERANCE * 10.0;
+    const NORMAL_LENGTH_FLOOR: f64 = 1.0e-12;
+    let other_meshes = other_meshes?;
+    let near_tol = (poly_tol * CURVED_PROXIMITY_FACTOR).max(TOLERANCE * 10.0);
+    let face_bb: BoundingBox<Point3> = face.vertex_iter().map(|v| v.point()).collect();
+    if face_bb.is_empty() || face_bb.diameter() > near_tol * 2.0 {
+        return None;
+    }
+    let trim_tol = (poly_tol * CURVED_TRIM_MARGIN_FACTOR).max(TOLERANCE * 20.0);
+    let trim_tol2 = trim_tol * trim_tol;
+    let mut best: Option<(f64, bool, bool)> = None;
+    let mut ambiguous = false;
+    for other_face in other_shell.face_iter() {
+        let Some(mesh) = other_meshes.get(&other_face.id()) else {
+            continue;
+        };
+        if let Some(bb) = other_face_bounds.get(&other_face.id()) {
+            let (min, max) = (bb.min(), bb.max());
+            if point.x < min.x - near_tol
+                || point.x > max.x + near_tol
+                || point.y < min.y - near_tol
+                || point.y > max.y + near_tol
+                || point.z < min.z - near_tol
+                || point.z > max.z + near_tol
+            {
+                continue;
+            }
+        }
+        let surface = other_face.surface();
+        let is_curved = !matches!(
+            surface.try_into_analytic_surface_kind(),
+            Some(AnalyticSurfaceKind::Plane(_))
+        );
+        let Some((u, v)) = surface.search_nearest_parameter(point, None, 100) else {
+            continue;
+        };
+        let q = surface.evaluate(u, v);
+        let dist = point.distance(q);
+        if !dist.is_finite() || dist > near_tol || dist <= CURVED_SURFACE_DIST_FLOOR {
+            continue;
+        }
+        let positions = mesh.positions();
+        let on_trimmed_face = mesh.faces().triangle_iter().any(|tri| {
+            let [a, b, c] = tri.map(|vertex| positions[vertex.pos]);
+            point_triangle_distance2(q, a, b, c) <= trim_tol2
+        });
+        if !on_trimmed_face {
+            continue;
+        }
+        let raw_normal = surface.normal(u, v);
+        let normal_len = raw_normal.magnitude();
+        if !normal_len.is_finite() || normal_len <= NORMAL_LENGTH_FLOOR {
+            continue;
+        }
+        let outward = if other_face.orientation() {
+            raw_normal / normal_len
+        } else {
+            -(raw_normal / normal_len)
+        };
+        let signed = (point - q).dot(outward);
+        if signed.abs() < dist * CURVED_NORMAL_ALIGNMENT_MIN {
+            continue;
+        }
+        let inside = signed < 0.0;
+        match best {
+            Some((known_dist, _, known_inside)) => {
+                if dist + CURVED_TIE_TOLERANCE < known_dist {
+                    best = Some((dist, is_curved, inside));
+                    ambiguous = false;
+                } else if (dist - known_dist).abs() <= CURVED_TIE_TOLERANCE
+                    && inside != known_inside
+                {
+                    ambiguous = true;
+                }
+            }
+            None => {
+                best = Some((dist, is_curved, inside));
+            }
+        }
+    }
+    if ambiguous {
+        return None;
+    }
+    best.and_then(|(_, is_curved, inside)| is_curved.then_some(inside))
+}
+
 /// Majority vote of generalized winding numbers at interior probe points,
 /// with a small normal-offset pair probe for coincident faces.
 fn classify_probe_cloud(
@@ -338,13 +493,7 @@ fn shell_classification_tolerance<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell: &Shell<Point3, C, S>,
     tol: f64,
 ) -> f64 {
-    let mut bounds = BoundingBox::<Point3>::new();
-    for vertex in shell.vertex_iter() {
-        bounds.push(vertex.point());
-    }
-    for face in shell.face_iter() {
-        extend_trimmed_analytic_bounds(face, &mut bounds);
-    }
+    let mut bounds = faces_geometric_bounds(shell.face_iter());
     if bounds.is_empty() {
         for face in shell.face_iter() {
             face.with_surface(|surface| {
@@ -473,16 +622,14 @@ fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .as_ref()
             .and_then(shell_mesh_bounds)
             .or_else(|| {
-                let bb: BoundingBox<Point3> =
-                    shell0.vertex_iter().map(|vertex| vertex.point()).collect();
+                let bb = faces_geometric_bounds(shell0.face_iter());
                 (!bb.is_empty()).then_some(bb)
             });
         let bounds1 = poly_shell1
             .as_ref()
             .and_then(shell_mesh_bounds)
             .or_else(|| {
-                let bb: BoundingBox<Point3> =
-                    shell1.vertex_iter().map(|vertex| vertex.point()).collect();
+                let bb = faces_geometric_bounds(shell1.face_iter());
                 (!bb.is_empty()).then_some(bb)
             });
         let face_bounds0 = match poly_shell0.as_ref() {
@@ -677,41 +824,49 @@ fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             let pt = probes
                 .first()
                 .map_or_else(|| probe(&face), |(point, _)| *point);
-            let inside = winding1
-                .as_ref()
-                .and_then(|winding| {
+            let inside = classify_near_curved_surface(
+                &face,
+                pt,
+                shell1,
+                &face_bounds1,
+                meshes1.as_ref(),
+                poly_tol1,
+            )
+            .or_else(|| {
+                winding1.as_ref().and_then(|winding| {
                     classify_probe_cloud(winding, shift1, &probes, classifier_extent)
                 })
-                .unwrap_or_else(|| {
-                    let rays = if flat { 5 } else { 1 };
-                    let mut inside = 0;
-                    for k in 0..rays {
-                        let dir = hash::take_one_unit(
-                            pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
-                        );
-                        let count = poly_shell1
-                            .as_ref()
-                            .and_then(|poly1| {
-                                poly1.iter().try_fold(0, |count, face| {
-                                    let poly = face.surface()?;
-                                    let crossed = poly.signed_crossing_faces(pt, dir);
-                                    Some(
-                                        count
-                                            + if face.orientation() {
-                                                crossed
-                                            } else {
-                                                -crossed
-                                            },
-                                    )
-                                })
+            })
+            .unwrap_or_else(|| {
+                let rays = if flat { 5 } else { 1 };
+                let mut inside = 0;
+                for k in 0..rays {
+                    let dir = hash::take_one_unit(
+                        pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
+                    );
+                    let count = poly_shell1
+                        .as_ref()
+                        .and_then(|poly1| {
+                            poly1.iter().try_fold(0, |count, face| {
+                                let poly = face.surface()?;
+                                let crossed = poly.signed_crossing_faces(pt, dir);
+                                Some(
+                                    count
+                                        + if face.orientation() {
+                                            crossed
+                                        } else {
+                                            -crossed
+                                        },
+                                )
                             })
-                            .unwrap_or(0);
-                        if count + shift1 >= 1 {
-                            inside += 1;
-                        }
+                        })
+                        .unwrap_or(0);
+                    if count + shift1 >= 1 {
+                        inside += 1;
                     }
-                    inside * 2 > rays
-                });
+                }
+                inside * 2 > rays
+            });
             if inside {
                 and0.push(face);
             } else {
@@ -743,41 +898,49 @@ fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             let pt = probes
                 .first()
                 .map_or_else(|| probe(&face), |(point, _)| *point);
-            let inside = winding0
-                .as_ref()
-                .and_then(|winding| {
+            let inside = classify_near_curved_surface(
+                &face,
+                pt,
+                shell0,
+                &face_bounds0,
+                meshes0.as_ref(),
+                poly_tol0,
+            )
+            .or_else(|| {
+                winding0.as_ref().and_then(|winding| {
                     classify_probe_cloud(winding, shift0, &probes, classifier_extent)
                 })
-                .unwrap_or_else(|| {
-                    let rays = if flat { 5 } else { 1 };
-                    let mut inside = 0;
-                    for k in 0..rays {
-                        let dir = hash::take_one_unit(
-                            pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
-                        );
-                        let count = poly_shell0
-                            .as_ref()
-                            .and_then(|poly0| {
-                                poly0.iter().try_fold(0, |count, face| {
-                                    let poly = face.surface()?;
-                                    let crossed = poly.signed_crossing_faces(pt, dir);
-                                    Some(
-                                        count
-                                            + if face.orientation() {
-                                                crossed
-                                            } else {
-                                                -crossed
-                                            },
-                                    )
-                                })
+            })
+            .unwrap_or_else(|| {
+                let rays = if flat { 5 } else { 1 };
+                let mut inside = 0;
+                for k in 0..rays {
+                    let dir = hash::take_one_unit(
+                        pt + Vector3::new(k as f64 * 0.37, k as f64 * 0.11, k as f64 * 0.23),
+                    );
+                    let count = poly_shell0
+                        .as_ref()
+                        .and_then(|poly0| {
+                            poly0.iter().try_fold(0, |count, face| {
+                                let poly = face.surface()?;
+                                let crossed = poly.signed_crossing_faces(pt, dir);
+                                Some(
+                                    count
+                                        + if face.orientation() {
+                                            crossed
+                                        } else {
+                                            -crossed
+                                        },
+                                )
                             })
-                            .unwrap_or(0);
-                        if count + shift0 >= 1 {
-                            inside += 1;
-                        }
+                        })
+                        .unwrap_or(0);
+                    if count + shift0 >= 1 {
+                        inside += 1;
                     }
-                    inside * 2 > rays
-                });
+                }
+                inside * 2 > rays
+            });
             if inside {
                 and1.push(face);
             } else {
@@ -807,13 +970,16 @@ fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         shell.append(&mut or0);
         shell
     };
-    let needs_sew = flat
-        || has_curved_overlap
-        || has_singular
-        || loops_need_sew
-        || shell.shell_condition() != ShellCondition::Closed;
+    let already_closed = shell.shell_condition() == ShellCondition::Closed;
+    let needs_sew = flat || has_curved_overlap || has_singular || loops_need_sew || !already_closed;
+    // INVARIANT (WHY): When a shell is already topologically `Closed` (e.g. a
+    // multi-ring radial-hole drum whose singular meridian vertices were split
+    // in a previous step), `coplanar::sew` can return `None` if re-welding
+    // collapses a split vertex pair back into a non-simple wire. Never discard
+    // an already-closed shell when sewing returns `None`. Guarded by
+    // `stage3a_boolean_deep_cuts::radial_hole_drum_then_secondary_cut`.
     match needs_sew {
-        true => coplanar::sew(&shell, layers.local_tol),
+        true => coplanar::sew(&shell, layers.local_tol).or_else(|| already_closed.then_some(shell)),
         false => Some(shell),
     }
 }
@@ -1212,43 +1378,63 @@ fn and_inner<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let boundaries0 = solid0.boundaries();
     let boundaries1 = solid1.boundaries();
     if boundaries0.len() > 1 || boundaries1.len() > 1 {
-        let operand1_is_complement = solid1
-            .boundaries()
-            .iter()
-            .map(|shell| {
-                shell
-                    .triangulation_with_options(TessellationOptions {
-                        tolerance: tol,
-                        repair_collapsed_poles: false,
-                        ..Default::default()
-                    })
-                    .to_polygon()
-                    .volume()
-            })
-            .sum::<f64>()
-            < 0.0;
+        const BOUNDS_MARGIN_FACTOR: f64 = 1.0e-6;
+        // INVARIANT (WHY): Multi-component Boolean intersection and difference
+        // must compute surface-aware bounds via `faces_geometric_bounds` (so
+        // vertex-less or trimmed closed analytic shells are never dropped),
+        // apply complement shells sequentially rather than duplicating `shell0`
+        // once per tool component, and preserve surviving components when a cut
+        // completely consumes one disconnected piece. Guarded by
+        // `stage3a_boolean_deep_cuts::multi_component_sphere_cut_preserves_all_solids`.
+        let operand1_is_complement = solid_signed_volume(solid1, tol) < 0.0;
         let mut combined = Vec::new();
         for shell0 in boundaries0.iter() {
-            let bounds0: BoundingBox<Point3> =
-                shell0.vertex_iter().map(|vertex| vertex.point()).collect();
-            let mut touched = false;
-            for shell1 in boundaries1.iter() {
-                let bounds1: BoundingBox<Point3> =
-                    shell1.vertex_iter().map(|vertex| vertex.point()).collect();
-                let margin = (bounds0.diameter() + bounds1.diameter()) * 1.0e-6 + tol;
-                if bounds_disjoint(&bounds0, &bounds1, margin) {
-                    continue;
+            if operand1_is_complement {
+                let mut current = vec![shell0.clone()];
+                for shell1 in boundaries1.iter() {
+                    let bounds1 = faces_geometric_bounds(shell1.face_iter());
+                    let mut next = Vec::new();
+                    for piece in current {
+                        let bounds0 = faces_geometric_bounds(piece.face_iter());
+                        let margin =
+                            (bounds0.diameter() + bounds1.diameter()) * BOUNDS_MARGIN_FACTOR + tol;
+                        if bounds_disjoint(&bounds0, &bounds1, margin) {
+                            next.push(piece);
+                            continue;
+                        }
+                        match process_one_pair_with_retry(&piece, shell1, tol, true, operation) {
+                            Ok(part) if part.face_iter().next().is_some() => {
+                                let solid = finalize(operation, part)?;
+                                next.extend(solid.into_boundaries());
+                            }
+                            Ok(_) | Err(ShapeOpsError::EmptyOutputShell { .. }) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    current = next;
+                    if current.is_empty() {
+                        break;
+                    }
                 }
-                touched = true;
-                let part = process_one_pair_with_retry(shell0, shell1, tol, true, operation)?;
-                if part.face_iter().next().is_none() {
-                    continue;
+                combined.extend(current);
+            } else {
+                let bounds0 = faces_geometric_bounds(shell0.face_iter());
+                for shell1 in boundaries1.iter() {
+                    let bounds1 = faces_geometric_bounds(shell1.face_iter());
+                    let margin =
+                        (bounds0.diameter() + bounds1.diameter()) * BOUNDS_MARGIN_FACTOR + tol;
+                    if bounds_disjoint(&bounds0, &bounds1, margin) {
+                        continue;
+                    }
+                    match process_one_pair_with_retry(shell0, shell1, tol, true, operation) {
+                        Ok(part) if part.face_iter().next().is_some() => {
+                            let solid = finalize(operation, part)?;
+                            combined.extend(solid.into_boundaries());
+                        }
+                        Ok(_) | Err(ShapeOpsError::EmptyOutputShell { .. }) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
-                let solid = finalize(operation, part)?;
-                combined.extend(solid.into_boundaries());
-            }
-            if !touched && operand1_is_complement {
-                combined.push(shell0.clone());
             }
         }
         if combined.is_empty() {

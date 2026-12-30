@@ -364,7 +364,7 @@ where
     }
 }
 
-fn snap_solid_edge_endpoints<C, S>(solid: &Solid<Point3, C, S>, max_snap: f64)
+fn snap_solid_edge_endpoints<C, S>(solid: &Solid<Point3, C, S>, min_snap: f64, max_snap: f64)
 where
     C: BoundedCurve<Point = Point3> + SnapCurveEndpoints + Clone,
 {
@@ -381,14 +381,15 @@ where
             .distance(front)
             .max(curve.back().distance(back));
         // INVARIANT (WHY): `boolean_scale_invariant_once` scales large-extent
-        // solids (`extent > 1000`) down to unit size, runs Booleans, and
-        // scales back up by `extent`; sub-`TOLERANCE` unit-space endpoint
-        // residuals (`~1e-9`) get magnified past absolute `TOLERANCE`
-        // (`~4e-6`) and fail `Edge::is_geometric_consistent`. Snapping bounded
-        // endpoint residuals onto the exact vertices restores strict
-        // conformance across `100x` scales. Guarded by
-        // `sphere_chain_halfcut_generalized_3axis`.
-        if max_d > TOLERANCE * 0.5 && max_d <= max_snap {
+        // solids (`extent > 100`) down to unit size, runs Booleans, and scales
+        // back up by `full_scale`; sub-`TOLERANCE` unit-space endpoint
+        // residuals (`~2.5e-7`) get magnified past `Curve::snap_endpoints`'s
+        // `TOLERANCE * 100` limit (`1e-3`) if snapped only after unscaling.
+        // Snapping in unit space whenever `full_scale * max_d > TOLERANCE * 0.5`
+        // keeps `Edge::is_geometric_consistent` exact across `100x` scales.
+        // Guarded by `sphere_chain_halfcut_generalized_3axis` and
+        // `stage3a_boolean_deep_cuts::intersecting_cross_bores_general`.
+        if max_d > min_snap && max_d <= max_snap {
             curve.snap_endpoints(front, back);
             edge.set_curve(curve);
         }
@@ -1042,8 +1043,14 @@ where
         BooleanKind::Or => or_raw(&unit0, &unit1, unit_tol),
         BooleanKind::Difference => difference_raw(&unit0, &unit1, unit_tol),
     }?;
+    let unit_floor = (TOLERANCE * 0.5 / full_scale.max(1.0)).max(1.0e-12);
+    snap_solid_edge_endpoints(&unit_result, unit_floor, (TOLERANCE * 4.0).max(unit_tol));
     let result = transformed_solid(&unit_result, from_unit);
-    snap_solid_edge_endpoints(&result, (full_scale * TOLERANCE * 4.0).max(tol));
+    snap_solid_edge_endpoints(
+        &result,
+        TOLERANCE * 0.5,
+        (full_scale * TOLERANCE * 4.0).max(tol),
+    );
     Ok(result)
 }
 

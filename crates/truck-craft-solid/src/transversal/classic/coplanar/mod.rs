@@ -91,14 +91,7 @@ pub(super) fn tolerance_layers<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell1: &Shell<Point3, C, S>,
     marching_tol: f64,
 ) -> ToleranceLayers {
-    let mut bounds: BoundingBox<Point3> = shell0
-        .vertex_iter()
-        .chain(shell1.vertex_iter())
-        .map(|vertex| vertex.point())
-        .collect();
-    for face in shell0.face_iter().chain(shell1.face_iter()) {
-        super::extend_trimmed_analytic_bounds(face, &mut bounds);
-    }
+    let bounds = super::faces_geometric_bounds(shell0.face_iter().chain(shell1.face_iter()));
     let diameter = bounds.diameter();
     let scale = if diameter > 0.0 { diameter } else { 1.0 };
     ToleranceLayers {
@@ -314,13 +307,14 @@ fn overlapping<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             .collect()
     };
     let (sa, sb) = (segments(&pa), segments(&pb));
-    sa.iter().any(|(a0, a1)| {
+    let coarse_crossing = sa.iter().any(|(a0, a1)| {
         sb.iter().any(|(b0, b1)| {
             crossing(*a0, *a1, *b0, *b1).is_some_and(|(s, t)| {
                 s > 1.0e-6 && s < 1.0 - 1.0e-6 && t > 1.0e-6 && t < 1.0 - 1.0e-6
             })
         })
-    })
+    });
+    coarse_crossing || has_grazing_crossing(a, b, frame, tol)
 }
 
 pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -334,15 +328,12 @@ pub(super) fn imprint<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let planes1: Vec<Option<PlaneOf>> = shell1.face_iter().map(plane_of).collect();
     let faces0: Vec<Face<Point3, C, S>> = shell0.face_iter().cloned().collect();
     let faces1: Vec<Face<Point3, C, S>> = shell1.face_iter().cloned().collect();
-    let shell_bounds = |faces: &[Face<Point3, C, S>]| -> BoundingBox<Point3> {
-        faces
-            .iter()
-            .flat_map(|face| face.vertex_iter())
-            .map(|vertex| vertex.point())
-            .collect()
-    };
-    let overall0 = shell_bounds(&faces0);
-    let overall1 = shell_bounds(&faces1);
+    // INVARIANT (WHY): Use the SSOT surface-aware `faces_geometric_bounds`
+    // helper instead of vertex-only bounds so closed or trimmed analytic faces
+    // in either operand never under-estimate the broad-phase box. Guarded by
+    // `stage3a_boolean_deep_cuts::multi_component_sphere_cut_preserves_all_solids`.
+    let overall0 = super::faces_geometric_bounds(faces0.iter());
+    let overall1 = super::faces_geometric_bounds(faces1.iter());
     let max_diameter = overall0.diameter().max(overall1.diameter()).max(1.0);
     let broad_margin = 1.0e-3 * max_diameter + tol;
     let plane_overlaps_box = |plane: PlaneOf, other: &BoundingBox<Point3>, margin: f64| -> bool {
