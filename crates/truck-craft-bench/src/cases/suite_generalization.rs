@@ -1827,7 +1827,9 @@ fn operator_chaining_acid_inner() -> Result<(), String> {
     ];
     for (label, chain) in chains {
         let mut trace = Vec::new();
+        let chain_started = std::time::Instant::now();
         let outcome = chain(&mut trace);
+        let chain_ms = chain_started.elapsed().as_secs_f64() * 1000.0;
         let reached = if trace.is_empty() {
             "none".to_owned()
         } else {
@@ -1842,7 +1844,7 @@ fn operator_chaining_acid_inner() -> Result<(), String> {
                     fail_closed: 0,
                     bug: 0,
                     peak_rss_mb: None,
-                    detail: format!("Ok stages=[{reached}]"),
+                    detail: format!("Ok stages=[{reached}]; chain_ms={chain_ms:.1}"),
                 });
             }
             Err(error) => {
@@ -1878,7 +1880,9 @@ fn operator_chaining_acid_inner() -> Result<(), String> {
                     } else {
                         "BUG"
                     };
-                    let detail = format!("{kind}[{code}] stopped_after=[{reached}] error={error}");
+                    let detail = format!(
+                        "{kind}[{code}] stopped_after=[{reached}] error={error}; chain_ms={chain_ms:.1}"
+                    );
                     bugs.push(format!("{label}: {detail}"));
                     details.push(GeneralizationCounter {
                         name: label.to_owned(),
@@ -1890,7 +1894,9 @@ fn operator_chaining_acid_inner() -> Result<(), String> {
                     });
                 } else {
                     fc_count += 1;
-                    let detail = format!("FAIL_CLOSED stopped_after=[{reached}] error={error}");
+                    let detail = format!(
+                        "FAIL_CLOSED stopped_after=[{reached}] error={error}; chain_ms={chain_ms:.1}"
+                    );
                     fail_closed.push(format!("{label}: {detail}"));
                     details.push(GeneralizationCounter {
                         name: label.to_owned(),
@@ -2826,12 +2832,18 @@ fn probe_twisted_loft(seed: u64, _holdout: bool) -> ProbeOutcome {
     let twist = (10.0 + 70.0 * rng.unit()).to_radians();
     let height = 15.0 + 30.0 * rng.unit();
     let side = 20.0;
+    // INVARIANT (WHY): `expected` wraps to the minimum-twist branch, so the
+    // probe must request `LoftSeamAlignment::MinTwist` instead of the default
+    // `PreserveOrder`.
     let solid = match loft_sections(
         &[
             LoftSection::Wire(rotated_square_wire(side, 0.0, 0.0)),
             LoftSection::Wire(rotated_square_wire(side, height, twist)),
         ],
-        LoftOptions::default(),
+        LoftOptions {
+            seam_alignment: LoftSeamAlignment::MinTwist,
+            ..LoftOptions::default()
+        },
     ) {
         Ok(solid) => solid,
         Err(error) => return ProbeOutcome::FailClosed(format!("twisted loft failed: {error}")),
