@@ -183,18 +183,27 @@ pub(super) fn coplanar(a: PlaneOf, b: PlaneOf, tol: f64) -> bool {
         tol
     } else {
         let base = tol * 8.0e-5;
-        let axis_aligned =
-            a.normal.x.abs().max(a.normal.y.abs()).max(a.normal.z.abs()) >= 1.0 - 1.0e-12;
-        if axis_aligned {
+        // INVARIANT (WHY): The opposite-facing threshold is SE(3)-invariant:
+        // `sin_angle = |n_a x n_b|` bounds normal-noise drift across
+        // `4 * lever * sin_angle` while `32 * f64::EPSILON * coord_scale`
+        // covers coordinate round-off, keeping rotated coincident interfaces
+        // closed without special-casing coordinate axes. Bit-exact parallel
+        // normals have no normal-noise lever, so they keep the strict `base`
+        // that separates `f64::EPSILON` near-miss blocks. Guarded by
+        // `stage3a_hotfix_boolean_audit::clevis_regression_and_axis_matrix`
+        // and `architecture_guards::coplanar_near_misses_do_not_merge_blocks_2557e35a_4772955b_06aa62ec`.
+        let coord_scale = a
+            .origin
+            .to_vec()
+            .magnitude()
+            .max(b.origin.to_vec().magnitude())
+            .max(1.0);
+        let sin_angle = a.normal.cross(b.normal).magnitude();
+        let lever = (b.origin - a.origin).magnitude();
+        if sin_angle == 0.0 {
             base
         } else {
-            let coord_scale = a
-                .origin
-                .to_vec()
-                .magnitude()
-                .max(b.origin.to_vec().magnitude())
-                .max(1.0);
-            base.max(16.0 * f64::EPSILON * coord_scale)
+            base.max(32.0 * f64::EPSILON * coord_scale + 4.0 * lever * sin_angle)
         }
     };
     a.max_distance_to(b) <= effective_tol && b.max_distance_to(a) <= effective_tol
