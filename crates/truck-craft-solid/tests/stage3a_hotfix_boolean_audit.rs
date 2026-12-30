@@ -490,3 +490,25 @@ fn complemented_operand_and_uses_inverted_winding_shift() {
         "complemented AND volume {volume} vs {expected}"
     );
 }
+
+// Why: `difference` normalizes its cutter orientation, so an inverted cutter shell must still subtract its geometric support.
+// Entry: `truck_craft_solid::difference` -> `classic::audit::set_membership_audit` with `support_inside_at`.
+// Fails if: Difference audit applies the complement winding shift to the cutter and rejects a valid cut as inverted classification.
+#[test]
+fn difference_with_inverted_cutter_subtracts_support() {
+    let block = make_block([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let mut cutter = make_cylinder([0.5, 0.5, -0.5], [0.0, 0.0, 1.0], 0.25, 2.0);
+    cutter.not();
+    let result = difference(&block, &cutter, pair_boolean_tol(&block, &cutter));
+    let solid = match result {
+        Ok(solid) => solid,
+        Err(error) => panic!("inverted cutter difference failed: {error}"),
+    };
+    assert_clean_solid("inverted_cutter_difference", &solid, 0.05);
+    let volume = solid.triangulation(0.01).to_polygon().volume();
+    let expected = 1.0 - PI * 0.25 * 0.25;
+    assert!(
+        (volume - expected).abs() < 1.0e-2,
+        "inverted cutter difference volume {volume} vs {expected}"
+    );
+}
