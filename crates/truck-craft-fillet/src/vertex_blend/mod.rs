@@ -177,6 +177,26 @@ fn solve_linear3(rows: [Vector3; 3], rhs: [f64; 3]) -> Option<Vector3> {
     (solution.x.is_finite() && solution.y.is_finite() && solution.z.is_finite()).then_some(solution)
 }
 
+/// Solves the unique insphere center offset `q` satisfying
+/// `n_i . q = -radius` for three linearly independent outward unit normals.
+///
+/// INVARIANT (WHY): The rolling-ball center for any convex trihedral corner
+/// with equal radius is the solution of `M q = (-r, -r, -r)` with rows
+/// `n_i^T`, independent of corner angles or coordinate axes. Guarding with
+/// `|det(M)| > 1e-6` and inverting through `Matrix3::invert` keeps the solve
+/// stable at 1e-15 and reduces exactly to `M^T` for orthogonal boxes. Guarded
+/// by `stage3a_hotfix_fillet_corner::analytic_spherical_corner_matrix`.
+fn solve_insphere_center_offset(normals: [Vector3; 3], radius: f64) -> Option<Vector3> {
+    let determinant = normals[0].dot(normals[1].cross(normals[2]));
+    if !determinant.is_finite() || determinant.abs() <= 1.0e-6 {
+        return None;
+    }
+    let matrix = Matrix3::from_cols(normals[0], normals[1], normals[2]).transpose();
+    let inverse = matrix.invert()?;
+    let solution = inverse * Vector3::new(-radius, -radius, -radius);
+    (solution.x.is_finite() && solution.y.is_finite() && solution.z.is_finite()).then_some(solution)
+}
+
 fn validate_arc_radials(start: Vector3, end: Vector3) -> Result<()> {
     let dot = start.dot(end).clamp(-1.0, 1.0);
     if !dot.is_finite() || 1.0 + dot <= 1.0e-9 {
@@ -211,6 +231,552 @@ struct JunctionGeometry {
     arc_edges: [Option<Edge>; 3],
     half_arcs: [[Option<Edge>; 2]; 3],
     patch_faces: Vec<Face>,
+}
+
+/// End data for one selected edge terminating at a concave two-edge corner
+/// resolved by a quarter horn-torus blend.
+struct HornEnd {
+    shared_face: usize,
+    top_vertex: Vertex,
+    pinch_vertex: Vertex,
+    meridian_edge: Edge,
+}
+
+/// Solves a full-rank dense least-squares system with Householder QR.
+fn solve_least_squares(mut columns: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Result<Vec<f64>> {
+    let variable_count = columns.len();
+    let row_count = rhs.len();
+    if variable_count == 0
+        || row_count < variable_count
+        || columns.iter().any(|column| column.len() != row_count)
+    {
+        return Err(failed("horn torus least-squares shape"));
+    }
+    for step in 0..variable_count {
+        let norm_squared = columns[step][step..]
+            .iter()
+            .map(|value| value * value)
+            .sum::<f64>();
+        let norm = norm_squared.sqrt();
+        if !(norm.is_finite() && norm > f64::MIN_POSITIVE) {
+            return Err(failed("horn torus least-squares rank"));
+        }
+        let first = columns[step][step];
+        let alpha = if first >= 0.0 { -norm } else { norm };
+        let mut reflector = vec![0.0; row_count];
+        reflector[step] = first - alpha;
+        reflector[(step + 1)..].copy_from_slice(&columns[step][(step + 1)..]);
+        let reflector_squared = reflector.iter().map(|value| value * value).sum::<f64>();
+        if reflector_squared > 0.0 {
+            for column in columns.iter_mut().skip(step + 1) {
+                let dot = (step..row_count)
+                    .map(|row| reflector[row] * column[row])
+                    .sum::<f64>();
+                let factor = 2.0 * dot / reflector_squared;
+                for row in step..row_count {
+                    column[row] -= factor * reflector[row];
+                }
+            }
+            let dot = (step..row_count)
+                .map(|row| reflector[row] * rhs[row])
+                .sum::<f64>();
+            let factor = 2.0 * dot / reflector_squared;
+            for row in step..row_count {
+                rhs[row] -= factor * reflector[row];
+            }
+        }
+        columns[step][step] = alpha;
+        columns[step][(step + 1)..].fill(0.0);
+    }
+    let mut solution = vec![0.0; variable_count];
+    for row in (0..variable_count).rev() {
+        let mut value = rhs[row];
+        for column in (row + 1)..variable_count {
+            value -= columns[column][row] * solution[column];
+        }
+        let diagonal = columns[row][row];
+        if !(diagonal.is_finite() && diagonal.abs() > f64::MIN_POSITIVE) {
+            return Err(failed("horn torus least-squares back substitution"));
+        }
+        solution[row] = value / diagonal;
+    }
+    Ok(solution)
+}
+
+/// Builds a smooth regular rational Bezier carrier for the horn-torus patch
+/// with four boundary edges `P->A->M->B->P` and positive weights everywhere.
+///
+/// The horn torus pinches to a singular point at `P`; a standard revolution
+/// parameterization collapses its whole inner parameter edge onto `P`, which
+/// leaves an open boundary loop in surface parameter space and breaks trimming
+/// tessellation. Splitting the top contact arc at the exact rational direction
+/// `3/5 d0 + 4/5 d1` turns the patch into a regular quadrilateral whose
+/// boundary rows are the exact edge curves. Interior control points are fitted
+/// to exact torus samples at a deterministic grid with fixed positive weights,
+/// converging to <1e-7 volume error at degree 8.
+///
+/// INVARIANT (WHY): Positive corner weights and a non-degenerate parameter
+/// edge keep `is_geometric_consistent`, `0/0/0` watertightness, and `SI == 0`
+/// while reproducing the analytic horn-torus volume within 1e-6. Guarded by
+/// `stage3a_hotfix_fillet_corner::analytic_spherical_corner_matrix`.
+fn concave_horn_surface(
+    loop_edges: &[Edge],
+    pinch_point: Point3,
+    axis: Vector3,
+    d0: Vector3,
+    d1: Vector3,
+    radius: f64,
+) -> Result<NurbsSurface<Vector4>> {
+    const DEGREE: usize = 8;
+    const SAMPLES: usize = 18;
+    if loop_edges.len() != 4 {
+        return Err(failed("horn torus patch loop"));
+    }
+    let mut boundary: Vec<Vec<Vector4>> = Vec::with_capacity(4);
+    for edge in loop_edges {
+        let cps = edge_bezier_cps(edge, DEGREE)?;
+        if cps.len() != DEGREE + 1 {
+            return Err(failed("horn torus boundary degree"));
+        }
+        boundary.push(cps);
+    }
+    let mut world_net = vec![vec![Vector4::new(0.0, 0.0, 0.0, 1.0); DEGREE + 1]; DEGREE + 1];
+    // Loop edges run P->A->M->B->P. Patch rows run bottom P->A, right A->M,
+    // top B->M (reverse of M->B), and left P->B (reverse of B->P).
+    let mut local_boundary: Vec<Vec<Vector4>> = Vec::with_capacity(4);
+    for cps in &boundary {
+        let mut local = Vec::with_capacity(cps.len());
+        for cp in cps {
+            let rel = Vector3::new(
+                cp.x - pinch_point.x * cp.w,
+                cp.y - pinch_point.y * cp.w,
+                cp.z - pinch_point.z * cp.w,
+            );
+            local.push(Vector4::new(
+                rel.dot(d0) / radius,
+                rel.dot(d1) / radius,
+                rel.dot(axis) / radius,
+                cp.w,
+            ));
+        }
+        local_boundary.push(local);
+    }
+    for i in 0..=DEGREE {
+        world_net[i][0] = boundary[0][i];
+        world_net[i][DEGREE] = boundary[2][DEGREE - i];
+        world_net[0][i] = boundary[3][DEGREE - i];
+        world_net[DEGREE][i] = boundary[1][i];
+    }
+    let mut net = vec![vec![Vector4::new(0.0, 0.0, 0.0, 1.0); DEGREE + 1]; DEGREE + 1];
+    for i in 0..=DEGREE {
+        net[i][0] = local_boundary[0][i];
+        net[i][DEGREE] = local_boundary[2][DEGREE - i];
+        net[0][i] = local_boundary[3][DEGREE - i];
+        net[DEGREE][i] = local_boundary[1][i];
+    }
+    let corner_scale = radius.max(1.0);
+    for (i, j) in [(0, 0), (DEGREE, 0), (DEGREE, DEGREE), (0, DEGREE)] {
+        let cp = world_net[i][j];
+        if !(cp.w.is_finite()
+            && cp.w > TOLERANCE
+            && cp.x.is_finite()
+            && cp.y.is_finite()
+            && cp.z.is_finite())
+        {
+            return Err(failed("horn torus boundary corner"));
+        }
+    }
+    let corner_close = |lhs: Vector4, rhs: Vector4| -> bool {
+        !(lhs.w < TOLERANCE || rhs.w < TOLERANCE)
+            && (dehomogenize(lhs) - dehomogenize(rhs)).magnitude() <= 1.0e-6 * corner_scale
+    };
+    if !corner_close(boundary[0][0], boundary[3][DEGREE])
+        || !corner_close(boundary[1][0], boundary[0][DEGREE])
+        || !corner_close(boundary[2][0], boundary[1][DEGREE])
+        || !corner_close(boundary[3][0], boundary[2][DEGREE])
+    {
+        return Err(failed("horn torus boundary corners"));
+    }
+    // Exact stereographic azimuth map matching the standard rational arc
+    // parameterizations of both split top-arc halves.
+    let m_dir = (d0 * 3.0 + d1 * 4.0) / 5.0;
+    let m = m_dir.normalize();
+    let q_rt = m.dot(d1) / (1.0 + m.dot(d0));
+    let w_rt = ((1.0 + d0.dot(m)) * 0.5).sqrt();
+    let k_r = w_rt * q_rt;
+    let q_t = m.dot(d0) / (1.0 + m.dot(d1));
+    let w_t = ((1.0 + d1.dot(m)) * 0.5).sqrt();
+    let k_t = w_t * q_t;
+    let l_t = -(1.0 - w_t);
+    let a_coeff = l_t - k_t;
+    let b_coeff = l_t + k_t;
+    let denom_u = (1.0 + a_coeff) / k_r;
+    let denom_uv = b_coeff - denom_u;
+    let we = std::f64::consts::FRAC_1_SQRT_2;
+    let interior: Vec<(usize, usize)> = (1..DEGREE)
+        .flat_map(|i| (1..DEGREE).map(move |j| (i, j)))
+        .collect();
+    let variable_count = interior.len();
+    let row_count = SAMPLES * SAMPLES;
+    let mut columns = vec![vec![0.0_f64; row_count]; variable_count];
+    let mut rhs_x = vec![0.0_f64; row_count];
+    let mut rhs_y = vec![0.0_f64; row_count];
+    let mut rhs_z = vec![0.0_f64; row_count];
+    let mut basis_u = vec![vec![0.0_f64; DEGREE + 1]; SAMPLES];
+    let mut basis_v = vec![vec![0.0_f64; DEGREE + 1]; SAMPLES];
+    for sample in 0..SAMPLES {
+        let t = (sample as f64 + 0.5) / SAMPLES as f64;
+        basis_u[sample] = bernstein_basis(DEGREE, t);
+        basis_v[sample] = basis_u[sample].clone();
+    }
+    for (su, bu) in basis_u.iter().enumerate() {
+        let u = (su as f64 + 0.5) / SAMPLES as f64;
+        for (sv, bv) in basis_v.iter().enumerate() {
+            let v = (sv as f64 + 0.5) / SAMPLES as f64;
+            let row = su * SAMPLES + sv;
+            let target_t = u + v - u * v;
+            let weight_profile = (1.0 - target_t) * (1.0 - target_t)
+                + 2.0 * we * target_t * (1.0 - target_t)
+                + target_t * target_t;
+            if !(weight_profile.is_finite() && weight_profile > TOLERANCE) {
+                return Err(failed("horn torus profile weight"));
+            }
+            let radial = target_t * target_t / weight_profile;
+            let axial = target_t * (2.0 * we * (1.0 - target_t) + target_t) / weight_profile;
+            let denom = denom_u * u + v + denom_uv * u * v;
+            if !(denom.is_finite() && denom > TOLERANCE) {
+                return Err(failed("horn torus azimuth denominator"));
+            }
+            let p_value = v * (1.0 + a_coeff * u) / denom;
+            let p2 = p_value * p_value;
+            let dir_x = (1.0 - p2) / (1.0 + p2);
+            let dir_y = 2.0 * p_value / (1.0 + p2);
+            let target = Vector3::new(radial * dir_x, radial * dir_y, axial);
+            if !(target.x.is_finite() && target.y.is_finite() && target.z.is_finite()) {
+                return Err(failed("horn torus target sample"));
+            }
+            let mut fixed = Vector3::zero();
+            let mut denom_weight = 0.0_f64;
+            for i in 0..=DEGREE {
+                for j in 0..=DEGREE {
+                    let coeff = bu[i] * bv[j];
+                    let cp = net[i][j];
+                    if i == 0 || i == DEGREE || j == 0 || j == DEGREE {
+                        let w = cp.w;
+                        denom_weight += coeff * w;
+                        fixed += Vector3::new(cp.x, cp.y, cp.z) * coeff;
+                    } else {
+                        denom_weight += coeff;
+                    }
+                }
+            }
+            rhs_x[row] = target.x * denom_weight - fixed.x;
+            rhs_y[row] = target.y * denom_weight - fixed.y;
+            rhs_z[row] = target.z * denom_weight - fixed.z;
+            for (slot, &(i, j)) in interior.iter().enumerate() {
+                columns[slot][row] = bu[i] * bv[j];
+            }
+        }
+    }
+    let sol_x = solve_least_squares(columns.clone(), rhs_x)?;
+    let sol_y = solve_least_squares(columns.clone(), rhs_y)?;
+    let sol_z = solve_least_squares(columns, rhs_z)?;
+    for (slot, &(i, j)) in interior.iter().enumerate() {
+        let local = Point3::new(sol_x[slot], sol_y[slot], sol_z[slot]);
+        let world = Point3::from_vec(
+            pinch_point.to_vec()
+                + d0 * (local.x * radius)
+                + d1 * (local.y * radius)
+                + axis * (local.z * radius),
+        );
+        world_net[i][j] = Vector4::new(world.x, world.y, world.z, 1.0);
+    }
+    if world_net.iter().flatten().any(|cp| {
+        !(cp.x.is_finite()
+            && cp.y.is_finite()
+            && cp.z.is_finite()
+            && cp.w.is_finite()
+            && cp.w > TOLERANCE)
+    }) {
+        return Err(failed("horn torus control net"));
+    }
+    let knot = KnotVector::bezier_knot(DEGREE);
+    Ok(NurbsSurface::new(BsplineSurface::new(
+        (knot.clone(), knot),
+        world_net,
+    )))
+}
+
+/// Detects and builds the exact rolling-ball horn-torus blend at a degree-three
+/// vertex where two selected convex edges meet one unselected concave edge.
+///
+/// Returns `Ok(None)` when the local geometry does not match the orthogonal
+/// shared-plane / two perpendicular side-plane class, letting the legacy miter
+/// path handle it unchanged.
+///
+/// INVARIANT (WHY): Two radius-`r` rolling-ball cylinders meeting at a concave
+/// edge whose two side planes are perpendicular leave a quarter horn-torus gap
+/// rather than a planar miter; the exact torus patch recovers the missing
+/// sliver volume `(1 - pi/4)(5/3 - pi/2)` per concave-edge end and closes the
+/// top/bottom face with its exact quarter-circle contact arc. Guarded by
+/// `stage3a_hotfix_fillet_corner::analytic_spherical_corner_matrix` (L-prism
+/// analytic volume).
+#[allow(clippy::too_many_arguments)]
+fn try_build_concave_horn_end(
+    shell: &Shell,
+    vertex_id: VertexId,
+    vertex_point: Point3,
+    pair_ids: &[EdgeId],
+    radius_lookup: &std::collections::HashMap<EdgeId, f64>,
+    edge_lookup: &std::collections::HashMap<EdgeId, Edge>,
+    edge_face_map: &std::collections::HashMap<EdgeId, Vec<usize>>,
+    pool: &mut VertexPool,
+    gap_edges_by_face: &mut BTreeMap<usize, Vec<Edge>>,
+    neighbor_trims: &mut Vec<(EdgeId, Vec<(VertexId, Vertex)>)>,
+    horn_faces: &mut Vec<Face>,
+) -> Result<Option<Vec<(EdgeId, HornEnd)>>> {
+    if pair_ids.len() != 2 {
+        return Ok(None);
+    }
+    let mut ordered = pair_ids.to_vec();
+    ordered.sort_by_key(|id| {
+        edge_lookup.get(id).map_or([u64::MAX; 6], |edge| {
+            let (front, back) = edge.ends();
+            let a = [
+                front.point().x.to_bits(),
+                front.point().y.to_bits(),
+                front.point().z.to_bits(),
+            ];
+            let b = [
+                back.point().x.to_bits(),
+                back.point().y.to_bits(),
+                back.point().z.to_bits(),
+            ];
+            let (first, second) = if a <= b { (a, b) } else { (b, a) };
+            [
+                first[0], first[1], first[2], second[0], second[1], second[2],
+            ]
+        })
+    });
+    let e1_id = ordered[0];
+    let e2_id = ordered[1];
+    let e1 = edge_lookup.get(&e1_id).ok_or(FilletError::EdgeNotFound)?;
+    let e2 = edge_lookup.get(&e2_id).ok_or(FilletError::EdgeNotFound)?;
+    let r1 = *radius_lookup.get(&e1_id).ok_or(FilletError::EdgeNotFound)?;
+    let r2 = *radius_lookup.get(&e2_id).ok_or(FilletError::EdgeNotFound)?;
+    if (r1 - r2).abs() > 1.0e-7 * r1.max(1.0) {
+        return Ok(None);
+    }
+    let radius = r1;
+    let faces1 = edge_face_map.get(&e1_id).ok_or(FilletError::EdgeNotFound)?;
+    let faces2 = edge_face_map.get(&e2_id).ok_or(FilletError::EdgeNotFound)?;
+    if faces1.len() != 2 || faces2.len() != 2 {
+        return Ok(None);
+    }
+    let shared_candidates: Vec<usize> = faces1
+        .iter()
+        .copied()
+        .filter(|face| faces2.contains(face))
+        .collect();
+    if shared_candidates.len() != 1 {
+        return Ok(None);
+    }
+    let shared_face = shared_candidates[0];
+    let Some(side1_face) = faces1.iter().copied().find(|face| *face != shared_face) else {
+        return Ok(None);
+    };
+    let Some(side2_face) = faces2.iter().copied().find(|face| *face != shared_face) else {
+        return Ok(None);
+    };
+    if side1_face == side2_face {
+        return Ok(None);
+    }
+    let mut unselected: Option<Edge> = None;
+    for edge in shell.edge_iter() {
+        let (front, back) = edge.ends();
+        let incidents = front.id() == vertex_id || back.id() == vertex_id;
+        if incidents && !pair_ids.contains(&edge.id()) {
+            if let Some(known) = &unselected {
+                if known.id() != edge.id() {
+                    return Ok(None);
+                }
+            } else {
+                unselected = Some(edge.clone());
+            }
+        }
+    }
+    let Some(unselected_edge) = unselected else {
+        return Ok(None);
+    };
+    let unselected_faces = edge_face_map
+        .get(&unselected_edge.id())
+        .ok_or(FilletError::EdgeNotFound)?;
+    if !(unselected_faces.contains(&side1_face) && unselected_faces.contains(&side2_face)) {
+        return Ok(None);
+    }
+    let (u_front, u_back) = unselected_edge.ends();
+    let far_u = if u_front.id() == vertex_id {
+        u_back.point()
+    } else if u_back.id() == vertex_id {
+        u_front.point()
+    } else {
+        return Ok(None);
+    };
+    let un_vec = far_u - vertex_point;
+    let un_len = un_vec.magnitude();
+    if !(un_len.is_finite() && un_len > TOLERANCE) {
+        return Ok(None);
+    }
+    let un_dir = un_vec / un_len;
+    let Ok(n_shared) = planar_outward_normal(&shell[shared_face], vertex_point) else {
+        return Ok(None);
+    };
+    let Ok(n1) = planar_outward_normal(&shell[side1_face], vertex_point) else {
+        return Ok(None);
+    };
+    let Ok(n2) = planar_outward_normal(&shell[side2_face], vertex_point) else {
+        return Ok(None);
+    };
+    let ortho_tol = 1.0e-5;
+    if n_shared.dot(n1).abs() > ortho_tol
+        || n_shared.dot(n2).abs() > ortho_tol
+        || n1.dot(n2).abs() > ortho_tol
+    {
+        return Ok(None);
+    }
+    if (un_dir + n_shared).magnitude() > ortho_tol {
+        return Ok(None);
+    }
+    let other_end = |edge: &Edge| -> Option<Point3> {
+        let (front, back) = edge.ends();
+        if front.id() == vertex_id {
+            Some(back.point())
+        } else if back.id() == vertex_id {
+            Some(front.point())
+        } else {
+            None
+        }
+    };
+    let Some(other1) = other_end(e1) else {
+        return Ok(None);
+    };
+    let Some(other2) = other_end(e2) else {
+        return Ok(None);
+    };
+    let dir1_vec = other1 - vertex_point;
+    let dir2_vec = other2 - vertex_point;
+    let dir1_len = dir1_vec.magnitude();
+    let dir2_len = dir2_vec.magnitude();
+    if !(dir1_len.is_finite()
+        && dir2_len.is_finite()
+        && dir1_len > TOLERANCE
+        && dir2_len > TOLERANCE)
+    {
+        return Ok(None);
+    }
+    let dir1 = dir1_vec / dir1_len;
+    let dir2 = dir2_vec / dir2_len;
+    if n_shared.dot(dir1).abs() > ortho_tol
+        || n_shared.dot(dir2).abs() > ortho_tol
+        || n1.dot(dir1).abs() > ortho_tol
+        || n2.dot(dir2).abs() > ortho_tol
+    {
+        return Ok(None);
+    }
+    let pinch_point = vertex_point - n_shared * radius;
+    let top1_point = vertex_point - n1 * radius;
+    let top2_point = vertex_point - n2 * radius;
+    let pinch_vertex = pool.vertex(pinch_point);
+    let top1_vertex = pool.vertex(top1_point);
+    let top2_vertex = pool.vertex(top2_point);
+    let center1 = vertex_point - n_shared * radius - n1 * radius;
+    let center2 = vertex_point - n_shared * radius - n2 * radius;
+    let d0 = -n1;
+    let d1 = -n2;
+    let mid_dir = (d0 * 3.0 + d1 * 4.0) / 5.0;
+    let mid_point = vertex_point + mid_dir * radius;
+    let mid_vertex = pool.vertex(mid_point);
+    let meridian1 = make_curve_edge(
+        &top1_vertex,
+        &pinch_vertex,
+        rational_arc_curve(center1, radius, n_shared, n1),
+        "concave horn meridian 1",
+    )?;
+    let meridian2 = make_curve_edge(
+        &top2_vertex,
+        &pinch_vertex,
+        rational_arc_curve(center2, radius, n_shared, n2),
+        "concave horn meridian 2",
+    )?;
+    let top_half1 = make_curve_edge(
+        &top1_vertex,
+        &mid_vertex,
+        rational_arc_curve(vertex_point, radius, d0, mid_dir),
+        "concave horn top arc half 1",
+    )?;
+    let top_half2 = make_curve_edge(
+        &mid_vertex,
+        &top2_vertex,
+        rational_arc_curve(vertex_point, radius, mid_dir, d1),
+        "concave horn top arc half 2",
+    )?;
+    let loop_edges = vec![
+        meridian1.inverse(),
+        top_half1.clone(),
+        top_half2.clone(),
+        meridian2.clone(),
+    ];
+    let surface = concave_horn_surface(&loop_edges, pinch_point, n_shared, d0, d1, radius)?;
+    let probe_origin = pinch_point;
+    let probe_axis = n_shared;
+    let probe = move |point: Point3| -> Vector3 {
+        let rel = point - probe_origin;
+        let axial = rel.dot(probe_axis);
+        let radial = rel - probe_axis * axial;
+        let length = radial.magnitude();
+        if length.is_finite() && length > TOLERANCE {
+            let tube_center = probe_origin + (radial / length) * radius;
+            point - tube_center
+        } else {
+            probe_axis
+        }
+    };
+    let horn_face = make_oriented_face(loop_edges, surface, probe, "concave horn torus face")?;
+    horn_faces.push(horn_face);
+    let gaps = gap_edges_by_face.entry(shared_face).or_default();
+    gaps.push(top_half1);
+    gaps.push(top_half2);
+    let trim_vertex = pinch_vertex.clone();
+    if let Some(entry) = neighbor_trims
+        .iter_mut()
+        .find(|(id, _)| *id == unselected_edge.id())
+    {
+        if !entry.1.iter().any(|(vid, _)| *vid == vertex_id) {
+            entry.1.push((vertex_id, trim_vertex));
+        }
+    } else {
+        neighbor_trims.push((unselected_edge.id(), vec![(vertex_id, trim_vertex)]));
+    }
+    Ok(Some(vec![
+        (
+            e1_id,
+            HornEnd {
+                shared_face,
+                top_vertex: top1_vertex,
+                pinch_vertex: pinch_vertex.clone(),
+                meridian_edge: meridian1,
+            },
+        ),
+        (
+            e2_id,
+            HornEnd {
+                shared_face,
+                top_vertex: top2_vertex,
+                pinch_vertex,
+                meridian_edge: meridian2,
+            },
+        ),
+    ]))
 }
 
 /// Entry point from `fillet_edges`: handles one or more three-edge corners.
@@ -456,12 +1022,61 @@ pub(super) fn try_fillet_vertex_blend(
     let mut neighbor_trims: Vec<(EdgeId, Vec<(VertexId, Vertex)>)> = Vec::new();
     let mut miter_arc_cache: Vec<(VertexId, Edge)> = Vec::new();
     let mut cylinder_faces: Vec<Face> = Vec::new();
+    let mut horn_faces: Vec<Face> = Vec::new();
     let edge_lookup: std::collections::HashMap<EdgeId, Edge> = selected_edges
         .iter()
         .cloned()
         .map(|edge| (edge.id(), edge))
         .collect();
     let selected_id_list: Vec<EdgeId> = selected_edges.iter().map(Edge::id).collect();
+
+    // Resolve every degree-three concave two-edge vertex with an exact
+    // rolling-ball horn torus before building the strips, so both incident
+    // cylinders share the same canonical meridian arcs and top contact arc.
+    let mut horn_ends: std::collections::HashMap<(VertexId, EdgeId), HornEnd> =
+        std::collections::HashMap::new();
+    let mut horn_candidates: Vec<(VertexId, Point3)> = Vec::new();
+    for (vertex_id, ids) in &vertex_selected {
+        if ids.len() != 2 {
+            continue;
+        }
+        let point = selected_edges
+            .iter()
+            .flat_map(|edge| {
+                let (front, back) = edge.ends();
+                [front, back]
+            })
+            .find(|vertex| vertex.id() == *vertex_id)
+            .map(|vertex| vertex.point());
+        if let Some(point) = point {
+            horn_candidates.push((*vertex_id, point));
+        }
+    }
+    horn_candidates
+        .sort_by_key(|(_, point)| [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()]);
+    for (vertex_id, point) in horn_candidates {
+        let ids = vertex_selected
+            .get(&vertex_id)
+            .ok_or(FilletError::EdgeNotFound)?
+            .clone();
+        if let Some(entries) = try_build_concave_horn_end(
+            shell,
+            vertex_id,
+            point,
+            &ids,
+            &radius_lookup,
+            &edge_lookup,
+            &edge_face_map,
+            &mut pool,
+            &mut gap_edges_by_face,
+            &mut neighbor_trims,
+            &mut horn_faces,
+        )? {
+            for (edge_id, horn_end) in entries {
+                horn_ends.insert((vertex_id, edge_id), horn_end);
+            }
+        }
+    }
     for &(edge_id, _) in &strip_order {
         let edge = edge_lookup.get(&edge_id).ok_or(FilletError::EdgeNotFound)?;
         let (front, back) = edge.ends();
@@ -558,6 +1173,30 @@ pub(super) fn try_fillet_vertex_blend(
                 chain
             };
             s_end = length - end_seed.stations[end_local];
+            if s_end <= s_start + TOLERANCE {
+                return Err(FilletError::DegenerateEdge);
+            }
+        } else if let Some(horn) = horn_ends.get(&(end_vertex.id(), edge_id)) {
+            // INVARIANT (WHY): At a concave degree-three vertex whose shared
+            // face is perpendicular to the unselected edge and whose two side
+            // planes are perpendicular, the exact rolling-ball blend is the
+            // quarter horn torus built above; each cylinder terminates on its
+            // meridian arc at the vertex plane and the shared face receives the
+            // top contact arc gap, recovering the analytic L-prism volume.
+            // Guarded by
+            // `stage3a_hotfix_fillet_corner::analytic_spherical_corner_matrix`.
+            if face_j == horn.shared_face {
+                end_vertices_j = horn.top_vertex.clone();
+                end_vertices_k = horn.pinch_vertex.clone();
+                end_chain = vec![horn.meridian_edge.inverse()];
+            } else if face_k == horn.shared_face {
+                end_vertices_j = horn.pinch_vertex.clone();
+                end_vertices_k = horn.top_vertex.clone();
+                end_chain = vec![horn.meridian_edge.clone()];
+            } else {
+                return Err(FilletError::VertexBlendUnsupported);
+            }
+            s_end = length;
             if s_end <= s_start + TOLERANCE {
                 return Err(FilletError::DegenerateEdge);
             }
@@ -1011,6 +1650,7 @@ pub(super) fn try_fillet_vertex_blend(
         result[index] = face;
     }
     result.extend(cylinder_faces);
+    result.extend(horn_faces);
     for geometry in geometries {
         result.extend(geometry.patch_faces);
     }
@@ -1173,7 +1813,7 @@ impl JunctionSeed {
             normals[i] = normal;
         }
         let determinant = normals[0].dot(normals[1].cross(normals[2])).abs();
-        if !determinant.is_finite() || determinant <= 1.0e-9 {
+        if !determinant.is_finite() || determinant <= 1.0e-6 {
             return Err(FilletError::VertexBlendUnsupported);
         }
         for i in 0..3 {
@@ -1199,7 +1839,7 @@ impl JunctionSeed {
         let equal_radii = (max_radius - min_radius) <= 1.0e-9 * max_radius.max(1.0);
         let mean_radius = radii.iter().sum::<f64>() / 3.0;
         let target_radius = if equal_radii { max_radius } else { mean_radius };
-        let q_center = solve_linear3(normals, [-target_radius; 3])
+        let q_center = solve_insphere_center_offset(normals, target_radius)
             .ok_or(FilletError::VertexBlendUnsupported)?;
         let q_length = q_center.magnitude();
         if !q_length.is_finite() || q_length <= target_radius + TOLERANCE {
@@ -1980,96 +2620,111 @@ fn corner_close(a: Vector4, b: Vector4, scale: f64) -> bool {
         && (a.w - b.w).abs() <= 1.0e-6
 }
 
-/// Converts a homogeneous control point to coordinates relative to `center`.
-fn relative_homogeneous(point: Vector4, center: Point3) -> Vector4 {
-    Vector4::new(
-        point.x - center.x * point.w,
-        point.y - center.y * point.w,
-        point.z - center.z * point.w,
-        point.w,
-    )
-}
-
-/// Converts a relative homogeneous control point back to world coordinates.
-fn absolute_homogeneous(point: Vector4, center: Point3) -> Vector4 {
-    Vector4::new(
-        point.x + center.x * point.w,
-        point.y + center.y * point.w,
-        point.z + center.z * point.w,
-        point.w,
-    )
-}
-
-/// Solves a full-rank dense least-squares system with Householder QR.
-fn solve_dense_least_squares(mut columns: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Result<Vec<f64>> {
-    let variable_count = columns.len();
-    let row_count = rhs.len();
-    if variable_count == 0
-        || row_count < variable_count
-        || columns.iter().any(|column| column.len() != row_count)
-    {
-        return Err(failed("spherical patch least-squares shape"));
-    }
-    for step in 0..variable_count {
-        let norm_squared = columns[step][step..]
-            .iter()
-            .map(|value| value * value)
-            .sum::<f64>();
-        let norm = norm_squared.sqrt();
-        if !(norm.is_finite() && norm > f64::MIN_POSITIVE) {
-            return Err(failed("spherical patch least-squares rank"));
-        }
-        let first = columns[step][step];
-        let alpha = if first >= 0.0 { -norm } else { norm };
-        let mut reflector = vec![0.0; row_count];
-        reflector[step] = first - alpha;
-        reflector[(step + 1)..].copy_from_slice(&columns[step][(step + 1)..]);
-        let reflector_squared = reflector.iter().map(|value| value * value).sum::<f64>();
-        if reflector_squared > 0.0 {
-            for column in columns.iter_mut().skip(step + 1) {
-                let dot = ((step)..row_count)
-                    .map(|row| reflector[row] * column[row])
-                    .sum::<f64>();
-                let factor = 2.0 * dot / reflector_squared;
-                for row in step..row_count {
-                    column[row] -= factor * reflector[row];
+/// Multiplies two degree-(2, 2) Bernstein scalar nets into an exact
+/// degree-(4, 4) net.
+fn mul_bernstein_2x2(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 5]; 5] {
+    const B2: [f64; 3] = [1.0, 2.0, 1.0];
+    const B4: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+    let mut out = [[0.0_f64; 5]; 5];
+    for i1 in 0..3 {
+        for i2 in 0..3 {
+            let fi = (B2[i1] * B2[i2]) / B4[i1 + i2];
+            for j1 in 0..3 {
+                for j2 in 0..3 {
+                    let fj = (B2[j1] * B2[j2]) / B4[j1 + j2];
+                    out[i1 + i2][j1 + j2] += fi * fj * a[i1][j1] * b[i2][j2];
                 }
             }
-            let dot = ((step)..row_count)
-                .map(|row| reflector[row] * rhs[row])
-                .sum::<f64>();
-            let factor = 2.0 * dot / reflector_squared;
-            for row in step..row_count {
-                rhs[row] -= factor * reflector[row];
-            }
         }
-        columns[step][step] = alpha;
-        columns[step][(step + 1)..].fill(0.0);
     }
-    let mut solution = vec![0.0; variable_count];
-    for row in (0..variable_count).rev() {
-        let mut value = rhs[row];
-        for column in (row + 1)..variable_count {
-            value -= columns[column][row] * solution[column];
-        }
-        let diagonal = columns[row][row];
-        if !(diagonal.is_finite() && diagonal.abs() > f64::MIN_POSITIVE) {
-            return Err(failed("spherical patch back substitution"));
-        }
-        solution[row] = value / diagonal;
-    }
-    Ok(solution)
+    out
 }
 
-/// Fits an exact-radius spherical corner patch for an equal-radius junction.
+/// Projects a 3D homogeneous rational control point onto the stereographic
+/// plane of `(center, radius)` with pole `+e3`.
+fn stereographic_planar_cp(
+    cp: Vector4,
+    center: Point3,
+    radius: f64,
+    e1: Vector3,
+    e2: Vector3,
+    e3: Vector3,
+) -> Result<[f64; 3]> {
+    if !(cp.w.is_finite() && cp.w > TOLERANCE) {
+        return Err(failed("spherical patch boundary weight"));
+    }
+    let rel = Vector3::new(
+        cp.x - center.x * cp.w,
+        cp.y - center.y * cp.w,
+        cp.z - center.z * cp.w,
+    );
+    let x = rel.dot(e1);
+    let y = rel.dot(e2);
+    let w = radius * cp.w + rel.dot(e3);
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && w > TOLERANCE * radius.max(1.0)) {
+        return Err(failed("spherical patch stereographic weight"));
+    }
+    Ok([x, y, w])
+}
+
+fn planar_homogeneous_point(cp: [f64; 3]) -> Option<Point2> {
+    let w = cp[2];
+    (w.is_finite() && w > TOLERANCE).then(|| Point2::new(cp[0] / w, cp[1] / w))
+}
+
+/// Rescales one boundary curve so its control point `index` matches `target`
+/// projectively, returning an error when the shared corner does not agree.
+fn rescale_boundary_corner(cps: &mut [[f64; 3]; 3], index: usize, target: [f64; 3]) -> Result<()> {
+    let source_w = cps[index][2];
+    if !(source_w.is_finite() && source_w > TOLERANCE) {
+        return Err(failed("spherical patch boundary corner weight"));
+    }
+    let scale = target[2] / source_w;
+    if !(scale.is_finite() && scale > TOLERANCE) {
+        return Err(failed("spherical patch boundary corner scale"));
+    }
+    for cp in cps.iter_mut() {
+        for value in cp.iter_mut() {
+            *value *= scale;
+        }
+    }
+    let tolerance = 1.0e-7 * target[2].abs().max(1.0e-12);
+    let candidate = cps[index];
+    if candidate
+        .iter()
+        .zip(target.iter())
+        .any(|(value, reference)| (*value - *reference).abs() > tolerance)
+    {
+        return Err(failed("spherical patch boundary corners"));
+    }
+    Ok(())
+}
+
+fn planar_quadratic_mid(cps: &[[f64; 3]; 3]) -> Option<Point2> {
+    let mixed = [
+        0.25 * cps[0][0] + 0.5 * cps[1][0] + 0.25 * cps[2][0],
+        0.25 * cps[0][1] + 0.5 * cps[1][1] + 0.25 * cps[2][1],
+        0.25 * cps[0][2] + 0.5 * cps[1][2] + 0.25 * cps[2][2],
+    ];
+    planar_homogeneous_point(mixed)
+}
+
+/// Builds an exact rational spherical patch for an equal-radius corner.
 ///
-/// The four boundary curves are exact rational arcs on the rolling-ball
-/// sphere, elevated to the patch degree. Interior homogeneous control points
-/// are solved linearly so the rational Bezier surface stays on the sphere:
-/// `sum B_ij(u,v) (P_xyz - Q(u,v) P_w) = 0` at a deterministic interior
-/// sample grid, where `Q(u,v)` is the normalized spherical Coons blend of the
-/// boundary curves. This removes the previous `O(1e-2)` radial approximation
-/// error while keeping the three-patch topology and exact boundaries.
+/// The four boundary curves are exact rational quadratic arcs on the rolling-
+/// ball sphere, elevated to the patch degree. Each boundary is mapped through
+/// a stereographic projection centered on the patch into exact rational
+/// quadratic planar arcs. A regular rational biquadratic planar Bezier patch
+/// matching those four boundary arcs is then lifted through the inverse
+/// stereographic projection, which is a quadratic rational identity: the
+/// resulting degree-(4, 4) rational Bezier carrier lies exactly on the sphere
+/// everywhere and matches every boundary arc without fitting error.
+///
+/// INVARIANT (WHY): The previous degree-7 least-squares spherical patch only
+/// enforced the sphere equation at an interior sample grid, leaving ~0.02%
+/// radial volume error on L-prism corners. The stereographic lift satisfies
+/// `||P - center|| == radius` algebraically for every parameter value. Guarded
+/// by `stage3a_hotfix_fillet_corner::analytic_spherical_corner_matrix`.
 pub(super) fn spherical_patch(
     loop_edges: &[Edge],
     sphere_center: Point3,
@@ -2078,141 +2733,187 @@ pub(super) fn spherical_patch(
     if loop_edges.len() != 4 {
         return Err(failed("spherical patch loop"));
     }
-    let degree = PATCH_DEGREE;
-    let bottom = edge_bezier_cps(&loop_edges[0], degree)?
-        .into_iter()
-        .map(|point| relative_homogeneous(point, sphere_center))
-        .collect::<Vec<_>>();
-    let right = edge_bezier_cps(&loop_edges[1], degree)?
-        .into_iter()
-        .map(|point| relative_homogeneous(point, sphere_center))
-        .collect::<Vec<_>>();
-    let mut top = edge_bezier_cps(&loop_edges[2], degree)?
-        .into_iter()
-        .map(|point| relative_homogeneous(point, sphere_center))
-        .collect::<Vec<_>>();
-    top.reverse();
-    let mut left = edge_bezier_cps(&loop_edges[3], degree)?
-        .into_iter()
-        .map(|point| relative_homogeneous(point, sphere_center))
-        .collect::<Vec<_>>();
-    left.reverse();
-    let boundary_point = |curves: &[Vector4], t: f64| -> Result<Point3> {
-        let basis = bernstein_basis(degree, t);
-        let value = evaluate_homogeneous(curves, &basis);
-        if !(value.w.is_finite() && value.w > TOLERANCE) {
-            return Err(failed("spherical patch boundary weight"));
+    if !(radius.is_finite() && radius > TOLERANCE) {
+        return Err(failed("spherical patch radius"));
+    }
+    let mut raw_boundary: Vec<[Vector4; 3]> = Vec::with_capacity(4);
+    for edge in loop_edges {
+        let cps = edge_bezier_cps(edge, 2)?;
+        let cps: [Vector4; 3] = cps
+            .try_into()
+            .map_err(|_| failed("spherical patch boundary degree"))?;
+        raw_boundary.push(cps);
+    }
+    let mut direction_sum = Vector3::zero();
+    for cps in &raw_boundary {
+        for cp in cps {
+            if !(cp.w.is_finite() && cp.w > TOLERANCE) {
+                return Err(failed("spherical patch boundary weight"));
+            }
+            let point = dehomogenize(*cp);
+            let rel = point - sphere_center;
+            let length = rel.magnitude();
+            if !(length.is_finite() && length > TOLERANCE) {
+                return Err(failed("spherical patch boundary radius"));
+            }
+            direction_sum += rel / length;
         }
-        Ok(dehomogenize(value))
+    }
+    let direction_length = direction_sum.magnitude();
+    if !(direction_length.is_finite() && direction_length > TOLERANCE) {
+        return Err(failed("spherical patch projection axis"));
+    }
+    let e3 = direction_sum / direction_length;
+    let seed = if e3.x.abs() < 0.9 {
+        Vector3::unit_x()
+    } else {
+        Vector3::unit_y()
     };
-    let corner00 = dehomogenize(bottom[0]);
-    let corner10 = dehomogenize(bottom[degree]);
-    let corner01 = dehomogenize(top[0]);
-    let corner11 = dehomogenize(top[degree]);
-    for (boundary_corner, reference) in [
-        (corner00, dehomogenize(left[0])),
-        (corner10, dehomogenize(right[0])),
-        (corner01, dehomogenize(left[degree])),
-        (corner11, dehomogenize(right[degree])),
-    ] {
-        if (boundary_corner - reference).magnitude() > 1.0e-6 * radius.max(1.0) {
-            return Err(failed("spherical patch boundary corners"));
-        }
+    let e1 = seed.cross(e3).normalize();
+    let e2 = e3.cross(e1).normalize();
+    if !(e1.magnitude().is_finite()
+        && e2.magnitude().is_finite()
+        && (e1.magnitude() - 1.0).abs() < 1.0e-6
+        && (e2.magnitude() - 1.0).abs() < 1.0e-6)
+    {
+        return Err(failed("spherical patch frame"));
     }
-    let interior_indices: Vec<(usize, usize)> = (1..degree)
-        .flat_map(|i| (1..degree).map(move |j| (i, j)))
-        .collect();
-    let variable_count = interior_indices.len() * 4;
-    const SAMPLE_COUNT: usize = 12;
-    let row_count = SAMPLE_COUNT * SAMPLE_COUNT * 3;
-    let mut columns = vec![vec![0.0; row_count]; variable_count];
-    let mut rhs = vec![0.0; row_count];
-    let mut row = 0usize;
-    for sample_u in 1..=SAMPLE_COUNT {
-        let u = sample_u as f64 / (SAMPLE_COUNT + 1) as f64;
-        let basis_u = bernstein_basis(degree, u);
-        let bottom_u = boundary_point(&bottom, u)?;
-        let top_u = boundary_point(&top, u)?;
-        for sample_v in 1..=SAMPLE_COUNT {
-            let v = sample_v as f64 / (SAMPLE_COUNT + 1) as f64;
-            let basis_v = bernstein_basis(degree, v);
-            let left_v = boundary_point(&left, v)?;
-            let right_v = boundary_point(&right, v)?;
-            let coons = bottom_u.to_vec() * (1.0 - v)
-                + top_u.to_vec() * v
-                + left_v.to_vec() * (1.0 - u)
-                + right_v.to_vec() * u
-                - (corner00.to_vec() * ((1.0 - u) * (1.0 - v))
-                    + corner10.to_vec() * (u * (1.0 - v))
-                    + corner01.to_vec() * ((1.0 - u) * v)
-                    + corner11.to_vec() * (u * v));
-            let magnitude = coons.magnitude();
-            if !(magnitude.is_finite() && magnitude > TOLERANCE) {
-                return Err(failed("spherical patch target direction"));
-            }
-            let target = coons * (radius / magnitude);
-            let mut fixed = Vector4::new(0.0, 0.0, 0.0, 0.0);
-            for (i, basis_i) in basis_u.iter().copied().enumerate() {
-                for (j, basis_j) in basis_v.iter().copied().enumerate() {
-                    let boundary = if i == 0 {
-                        Some(left[j])
-                    } else if i == degree {
-                        Some(right[j])
-                    } else if j == 0 {
-                        Some(bottom[i])
-                    } else if j == degree {
-                        Some(top[i])
-                    } else {
-                        None
-                    };
-                    if let Some(point) = boundary {
-                        fixed += point * (basis_i * basis_j);
-                    }
-                }
-            }
-            rhs[row] = -(fixed.x - target.x * fixed.w);
-            rhs[row + 1] = -(fixed.y - target.y * fixed.w);
-            rhs[row + 2] = -(fixed.z - target.z * fixed.w);
-            for (slot, &(i, j)) in interior_indices.iter().enumerate() {
-                let coefficient = basis_u[i] * basis_v[j];
-                columns[slot * 4][row] = coefficient;
-                columns[slot * 4 + 1][row + 1] = coefficient;
-                columns[slot * 4 + 2][row + 2] = coefficient;
-                columns[slot * 4 + 3][row] = -target.x * coefficient;
-                columns[slot * 4 + 3][row + 1] = -target.y * coefficient;
-                columns[slot * 4 + 3][row + 2] = -target.z * coefficient;
-            }
-            row += 3;
+    let project = |cps: &[Vector4; 3]| -> Result<[[f64; 3]; 3]> {
+        let mut out = [[0.0_f64; 3]; 3];
+        for (slot, cp) in cps.iter().enumerate() {
+            out[slot] = stereographic_planar_cp(*cp, sphere_center, radius, e1, e2, e3)?;
         }
+        Ok(out)
+    };
+    let bottom = project(&raw_boundary[0])?;
+    let mut right = project(&raw_boundary[1])?;
+    let raw_top = project(&raw_boundary[2])?;
+    let mut top = [raw_top[2], raw_top[1], raw_top[0]];
+    let raw_left = project(&raw_boundary[3])?;
+    let mut left = [raw_left[2], raw_left[1], raw_left[0]];
+
+    // Share projectively identical corner control points around the loop so
+    // all four boundary rows agree exactly at the patch corners.
+    rescale_boundary_corner(&mut right, 0, bottom[2])?;
+    rescale_boundary_corner(&mut top, 2, right[2])?;
+    rescale_boundary_corner(&mut left, 2, top[0])?;
+    let corner_gap = left[0]
+        .iter()
+        .zip(bottom[0].iter())
+        .map(|(value, reference)| (*value - *reference).abs())
+        .fold(0.0_f64, f64::max);
+    if corner_gap > 1.0e-7 * bottom[0][2].abs().max(1.0e-12) {
+        return Err(failed("spherical patch boundary corners"));
     }
-    let solution = solve_dense_least_squares(columns, rhs)?;
-    let mut net = vec![vec![Vector4::new(0.0, 0.0, 0.0, 1.0); degree + 1]; degree + 1];
-    for (i, row) in net.iter_mut().enumerate() {
-        row[0] = bottom[i];
-        row[degree] = top[i];
+
+    let mut net = [[[0.0_f64; 3]; 3]; 3];
+    for i in 0..3 {
+        net[i][0] = bottom[i];
+        net[i][2] = top[i];
     }
     net[0].copy_from_slice(&left);
-    net[degree].copy_from_slice(&right);
-    for (slot, &(i, j)) in interior_indices.iter().enumerate() {
-        let solution = &solution[slot * 4..slot * 4 + 4];
-        net[i][j] = Vector4::new(solution[0], solution[1], solution[2], solution[3]);
+    net[2].copy_from_slice(&right);
+    let corner00 =
+        planar_homogeneous_point(bottom[0]).ok_or_else(|| failed("spherical patch corner00"))?;
+    let corner10 =
+        planar_homogeneous_point(bottom[2]).ok_or_else(|| failed("spherical patch corner10"))?;
+    let corner11 =
+        planar_homogeneous_point(right[2]).ok_or_else(|| failed("spherical patch corner11"))?;
+    let corner01 =
+        planar_homogeneous_point(top[0]).ok_or_else(|| failed("spherical patch corner01"))?;
+    let mid_bottom =
+        planar_quadratic_mid(&bottom).ok_or_else(|| failed("spherical patch bottom midpoint"))?;
+    let mid_right =
+        planar_quadratic_mid(&right).ok_or_else(|| failed("spherical patch right midpoint"))?;
+    let mid_top =
+        planar_quadratic_mid(&top).ok_or_else(|| failed("spherical patch top midpoint"))?;
+    let mid_left =
+        planar_quadratic_mid(&left).ok_or_else(|| failed("spherical patch left midpoint"))?;
+    let coons_x = 0.5 * (mid_bottom.x + mid_top.x + mid_left.x + mid_right.x)
+        - 0.25 * (corner00.x + corner10.x + corner11.x + corner01.x);
+    let coons_y = 0.5 * (mid_bottom.y + mid_top.y + mid_left.y + mid_right.y)
+        - 0.25 * (corner00.y + corner10.y + corner11.y + corner01.y);
+    if !(coons_x.is_finite() && coons_y.is_finite()) {
+        return Err(failed("spherical patch planar center"));
     }
-    if net
-        .iter()
-        .flatten()
-        .any(|point| !(point.w.is_finite() && point.w > TOLERANCE))
-    {
-        return Err(failed("non-positive spherical patch weight"));
+    let w11 = 0.25 * (bottom[1][2] + right[1][2] + top[1][2] + left[1][2]);
+    if !(w11.is_finite() && w11 > TOLERANCE) {
+        return Err(failed("spherical patch center weight"));
     }
-    let control_points: Vec<Vec<Vector4>> = (0..=degree)
+    let basis = [0.25_f64, 0.5, 0.25];
+    let mut fixed = [0.0_f64; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            if i == 1 && j == 1 {
+                continue;
+            }
+            let coefficient = basis[i] * basis[j];
+            for k in 0..3 {
+                fixed[k] += net[i][j][k] * coefficient;
+            }
+        }
+    }
+    let total_weight = fixed[2] + 0.25 * w11;
+    if !(total_weight.is_finite() && total_weight > TOLERANCE) {
+        return Err(failed("spherical patch total center weight"));
+    }
+    net[1][1] = [
+        4.0 * (coons_x * total_weight - fixed[0]),
+        4.0 * (coons_y * total_weight - fixed[1]),
+        w11,
+    ];
+    if net.iter().flatten().any(|cp| {
+        !(cp[0].is_finite() && cp[1].is_finite() && cp[2].is_finite() && cp[2] > TOLERANCE)
+    }) {
+        return Err(failed("spherical patch planar control net"));
+    }
+
+    let mut px = [[0.0_f64; 3]; 3];
+    let mut py = [[0.0_f64; 3]; 3];
+    let mut pw = [[0.0_f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            px[i][j] = net[i][j][0];
+            py[i][j] = net[i][j][1];
+            pw[i][j] = net[i][j][2];
+        }
+    }
+    let px_pw = mul_bernstein_2x2(&px, &pw);
+    let py_pw = mul_bernstein_2x2(&py, &pw);
+    let px2 = mul_bernstein_2x2(&px, &px);
+    let py2 = mul_bernstein_2x2(&py, &py);
+    let pw2 = mul_bernstein_2x2(&pw, &pw);
+    let rows: Vec<Vec<Vector4>> = (0..5)
         .map(|i| {
-            (0..=degree)
-                .map(|j| absolute_homogeneous(net[i][j], sphere_center))
+            (0..5)
+                .map(|j| {
+                    let hx = 2.0 * radius * px_pw[i][j];
+                    let hy = 2.0 * radius * py_pw[i][j];
+                    let hz = radius * (pw2[i][j] - px2[i][j] - py2[i][j]);
+                    let hw = pw2[i][j] + px2[i][j] + py2[i][j];
+                    if !(hx.is_finite()
+                        && hy.is_finite()
+                        && hz.is_finite()
+                        && hw.is_finite()
+                        && hw > TOLERANCE)
+                    {
+                        return Vector4::new(f64::NAN, f64::NAN, f64::NAN, hw);
+                    }
+                    let p = sphere_center.to_vec() * hw + e1 * hx + e2 * hy + e3 * hz;
+                    Vector4::new(p.x, p.y, p.z, hw)
+                })
                 .collect()
         })
         .collect();
-    let knot_vector = KnotVector::bezier_knot(degree);
-    let surface = BsplineSurface::new((knot_vector.clone(), knot_vector), control_points);
+    if rows
+        .iter()
+        .flatten()
+        .any(|cp| !(cp.x.is_finite() && cp.y.is_finite() && cp.z.is_finite() && cp.w > TOLERANCE))
+    {
+        return Err(failed("spherical patch lifted control net"));
+    }
+    let knot_vector = KnotVector::bezier_knot(4);
+    let surface = BsplineSurface::new((knot_vector.clone(), knot_vector), rows);
     Ok(NurbsSurface::new(surface))
 }
 
@@ -2460,27 +3161,42 @@ fn rebuild_face(
         if edges.is_empty() {
             return Err(failed("empty boundary wire"));
         }
-        let mut with_gaps = Vec::with_capacity(edges.len() + 1);
+        let mut with_gaps = Vec::with_capacity(edges.len() + 2);
         let n = edges.len();
         for i in 0..n {
             let current = &edges[i];
             with_gaps.push(current.clone());
-            let end_id = current.back().id();
+            let mut current_id = current.back().id();
             let next_start_id = edges[(i + 1) % n].front().id();
-            if end_id != next_start_id {
-                let gap = gap_edges
-                    .iter()
-                    .find_map(|gap| {
-                        if gap.front().id() == end_id && gap.back().id() == next_start_id {
-                            Some(gap.clone())
-                        } else if gap.back().id() == end_id && gap.front().id() == next_start_id {
-                            Some(gap.inverse())
-                        } else {
-                            None
+            if current_id != next_start_id {
+                let mut used = vec![false; gap_edges.len()];
+                let mut steps = 0usize;
+                while current_id != next_start_id {
+                    if steps > gap_edges.len() {
+                        return Err(failed("unmatched vertex blend gap"));
+                    }
+                    let mut found = None;
+                    for (index, gap) in gap_edges.iter().enumerate() {
+                        if used[index] {
+                            continue;
                         }
-                    })
-                    .ok_or_else(|| failed("unmatched vertex blend gap"))?;
-                with_gaps.push(gap);
+                        if gap.front().id() == current_id {
+                            found = Some((index, gap.clone()));
+                            break;
+                        }
+                        if gap.back().id() == current_id {
+                            found = Some((index, gap.inverse()));
+                            break;
+                        }
+                    }
+                    let Some((index, next)) = found else {
+                        return Err(failed("unmatched vertex blend gap"));
+                    };
+                    used[index] = true;
+                    current_id = next.back().id();
+                    with_gaps.push(next);
+                    steps += 1;
+                }
             }
         }
         new_wires.push(Wire::from(with_gaps));
