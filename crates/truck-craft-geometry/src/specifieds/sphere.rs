@@ -227,7 +227,23 @@ impl ParameterDivision2D for Sphere {
         (urange, vrange): ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
-        nonpositive_tolerance!(tol);
+        // INVARIANT (WHY): Positive sub-floor tolerances clamp up to
+        // `TOLERANCE` instead of panicking, while `NaN`, `inf`, and
+        // non-positive tolerances fail closed as an empty division. Guarded by
+        // `stage3a_hotfix_boolean_audit::circle_tolerance_floor_axis_matrix`.
+        let Some(tol) = clamp_positive_tolerance(tol, f64::MAX) else {
+            return (Vec::new(), Vec::new());
+        };
+        if !(urange.0.is_finite()
+            && urange.1.is_finite()
+            && urange.1 > urange.0
+            && vrange.0.is_finite()
+            && vrange.1.is_finite()
+            && vrange.1 > vrange.0)
+            || !(self.radius.is_finite() && self.radius > 0.0)
+        {
+            return (Vec::new(), Vec::new());
+        }
         // A chord ratio at or above 1 used to be `assert!(tol < self.radius)`.
         // That panic was unreachable while STEP spheres arrived here as rational
         // nets; spec 012 U1.2 routes them onto this closed form, so a viewer
@@ -244,8 +260,16 @@ impl ParameterDivision2D for Sphere {
         // answer when the chord budget exceeds the whole sphere.
         let chord_ratio = f64::min(tol / self.radius, 1.0);
         let delta = 2.0 * f64::acos(1.0 - chord_ratio);
-        let u_div = 1 + ((urange.1 - urange.0) / delta).floor() as usize;
-        let v_div = 1 + ((vrange.1 - vrange.0) / delta).floor() as usize;
+        if !(delta.is_finite() && delta > 0.0) {
+            return (Vec::new(), Vec::new());
+        }
+        let u_steps = (urange.1 - urange.0) / delta;
+        let v_steps = (vrange.1 - vrange.0) / delta;
+        if !(u_steps.is_finite() && u_steps >= 0.0 && v_steps.is_finite() && v_steps >= 0.0) {
+            return (Vec::new(), Vec::new());
+        }
+        let u_div = 1usize.saturating_add(u_steps.floor() as usize);
+        let v_div = 1usize.saturating_add(v_steps.floor() as usize);
         (
             (0..=u_div)
                 .map(|i| urange.0 + (urange.1 - urange.0) * i as f64 / u_div as f64)

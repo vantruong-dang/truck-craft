@@ -401,6 +401,22 @@ impl ParameterDivision2D for Torus {
         (urange, vrange): ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
+        // INVARIANT (WHY): Torus division inherits the circle fail-closed
+        // tolerance contract instead of scaling an invalid tolerance into a
+        // NaN/panicking chord ratio. Guarded by
+        // `stage3a_hotfix_boolean_audit::circle_tolerance_floor_axis_matrix`.
+        let Some(tol) = clamp_positive_tolerance(tol, f64::MAX) else {
+            return (Vec::new(), Vec::new());
+        };
+        if !(urange.0.is_finite()
+            && urange.1.is_finite()
+            && urange.1 > urange.0
+            && vrange.0.is_finite()
+            && vrange.1.is_finite()
+            && vrange.1 > vrange.0)
+        {
+            return (Vec::new(), Vec::new());
+        }
         let circle = UnitCircle::<Point2>::new();
         let utol = tol / (self.small_radius() + self.large_radius());
         let (udiv, _) = circle.parameter_division(urange, utol);

@@ -12,6 +12,7 @@ use crate::post_audit::{
     build_winding_mesh_from_triangulated, signed_volume_from_triangulated,
     winding_field_defect_from_triangulated,
 };
+use std::collections::BTreeMap;
 use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
 use truck_craft_topology::*;
@@ -170,6 +171,47 @@ fn analytic_curvature_radius<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 }
 
 type WindingAuditMesh = (Box<[Point3]>, Box<[[usize; 3]]>, WindingMesh);
+type TriangulatedOut = Solid<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>;
+
+struct WindingOperand {
+    bounds: BoundingBox<Point3>,
+    vertices: Box<[Point3]>,
+    triangles: Box<[[usize; 3]]>,
+    winding: WindingMesh,
+    shift: isize,
+}
+
+impl WindingOperand {
+    /// Classifies `point` as inside this operand, accounting for an inverted
+    /// shell representing a complement. Returns `None` for non-finite or
+    /// ambiguous winding values.
+    fn inside_at(&self, point: Point3) -> Option<bool> {
+        let winding = self.winding.winding_number(point);
+        if !winding.is_finite() {
+            return None;
+        }
+        let value = winding + self.shift as f64;
+        if (value.round() - value).abs() > 0.2 {
+            return None;
+        }
+        Some(value >= 0.5)
+    }
+
+    /// Classifies `point` as inside the geometric support of the operand
+    /// regardless of shell orientation; `difference` subtracts this support
+    /// even when the cutter shell is inverted.
+    fn support_inside_at(&self, point: Point3) -> Option<bool> {
+        let winding = self.winding.winding_number(point);
+        if !winding.is_finite() {
+            return None;
+        }
+        let value = winding.abs();
+        if (value.round() - value).abs() > 0.2 {
+            return None;
+        }
+        Some(value >= 0.5)
+    }
+}
 
 fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
@@ -191,33 +233,41 @@ fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     )
 }
 
-/// Probes whether `solid0` and `solid1` share at least one strictly interior point.
-pub(super) fn operands_share_interior<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
-    solid0: &Solid<Point3, C, S>,
-    solid1: &Solid<Point3, C, S>,
+fn prepare_winding_operand<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    solid: &Solid<Point3, C, S>,
     tol: f64,
-) -> bool {
-    let bounds0 = solid_geometric_bounds(solid0);
-    let bounds1 = solid_geometric_bounds(solid1);
-    if bounds_disjoint(&bounds0, &bounds1) {
+    weld_tol: f64,
+) -> WindingOperand {
+    let bounds = solid_geometric_bounds(solid);
+    let (vertices, triangles, winding) = build_winding_mesh(solid, tol, weld_tol);
+    let shift = isize::from(solid_signed_volume(solid, tol) < 0.0);
+    WindingOperand {
+        bounds,
+        vertices,
+        triangles,
+        winding,
+        shift,
+    }
+}
+
+/// Probes whether `solid0` and `solid1` share at least one strictly interior
+/// point using the prebuilt winding meshes reused by the audit.
+fn operands_share_interior_prepared(op0: &WindingOperand, op1: &WindingOperand) -> bool {
+    if bounds_disjoint(&op0.bounds, &op1.bounds) {
         return false;
     }
-    let extent = bounds0.diameter().max(bounds1.diameter()).max(1.0);
-    let weld_tol = (extent * 1.0e-8).max(1.0e-12);
-    let (verts0, tris0, wind0) = build_winding_mesh(solid0, tol, weld_tol);
-    let (verts1, tris1, wind1) = build_winding_mesh(solid1, tol, weld_tol);
-    if verts0.is_empty() || verts1.is_empty() || tris0.is_empty() || tris1.is_empty() {
+    if op0.vertices.is_empty()
+        || op1.vertices.is_empty()
+        || op0.triangles.is_empty()
+        || op1.triangles.is_empty()
+    {
         return false;
     }
-    let extent = bounds0.diameter().max(bounds1.diameter()).max(1.0);
-    let probe_against = |verts: &[Point3],
-                         tris: &[[usize; 3]],
-                         own_wind: &WindingMesh,
-                         other_wind: &WindingMesh,
-                         other_bounds: &BoundingBox<Point3>| {
-        let stride = tris.len().div_ceil(128).max(1);
-        for triangle in tris.iter().step_by(stride) {
-            let [a, b, c] = triangle.map(|index| verts[index]);
+    let extent = op0.bounds.diameter().max(op1.bounds.diameter()).max(1.0);
+    let probe_against = |own: &WindingOperand, other: &WindingOperand| {
+        let stride = own.triangles.len().div_ceil(128).max(1);
+        for triangle in own.triangles.iter().step_by(stride) {
+            let [a, b, c] = triangle.map(|index| own.vertices[index]);
             let normal = (b - a).cross(c - a);
             let length = normal.magnitude();
             if !length.is_finite() || length <= 0.0 {
@@ -229,21 +279,208 @@ pub(super) fn operands_share_interior<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             let centroid = Point3::from_vec((a.to_vec() + b.to_vec() + c.to_vec()) / 3.0);
             for probe in [centroid - normal * delta, centroid + normal * delta] {
                 if (0..3).any(|axis| {
-                    probe[axis] < other_bounds.min()[axis] || probe[axis] > other_bounds.max()[axis]
+                    probe[axis] < other.bounds.min()[axis] || probe[axis] > other.bounds.max()[axis]
                 }) {
                     continue;
                 }
-                if own_wind.winding_number(probe).abs() >= 0.5
-                    && other_wind.winding_number(probe).abs() >= 0.5
-                {
+                if own.inside_at(probe) == Some(true) && other.inside_at(probe) == Some(true) {
                     return true;
                 }
             }
         }
         false
     };
-    probe_against(&verts1, &tris1, &wind1, &wind0, &bounds0)
-        || probe_against(&verts0, &tris0, &wind0, &wind1, &bounds1)
+    probe_against(op1, op0) || probe_against(op0, op1)
+}
+
+struct FaceProbe {
+    point: Point3,
+    normal: Vector3,
+    local_scale: f64,
+}
+
+fn collect_face_probes(triangulated: &TriangulatedOut, flipped: bool) -> Box<[FaceProbe]> {
+    const MAX_PROBES: usize = 64;
+    let mut probes: Vec<FaceProbe> = Vec::new();
+    for shell in triangulated.boundaries() {
+        for face in shell.face_iter() {
+            let Some(mesh) = face.surface() else {
+                continue;
+            };
+            let positions = mesh.positions();
+            let mut min = [f64::INFINITY; 3];
+            let mut max = [f64::NEG_INFINITY; 3];
+            for point in positions {
+                let coords = [point.x, point.y, point.z];
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(coords[axis]);
+                    max[axis] = max[axis].max(coords[axis]);
+                }
+            }
+            let diagonal =
+                ((max[0] - min[0]).powi(2) + (max[1] - min[1]).powi(2) + (max[2] - min[2]).powi(2))
+                    .sqrt();
+            if !(diagonal.is_finite() && diagonal > 0.0) {
+                continue;
+            }
+            let local_scale = (0..3)
+                .map(|axis| max[axis] - min[axis])
+                .filter(|extent| *extent > diagonal * 1.0e-12)
+                .fold(f64::INFINITY, f64::min);
+            let local_scale = if local_scale.is_finite() && local_scale > 0.0 {
+                local_scale
+            } else {
+                diagonal
+            };
+            let face_flip = !face.orientation() ^ flipped;
+            let mut best: Option<(f64, Point3, Vector3)> = None;
+            for triangle in mesh.faces().triangle_iter() {
+                let Some(a) = positions.get(triangle[0].pos) else {
+                    continue;
+                };
+                let Some(b) = positions.get(triangle[1].pos) else {
+                    continue;
+                };
+                let Some(c) = positions.get(triangle[2].pos) else {
+                    continue;
+                };
+                let cross = (b - a).cross(c - a);
+                let area2 = cross.magnitude();
+                if !area2.is_finite() || area2 <= 0.0 {
+                    continue;
+                }
+                if best.is_none_or(|(best_area, _, _)| area2 > best_area) {
+                    let centroid = Point3::from_vec((a.to_vec() + b.to_vec() + c.to_vec()) / 3.0);
+                    let normal = if face_flip {
+                        -cross / area2
+                    } else {
+                        cross / area2
+                    };
+                    best = Some((area2, centroid, normal));
+                }
+            }
+            if let Some((_, point, normal)) = best {
+                probes.push(FaceProbe {
+                    point,
+                    normal,
+                    local_scale,
+                });
+            }
+        }
+    }
+    if probes.len() > MAX_PROBES {
+        let stride = probes.len().div_ceil(MAX_PROBES).max(1);
+        probes = probes.into_iter().step_by(stride).collect();
+    }
+    probes.into_boxed_slice()
+}
+
+fn open_boundary_edge_count(mesh: &PolygonMesh) -> usize {
+    let mut edges = BTreeMap::<(usize, usize), (usize, usize)>::new();
+    for triangle in mesh.faces().triangle_iter() {
+        let [a, b, c] = triangle.map(|vertex| vertex.pos);
+        if a == b || b == c || c == a {
+            continue;
+        }
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            let forward = from < to;
+            let key = if forward { (from, to) } else { (to, from) };
+            let entry = edges.entry(key).or_default();
+            if forward {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+        }
+    }
+    edges
+        .values()
+        .filter(|(forward, backward)| forward + backward == 1)
+        .count()
+}
+
+// INVARIANT (WHY): For every representative non-degenerate output face, the
+// point just behind the outward unit normal must satisfy the operand
+// set-membership predicate for `A op B`, while the point just in front must
+// not; a reversed or misclassified face shell is rejected fail-closed. Probes
+// reuse the operand winding meshes already built for interior sharing, shrink
+// the locally adaptive offset (`delta`, `delta / 4`, `delta / 16`), and skip
+// thin-wall/ambiguous samples instead of rejecting valid micro-offset solids.
+// Guarded by `stage3a_hotfix_boolean_audit::set_membership_audit_rejects_inverted_shell_and_passes_thin_walls`
+// and `stage3a_boolean_deep_cuts::micro_penetration_union_general`.
+fn set_membership_audit(
+    operation: &'static str,
+    op: BooleanOp,
+    triangulated: &TriangulatedOut,
+    flipped: bool,
+    op0: &WindingOperand,
+    op1: &WindingOperand,
+) -> std::result::Result<(), ShapeOpsError> {
+    let probes = collect_face_probes(triangulated, flipped);
+    if probes.is_empty() {
+        return Ok(());
+    }
+    let mut budget = ComputeBudget::ssi_default();
+    let Ok(mut _budget_guard) = budget.enter_depth() else {
+        return Err(ShapeOpsError::InvalidOutputGeometry {
+            operation,
+            reason: "output set-membership audit budget exceeded",
+        });
+    };
+    let contains = |inside0: bool, inside1: bool| match op {
+        BooleanOp::And => inside0 && inside1,
+        BooleanOp::Or => inside0 || inside1,
+        BooleanOp::Difference => inside0 && !inside1,
+    };
+    for probe in probes.iter() {
+        _budget_guard
+            .charge_step()
+            .map_err(|_| ShapeOpsError::InvalidOutputGeometry {
+                operation,
+                reason: "output set-membership audit budget exceeded",
+            })?;
+        let base_delta = probe.local_scale * 0.01;
+        if !(base_delta.is_finite() && base_delta > 0.0) {
+            continue;
+        }
+        let mut passed = false;
+        let mut saw_flipped = false;
+        for scale in [1.0_f64, 0.25, 0.0625] {
+            let delta = base_delta * scale;
+            let p_in = probe.point - probe.normal * delta;
+            let p_out = probe.point + probe.normal * delta;
+            let (Some(i0_in), Some(i0_out), Some(i1_in), Some(i1_out)) = (
+                op0.inside_at(p_in),
+                op0.inside_at(p_out),
+                match op {
+                    BooleanOp::Difference => op1.support_inside_at(p_in),
+                    _ => op1.inside_at(p_in),
+                },
+                match op {
+                    BooleanOp::Difference => op1.support_inside_at(p_out),
+                    _ => op1.inside_at(p_out),
+                },
+            ) else {
+                continue;
+            };
+            let inside_in = contains(i0_in, i1_in);
+            let inside_out = contains(i0_out, i1_out);
+            if inside_in && !inside_out {
+                passed = true;
+                break;
+            }
+            if !inside_in && inside_out {
+                saw_flipped = true;
+            }
+        }
+        if !passed && saw_flipped {
+            return Err(ShapeOpsError::InvalidOutputGeometry {
+                operation,
+                reason: "output face violates operand set-membership classification",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Exact signed volume of an all-planar, straight-edged polyhedral solid
@@ -390,6 +627,8 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     // `stage2g_b1_sphere_near_tangent::near_tangent_sphere_lens_matrix`.
     let small_curved_cap =
         analytic_curvature_radius(&out).is_some_and(|radius| out_extent <= radius * 1.0e-2);
+    let mut triangulated_out: Option<TriangulatedOut> = None;
+    let mut triangulated_flipped = false;
     let (v_out, flipped, has_winding_defect) =
         if let Some(planar_vol) = fast_planar_signed_volume(&out) {
             if !planar_vol.is_finite() {
@@ -427,6 +666,8 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             };
             let defect =
                 winding_field_defect_from_triangulated(&triangulated, flip, out_extent).is_some();
+            triangulated_flipped = flip;
+            triangulated_out = Some(triangulated);
             (v, flip, defect)
         };
     let _ = flipped;
@@ -442,12 +683,41 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             reason: "output shell has overlapping or inverted winding field",
         });
     }
+    let triangulated = match triangulated_out {
+        Some(triangulated) => triangulated,
+        None => out.triangulation_with_options(TessellationOptions {
+            tolerance: audit_tol,
+            repair_collapsed_poles: false,
+            ..Default::default()
+        }),
+    };
+    // INVARIANT (WHY): Boolean outputs must be watertight (zero open boundary
+    // edges) equivalently to `UnauditedSolid::audit_and_seal(&AuditPolicy::strict())`;
+    // a shell that tessellates with unmatched boundary edges is rejected
+    // fail-closed instead of returning `Ok`. Guarded by
+    // `stage3a_hotfix_boolean_audit::countersink_undercutting_counterbore_never_returns_open_mesh`.
+    let mut out_polygon = triangulated.to_polygon();
+    if triangulated_flipped {
+        out_polygon.invert();
+    }
+    out_polygon.put_together_same_attrs(TOLERANCE * 2.0);
+    out_polygon.remove_degenerate_faces();
+    if open_boundary_edge_count(&out_polygon) > 0 {
+        return Err(ShapeOpsError::InvalidOutputGeometry {
+            operation,
+            reason: "output shell has open boundary edges",
+        });
+    }
 
     let bounds0 = solid_geometric_bounds(solid0);
     let bounds1 = solid_geometric_bounds(solid1);
     let combined_extent = bounds0.diameter().max(bounds1.diameter()).max(out_extent);
     let op_tol = (combined_extent * 2.0e-3).max(1.0e-6);
     let _ = tol;
+    let operand_extent = bounds0.diameter().max(bounds1.diameter()).max(1.0);
+    let operand_weld_tol = (operand_extent * 1.0e-8).max(1.0e-12);
+    let operand0 = prepare_winding_operand(solid0, op_tol, operand_weld_tol);
+    let operand1 = prepare_winding_operand(solid1, op_tol, operand_weld_tol);
     let va_signed =
         fast_planar_signed_volume(solid0).unwrap_or_else(|| solid_signed_volume(solid0, op_tol));
     let vb_signed =
@@ -465,7 +735,9 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                     reason: "union volume violates inclusion-exclusion bounds",
                 });
             }
-            if v_out >= va + vb - overlap_eps && operands_share_interior(solid0, solid1, op_tol) {
+            if v_out >= va + vb - overlap_eps
+                && operands_share_interior_prepared(&operand0, &operand1)
+            {
                 // INVARIANT (WHY): Re-measure `va` and `vb` at a matched finer
                 // chord tolerance before rejecting a union as non-overlapping:
                 // `v_out` is measured at `audit_tol` (~`extent * 1e-3`) while
@@ -507,7 +779,7 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 out.boundaries().len() >= solid0.boundaries().len() + solid1.boundaries().len();
             if (unmerged_shells || small_curved_cap)
                 && v_out >= va + vb - overlap_eps
-                && operands_share_interior(solid0, solid1, op_tol)
+                && operands_share_interior_prepared(&operand0, &operand1)
             {
                 return Err(ShapeOpsError::InvalidOutputGeometry {
                     operation,
@@ -533,7 +805,7 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 }
                 if (v_out - v_pos).abs() <= overlap_eps
                     && v_neg > 1.0e-12
-                    && operands_share_interior(solid0, solid1, op_tol)
+                    && operands_share_interior_prepared(&operand0, &operand1)
                 {
                     return Err(ShapeOpsError::NoEffectiveIntersection { operation });
                 }
@@ -559,11 +831,19 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             }
             if (v_out - va).abs() <= overlap_eps
                 && vb > 1.0e-12
-                && operands_share_interior(solid0, solid1, op_tol)
+                && operands_share_interior_prepared(&operand0, &operand1)
             {
                 return Err(ShapeOpsError::NoEffectiveIntersection { operation });
             }
         }
     }
+    set_membership_audit(
+        operation,
+        op,
+        &triangulated,
+        triangulated_flipped,
+        &operand0,
+        &operand1,
+    )?;
     Ok(out)
 }

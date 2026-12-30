@@ -101,6 +101,19 @@ mod plane;
 mod sphere;
 mod torus;
 
+/// Clamps a positive finite tolerance into `[TOLERANCE, max_tol]` and rejects
+/// `NaN`, infinities, and non-positive values fail-closed as `None`.
+///
+/// // INVARIANT (WHY): Parameter division callers must never panic on a
+/// positive sub-floor tolerance, while invalid tolerances (`NaN`, `inf`,
+/// `<= 0.0`) must not be silently coerced into a coarse division. Guarded by
+/// `stage3a_hotfix_boolean_audit::circle_tolerance_floor_axis_matrix`.
+#[inline]
+pub(crate) fn clamp_positive_tolerance(tol: f64, max_tol: f64) -> Option<f64> {
+    (tol.is_finite() && tol > 0.0 && max_tol.is_finite() && max_tol >= TOLERANCE)
+        .then(|| tol.clamp(TOLERANCE, max_tol))
+}
+
 macro_rules! always_true {
     ($ty: tt) => {
         impl<P> PartialEq for $ty<P> {
