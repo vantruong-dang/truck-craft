@@ -29,6 +29,11 @@ pub enum FailureTriage {
     InvertedShell,
     /// The across-face winding jump differs from one beyond tolerance.
     WindingJumpBroken,
+    /// A positive offset volume violated the Minkowski rolling-ball Steiner
+    /// volume.
+    SemanticOffsetMismatch,
+    /// An operator output lost an expected analytic surface family.
+    SurfaceTypeDowngrade,
     /// A tessellation exploded in face or triangle count versus expectation.
     OverFaceted,
     /// A new operator passed canonical axes but failed a rotated or scaled transform.
@@ -65,6 +70,8 @@ impl FailureTriage {
             Self::DoubleCoverOverlap => "DOUBLE_COVER_OVERLAP",
             Self::InvertedShell => "INVERTED_SHELL",
             Self::WindingJumpBroken => "WINDING_JUMP_BROKEN",
+            Self::SemanticOffsetMismatch => "SEMANTIC_OFFSET_MISMATCH",
+            Self::SurfaceTypeDowngrade => "SURFACE_TYPE_DOWNGRADE",
             Self::OverFaceted => "OVER_FACETED",
             Self::NonGeneralHardcode => "NON_GENERAL_HARDCODE",
             Self::StepEntityLoss => "STEP_ENTITY_LOSS",
@@ -94,6 +101,15 @@ impl FailureTriage {
             Self::InvertedShell
         } else if lower.contains("winding_jump_broken") {
             Self::WindingJumpBroken
+        } else if lower.contains("semantic_offset_mismatch")
+            || lower.contains("semantic offset mismatch")
+            || lower.contains("steiner")
+        {
+            Self::SemanticOffsetMismatch
+        } else if lower.contains("surface_type_downgrade")
+            || lower.contains("surface type downgrade")
+        {
+            Self::SurfaceTypeDowngrade
         } else if lower.contains("over_faceted") {
             Self::OverFaceted
         } else if lower.contains("non_general_hardcode") || lower.contains("non-general hardcode") {

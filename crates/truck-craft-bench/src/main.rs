@@ -11,7 +11,7 @@ use truck_craft_bench::run_canary_isolated;
 use truck_craft_bench::run_suites_isolated_with_rss_timeout;
 use truck_craft_bench::{
     Outcome, SsiCaseRecord, Suite, WorkerCaseResult, json_report, markdown_report_with_ssi,
-    run_case_by_id, run_oracles, run_ssi_corpus, summary_report,
+    run_case_by_id, run_oracles, run_semantics_gate_isolated, run_ssi_corpus, summary_report,
 };
 #[cfg(target_arch = "wasm32")]
 use truck_craft_bench::{run_all, run_suites};
@@ -60,6 +60,7 @@ fn main() -> std::process::ExitCode {
     let mut paper_gate = false;
     let mut stage2_gate = false;
     let mut generalization_gate = false;
+    let mut semantics_gate = false;
     let mut isolate_rss = false;
     let mut case_timeout_secs: Option<u64> = None;
     let mut confirm_suspect = false;
@@ -84,6 +85,7 @@ fn main() -> std::process::ExitCode {
             "--paper-gate" => paper_gate = true,
             "--stage2-gate" => stage2_gate = true,
             "--generalization-gate" => generalization_gate = true,
+            "--semantics-gate" => semantics_gate = true,
             "--isolate-rss" => isolate_rss = true,
             "--case-timeout-secs" => match arguments.next() {
                 Some(raw) => match raw.parse::<u64>() {
@@ -234,6 +236,8 @@ fn main() -> std::process::ExitCode {
     #[cfg(not(target_arch = "wasm32"))]
     let mut records = if canary {
         run_canary_isolated()
+    } else if semantics_gate {
+        run_semantics_gate_isolated()
     } else if paper_gate || stage2_gate || generalization_gate {
         let isolate_rss_effective = isolate_rss || generalization_gate;
         let timeout = case_timeout_secs
@@ -283,6 +287,8 @@ fn main() -> std::process::ExitCode {
     #[cfg(target_arch = "wasm32")]
     let mut records = if canary {
         truck_craft_bench::run_canary_isolated()
+    } else if semantics_gate {
+        run_semantics_gate_isolated()
     } else if paper_gate || stage2_gate || generalization_gate {
         truck_craft_bench::run_gates_isolated_with_rss(
             paper_gate,
@@ -506,7 +512,7 @@ fn discover_roundtrip_steps() -> Vec<String> {
 
 fn print_help() {
     println!(
-        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K|matrix|paper|stage2 ...] [--strict] [--json PATH] [--canary] [--paper-gate] [--stage2-gate] [--generalization-gate] [--case-timeout-secs N] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW] [--confirm-suspect]\n\n\
+        "truck-craft-bench [A|B|C|D|E|F|G|H|I|M|K|matrix|paper|stage2 ...] [--strict] [--json PATH] [--canary] [--paper-gate] [--stage2-gate] [--generalization-gate] [--semantics-gate] [--case-timeout-secs N] [--ssi-corpus] [--oracles] [--oracle-step STEP]... [--scaling] [--vertex-audit] [--diff BASE NEW] [--confirm-suspect]\n\n\
          Runs the selected suites and prints a Markdown scoreboard.\n\
          `--json PATH` writes structured results; `--oracles` enables optional STEP checks,\n\
          and `--ssi-corpus` runs supported canonical pairs in the fetched SSI corpus.\n\
@@ -514,6 +520,7 @@ fn print_help() {
          `--paper-gate` runs only the paper suite, SSI corpus and named readiness hotspots.\n\
          `--stage2-gate` runs Stage 2 offset/shell/fillet contracts and prints the Stage 2 scorecard.\n\
          `--generalization-gate` runs the `gen/*` anti-overfitting torture matrices (including 16 metamorphic operators, compute-budget determinism, overlap monotonicity, offset topological events and long-chain drift) and prints the Generalization scorecard.\n\
+         `--semantics-gate` runs only the isolated 6x6 surface-pair semantics matrix (Steiner Minkowski volume + analytic surface-type preservation oracles) under a 30s watchdog.\n\
          `--case-timeout-secs N` sets the hard per-worker watchdog timeout (release default: 30s for `--generalization-gate`/`--isolate-rss`, else 180s).\n\
          `--isolate-rss` reads PeakWorkingSet64 once per isolated worker for per-case RAM_BLOAT detection.\n\
          `--canary` runs a compact parallel smoke selection; `--strict` exits non-zero\n\

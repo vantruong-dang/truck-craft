@@ -1743,7 +1743,7 @@ fn exact_polyhedral_volume_area(solid: &Solid) -> Result<(f64, f64), String> {
     Ok((volume6 / 6.0, area))
 }
 
-fn indexed_polyhedron(points: &[Point3], face_indices: &[&[usize]]) -> Solid {
+pub(crate) fn indexed_polyhedron(points: &[Point3], face_indices: &[&[usize]]) -> Solid {
     let vertices = Vertex::from_points(points);
     let mut edge_map: BTreeMap<(usize, usize), Edge> = BTreeMap::new();
     let mut faces = Vec::with_capacity(face_indices.len());

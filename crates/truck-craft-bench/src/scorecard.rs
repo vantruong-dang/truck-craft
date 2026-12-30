@@ -512,11 +512,13 @@ pub struct ScorecardRow {
     pub delta: String,
 }
 
-const SILENT_WRONG_CODES: [&str; 12] = [
+const SILENT_WRONG_CODES: [&str; 14] = [
     "SILENT_WRONG_BOUNDARY",
     "DOUBLE_COVER_OVERLAP",
     "INVERTED_SHELL",
     "WINDING_JUMP_BROKEN",
+    "SEMANTIC_OFFSET_MISMATCH",
+    "SURFACE_TYPE_DOWNGRADE",
     "OVER_FACETED",
     "STEP_INVERTED",
     "STEP_RT_ORIENTATION",

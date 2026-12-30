@@ -667,6 +667,27 @@ pub fn run_generalization_gate_isolated() -> Vec<CaseRecord> {
     }
 }
 
+/// Cases selected by the fast `--semantics-gate`: the 6x6 surface-pair
+/// semantics matrix only.
+// INVARIANT (WHY): The semantics gate must run exactly one isolated matrix
+// case so a core fix is validated in seconds without running the whole suite.
+// Guarded by `--semantics-gate` gate runs.
+pub fn semantics_gate_cases() -> Vec<BenchCase> {
+    all_cases()
+        .into_iter()
+        .filter(|case| case.id == "gen/surface_pair_semantics_matrix")
+        .collect()
+}
+
+/// Runs the `--semantics-gate` selection with one isolated 30s worker and
+/// per-worker peak RSS measurement.
+// INVARIANT (WHY): The matrix must run under the hard 30s watchdog and report
+// `RAM_BLOAT` above 150 MiB, matching the generalization gate isolation rules.
+// Guarded by `--semantics-gate` gate runs.
+pub fn run_semantics_gate_isolated() -> Vec<CaseRecord> {
+    run_cases_isolated(semantics_gate_cases(), true, Duration::from_secs(30))
+}
+
 /// Runs the union of the requested gate selections with isolated workers.
 pub fn run_gates_isolated(paper: bool, stage2: bool, generalization: bool) -> Vec<CaseRecord> {
     run_gates_isolated_with_rss(paper, stage2, generalization, generalization)

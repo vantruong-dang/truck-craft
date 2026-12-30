@@ -17,8 +17,8 @@ use super::suite_i::{v011_boolean_tolerance, v011_sphere};
 use super::suite_matrix::{HOLDOUT_SEED, SplitMix64, ssi_bilinear_patch, ssi_plane_patch};
 use super::suite_stage2::{
     build_helix_wire, circle_profile_wire, cylinder_along, face_center, face_outward_normal,
-    l_shape_solid, mesh_volume_area, rect_wire_xy, rotated_square_wire, spline_outline_solid,
-    square_pyramid, unique_shell_edges,
+    indexed_polyhedron, l_shape_solid, mesh_volume_area, rect_wire_xy, rotated_square_wire,
+    spline_outline_solid, square_pyramid, unique_shell_edges,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
@@ -57,11 +57,12 @@ use truck_craft_verify::trimmed_oracle::{
     audit_trim_mesh_agreement, detect_pcurve_self_intersection, periodic_point_containment,
 };
 use truck_craft_verify::{
-    FailureTriage, MetamorphicTransform, MinimizedRepro, VolumeOperation,
-    audit_operation_volume_sign, audit_prismatoid_volume, audit_step_analytic_entities,
-    audit_step_independent_orientation, generalized_winding_number, over_faceted_signature,
-    self_intersection_count, topo_audit, topo_audit_with_geometry, twisted_prismatoid_volume,
-    weld_triangle_mesh,
+    FailureTriage, MetamorphicTransform, MinimizedRepro, STEINER_MINKOWSKI_RELATIVE_TOLERANCE,
+    SurfaceFamilyCounts, VolumeOperation, audit_analytic_surface_preservation,
+    audit_operation_volume_sign, audit_prismatoid_volume, audit_steiner_minkowski_volume,
+    audit_step_analytic_entities, audit_step_independent_orientation, generalized_winding_number,
+    over_faceted_signature, self_intersection_count, topo_audit, topo_audit_with_geometry,
+    twisted_prismatoid_volume, weld_triangle_mesh,
 };
 
 macro_rules! gen_case {
@@ -134,6 +135,11 @@ pub fn cases() -> Vec<BenchCase> {
             topological_events_contract
         ),
         gen_case!(
+            "surface_pair_semantics_matrix",
+            "6x6 surface-pair semantics matrix (H1..H6 x offset/shell/thicken/chamfer/fillet/draft) with Steiner Minkowski volume and analytic surface-type preservation oracles",
+            surface_pair_semantics_matrix
+        ),
+        gen_case!(
             "long_chain_drift",
             "12-step chained Boolean/fillet/chamfer/direct-edit drift with set-algebra identities, SI exact 0, edge-face deviation and Peak RSS bounds",
             long_chain_drift
@@ -159,8 +165,10 @@ pub fn cases() -> Vec<BenchCase> {
 const GEN_SEED: u64 = HOLDOUT_SEED ^ 0x4745_4e5f_5632_0001;
 const PUBLIC_SEED: u64 = HOLDOUT_SEED ^ 0x5055_424c_4943_0001;
 const HOLDOUT_SEED_V2: u64 = HOLDOUT_SEED ^ 0x484f_4c44_4f55_5402;
-const NON_SILENT_SIGNATURES: [&str; 11] = [
+const NON_SILENT_SIGNATURES: [&str; 13] = [
     "SILENT_WRONG_BOUNDARY",
+    "SEMANTIC_OFFSET_MISMATCH",
+    "SURFACE_TYPE_DOWNGRADE",
     "NON_GENERAL_HARDCODE",
     "STEP_ENTITY_LOSS",
     "RAM_BLOAT",
@@ -5981,5 +5989,890 @@ fn long_chain_drift() -> Result<(), String> {
         GEN_SEED ^ 0xc400,
         "12-step boolean/fillet/chamfer/direct-edit chain with set algebra and deviation",
         long_chain_drift_inner,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SemanticsShapeKind {
+    H1Polyhedral,
+    H2SlantCylinder,
+    H3TruncatedDome,
+    H3ConicalFrustum,
+    H4QuadricSeam,
+    H5MultiLoopPlate,
+    H6SplineExtrude,
+}
+
+impl SemanticsShapeKind {
+    const fn row_id(self) -> &'static str {
+        match self {
+            Self::H1Polyhedral => "H1_polyhedral_convex_and_l",
+            Self::H2SlantCylinder => "H2_slant_cut_cylinder",
+            Self::H3TruncatedDome | Self::H3ConicalFrustum => "H3_truncated_dome_and_frustum",
+            Self::H4QuadricSeam => "H4_quadric_intersection_seam",
+            Self::H5MultiLoopPlate => "H5_multi_loop_plate",
+            Self::H6SplineExtrude => "H6_freeform_spline_extrude",
+        }
+    }
+
+    const fn applies_surface_preservation(self) -> bool {
+        matches!(
+            self,
+            Self::H2SlantCylinder
+                | Self::H3TruncatedDome
+                | Self::H3ConicalFrustum
+                | Self::H4QuadricSeam
+        )
+    }
+}
+
+struct SemanticsVariant {
+    kind: SemanticsShapeKind,
+    label: &'static str,
+    solid: Solid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SemanticsOp {
+    OffsetPos,
+    ShellInward,
+    ThickenFace,
+    Chamfer,
+    Fillet,
+    DraftOrEdit,
+}
+
+impl SemanticsOp {
+    const ALL: [Self; 6] = [
+        Self::OffsetPos,
+        Self::ShellInward,
+        Self::ThickenFace,
+        Self::Chamfer,
+        Self::Fillet,
+        Self::DraftOrEdit,
+    ];
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::OffsetPos => "O1_offset_pos",
+            Self::ShellInward => "O2_shell_inward",
+            Self::ThickenFace => "O3_thicken_face",
+            Self::Chamfer => "O4_chamfer",
+            Self::Fillet => "O5_fillet",
+            Self::DraftOrEdit => "O6_draft_or_edit",
+        }
+    }
+}
+
+enum SemanticsCellOutcome {
+    Ok,
+    FailClosed(String),
+    Bug {
+        triage: &'static str,
+        detail: String,
+    },
+}
+
+impl SemanticsCellOutcome {
+    fn tag(&self) -> String {
+        match self {
+            Self::Ok => "Ok".to_owned(),
+            Self::FailClosed(_) => "FC".to_owned(),
+            Self::Bug { triage, .. } => format!("BUG({triage})"),
+        }
+    }
+}
+
+// INVARIANT (WHY): Every accepted cell must satisfy solid validity and any
+// applicable semantic oracle; clean kernel refusals are separated from bugs.
+// Guarded by `gen/surface_pair_semantics_matrix` and mutants 24/25.
+fn semantics_merge_outcomes(outcomes: Vec<SemanticsCellOutcome>) -> SemanticsCellOutcome {
+    let mut first_fail_closed = None;
+    let mut first_bug = None;
+    for outcome in outcomes {
+        match outcome {
+            SemanticsCellOutcome::Bug { triage, detail } => {
+                if first_bug.is_none() {
+                    first_bug = Some((triage, detail));
+                }
+            }
+            SemanticsCellOutcome::FailClosed(reason) => {
+                if first_fail_closed.is_none() {
+                    first_fail_closed = Some(reason);
+                }
+            }
+            SemanticsCellOutcome::Ok => {}
+        }
+    }
+    if let Some((triage, detail)) = first_bug {
+        SemanticsCellOutcome::Bug { triage, detail }
+    } else if let Some(reason) = first_fail_closed {
+        SemanticsCellOutcome::FailClosed(reason)
+    } else {
+        SemanticsCellOutcome::Ok
+    }
+}
+
+// INVARIANT (WHY): Every face maps to exactly one of the six analytic family
+// buckets so expected and actual solid counts remain comparable. Guarded by
+// `gen/surface_pair_semantics_matrix` and `mutation_25_sphere_downgraded_to_cone_skin_is_caught`.
+fn semantics_surface_counts(solid: &Solid) -> SurfaceFamilyCounts {
+    let mut counts = SurfaceFamilyCounts::default();
+    for face in solid.face_iter() {
+        let carrier = face_analytic_carrier(face);
+        counts.record_carrier(carrier.as_ref());
+    }
+    counts
+}
+
+fn semantics_face_counts(face: &Face) -> SurfaceFamilyCounts {
+    let mut counts = SurfaceFamilyCounts::default();
+    let carrier = face_analytic_carrier(face);
+    counts.record_carrier(carrier.as_ref());
+    counts
+}
+
+// INVARIANT (WHY): An accepted output must retain the analytic surface
+// families of the input or source face; downgrades are semantic bugs.
+// Guarded by `gen/surface_pair_semantics_matrix` and mutant 25.
+fn semantics_check_preservation(
+    label: &str,
+    expected: &SurfaceFamilyCounts,
+    output: &Solid,
+) -> Option<SemanticsCellOutcome> {
+    let actual = semantics_surface_counts(output);
+    match audit_analytic_surface_preservation(expected, &actual) {
+        Ok(()) => None,
+        Err(error) => {
+            let triage = error.code();
+            Some(SemanticsCellOutcome::Bug {
+                triage,
+                detail: format!("{label}: {error}"),
+            })
+        }
+    }
+}
+
+fn semantics_top_planar_face(solid: &Solid) -> Option<FaceId> {
+    solid
+        .face_iter()
+        .filter(|face| matches!(face.surface(), Surface::Plane(_)))
+        .max_by(|left, right| face_center(left).z.total_cmp(&face_center(right).z))
+        .map(Face::id)
+}
+
+// INVARIANT (WHY): Shell opening prefers the top planar face but falls back to
+// the first face on curved-only solids so shelling is still attempted rather
+// than skipped. Guarded by `gen/surface_pair_semantics_matrix`.
+fn semantics_open_face(solid: &Solid) -> Option<FaceId> {
+    semantics_top_planar_face(solid).or_else(|| solid.face_iter().next().map(Face::id))
+}
+
+fn semantics_clone_face_id(solid: &Solid, id: FaceId) -> Option<Face> {
+    solid.face_iter().find(|face| face.id() == id).cloned()
+}
+
+fn semantics_clone_face_by_carrier(
+    solid: &Solid,
+    predicate: impl Fn(&AnalyticSurfaceKind) -> bool,
+) -> Option<Face> {
+    solid.face_iter().find_map(|face| {
+        let carrier = face_analytic_carrier(face);
+        carrier
+            .as_ref()
+            .filter(|kind| predicate(kind))
+            .map(|_| face.clone())
+    })
+}
+
+fn semantics_find_face_by_carrier(
+    solid: &Solid,
+    predicate: impl Fn(&AnalyticSurfaceKind) -> bool,
+) -> Option<FaceId> {
+    solid.face_iter().find_map(|face| {
+        let carrier = face_analytic_carrier(face);
+        carrier
+            .as_ref()
+            .filter(|kind| predicate(kind))
+            .map(|_| face.id())
+    })
+}
+
+// INVARIANT (WHY): Each shape row has a deterministic representative face for
+// thickness and shelling checks, chosen by analytic carrier rather than
+// iteration order. Guarded by `gen/surface_pair_semantics_matrix`.
+fn semantics_thicken_face(kind: SemanticsShapeKind, solid: &Solid) -> Option<Face> {
+    match kind {
+        SemanticsShapeKind::H1Polyhedral | SemanticsShapeKind::H5MultiLoopPlate => {
+            semantics_top_planar_face(solid).and_then(|id| semantics_clone_face_id(solid, id))
+        }
+        SemanticsShapeKind::H2SlantCylinder => semantics_clone_face_by_carrier(solid, |carrier| {
+            matches!(carrier, AnalyticSurfaceKind::Cylindrical(_))
+        }),
+        SemanticsShapeKind::H3TruncatedDome => semantics_clone_face_by_carrier(solid, |carrier| {
+            matches!(carrier, AnalyticSurfaceKind::Spherical(_))
+        }),
+        SemanticsShapeKind::H3ConicalFrustum => semantics_clone_face_by_carrier(solid, |carrier| {
+            matches!(carrier, AnalyticSurfaceKind::Conical(_))
+        }),
+        SemanticsShapeKind::H4QuadricSeam => semantics_clone_face_by_carrier(solid, |carrier| {
+            matches!(carrier, AnalyticSurfaceKind::Spherical(_))
+        })
+        .or_else(|| {
+            semantics_clone_face_by_carrier(solid, |carrier| {
+                matches!(carrier, AnalyticSurfaceKind::Cylindrical(_))
+            })
+        }),
+        SemanticsShapeKind::H6SplineExtrude => solid
+            .face_iter()
+            .find(|face| !matches!(face.surface(), Surface::Plane(_)))
+            .cloned(),
+    }
+}
+
+fn semantics_edges(solid: &Solid) -> Vec<Edge> {
+    solid
+        .boundaries()
+        .first()
+        .map(unique_shell_edges)
+        .unwrap_or_default()
+}
+
+// INVARIANT (WHY): Chamfer and fillet cells must target a real, shape-specific
+// edge (ellipse, non-pole rim, quadric seam, hole rim or spline edge) so the
+// matrix exercises the intended surface pair. Guarded by
+// `gen/surface_pair_semantics_matrix`.
+fn semantics_select_edge(kind: SemanticsShapeKind, solid: &Solid) -> Option<Edge> {
+    let edges = semantics_edges(solid);
+    match kind {
+        SemanticsShapeKind::H1Polyhedral => edges.into_iter().find(|edge| {
+            let (front, back) = edge.ends();
+            let start = front.point();
+            let end = back.point();
+            start.z.abs() < 1.0e-5
+                && end.z.abs() < 1.0e-5
+                && start.y.abs() < 1.0e-5
+                && end.y.abs() < 1.0e-5
+        }),
+        SemanticsShapeKind::H2SlantCylinder => edges
+            .into_iter()
+            .filter(|edge| edge_midpoint(edge).z > -0.5)
+            .max_by(|left, right| edge_midpoint(left).z.total_cmp(&edge_midpoint(right).z)),
+        SemanticsShapeKind::H3TruncatedDome | SemanticsShapeKind::H3ConicalFrustum => edges
+            .into_iter()
+            .max_by(|left, right| edge_midpoint(left).z.total_cmp(&edge_midpoint(right).z)),
+        SemanticsShapeKind::H4QuadricSeam => edges
+            .into_iter()
+            .max_by(|left, right| edge_midpoint(left).z.total_cmp(&edge_midpoint(right).z)),
+        SemanticsShapeKind::H5MultiLoopPlate => edges.into_iter().find(|edge| {
+            let midpoint = edge_midpoint(edge);
+            let dx = midpoint.x - 7.0;
+            let dy = midpoint.y - 8.0;
+            let radius = (dx * dx + dy * dy).sqrt();
+            (midpoint.z - 4.0).abs() < 1.0e-4 && radius > 2.4 && radius < 3.2
+        }),
+        SemanticsShapeKind::H6SplineExtrude => edges
+            .into_iter()
+            .max_by(|left, right| edge_midpoint(left).z.total_cmp(&edge_midpoint(right).z)),
+    }
+}
+
+// INVARIANT (WHY): `draft_faces` must run on the representative side face of
+// every shape; unsupported carriers return a clean fail-closed error.
+// Guarded by `gen/surface_pair_semantics_matrix`.
+fn semantics_draft_or_edit(kind: SemanticsShapeKind, solid: &Solid) -> Result<Solid, String> {
+    let neutral = Plane::new(
+        Point3::origin(),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+    );
+    let pull = Vector3::unit_z();
+    match kind {
+        SemanticsShapeKind::H1Polyhedral | SemanticsShapeKind::H5MultiLoopPlate => {
+            let face = solid
+                .face_iter()
+                .find(|face| face_outward_normal(face).is_some_and(|normal| normal.x > 0.9))
+                .map(Face::id)
+                .ok_or_else(|| "no +X planar side face".to_owned())?;
+            draft_faces(solid, &[face], pull, neutral, 2.0_f64.to_radians())
+                .map_err(|error| format!("draft_faces failed: {error}"))
+        }
+        SemanticsShapeKind::H2SlantCylinder | SemanticsShapeKind::H4QuadricSeam => {
+            let face = semantics_find_face_by_carrier(solid, |carrier| {
+                matches!(carrier, AnalyticSurfaceKind::Cylindrical(_))
+            })
+            .ok_or_else(|| "no cylindrical side face".to_owned())?;
+            draft_faces(solid, &[face], pull, neutral, 2.0_f64.to_radians())
+                .map_err(|error| format!("draft_faces failed: {error}"))
+        }
+        SemanticsShapeKind::H3TruncatedDome => {
+            let face = semantics_find_face_by_carrier(solid, |carrier| {
+                matches!(carrier, AnalyticSurfaceKind::Spherical(_))
+            })
+            .ok_or_else(|| "no spherical side face".to_owned())?;
+            draft_faces(solid, &[face], pull, neutral, 2.0_f64.to_radians())
+                .map_err(|error| format!("draft_faces failed: {error}"))
+        }
+        SemanticsShapeKind::H3ConicalFrustum => {
+            let face = semantics_find_face_by_carrier(solid, |carrier| {
+                matches!(carrier, AnalyticSurfaceKind::Conical(_))
+            })
+            .ok_or_else(|| "no conical side face".to_owned())?;
+            draft_faces(solid, &[face], pull, neutral, 2.0_f64.to_radians())
+                .map_err(|error| format!("draft_faces failed: {error}"))
+        }
+        SemanticsShapeKind::H6SplineExtrude => {
+            let faces = non_planar_face_ids(solid);
+            if faces.is_empty() {
+                return Err("no spline side face".to_owned());
+            }
+            draft_faces(solid, &faces, pull, neutral, 3.0_f64.to_radians())
+                .map_err(|error| format!("draft_faces failed: {error}"))
+        }
+    }
+}
+
+// INVARIANT (WHY): H1/O1 checks the convex 20x12x8 box against the Steiner
+// rolling-ball volume in addition to the L-block cell. Guarded by
+// `gen/surface_pair_semantics_matrix` and mutant 24.
+fn semantics_h1_steiner_subtask() -> SemanticsCellOutcome {
+    let label = "gen surface_pair_semantics_matrix H1/O1_steiner_box";
+    let (a, b, c, distance) = (20.0_f64, 12.0_f64, 8.0_f64, 1.0_f64);
+    let block = cuboid([0.0, 0.0, 0.0], [a, b, c]);
+    let output = match offset_solid(&block, distance) {
+        Ok(solid) => solid,
+        Err(error) => {
+            return SemanticsCellOutcome::FailClosed(format!(
+                "{label}: offset_solid refused: {error}"
+            ));
+        }
+    };
+    if let Err(error) = validate_solid(label, &output, 0.05, None) {
+        return SemanticsCellOutcome::Bug {
+            triage: "SILENT_WRONG_BOUNDARY",
+            detail: error,
+        };
+    }
+    let measured = match measure_brep_solid(&output) {
+        Some(properties) => properties.volume,
+        None => match mesh_volume_area(&output, 0.01) {
+            Ok((volume, _)) => volume,
+            Err(error) => {
+                return SemanticsCellOutcome::Bug {
+                    triage: "SILENT_WRONG_BOUNDARY",
+                    detail: format!("{label}: accepted offset could not be measured: {error}"),
+                };
+            }
+        },
+    };
+    match audit_steiner_minkowski_volume(
+        measured,
+        a * b * c,
+        2.0 * (a * b + b * c + c * a),
+        PI * (a + b + c),
+        distance,
+        STEINER_MINKOWSKI_RELATIVE_TOLERANCE,
+    ) {
+        Ok(()) => SemanticsCellOutcome::Ok,
+        Err(error) => {
+            let triage = error.code();
+            SemanticsCellOutcome::Bug {
+                triage,
+                detail: format!("{label}: {error}"),
+            }
+        }
+    }
+}
+
+// INVARIANT (WHY): Every accepted variant output must pass strict solid
+// validity and any semantic preservation oracle; operator refusals are
+// fail-closed cells, never bugs. Guarded by `gen/surface_pair_semantics_matrix`.
+fn semantics_evaluate_variant(variant: &SemanticsVariant, op: SemanticsOp) -> SemanticsCellOutcome {
+    let kind = variant.kind;
+    let label = format!(
+        "gen surface_pair_semantics_matrix {}/{}/{}",
+        kind.row_id(),
+        op.id(),
+        variant.label
+    );
+    let expected_solid = kind
+        .applies_surface_preservation()
+        .then(|| semantics_surface_counts(&variant.solid));
+    match op {
+        SemanticsOp::OffsetPos => match offset_solid(&variant.solid, 1.0) {
+            Err(error) => {
+                SemanticsCellOutcome::FailClosed(format!("{label}: offset_solid refused: {error}"))
+            }
+            Ok(output) => {
+                if let Err(error) = validate_solid(&label, &output, 0.05, None) {
+                    return SemanticsCellOutcome::Bug {
+                        triage: "SILENT_WRONG_BOUNDARY",
+                        detail: error,
+                    };
+                }
+                if let Some(expected) = expected_solid.as_ref()
+                    && let Some(bug) = semantics_check_preservation(&label, expected, &output)
+                {
+                    return bug;
+                }
+                SemanticsCellOutcome::Ok
+            }
+        },
+        SemanticsOp::ShellInward => {
+            let Some(open_face) = semantics_open_face(&variant.solid) else {
+                return SemanticsCellOutcome::FailClosed(format!("{label}: no open face"));
+            };
+            match shell_solid_with_side(&variant.solid, &[open_face], 1.0, ShellSide::Inward) {
+                Err(error) => SemanticsCellOutcome::FailClosed(format!(
+                    "{label}: shell_solid_with_side refused: {error}"
+                )),
+                Ok(output) => {
+                    if let Err(error) = validate_solid(&label, &output, 0.05, None) {
+                        return SemanticsCellOutcome::Bug {
+                            triage: "SILENT_WRONG_BOUNDARY",
+                            detail: error,
+                        };
+                    }
+                    if let Some(expected) = expected_solid.as_ref()
+                        && let Some(bug) = semantics_check_preservation(&label, expected, &output)
+                    {
+                        return bug;
+                    }
+                    SemanticsCellOutcome::Ok
+                }
+            }
+        }
+        SemanticsOp::ThickenFace => {
+            let Some(face) = semantics_thicken_face(kind, &variant.solid) else {
+                return SemanticsCellOutcome::FailClosed(format!(
+                    "{label}: no representative face"
+                ));
+            };
+            let expected_face = kind
+                .applies_surface_preservation()
+                .then(|| semantics_face_counts(&face));
+            match thicken_surface(&face, 0.8, OffsetSide::Outward) {
+                Err(error) => SemanticsCellOutcome::FailClosed(format!(
+                    "{label}: thicken_surface refused: {error}"
+                )),
+                Ok(output) => {
+                    if let Err(error) = validate_solid(&label, &output, 0.05, None) {
+                        return SemanticsCellOutcome::Bug {
+                            triage: "SILENT_WRONG_BOUNDARY",
+                            detail: error,
+                        };
+                    }
+                    if let Some(expected) = expected_face.as_ref()
+                        && let Some(bug) = semantics_check_preservation(&label, expected, &output)
+                    {
+                        return bug;
+                    }
+                    SemanticsCellOutcome::Ok
+                }
+            }
+        }
+        SemanticsOp::Chamfer => {
+            let Some(edge) = semantics_select_edge(kind, &variant.solid) else {
+                return SemanticsCellOutcome::FailClosed(format!(
+                    "{label}: no representative edge"
+                ));
+            };
+            match chamfer_edges(&variant.solid, &[edge], ChamferSpec::Symmetric(0.5)) {
+                Err(error) => SemanticsCellOutcome::FailClosed(format!(
+                    "{label}: chamfer_edges refused: {error}"
+                )),
+                Ok(output) => {
+                    if let Err(error) = validate_solid(&label, &output, 0.05, None) {
+                        return SemanticsCellOutcome::Bug {
+                            triage: "SILENT_WRONG_BOUNDARY",
+                            detail: error,
+                        };
+                    }
+                    SemanticsCellOutcome::Ok
+                }
+            }
+        }
+        SemanticsOp::Fillet => {
+            let Some(edge) = semantics_select_edge(kind, &variant.solid) else {
+                return SemanticsCellOutcome::FailClosed(format!(
+                    "{label}: no representative edge"
+                ));
+            };
+            let Some(mut shell) = variant.solid.boundaries().first().cloned() else {
+                return SemanticsCellOutcome::FailClosed(format!("{label}: no boundary shell"));
+            };
+            let options = FilletOptions::constant(0.5).with_allow_curve_approximation(true);
+            match fillet_edges_with_options(&mut shell, &[edge], &options) {
+                Err(error) => SemanticsCellOutcome::FailClosed(format!(
+                    "{label}: fillet_edges_with_options refused: {error}"
+                )),
+                Ok(()) => match Solid::try_new(vec![shell]) {
+                    Err(error) => SemanticsCellOutcome::FailClosed(format!(
+                        "{label}: filleted shell is not a valid solid: {error:?}"
+                    )),
+                    Ok(output) => {
+                        if let Err(error) = validate_solid(&label, &output, 0.05, None) {
+                            return SemanticsCellOutcome::Bug {
+                                triage: "SILENT_WRONG_BOUNDARY",
+                                detail: error,
+                            };
+                        }
+                        SemanticsCellOutcome::Ok
+                    }
+                },
+            }
+        }
+        SemanticsOp::DraftOrEdit => match semantics_draft_or_edit(kind, &variant.solid) {
+            Err(error) => SemanticsCellOutcome::FailClosed(format!("{label}: {error}")),
+            Ok(output) => {
+                if let Err(error) = validate_solid(&label, &output, 0.05, None) {
+                    return SemanticsCellOutcome::Bug {
+                        triage: "SILENT_WRONG_BOUNDARY",
+                        detail: error,
+                    };
+                }
+                SemanticsCellOutcome::Ok
+            }
+        },
+    }
+}
+
+// INVARIANT (WHY): A matrix cell runs every variant of its shape row and the
+// H1 Steiner box subtask without short-circuiting, combining Bug over
+// FailClosed over Ok. Guarded by `gen/surface_pair_semantics_matrix`.
+fn semantics_evaluate_cell(variants: &[SemanticsVariant], op: SemanticsOp) -> SemanticsCellOutcome {
+    let mut outcomes: Vec<_> = variants
+        .iter()
+        .map(|variant| semantics_evaluate_variant(variant, op))
+        .collect();
+    if op == SemanticsOp::OffsetPos
+        && variants
+            .iter()
+            .any(|variant| variant.kind == SemanticsShapeKind::H1Polyhedral)
+    {
+        outcomes.push(semantics_h1_steiner_subtask());
+    }
+    semantics_merge_outcomes(outcomes)
+}
+
+// INVARIANT (WHY): H1 is an L-block prism with a slanted top face so its
+// edges meet at acute, obtuse and re-entrant angles without hard-coded
+// coordinates from the case body. Guarded by `gen/surface_pair_semantics_matrix`.
+fn semantics_build_h1() -> Result<Vec<SemanticsVariant>, String> {
+    let outline = [
+        (0.0_f64, 0.0_f64),
+        (20.0, 0.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (10.0, 20.0),
+        (0.0, 20.0),
+    ];
+    let points: Vec<Point3> = outline
+        .iter()
+        .map(|&(x, y)| Point3::new(x, y, 0.0))
+        .chain(
+            outline
+                .iter()
+                .map(|&(x, y)| Point3::new(x, y, 8.0 + 0.25 * x)),
+        )
+        .collect();
+    let solid = indexed_polyhedron(
+        &points,
+        &[
+            &[5, 4, 3, 2, 1, 0],
+            &[6, 7, 8, 9, 10, 11],
+            &[0, 1, 7, 6],
+            &[1, 2, 8, 7],
+            &[2, 3, 9, 8],
+            &[3, 4, 10, 9],
+            &[4, 5, 11, 10],
+            &[5, 0, 6, 11],
+        ],
+    );
+    Ok(vec![SemanticsVariant {
+        kind: SemanticsShapeKind::H1Polyhedral,
+        label: "H1_slanted_L_block",
+        solid,
+    }])
+}
+
+// INVARIANT (WHY): H2 intersects a cylinder with a plane tilted 30 degrees so
+// the top boundary is a Plane x Cylinder ellipse rather than a circle.
+// Guarded by `gen/surface_pair_semantics_matrix`.
+fn semantics_build_h2() -> Result<Vec<SemanticsVariant>, String> {
+    let cylinder = cylinder_along(Point3::new(0.0, 0.0, -8.0), Vector3::unit_z(), 4.0, 16.0);
+    let block = cuboid([-30.0, -30.0, 0.0], [30.0, 30.0, 30.0]);
+    let rotation = Matrix4::from_axis_angle(Vector3::unit_y(), Rad(30.0_f64.to_radians()));
+    let translation = Matrix4::from_translation(Vector3::new(0.0, 0.0, 1.0));
+    let cutter = transform_solid(&block, translation * rotation);
+    let solid = difference(&cylinder, &cutter, 0.05)
+        .map_err(|error| fail_closed("gen H2 slant_cut_cylinder", describe_error(&error)))?;
+    Ok(vec![SemanticsVariant {
+        kind: SemanticsShapeKind::H2SlantCylinder,
+        label: "H2_slant_cut_cylinder",
+        solid,
+    }])
+}
+
+// INVARIANT (WHY): H3 has both a truncated spherical band and a non-pole cone
+// frustum so spherical and conical carriers are exercised without apex or pole
+// degeneracies. Guarded by `gen/surface_pair_semantics_matrix`.
+fn semantics_build_h3() -> Result<Vec<SemanticsVariant>, String> {
+    let ball: Solid = primitive::sphere(Point3::origin(), 8.0);
+    let slab = cuboid([-12.0, -12.0, -3.0], [12.0, 12.0, 4.0]);
+    let dome = and(&ball, &slab, 0.05)
+        .map_err(|error| fail_closed("gen H3 truncated_dome", describe_error(&error)))?;
+    let frustum: Solid = primitive::cone(
+        Point3::new(0.0, 0.0, -4.0),
+        Vector3::unit_z(),
+        5.0,
+        3.0,
+        8.0,
+    );
+    Ok(vec![
+        SemanticsVariant {
+            kind: SemanticsShapeKind::H3TruncatedDome,
+            label: "H3_truncated_dome",
+            solid: dome,
+        },
+        SemanticsVariant {
+            kind: SemanticsShapeKind::H3ConicalFrustum,
+            label: "H3_conical_frustum",
+            solid: frustum,
+        },
+    ])
+}
+
+// INVARIANT (WHY): H4 intersects a cylinder with a sphere so cylindrical and
+// spherical faces meet along closed quadric intersection seams. Guarded by
+// `gen/surface_pair_semantics_matrix`.
+fn semantics_build_h4() -> Result<Vec<SemanticsVariant>, String> {
+    let sphere: Solid = primitive::sphere(Point3::origin(), 4.0);
+    let cylinder = cylinder_along(Point3::new(0.0, 0.0, -6.0), Vector3::unit_z(), 2.0, 12.0);
+    let solid = and(&sphere, &cylinder, 0.05)
+        .map_err(|error| fail_closed("gen H4 quadric_seam", describe_error(&error)))?;
+    Ok(vec![SemanticsVariant {
+        kind: SemanticsShapeKind::H4QuadricSeam,
+        label: "H4_cylinder_sphere_seam",
+        solid,
+    }])
+}
+
+// INVARIANT (WHY): H5 is a plate with two through-holes, giving multi-loop
+// planar faces and genus 2 for shelling, offset and hole-rim blends.
+// Guarded by `gen/surface_pair_semantics_matrix`.
+fn semantics_build_h5() -> Result<Vec<SemanticsVariant>, String> {
+    let mut plate = cuboid([0.0, 0.0, 0.0], [24.0, 16.0, 4.0]);
+    for center_x in [7.0_f64, 17.0] {
+        let hole = cylinder_along(
+            Point3::new(center_x, 8.0, -1.0),
+            Vector3::unit_z(),
+            3.0,
+            6.0,
+        );
+        plate = difference(&plate, &hole, 0.05)
+            .map_err(|error| fail_closed("gen H5 multi_loop_plate", describe_error(&error)))?;
+    }
+    Ok(vec![SemanticsVariant {
+        kind: SemanticsShapeKind::H5MultiLoopPlate,
+        label: "H5_two_hole_plate",
+        solid: plate,
+    }])
+}
+
+// INVARIANT (WHY): H6 uses the closed Bezier spline extrusion so free-form
+// B-spline side carriers are exercised without analytic fallback.
+// Guarded by `gen/surface_pair_semantics_matrix`.
+fn semantics_build_h6() -> Result<Vec<SemanticsVariant>, String> {
+    let solid = spline_outline_solid(16.0);
+    Ok(vec![SemanticsVariant {
+        kind: SemanticsShapeKind::H6SplineExtrude,
+        label: "H6_spline_extrude",
+        solid,
+    }])
+}
+
+type SemanticsRowBuilder = fn() -> Result<Vec<SemanticsVariant>, String>;
+
+const SEMANTICS_ROW_SPECS: [(&str, &str, SemanticsRowBuilder); 6] = [
+    (
+        "H1_polyhedral_convex_and_l",
+        "H1 convex 20x12x8 box (Steiner) + slanted L-block",
+        semantics_build_h1,
+    ),
+    (
+        "H2_slant_cut_cylinder",
+        "H2 cylinder cut by a 30 degree tilted plane",
+        semantics_build_h2,
+    ),
+    (
+        "H3_truncated_dome_and_frustum",
+        "H3 truncated spherical dome + non-pole cone frustum",
+        semantics_build_h3,
+    ),
+    (
+        "H4_quadric_intersection_seam",
+        "H4 cylinder x sphere quadric intersection seam",
+        semantics_build_h4,
+    ),
+    (
+        "H5_multi_loop_plate",
+        "H5 plate with two through-holes (genus 2)",
+        semantics_build_h5,
+    ),
+    (
+        "H6_freeform_spline_extrude",
+        "H6 closed Bezier spline extrusion",
+        semantics_build_h6,
+    ),
+];
+
+// INVARIANT (WHY): The 6x6 matrix must execute all 36 cells without
+// short-circuiting, record each cell as Ok, FailClosed or Bug(triage), and
+// keep only clean refusals out of the bug queue. Guarded by
+// `gen/surface_pair_semantics_matrix` and `--semantics-gate`.
+fn surface_pair_semantics_matrix_inner() -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let mut details = Vec::new();
+    let mut table_lines = Vec::new();
+    let mut first_bug: Option<(&'static str, String)> = None;
+    let mut bug_details = Vec::new();
+    let mut fail_closed_notes = Vec::new();
+    let (mut ok_count, mut fail_closed_count, mut bug_count) = (0_u32, 0_u32, 0_u32);
+    for (row_id, row_label, builder) in SEMANTICS_ROW_SPECS {
+        let built = builder();
+        let variants = match built {
+            Ok(variants) => variants,
+            Err(error) => {
+                let cells: Vec<String> = SemanticsOp::ALL
+                    .iter()
+                    .map(|op| format!("{}=FC", op.id()))
+                    .collect();
+                let detail = format!("{row_label}: shape build failed: {error}");
+                table_lines.push(format!("{row_id}: {}", cells.join("; ")));
+                fail_closed_count += 6;
+                fail_closed_notes.push(format!("{row_id}: shape build failed: {error}"));
+                details.push(GeneralizationCounter {
+                    name: row_id.to_owned(),
+                    ok: 0,
+                    fail_closed: 6,
+                    bug: 0,
+                    peak_rss_mb: crate::peak_rss_mb(),
+                    detail,
+                });
+                continue;
+            }
+        };
+        let (mut row_ok, mut row_fc, mut row_bug) = (0_u32, 0_u32, 0_u32);
+        let mut row_cells = Vec::new();
+        for op in SemanticsOp::ALL {
+            let outcome = semantics_evaluate_cell(&variants, op);
+            let tag = outcome.tag();
+            match &outcome {
+                SemanticsCellOutcome::Ok => {
+                    ok_count += 1;
+                    row_ok += 1;
+                }
+                SemanticsCellOutcome::FailClosed(reason) => {
+                    fail_closed_count += 1;
+                    row_fc += 1;
+                    fail_closed_notes.push(format!("{row_id}/{}: {reason}", op.id()));
+                }
+                SemanticsCellOutcome::Bug { triage, detail } => {
+                    bug_count += 1;
+                    row_bug += 1;
+                    if first_bug.is_none() {
+                        first_bug = Some((*triage, detail.clone()));
+                    }
+                    bug_details.push(detail.clone());
+                }
+            }
+            row_cells.push(format!("{}={tag}", op.id()));
+        }
+        table_lines.push(format!("{row_id}: {}", row_cells.join("; ")));
+        details.push(GeneralizationCounter {
+            name: row_id.to_owned(),
+            ok: row_ok,
+            fail_closed: row_fc,
+            bug: row_bug,
+            peak_rss_mb: crate::peak_rss_mb(),
+            detail: format!("{row_label}: {}", row_cells.join("; ")),
+        });
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let peak = crate::peak_rss_mb();
+    let peak_text = peak.map_or_else(|| "N/A".to_owned(), |value| format!("{value:.1} MiB"));
+    let summary = format!(
+        "elapsed={elapsed:.2}s peak_rss={peak_text} OK={ok_count} FAIL_CLOSED={fail_closed_count} BUG={bug_count}; {}",
+        table_lines.join(" | ")
+    );
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok_count,
+        public_total: 36,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok: ok_count,
+        fail_closed: fail_closed_count,
+        bug: bug_count,
+        details,
+    });
+    if peak.is_some_and(|value| value >= crate::RAM_BLOAT_THRESHOLD_MB) {
+        record_minimized_repro(MinimizedRepro {
+            parameter: format!("surface_pair_semantics_matrix: {summary}"),
+            seed: GEN_SEED ^ 0x6a6a,
+            signature: "RAM_BLOAT".to_owned(),
+            steps: 1,
+        });
+    }
+    if let Some((triage, detail)) = first_bug {
+        record_minimized_repro(MinimizedRepro {
+            parameter: format!(
+                "surface_pair_semantics_matrix BUGS: {}",
+                bug_details.join(" || ")
+            ),
+            seed: GEN_SEED ^ 0x6a6a,
+            signature: triage.to_owned(),
+            steps: 1,
+        });
+        Err(format!(
+            "surface_pair_semantics_matrix first_bug: {detail}; {summary}"
+        ))
+    } else if fail_closed_count > 0 {
+        let first_fc = fail_closed_notes.first().cloned().unwrap_or_default();
+        Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED gen surface_pair_semantics_matrix: OK={ok_count} FAIL_CLOSED={fail_closed_count} BUG=0; first_fc={first_fc}; {summary}"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// WHAT: Runs the 6x6 surface-pair semantics matrix across six representative
+/// base shapes and six operators without short-circuiting, applying Steiner
+/// Minkowski volume and analytic surface-type preservation oracles.
+/// WHY: Validity-only red-team checks accepted sharp-miter offsets and
+/// cone-skin dome shells because they did not test CAD semantic conventions
+/// or Plane/Cylinder, Cylinder/Sphere and non-pole surface-pair combinations.
+/// ROOT CAUSE: No oracle compared positive offset volumes with the Steiner
+/// formula or checked analytic carrier family preservation on outputs.
+/// INVARIANT: Every accepted cell passes watertight/SI/GWN validity plus any
+/// applicable semantic oracle; every refusal is counted FailClosed; any
+/// accepted violation is a Bug with `SEMANTIC_OFFSET_MISMATCH`,
+/// `SURFACE_TYPE_DOWNGRADE` or `SILENT_WRONG_BOUNDARY` triage and a minimized
+/// reproducer. All 36 cells are attempted and recorded.
+/// GENERALIZATION: GENERAL: the matrix enumerates six base surface-pair
+/// families against six operators under the shared semantic oracles.
+//
+// Why: Locks semantic CAD behavior (Steiner rounding + analytic carrier
+// preservation) across a compact 6x6 surface-pair matrix.
+// Entry: `surface_pair_semantics_matrix` / `--semantics-gate`.
+// Fails if: any cell returns an accepted invalid solid or semantic downgrade,
+// or the matrix short-circuits before running all 36 cells.
+fn surface_pair_semantics_matrix() -> Result<(), String> {
+    run_with_repro(
+        "gen surface_pair_semantics_matrix",
+        GEN_SEED ^ 0x6a6a,
+        "6x6 surface-pair semantics matrix",
+        surface_pair_semantics_matrix_inner,
     )
 }

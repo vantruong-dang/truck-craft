@@ -24,6 +24,11 @@ pub use measurement::{
 };
 mod triage;
 pub use triage::FailureTriage;
+mod semantics_oracle;
+pub use semantics_oracle::{
+    STEINER_MINKOWSKI_RELATIVE_TOLERANCE, SemanticOracleError, SurfaceFamilyCounts,
+    audit_analytic_surface_preservation, audit_steiner_minkowski_volume,
+};
 mod step_orientation;
 pub use step_orientation::{
     StepEntityFidelityReport, StepOrientationError, StepOrientationReport,

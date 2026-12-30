@@ -8,13 +8,14 @@ use truck_craft_verify::trimmed_oracle::{
 };
 use truck_craft_verify::{
     BoundaryCandidate, FailureTriage, METAMORPHIC_EULER_DEGREES, MeasurementReference,
-    MetamorphicTransform, SI_EXACT, STEP_MEASUREMENT_TOLERANCE, TriangleMesh, VolumeOperation,
-    antipodal_winding_report, audit_fail_closed_sweep, audit_fillet_c1_tangency,
+    MetamorphicTransform, SI_EXACT, STEP_MEASUREMENT_TOLERANCE, SemanticOracleError,
+    SurfaceFamilyCounts, TriangleMesh, VolumeOperation, antipodal_winding_report,
+    audit_analytic_surface_preservation, audit_fail_closed_sweep, audit_fillet_c1_tangency,
     audit_measurements, audit_operation_volume_sign, audit_prismatoid_volume,
-    audit_step_analytic_entities, audit_step_independent_orientation, audit_winding_purity,
-    boundary_solid_angle_residual, exact_ray_winding, generalized_winding_number,
-    measure_triangle_mesh, over_faceted_signature, self_intersection_count,
-    shared_edge_watertightness, topo_audit, twisted_prismatoid_volume,
+    audit_steiner_minkowski_volume, audit_step_analytic_entities,
+    audit_step_independent_orientation, audit_winding_purity, boundary_solid_angle_residual,
+    exact_ray_winding, generalized_winding_number, measure_triangle_mesh, over_faceted_signature,
+    self_intersection_count, shared_edge_watertightness, topo_audit, twisted_prismatoid_volume,
     unmatched_triangle_edge_count, winding_components, zero_area_face_count,
 };
 
@@ -1026,5 +1027,121 @@ fn mutation_23_trim_mesh_leak_is_caught() {
             assert_eq!(first_leaked_index, 20);
         }
         other => panic!("trim-mesh leak must be caught, got {other:?}"),
+    }
+}
+
+/// WHAT: A sharp-miter box offset volume `(a + 2d)(b + 2d)(c + 2d)` is rejected
+/// by the Steiner Minkowski volume oracle, while the rounded Steiner volume
+/// passes.
+/// WHY: A box offset that keeps sharp corners is topologically valid yet
+/// violates the CAD Minkowski rolling-ball convention.
+/// ROOT CAUSE: Validity-only checks never compare the positive offset volume
+/// against the Steiner formula `V0 + A0*d + M0*d^2 + (4/3)*PI*d^3`.
+/// INVARIANT: `audit_steiner_minkowski_volume` returns
+/// `Err(SemanticOffsetMismatch { .. })` for the sharp-miter box and `Ok(())`
+/// for the exact rounded volume.
+/// GENERALIZATION: GENERAL: applies to every convex positive offset audited
+/// with its intrinsic volumes.
+//
+// Why: Locks the semantic offset oracle against sharp-miter volumes that pass
+// topology and winding checks.
+// Entry: `audit_steiner_minkowski_volume`.
+// Fails if: a sharp-miter box offset returns `Ok(())` or the rounded volume is
+// rejected.
+#[test]
+fn mutation_24_sharp_offset_box_caught_by_steiner() {
+    let (a, b, c, d) = (20.0_f64, 12.0_f64, 8.0_f64, 1.0_f64);
+    let v0 = a * b * c;
+    let a0 = 2.0 * (a * b + b * c + c * a);
+    let m0 = std::f64::consts::PI * (a + b + c);
+    let rounded = v0 + a0 * d + m0 * d * d + (4.0 / 3.0) * std::f64::consts::PI * d * d * d;
+    assert_eq!(
+        audit_steiner_minkowski_volume(rounded, v0, a0, m0, d, 1.0e-3),
+        Ok(())
+    );
+    let sharp_miter = (a + 2.0 * d) * (b + 2.0 * d) * (c + 2.0 * d);
+    assert!(sharp_miter > rounded);
+    let error = audit_steiner_minkowski_volume(sharp_miter, v0, a0, m0, d, 1.0e-3)
+        .expect_err("sharp-miter box offset must fail the Steiner oracle");
+    match &error {
+        SemanticOracleError::SemanticOffsetMismatch {
+            measured_vol,
+            expected,
+            rel_err,
+        } => {
+            assert_eq!(*measured_vol, sharp_miter);
+            assert!((expected - rounded).abs() < 1.0e-9);
+            assert!(*rel_err > 1.0e-3, "rel_err={rel_err}");
+        }
+        other => panic!("expected SemanticOffsetMismatch, got {other:?}"),
+    }
+    assert_eq!(error.code(), "SEMANTIC_OFFSET_MISMATCH");
+    assert_eq!(
+        FailureTriage::classify(&error.to_string(), None),
+        FailureTriage::SemanticOffsetMismatch
+    );
+}
+
+/// WHAT: A spherical shell face downgraded to a conical or B-spline carrier is
+/// rejected by the analytic surface preservation oracle.
+/// WHY: A dome shell that swaps its spherical carrier for a cone skin remains
+/// closed and oriented but violates CAD surface-type semantics.
+/// ROOT CAUSE: No oracle compared output analytic surface-family counts
+/// against the input carriers.
+/// INVARIANT: Expected spherical count 1 against actual spherical count 0
+/// returns `Err(SurfaceTypeDowngrade { family: "Spherical", .. })`, while a
+/// preserved spherical carrier returns `Ok(())`.
+/// GENERALIZATION: GENERAL: applies to every operator output whose analytic
+/// surface families must be preserved.
+//
+// Why: Locks the analytic surface-type oracle against cone-skin or B-spline
+// downgrades that remain valid shells.
+// Entry: `audit_analytic_surface_preservation`.
+// Fails if: a lost spherical carrier returns `Ok(())` or a preserved carrier
+// is rejected.
+#[test]
+fn mutation_25_sphere_downgraded_to_cone_skin_is_caught() {
+    let expected = SurfaceFamilyCounts {
+        spherical: 1,
+        ..SurfaceFamilyCounts::default()
+    };
+    let preserved = SurfaceFamilyCounts {
+        spherical: 1,
+        planar: 1,
+        ..SurfaceFamilyCounts::default()
+    };
+    assert_eq!(
+        audit_analytic_surface_preservation(&expected, &preserved),
+        Ok(())
+    );
+    for downgraded in [
+        SurfaceFamilyCounts {
+            conical: 1,
+            ..SurfaceFamilyCounts::default()
+        },
+        SurfaceFamilyCounts {
+            bspline: 1,
+            ..SurfaceFamilyCounts::default()
+        },
+    ] {
+        let error = audit_analytic_surface_preservation(&expected, &downgraded)
+            .expect_err("downgraded spherical face must fail the surface oracle");
+        match &error {
+            SemanticOracleError::SurfaceTypeDowngrade {
+                family,
+                expected: expected_count,
+                actual,
+            } => {
+                assert_eq!(*family, "Spherical");
+                assert_eq!(*expected_count, 1);
+                assert_eq!(*actual, 0);
+            }
+            other => panic!("expected SurfaceTypeDowngrade, got {other:?}"),
+        }
+        assert_eq!(error.code(), "SURFACE_TYPE_DOWNGRADE");
+        assert_eq!(
+            FailureTriage::classify(&error.to_string(), None),
+            FailureTriage::SurfaceTypeDowngrade
+        );
     }
 }
