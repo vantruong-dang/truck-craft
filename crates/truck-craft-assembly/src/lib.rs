@@ -18,6 +18,7 @@
 //! assert_eq!(path.matrix(), 30.0); // 2 * 3 * 5
 //! ```
 
+#![forbid(unsafe_code)]
 #![deny(clippy::all, rust_2018_idioms)]
 #![warn(
     missing_docs,
@@ -33,3 +34,5 @@
 pub mod assy;
 /// Abstract DAG structure
 pub mod dag;
+/// Revolute joints and gear constraints
+pub mod kinematics;
