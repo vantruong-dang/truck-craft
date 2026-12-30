@@ -468,3 +468,25 @@ fn acid4_acid6_acid10_generic_audit_fail_closed_or_clean() {
         "acid6 ring volume {ring_volume} vs {expected_ring}"
     );
 }
+
+// Why: A complemented (`not()`) operand represents the exterior of its shell, so `and` must classify its interior with the inverted-shell winding shift.
+// Entry: `truck_craft_solid::and` -> `classic::audit::set_membership_audit` and `operands_share_interior_prepared`.
+// Fails if: The set-membership audit uses raw `|winding| >= 0.5`, misreads the complemented cylinder interior, and rejects a valid cube-with-hole AND.
+#[test]
+fn complemented_operand_and_uses_inverted_winding_shift() {
+    let block = make_block([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let mut cylinder = make_cylinder([0.5, 0.5, -0.5], [0.0, 0.0, 1.0], 0.25, 2.0);
+    cylinder.not();
+    let result = truck_craft_solid::and(&block, &cylinder, pair_boolean_tol(&block, &cylinder));
+    let solid = match result {
+        Ok(solid) => solid,
+        Err(error) => panic!("complemented cube-and-cylinder failed: {error}"),
+    };
+    assert_clean_solid("complemented_and", &solid, 0.05);
+    let volume = solid.triangulation(0.01).to_polygon().volume();
+    let expected = 1.0 - PI * 0.25 * 0.25;
+    assert!(
+        (volume - expected).abs() < 1.0e-2,
+        "complemented AND volume {volume} vs {expected}"
+    );
+}

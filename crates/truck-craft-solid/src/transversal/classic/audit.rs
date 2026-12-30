@@ -178,6 +178,24 @@ struct WindingOperand {
     vertices: Box<[Point3]>,
     triangles: Box<[[usize; 3]]>,
     winding: WindingMesh,
+    shift: isize,
+}
+
+impl WindingOperand {
+    /// Classifies `point` as inside this operand, accounting for an inverted
+    /// shell representing a complement. Returns `None` for non-finite or
+    /// ambiguous winding values.
+    fn inside_at(&self, point: Point3) -> Option<bool> {
+        let winding = self.winding.winding_number(point);
+        if !winding.is_finite() {
+            return None;
+        }
+        let value = winding + self.shift as f64;
+        if (value.round() - value).abs() > 0.2 {
+            return None;
+        }
+        Some(value >= 0.5)
+    }
 }
 
 fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -207,11 +225,13 @@ fn prepare_winding_operand<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 ) -> WindingOperand {
     let bounds = solid_geometric_bounds(solid);
     let (vertices, triangles, winding) = build_winding_mesh(solid, tol, weld_tol);
+    let shift = isize::from(solid_signed_volume(solid, tol) < 0.0);
     WindingOperand {
         bounds,
         vertices,
         triangles,
         winding,
+        shift,
     }
 }
 
@@ -248,9 +268,7 @@ fn operands_share_interior_prepared(op0: &WindingOperand, op1: &WindingOperand) 
                 }) {
                     continue;
                 }
-                if own.winding.winding_number(probe).abs() >= 0.5
-                    && other.winding.winding_number(probe).abs() >= 0.5
-                {
+                if own.inside_at(probe) == Some(true) && other.inside_at(probe) == Some(true) {
                     return true;
                 }
             }
@@ -399,11 +417,6 @@ fn set_membership_audit(
         BooleanOp::Or => inside0 || inside1,
         BooleanOp::Difference => inside0 && !inside1,
     };
-    let winding_at = |operand: &WindingOperand, point: Point3| -> Option<f64> {
-        let winding = operand.winding.winding_number(point);
-        winding.is_finite().then_some(winding)
-    };
-    let ambiguous = |winding: f64| (winding.round() - winding).abs() > 0.2;
     for probe in probes.iter() {
         _budget_guard
             .charge_step()
@@ -421,19 +434,16 @@ fn set_membership_audit(
             let delta = base_delta * scale;
             let p_in = probe.point - probe.normal * delta;
             let p_out = probe.point + probe.normal * delta;
-            let (Some(w0_in), Some(w1_in), Some(w0_out), Some(w1_out)) = (
-                winding_at(op0, p_in),
-                winding_at(op1, p_in),
-                winding_at(op0, p_out),
-                winding_at(op1, p_out),
+            let (Some(i0_in), Some(i1_in), Some(i0_out), Some(i1_out)) = (
+                op0.inside_at(p_in),
+                op1.inside_at(p_in),
+                op0.inside_at(p_out),
+                op1.inside_at(p_out),
             ) else {
                 continue;
             };
-            if [w0_in, w1_in, w0_out, w1_out].into_iter().any(ambiguous) {
-                continue;
-            }
-            let inside_in = contains(w0_in.abs() >= 0.5, w1_in.abs() >= 0.5);
-            let inside_out = contains(w0_out.abs() >= 0.5, w1_out.abs() >= 0.5);
+            let inside_in = contains(i0_in, i1_in);
+            let inside_out = contains(i0_out, i1_out);
             if inside_in && !inside_out {
                 passed = true;
                 break;
