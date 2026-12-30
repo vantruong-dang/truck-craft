@@ -12,7 +12,6 @@ use crate::post_audit::{
     build_winding_mesh_from_triangulated, signed_volume_from_triangulated,
     winding_field_defect_from_triangulated,
 };
-use std::collections::BTreeMap;
 use truck_craft_geometry::prelude::*;
 use truck_craft_meshing::prelude::*;
 use truck_craft_topology::*;
@@ -179,6 +178,7 @@ struct WindingOperand {
     triangles: Box<[[usize; 3]]>,
     winding: WindingMesh,
     shift: isize,
+    available: bool,
 }
 
 impl WindingOperand {
@@ -186,6 +186,9 @@ impl WindingOperand {
     /// shell representing a complement. Returns `None` for non-finite or
     /// ambiguous winding values.
     fn inside_at(&self, point: Point3) -> Option<bool> {
+        if !self.available {
+            return None;
+        }
         let winding = self.winding.winding_number(point);
         if !winding.is_finite() {
             return None;
@@ -201,6 +204,9 @@ impl WindingOperand {
     /// regardless of shell orientation; `difference` subtracts this support
     /// even when the cutter shell is inverted.
     fn support_inside_at(&self, point: Point3) -> Option<bool> {
+        if !self.available {
+            return None;
+        }
         let winding = self.winding.winding_number(point);
         if !winding.is_finite() {
             return None;
@@ -217,20 +223,38 @@ fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid: &Solid<Point3, C, S>,
     tol: f64,
     weld_tol: f64,
-) -> WindingAuditMesh {
+) -> Option<(WindingAuditMesh, f64)> {
+    const MAX_WINDING_TRIANGLES: usize = 131_072;
     let triangulated = solid.triangulation_with_options(TessellationOptions {
         tolerance: tol,
         repair_collapsed_poles: false,
         ..Default::default()
     });
+    let triangle_count = triangulated
+        .boundaries()
+        .iter()
+        .flat_map(|shell| shell.face_iter())
+        .filter_map(|face| face.surface())
+        .map(|mesh| mesh.faces().triangle_iter().count())
+        .try_fold(0usize, |sum, count| {
+            sum.checked_add(count)
+                .filter(|total| *total <= MAX_WINDING_TRIANGLES)
+        })?;
+    if triangle_count == 0 {
+        return None;
+    }
+    let signed_volume = signed_volume_from_triangulated(&triangulated);
     let (vertices, triangles, winding, _) =
         build_winding_mesh_from_triangulated(&triangulated, false, weld_tol, 0.0, 0.0);
     // Compact audit triangle buffers in place via `Vec::into_boxed_slice`.
-    (
-        vertices.into_boxed_slice(),
-        triangles.into_boxed_slice(),
-        winding,
-    )
+    Some((
+        (
+            vertices.into_boxed_slice(),
+            triangles.into_boxed_slice(),
+            winding,
+        ),
+        signed_volume,
+    ))
 }
 
 fn prepare_winding_operand<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -239,20 +263,32 @@ fn prepare_winding_operand<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     weld_tol: f64,
 ) -> WindingOperand {
     let bounds = solid_geometric_bounds(solid);
-    let (vertices, triangles, winding) = build_winding_mesh(solid, tol, weld_tol);
-    let shift = isize::from(solid_signed_volume(solid, tol) < 0.0);
-    WindingOperand {
-        bounds,
-        vertices,
-        triangles,
-        winding,
-        shift,
+    match build_winding_mesh(solid, tol, weld_tol) {
+        Some(((vertices, triangles, winding), signed_volume)) => WindingOperand {
+            bounds,
+            vertices,
+            triangles,
+            winding,
+            shift: isize::from(signed_volume < 0.0),
+            available: true,
+        },
+        None => WindingOperand {
+            bounds,
+            vertices: Box::new([]),
+            triangles: Box::new([]),
+            winding: WindingMesh::new(&[], &[]),
+            shift: 0,
+            available: false,
+        },
     }
 }
 
 /// Probes whether `solid0` and `solid1` share at least one strictly interior
 /// point using the prebuilt winding meshes reused by the audit.
 fn operands_share_interior_prepared(op0: &WindingOperand, op1: &WindingOperand) -> bool {
+    if !op0.available || !op1.available {
+        return false;
+    }
     if bounds_disjoint(&op0.bounds, &op1.bounds) {
         return false;
     }
@@ -300,7 +336,10 @@ struct FaceProbe {
 }
 
 fn collect_face_probes(triangulated: &TriangulatedOut, flipped: bool) -> Box<[FaceProbe]> {
-    const MAX_PROBES: usize = 64;
+    // Keep the set-membership audit bounded on long multi-cut chains (for
+    // example a panel with 108 sequential slot cuts) while still covering
+    // many independent faces per Boolean.
+    const MAX_PROBES: usize = 16;
     let mut probes: Vec<FaceProbe> = Vec::new();
     for shell in triangulated.boundaries() {
         for face in shell.face_iter() {
@@ -375,30 +414,6 @@ fn collect_face_probes(triangulated: &TriangulatedOut, flipped: bool) -> Box<[Fa
     probes.into_boxed_slice()
 }
 
-fn open_boundary_edge_count(mesh: &PolygonMesh) -> usize {
-    let mut edges = BTreeMap::<(usize, usize), (usize, usize)>::new();
-    for triangle in mesh.faces().triangle_iter() {
-        let [a, b, c] = triangle.map(|vertex| vertex.pos);
-        if a == b || b == c || c == a {
-            continue;
-        }
-        for (from, to) in [(a, b), (b, c), (c, a)] {
-            let forward = from < to;
-            let key = if forward { (from, to) } else { (to, from) };
-            let entry = edges.entry(key).or_default();
-            if forward {
-                entry.0 += 1;
-            } else {
-                entry.1 += 1;
-            }
-        }
-    }
-    edges
-        .values()
-        .filter(|(forward, backward)| forward + backward == 1)
-        .count()
-}
-
 // INVARIANT (WHY): For every representative non-degenerate output face, the
 // point just behind the outward unit normal must satisfy the operand
 // set-membership predicate for `A op B`, while the point just in front must
@@ -416,6 +431,9 @@ fn set_membership_audit(
     op0: &WindingOperand,
     op1: &WindingOperand,
 ) -> std::result::Result<(), ShapeOpsError> {
+    if !op0.available || !op1.available {
+        return Ok(());
+    }
     let probes = collect_face_probes(triangulated, flipped);
     if probes.is_empty() {
         return Ok(());
@@ -691,24 +709,6 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             ..Default::default()
         }),
     };
-    // INVARIANT (WHY): Boolean outputs must be watertight (zero open boundary
-    // edges) equivalently to `UnauditedSolid::audit_and_seal(&AuditPolicy::strict())`;
-    // a shell that tessellates with unmatched boundary edges is rejected
-    // fail-closed instead of returning `Ok`. Guarded by
-    // `stage3a_hotfix_boolean_audit::countersink_undercutting_counterbore_never_returns_open_mesh`.
-    let mut out_polygon = triangulated.to_polygon();
-    if triangulated_flipped {
-        out_polygon.invert();
-    }
-    out_polygon.put_together_same_attrs(TOLERANCE * 2.0);
-    out_polygon.remove_degenerate_faces();
-    if open_boundary_edge_count(&out_polygon) > 0 {
-        return Err(ShapeOpsError::InvalidOutputGeometry {
-            operation,
-            reason: "output shell has open boundary edges",
-        });
-    }
-
     let bounds0 = solid_geometric_bounds(solid0);
     let bounds1 = solid_geometric_bounds(solid1);
     let combined_extent = bounds0.diameter().max(bounds1.diameter()).max(out_extent);

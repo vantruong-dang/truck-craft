@@ -1609,33 +1609,66 @@ fn conical_surface_from_revolution(
     let origin = transform.transform_point(revolution.origin());
     let raw_p0 = transform.transform_point(profile.0);
     let raw_p1 = transform.transform_point(profile.1);
+    let raw_direction = raw_p1 - raw_p0;
+    if raw_direction.so_small() {
+        return None;
+    }
     let p0_axial = (raw_p0 - origin).dot(axis);
     let p1_axial = (raw_p1 - origin).dot(axis);
-    let (p0, p1) = if p0_axial <= p1_axial {
-        (raw_p0, raw_p1)
+    let (low, high, low_axial, high_axial) = if p0_axial <= p1_axial {
+        (raw_p0, raw_p1, p0_axial, p1_axial)
     } else {
-        (raw_p1, raw_p0)
+        (raw_p1, raw_p0, p1_axial, p0_axial)
     };
-    let offset = p0 - origin;
-    let axial = axis * offset.dot(axis);
-    let foot = origin + axial;
-    let radial = p0 - foot;
-    if radial.so_small() {
+    let axial_step = high_axial - low_axial;
+    if !(axial_step.is_finite() && axial_step > 0.0) {
         return None;
     }
-    let radius = radial.magnitude();
-    let ref_direction = radial / radius;
-    let direction = p1 - p0;
-    let axial_step = direction.dot(axis);
-    if axial_step <= 0.0 || direction.so_small() {
+    let low_foot = origin + axis * low_axial;
+    let high_foot = origin + axis * high_axial;
+    let low_radial = low - low_foot;
+    let high_radial = high - high_foot;
+    let low_radius = low_radial.magnitude();
+    let high_radius = high_radial.magnitude();
+    if !(low_radius.is_finite() && high_radius.is_finite()) {
         return None;
     }
-    let radial_step = direction.dot(ref_direction);
-    if radial_step.abs() <= axial_step.abs() * 1.0e-12 {
+    // The reference endpoint may be the apex on the revolution axis; use the
+    // other endpoint (the one with the larger radial distance) to define the
+    // cone radius, so a profile line that reaches the axis never falls back to
+    // a raw `SURFACE_OF_REVOLUTION` with an unwrapped loop seam.
+    let (foot, radius, ref_direction, radial_step) = if low_radius >= high_radius {
+        if low_radius.so_small() {
+            return None;
+        }
+        let ref_direction = low_radial / low_radius;
+        let other_signed = high_radial.dot(ref_direction);
+        (
+            low_foot,
+            low_radius,
+            ref_direction,
+            other_signed - low_radius,
+        )
+    } else {
+        if high_radius.so_small() {
+            return None;
+        }
+        let ref_direction = high_radial / high_radius;
+        let other_signed = low_radial.dot(ref_direction);
+        (
+            high_foot,
+            high_radius,
+            ref_direction,
+            high_radius - other_signed,
+        )
+    };
+    if radial_step.abs() <= axial_step * 1.0e-12 {
         return None;
     }
     let semi_angle = f64::atan2(radial_step, axial_step);
-    if !(-std::f64::consts::FRAC_PI_2..std::f64::consts::FRAC_PI_2).contains(&semi_angle) {
+    if !semi_angle.is_finite()
+        || !(-std::f64::consts::FRAC_PI_2..std::f64::consts::FRAC_PI_2).contains(&semi_angle)
+    {
         return None;
     }
     let det_sign = if transform.determinant() < 0.0 {
@@ -1643,7 +1676,7 @@ fn conical_surface_from_revolution(
     } else {
         1.0
     };
-    let direction_sign = if (raw_p1 - raw_p0).dot(axis) < 0.0 {
+    let direction_sign = if raw_direction.dot(axis) < 0.0 {
         -1.0
     } else {
         1.0
