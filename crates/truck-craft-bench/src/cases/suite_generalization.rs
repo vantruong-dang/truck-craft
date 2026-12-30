@@ -27,7 +27,7 @@ use crate::brep_measure::{
     face_oracle_loop2d, face_oracle_uv_triangles, measure_brep_solid, periodic_domain_of,
 };
 use crate::check::{boolean_and as and, boolean_difference as difference, boolean_or as or};
-use crate::{BenchCase, GeneralizationCounter, GeneralizationSplit, Suite};
+use crate::{BenchCase, GeneralizationCounter, GeneralizationSplit, PhaseTimings, Suite};
 use std::f64::consts::{PI, TAU};
 use std::result::Result;
 use truck_craft_fillet::{
@@ -47,8 +47,9 @@ use truck_craft_geometry::spine::budget::{BudgetError, BudgetGuard, ComputeBudge
 use truck_craft_meshing::prelude::*;
 use truck_craft_modeling::*;
 use truck_craft_solid::{
-    OffsetSide, ShellSide, delete_faces, draft_faces, drill_hole_to_next_face, extrude_up_to_face,
-    move_faces, offset_solid, shell_solid_closed_void, shell_solid_with_side, thicken_surface,
+    AuditPolicy, OffsetSide, ShellSide, UnauditedSolid, delete_faces, draft_faces,
+    drill_hole_to_next_face, extrude_up_to_face, move_faces, offset_solid, shell_solid_closed_void,
+    shell_solid_with_side, thicken_surface,
 };
 use truck_craft_topology::shell::ShellCondition;
 use truck_craft_verify::trimmed_oracle::{
@@ -121,6 +122,16 @@ pub fn cases() -> Vec<BenchCase> {
             "offset_topological_events",
             "Offset and shell topological events: vanished face, two-hole merge, thin-waist pinch and concave-corner collapse contracts",
             offset_topological_events
+        ),
+        gen_case!(
+            "y_bore_classification_audit",
+            "Representative y-bore block/cylinder intersections on X/Y/Z canonical axes plus SplitMix64 SE(3) with SI exact 0, pure Antipodal GWN, audit_and_seal and analytic volume within 1e-4",
+            y_bore_classification_audit
+        ),
+        gen_case!(
+            "topological_events_contract",
+            "Four draft/shell/offset topological events (top face drafted away, L/T arms closing, opposite walls meeting, cone 6 holes then draft) without short-circuiting",
+            topological_events_contract
         ),
         gen_case!(
             "long_chain_drift",
@@ -1441,64 +1452,73 @@ fn chain_a_fillet_fillet_shell(trace: &mut Vec<String>) -> Result<(), String> {
 fn chain_b_twisted_loft_boolean_fillet(trace: &mut Vec<String>) -> Result<(), String> {
     let side = 40.0_f64;
     let height = 100.0_f64;
-    for degrees in [15.0_f64, 30.0, 45.0, 60.0] {
-        let label = format!("chain B twisted loft {degrees} deg");
-        let twist = degrees.to_radians();
-        let solid = loft_sections(
-            &[
-                LoftSection::Wire(rotated_square_wire(side, 0.0, 0.0)),
-                LoftSection::Wire(rotated_square_wire(side, height, twist)),
-            ],
-            LoftOptions::default(),
-        )
-        .map_err(|error| fail_closed(&label, format!("loft failed: {error}")))?;
-        let expected = twisted_prismatoid_volume(height, side, twist);
-        let (volume, _) = validate_solid(&label, &solid, 0.05, None)?;
-        let audit = audit_prismatoid_volume(volume, expected);
-        if !audit.passed {
-            if let Some(repro) = audit.minimized_repro(&label, GEN_SEED ^ 0x42) {
-                record_minimized_repro(repro);
+    let mut loft_ms = 0.0_f64;
+    let mut drill_ms = 0.0_f64;
+    let mut fillet_ms = 0.0_f64;
+    let outcome = (|| -> Result<(), String> {
+        for degrees in [15.0_f64, 30.0, 45.0, 60.0] {
+            let label = format!("chain B twisted loft {degrees} deg");
+            let twist = degrees.to_radians();
+            let loft_started = std::time::Instant::now();
+            let solid = loft_sections(
+                &[
+                    LoftSection::Wire(rotated_square_wire(side, 0.0, 0.0)),
+                    LoftSection::Wire(rotated_square_wire(side, height, twist)),
+                ],
+                LoftOptions::default(),
+            )
+            .map_err(|error| fail_closed(&label, format!("loft failed: {error}")))?;
+            let expected = twisted_prismatoid_volume(height, side, twist);
+            let (volume, _) = validate_solid(&label, &solid, 0.05, None)?;
+            let audit = audit_prismatoid_volume(volume, expected);
+            if !audit.passed {
+                if let Some(repro) = audit.minimized_repro(&label, GEN_SEED ^ 0x42) {
+                    record_minimized_repro(repro);
+                }
+                return Err(audit.failure_message(&label).unwrap_or_else(|| {
+                    format!("twisted loft volume {volume:.6} vs prismatoid {expected:.6}")
+                }));
             }
-            return Err(audit.failure_message(&label).unwrap_or_else(|| {
-                format!("twisted loft volume {volume:.6} vs prismatoid {expected:.6}")
-            }));
-        }
-        let mesh = triangle_mesh(&solid, 0.05);
-        let inside = generalized_winding_number(&mesh, [0.0, 0.0, 50.0]);
-        if !(inside.is_finite() && inside > 0.5) {
-            return Err(silent(
-                &label,
-                format!("interior probe at center has winding {inside:.4}"),
-            ));
-        }
-        trace.push(format!("twist{degrees}deg:ok"));
-        if (degrees - 45.0).abs() < 1.0e-6 {
-            let (before, _) = (volume, 0.0);
-            let drill = cylinder_along(
-                Point3::new(0.0, 0.0, -1.0),
-                Vector3::unit_z(),
-                3.0,
-                height + 2.0,
-            );
-            let drilled = difference(&solid, &drill, 0.05)
-                .map_err(|error| fail_closed(&label, describe_error(&error)))?;
-            let (drilled_volume, _) =
-                validate_solid(&format!("{label} drilled"), &drilled, 0.05, None)?;
-            trace.push("boolean_drill_45deg:ok".to_owned());
-            if !(drilled_volume > 0.0 && drilled_volume < before) {
+            let mesh = triangle_mesh(&solid, 0.05);
+            let inside = generalized_winding_number(&mesh, [0.0, 0.0, 50.0]);
+            if !(inside.is_finite() && inside > 0.5) {
                 return Err(silent(
                     &label,
-                    format!("drilled volume {drilled_volume:.6} not below {before:.6}"),
+                    format!("interior probe at center has winding {inside:.4}"),
                 ));
             }
-            let mut shell = drilled.boundaries()[0].clone();
-            let side_edge = unique_shell_edges(&shell).into_iter().find(|edge| {
-                let (front, back) = edge.ends();
-                (front.point().z - 0.0).abs() < 1.0e-3 && (back.point().z - height).abs() < 1.0e-3
-            });
-            let edge =
-                side_edge.ok_or_else(|| fail_closed(&label, "side edge for fillet not found"))?;
-            {
+            loft_ms += loft_started.elapsed().as_secs_f64() * 1000.0;
+            trace.push(format!("twist{degrees}deg:ok"));
+            if (degrees - 45.0).abs() < 1.0e-6 {
+                let (before, _) = (volume, 0.0);
+                let drill_started = std::time::Instant::now();
+                let drill = cylinder_along(
+                    Point3::new(0.0, 0.0, -1.0),
+                    Vector3::unit_z(),
+                    3.0,
+                    height + 2.0,
+                );
+                let drilled = difference(&solid, &drill, 0.05)
+                    .map_err(|error| fail_closed(&label, describe_error(&error)))?;
+                let (drilled_volume, _) =
+                    validate_solid(&format!("{label} drilled"), &drilled, 0.05, None)?;
+                drill_ms += drill_started.elapsed().as_secs_f64() * 1000.0;
+                trace.push("boolean_drill_45deg:ok".to_owned());
+                if !(drilled_volume > 0.0 && drilled_volume < before) {
+                    return Err(silent(
+                        &label,
+                        format!("drilled volume {drilled_volume:.6} not below {before:.6}"),
+                    ));
+                }
+                let mut shell = drilled.boundaries()[0].clone();
+                let side_edge = unique_shell_edges(&shell).into_iter().find(|edge| {
+                    let (front, back) = edge.ends();
+                    (front.point().z - 0.0).abs() < 1.0e-3
+                        && (back.point().z - height).abs() < 1.0e-3
+                });
+                let edge = side_edge
+                    .ok_or_else(|| fail_closed(&label, "side edge for fillet not found"))?;
+                let fillet_started = std::time::Instant::now();
                 match fillet_edges_with_options(
                     &mut shell,
                     &[edge],
@@ -1519,6 +1539,7 @@ fn chain_b_twisted_loft_boolean_fillet(trace: &mut Vec<String>) -> Result<(), St
                             ));
                         }
                         validate_step_roundtrip(&label, "gen_chain_b_filleted", &filleted, 0.05)?;
+                        fillet_ms += fillet_started.elapsed().as_secs_f64() * 1000.0;
                         trace.push("fillet+step:ok".to_owned());
                     }
                     Err(error) => {
@@ -1527,8 +1548,15 @@ fn chain_b_twisted_loft_boolean_fillet(trace: &mut Vec<String>) -> Result<(), St
                 }
             }
         }
+        Ok(())
+    })();
+    let timing_detail =
+        format!("timings(loft_ms={loft_ms:.1}, drill_ms={drill_ms:.1}, fillet_ms={fillet_ms:.1})");
+    trace.push(timing_detail.clone());
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(error) => Err(format!("{error}; {timing_detail}")),
     }
-    Ok(())
 }
 
 fn chain_c_spline_draft_shell(trace: &mut Vec<String>) -> Result<(), String> {
@@ -1802,113 +1830,398 @@ fn face_vertices_x_range(face: &Face) -> Option<(f64, f64)> {
 
 type AcidChain = fn(&mut Vec<String>) -> Result<(), String>;
 
+const ACID_CHAIN_ENV: &str = "TRUCK_CRAFT_ACID_CHAIN";
+const ACID_CHAIN_TIMEOUT_SECS: u64 = 30;
+
+const ACID_CHAINS: [(&str, &str, AcidChain); 5] = [
+    (
+        "a",
+        "chain A fillet->fillet->shell",
+        chain_a_fillet_fillet_shell,
+    ),
+    (
+        "b",
+        "chain B twisted loft->boolean->fillet",
+        chain_b_twisted_loft_boolean_fillet,
+    ),
+    (
+        "c",
+        "chain C spline->draft->shell",
+        chain_c_spline_draft_shell,
+    ),
+    (
+        "d",
+        "chain D helix sweep->boolean->closed void",
+        chain_d_helix_sweep_difference_void,
+    ),
+    (
+        "e",
+        "chain E 5 holes->delete+move->fillet->STEP",
+        chain_e_five_holes_direct_edit_fillet_step,
+    ),
+];
+
+fn classify_acid_chain(
+    label: &str,
+    outcome: Result<(), String>,
+    trace: &[String],
+    chain_ms: f64,
+) -> (u32, u32, u32, String, Option<String>) {
+    let reached = if trace.is_empty() {
+        "none".to_owned()
+    } else {
+        trace.join(", ")
+    };
+    match outcome {
+        Ok(()) => (
+            1,
+            0,
+            0,
+            format!("Ok stages=[{reached}]; chain_ms={chain_ms:.1}"),
+            None,
+        ),
+        Err(error) => {
+            let code = FailureTriage::classify(&error, None).code();
+            let upper = error.to_ascii_uppercase();
+            let is_bug = NON_SILENT_SIGNATURES.contains(&code)
+                || upper.contains("SILENT_WRONG_BOUNDARY")
+                || upper.contains("STEP_INVERTED")
+                || matches!(
+                    code,
+                    "WINDING_JUMP_BROKEN"
+                        | "DOUBLE_COVER_OVERLAP"
+                        | "INVERTED_SHELL"
+                        | "STEP_RT_ORIENTATION"
+                        | "STEP_RT_DRIFT"
+                        | "DEGENERATE_AXIS_FACE"
+                        | "IN_MEM_TRIM_CRACK"
+                        | "ORACLE_PANIC"
+                );
+            if is_bug {
+                let kind = if matches!(
+                    code,
+                    "SILENT_WRONG_BOUNDARY"
+                        | "WINDING_JUMP_BROKEN"
+                        | "DOUBLE_COVER_OVERLAP"
+                        | "INVERTED_SHELL"
+                        | "STEP_INVERTED"
+                        | "STEP_RT_ORIENTATION"
+                ) || upper.contains("SILENT_WRONG_BOUNDARY")
+                {
+                    "SILENT_WRONG"
+                } else {
+                    "BUG"
+                };
+                let detail = format!(
+                    "{kind}[{code}] stopped_after=[{reached}] error={error}; chain_ms={chain_ms:.1}"
+                );
+                (0, 0, 1, detail.clone(), Some(format!("{label}: {detail}")))
+            } else {
+                let detail = format!(
+                    "FAIL_CLOSED stopped_after=[{reached}] error={error}; chain_ms={chain_ms:.1}"
+                );
+                (0, 1, 0, detail, None)
+            }
+        }
+    }
+}
+
+fn run_acid_chain_worker(key: &str) -> Result<(), String> {
+    let Some((_, label, chain)) = ACID_CHAINS
+        .iter()
+        .find(|(candidate, _, _)| *candidate == key)
+    else {
+        return Err(format!("unknown acid chain key {key}"));
+    };
+    let mut trace = Vec::new();
+    let chain_started = std::time::Instant::now();
+    let outcome = chain(&mut trace);
+    let chain_ms = chain_started.elapsed().as_secs_f64() * 1000.0;
+    let (ok, fail_closed, bug, detail, bug_message) =
+        classify_acid_chain(label, outcome, &trace, chain_ms);
+    let peak_rss_mb = crate::peak_rss_mb();
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok,
+        public_total: 1,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok,
+        fail_closed,
+        bug,
+        details: vec![GeneralizationCounter {
+            name: (*label).to_owned(),
+            ok,
+            fail_closed,
+            bug,
+            peak_rss_mb,
+            detail: detail.clone(),
+        }],
+    });
+    if bug > 0 {
+        Err(bug_message.unwrap_or(detail))
+    } else if fail_closed > 0 {
+        Err(detail)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn acid_evaluation_sync(label: &str, chain: AcidChain) -> AcidChainChildResult {
+    let mut trace = Vec::new();
+    let chain_started = std::time::Instant::now();
+    let outcome = chain(&mut trace);
+    let chain_ms = chain_started.elapsed().as_secs_f64() * 1000.0;
+    let (ok, fail_closed, bug, detail, _) = classify_acid_chain(label, outcome, &trace, chain_ms);
+    AcidChainChildResult {
+        ok,
+        fail_closed,
+        bug,
+        detail,
+        phase_ms: None,
+        peak_rss_mb: None,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AcidChainChildResult {
+    ok: u32,
+    fail_closed: u32,
+    bug: u32,
+    detail: String,
+    phase_ms: Option<PhaseTimings>,
+    peak_rss_mb: Option<f64>,
+}
+
+impl AcidChainChildResult {
+    fn bug(detail: String) -> Self {
+        Self {
+            ok: 0,
+            fail_closed: 0,
+            bug: 1,
+            detail,
+            phase_ms: None,
+            peak_rss_mb: None,
+        }
+    }
+}
+
+fn format_acid_phase_ms(phase: Option<&PhaseTimings>) -> String {
+    let Some(phase) = phase else {
+        return "phase_ms=unavailable".to_owned();
+    };
+    let value = |slot: Option<f64>| {
+        slot.map_or_else(
+            || "n/a".to_owned(),
+            |milliseconds| format!("{milliseconds:.1}"),
+        )
+    };
+    format!(
+        "phase_ms=[build={},boolean={},step_rt={},tess={},gwn={}]",
+        value(phase.build_ms),
+        value(phase.boolean_ms),
+        value(phase.step_rt_ms),
+        value(phase.tess_ms),
+        value(phase.gwn_ms)
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn acid_child_from_worker(label: &str, result: crate::WorkerCaseResult) -> AcidChainChildResult {
+    let phase_ms = result.phase_ms;
+    let peak_rss_mb = result.peak_rss_mb;
+    let Some(split) = result.generalization else {
+        return AcidChainChildResult::bug(format!(
+            "[SILENT_WRONG_BOUNDARY] acid chain {label} worker returned no split: {}",
+            result.detail
+        ));
+    };
+    let Some(counter) = split.details.into_iter().next() else {
+        return AcidChainChildResult::bug(format!(
+            "[SILENT_WRONG_BOUNDARY] acid chain {label} worker returned no chain detail: {}",
+            result.detail
+        ));
+    };
+    AcidChainChildResult {
+        ok: counter.ok,
+        fail_closed: counter.fail_closed,
+        bug: counter.bug,
+        detail: counter.detail,
+        phase_ms,
+        peak_rss_mb,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_acid_chain_child_process(key: &str, label: &str) -> AcidChainChildResult {
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            return AcidChainChildResult::bug(format!(
+                "[SILENT_WRONG_BOUNDARY] acid chain {label} could not resolve executable: {error}"
+            ));
+        }
+    };
+    // INVARIANT (WHY): Five chain workers run concurrently under the outer
+    // 30s case watchdog, so their inner Rayon pools must stay within the
+    // machine core count; Chain B receives the largest share because its
+    // twisted-loft fillet dominates runtime.
+    // Guarded by `gen/operator_chaining_acid` and `RAM_BLOAT`.
+    let cores = std::thread::available_parallelism().map_or(1, |value| value.get());
+    let (chain_b_threads, other_threads) = if cores >= 12 {
+        (4usize, 2usize)
+    } else if cores >= 8 {
+        (3usize, 1usize)
+    } else {
+        (1usize, 1usize)
+    };
+    let threads = if key == "b" {
+        chain_b_threads
+    } else {
+        other_threads
+    };
+    let mut command = Command::new(executable);
+    command
+        .arg("--case-worker")
+        .arg("gen/operator_chaining_acid")
+        .env(ACID_CHAIN_ENV, key)
+        .env("RAYON_NUM_THREADS", threads.to_string())
+        .env("TRUCK_CRAFT_ISOLATE_RSS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return AcidChainChildResult::bug(format!(
+                "[SILENT_WRONG_BOUNDARY] acid chain {label} spawn failed: {error}"
+            ));
+        }
+    };
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(ACID_CHAIN_TIMEOUT_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let elapsed = started.elapsed();
+                let peak_rss_mb = crate::process_peak_rss_mb(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                let peak_detail = peak_rss_mb.map_or_else(
+                    || "PeakWorkingSet64=unavailable".to_owned(),
+                    |value| format!("PeakWorkingSet64={value:.1} MiB"),
+                );
+                return AcidChainChildResult {
+                    ok: 0,
+                    fail_closed: 0,
+                    bug: 1,
+                    detail: format!(
+                        "[TIMEOUT_BLOWUP] acid chain {label} exceeded {ACID_CHAIN_TIMEOUT_SECS}.0s timeout: killed after {:.1}s; {peak_detail}",
+                        elapsed.as_secs_f64()
+                    ),
+                    phase_ms: None,
+                    peak_rss_mb,
+                };
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return AcidChainChildResult::bug(format!(
+                    "[SILENT_WRONG_BOUNDARY] acid chain {label} wait failed: {error}"
+                ));
+            }
+        }
+    }
+    match child.wait_with_output() {
+        Ok(output) => match serde_json::from_slice::<crate::WorkerCaseResult>(&output.stdout) {
+            Ok(result) => acid_child_from_worker(label, result),
+            Err(error) => AcidChainChildResult::bug(format!(
+                "[SILENT_WRONG_BOUNDARY] acid chain {label} returned invalid JSON: {error}"
+            )),
+        },
+        Err(error) => AcidChainChildResult::bug(format!(
+            "[SILENT_WRONG_BOUNDARY] acid chain {label} output collection failed: {error}"
+        )),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_acid_chains_isolated() -> Vec<AcidChainChildResult> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = ACID_CHAINS
+            .iter()
+            .map(|&(key, label, _)| scope.spawn(move || run_acid_chain_child_process(key, label)))
+            .collect();
+        handles
+            .into_iter()
+            .zip(ACID_CHAINS.iter())
+            .map(|(handle, &(_, label, _))| match handle.join() {
+                Ok(result) => result,
+                Err(_) => AcidChainChildResult::bug(format!(
+                    "[SILENT_WRONG_BOUNDARY] acid chain {label} child thread panicked"
+                )),
+            })
+            .collect()
+    })
+}
+
 fn operator_chaining_acid_inner() -> Result<(), String> {
+    if let Ok(key) = std::env::var(ACID_CHAIN_ENV) {
+        return run_acid_chain_worker(&key);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let children = run_acid_chains_isolated();
+    #[cfg(target_arch = "wasm32")]
+    let children: Vec<AcidChainChildResult> = ACID_CHAINS
+        .iter()
+        .map(|&(_, label, chain)| acid_evaluation_sync(label, chain))
+        .collect();
     let mut details = Vec::new();
     let mut bugs = Vec::new();
     let mut fail_closed = Vec::new();
     let mut ok_count = 0u32;
     let mut fc_count = 0u32;
     let mut bug_count = 0u32;
-    let chains: [(&str, AcidChain); 5] = [
-        ("chain A fillet->fillet->shell", chain_a_fillet_fillet_shell),
-        (
-            "chain B twisted loft->boolean->fillet",
-            chain_b_twisted_loft_boolean_fillet,
-        ),
-        ("chain C spline->draft->shell", chain_c_spline_draft_shell),
-        (
-            "chain D helix sweep->boolean->closed void",
-            chain_d_helix_sweep_difference_void,
-        ),
-        (
-            "chain E 5 holes->delete+move->fillet->STEP",
-            chain_e_five_holes_direct_edit_fillet_step,
-        ),
-    ];
-    for (label, chain) in chains {
-        let mut trace = Vec::new();
-        let chain_started = std::time::Instant::now();
-        let outcome = chain(&mut trace);
-        let chain_ms = chain_started.elapsed().as_secs_f64() * 1000.0;
-        let reached = if trace.is_empty() {
-            "none".to_owned()
-        } else {
-            trace.join(", ")
-        };
-        match outcome {
-            Ok(()) => {
-                ok_count += 1;
-                details.push(GeneralizationCounter {
-                    name: label.to_owned(),
-                    ok: 1,
-                    fail_closed: 0,
-                    bug: 0,
-                    peak_rss_mb: None,
-                    detail: format!("Ok stages=[{reached}]; chain_ms={chain_ms:.1}"),
-                });
+    for (&(_key, label, _), child) in ACID_CHAINS.iter().zip(children) {
+        let phase_detail = format_acid_phase_ms(child.phase_ms.as_ref());
+        let mut detail = format!("{}; {phase_detail}", child.detail);
+        let mut ok = child.ok;
+        let mut child_fail_closed = child.fail_closed;
+        let mut child_bug = child.bug;
+        if let Some(peak) = child.peak_rss_mb {
+            if peak.is_finite() && peak > crate::RAM_BLOAT_THRESHOLD_MB {
+                detail = format!(
+                    "[RAM_BLOAT] {label}: PeakWorkingSet64 {peak:.1} MiB > {:.0} MiB; {detail}",
+                    crate::RAM_BLOAT_THRESHOLD_MB
+                );
+                ok = 0;
+                child_fail_closed = 0;
+                child_bug = 1;
             }
-            Err(error) => {
-                let code = FailureTriage::classify(&error, None).code();
-                let upper = error.to_ascii_uppercase();
-                let is_bug = NON_SILENT_SIGNATURES.contains(&code)
-                    || upper.contains("SILENT_WRONG_BOUNDARY")
-                    || upper.contains("STEP_INVERTED")
-                    || matches!(
-                        code,
-                        "WINDING_JUMP_BROKEN"
-                            | "DOUBLE_COVER_OVERLAP"
-                            | "INVERTED_SHELL"
-                            | "STEP_RT_ORIENTATION"
-                            | "STEP_RT_DRIFT"
-                            | "DEGENERATE_AXIS_FACE"
-                            | "IN_MEM_TRIM_CRACK"
-                            | "ORACLE_PANIC"
-                    );
-                if is_bug {
-                    bug_count += 1;
-                    let kind = if matches!(
-                        code,
-                        "SILENT_WRONG_BOUNDARY"
-                            | "WINDING_JUMP_BROKEN"
-                            | "DOUBLE_COVER_OVERLAP"
-                            | "INVERTED_SHELL"
-                            | "STEP_INVERTED"
-                            | "STEP_RT_ORIENTATION"
-                    ) || upper.contains("SILENT_WRONG_BOUNDARY")
-                    {
-                        "SILENT_WRONG"
-                    } else {
-                        "BUG"
-                    };
-                    let detail = format!(
-                        "{kind}[{code}] stopped_after=[{reached}] error={error}; chain_ms={chain_ms:.1}"
-                    );
-                    bugs.push(format!("{label}: {detail}"));
-                    details.push(GeneralizationCounter {
-                        name: label.to_owned(),
-                        ok: 0,
-                        fail_closed: 0,
-                        bug: 1,
-                        peak_rss_mb: None,
-                        detail,
-                    });
-                } else {
-                    fc_count += 1;
-                    let detail = format!(
-                        "FAIL_CLOSED stopped_after=[{reached}] error={error}; chain_ms={chain_ms:.1}"
-                    );
-                    fail_closed.push(format!("{label}: {detail}"));
-                    details.push(GeneralizationCounter {
-                        name: label.to_owned(),
-                        ok: 0,
-                        fail_closed: 1,
-                        bug: 0,
-                        peak_rss_mb: None,
-                        detail,
-                    });
-                }
+            if peak.is_finite() {
+                detail = format!("{detail}; PeakWorkingSet64={peak:.1} MiB");
             }
         }
+        ok_count += ok;
+        fc_count += child_fail_closed;
+        bug_count += child_bug;
+        if child_bug > 0 {
+            bugs.push(format!("{label}: {detail}"));
+        }
+        if child_fail_closed > 0 {
+            fail_closed.push(format!("{label}: {detail}"));
+        }
+        details.push(GeneralizationCounter {
+            name: (*label).to_owned(),
+            ok,
+            fail_closed: child_fail_closed,
+            bug: child_bug,
+            peak_rss_mb: child.peak_rss_mb,
+            detail,
+        });
     }
     crate::check::record_generalization_split(GeneralizationSplit {
         public_pass: ok_count,
@@ -2943,12 +3256,18 @@ fn loft_prismatoid_45deg_precision_probe() -> Result<(), String> {
     let side = 40.0_f64;
     let height = 100.0_f64;
     let twist = 45.0_f64.to_radians();
+    // INVARIANT (WHY): The `45 deg` prismatoid oracle is the minimum-twist
+    // branch after L1, so the precision probe must request `MinTwist` rather
+    // than relying on the `PreserveOrder` default.
     let solid = loft_sections(
         &[
             LoftSection::Wire(rotated_square_wire(side, 0.0, 0.0)),
             LoftSection::Wire(rotated_square_wire(side, height, twist)),
         ],
-        LoftOptions::default(),
+        LoftOptions {
+            seam_alignment: LoftSeamAlignment::MinTwist,
+            ..LoftOptions::default()
+        },
     )
     .map_err(|error| fail_closed(label, format!("loft failed: {error}")))?;
     let (volume, _) = validate_solid(label, &solid, 0.05, None)?;
@@ -4697,6 +5016,563 @@ fn offset_topological_events() -> Result<(), String> {
         GEN_SEED ^ 0xc200,
         "event_1_vanished_face/event_2_two_holes_merge/event_3_thin_waist_pinch/event_4_concave_corner_collapse",
         offset_topological_events_inner,
+    )
+}
+
+// INVARIANT (WHY): An accepted `y-bore` result must satisfy strict
+// `audit_and_seal`, exact zero self-intersections, clean pure Antipodal GWN,
+// and analytic volume error within `1e-4`; any violation is a silent wrong
+// boundary rather than `Ok`.
+// Guarded by `gen/y_bore_classification_audit` and `SILENT_WRONG_BOUNDARY`.
+/// WHAT: Validates an accepted `y-bore` block/cylinder intersection against
+/// strict sealing, exact self-intersections, exact Antipodal GWN purity, and
+/// the closed-form drilled-block volume at `1e-4`.
+/// WHY: The `acid-4/6/10` stage-3 `y-bore` failure class must be locked so a
+/// core `Ok` cannot hide a cracked boundary or drifted analytic volume.
+/// ROOT CAUSE: Curved block/cylinder intersection classification can drift at
+/// near-tangent seams or under rigid rotation, returning an accepted shell
+/// with self-intersections, impure winding, or misclassified volume.
+/// INVARIANT: Every accepted result passes `UnauditedSolid::audit_and_seal`
+/// with `AuditPolicy::strict()`, `SI_EXACT == 0`, clean pure Antipodal GWN,
+/// and relative volume error `<= 1e-4`.
+/// GENERALIZATION: Applies to arbitrary `y-bore` block/cylinder placements
+/// across canonical axes and SE(3) rotations.
+fn validate_y_bore_solid(
+    label: &str,
+    solid: &Solid,
+    expected_volume: f64,
+) -> Result<String, String> {
+    if solid.boundaries().is_empty()
+        || solid
+            .boundaries()
+            .iter()
+            .any(|shell| shell.shell_condition() != ShellCondition::Closed)
+    {
+        return Err(silent(
+            label,
+            "y-bore accepted result without closed shells",
+        ));
+    }
+    if !solid.is_geometric_consistent() {
+        return Err(silent(
+            label,
+            "y-bore solid is not geometrically consistent",
+        ));
+    }
+    let sealed = UnauditedSolid::new(solid.clone())
+        .audit_and_seal(&AuditPolicy::strict())
+        .map_err(|error| silent(label, format!("audit_and_seal failed: {error}")))?;
+    require_watertight_and_si(label, &sealed, 0.05).map_err(|error| silent(label, error))?;
+    let mesh = triangle_mesh(&sealed, 0.05);
+    let welded = weld_triangle_mesh(&mesh, 0.05 * 0.05);
+    let intersections = self_intersection_count(&welded, 0.05);
+    if intersections != 0 {
+        return Err(silent(
+            label,
+            format!("SI_EXACT={intersections} != 0 after y-bore"),
+        ));
+    }
+    let (gwn_clean, signature) = winding_field_status_with_tolerance(&sealed, 0.05);
+    if !gwn_clean {
+        return Err(silent(
+            label,
+            format!("exact Antipodal GWN not clean/pure: {signature:?}"),
+        ));
+    }
+    let measured = measure_brep_solid(&sealed)
+        .ok_or_else(|| silent(label, "analytic B-Rep measure unavailable"))?;
+    let relative_error =
+        (measured.volume - expected_volume).abs() / expected_volume.abs().max(1.0e-12);
+    if !(measured.volume.is_finite() && relative_error <= 1.0e-4) {
+        return Err(silent(
+            label,
+            format!(
+                "analytic volume {:.9} vs expected {:.9} rel_err={relative_error:.3e} > 1e-4",
+                measured.volume, expected_volume
+            ),
+        ));
+    }
+    Ok(format!(
+        "Ok SI=0 gwn=pure sealed=true volume={:.6} rel_err={relative_error:.2e}",
+        measured.volume
+    ))
+}
+
+fn y_bore_canonical_block() -> Solid {
+    cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 20.0])
+}
+
+fn y_bore_cutter(axis: usize) -> (Solid, f64) {
+    let radius = 5.0_f64;
+    let (origin, direction, length) = match axis {
+        0 => (Point3::new(-1.0, 15.0, 10.0), Vector3::unit_x(), 40.0),
+        1 => (Point3::new(20.0, -1.0, 10.0), Vector3::unit_y(), 30.0),
+        _ => (Point3::new(20.0, 15.0, -1.0), Vector3::unit_z(), 20.0),
+    };
+    let cutter = cylinder_along(origin, direction, radius, length + 2.0);
+    let expected_volume = 40.0 * 30.0 * 20.0 - PI * radius * radius * length;
+    (cutter, expected_volume)
+}
+
+fn y_bore_scenario(label: &str, axis: usize, matrix: Matrix4) -> ScenarioOutcome {
+    let block = y_bore_canonical_block();
+    let (cutter, expected_volume) = y_bore_cutter(axis);
+    let tolerance = v011_boolean_tolerance(&block, &cutter);
+    let transformed_block = transform_solid(&block, matrix);
+    let transformed_cutter = transform_solid(&cutter, matrix);
+    match difference(&transformed_block, &transformed_cutter, tolerance) {
+        Err(error) => ScenarioOutcome::FailClosed(format!("{label}: {}", describe_error(&error))),
+        Ok(solid) => match validate_y_bore_solid(label, &solid, expected_volume) {
+            Ok(detail) => ScenarioOutcome::Ok(detail),
+            Err(message) => ScenarioOutcome::Bug(message),
+        },
+    }
+}
+
+fn y_bore_se3_matrix() -> Matrix4 {
+    let mut rng = SplitMix64::new(GEN_SEED ^ 0xd100_0001);
+    let rotation = random_rotation_matrix(&mut rng);
+    let translation = Vector3::new(
+        (rng.unit() - 0.5) * 40.0,
+        (rng.unit() - 0.5) * 30.0,
+        (rng.unit() - 0.5) * 20.0,
+    );
+    Matrix4::from_translation(translation) * rotation
+}
+
+fn y_bore_scenario_x_axis() -> ScenarioOutcome {
+    y_bore_scenario("gen y_bore x_axis", 0, Matrix4::identity())
+}
+
+fn y_bore_scenario_y_axis() -> ScenarioOutcome {
+    y_bore_scenario("gen y_bore y_axis", 1, Matrix4::identity())
+}
+
+fn y_bore_scenario_z_axis() -> ScenarioOutcome {
+    y_bore_scenario("gen y_bore z_axis", 2, Matrix4::identity())
+}
+
+fn y_bore_scenario_se3() -> ScenarioOutcome {
+    y_bore_scenario("gen y_bore se3_splitmix64", 1, y_bore_se3_matrix())
+}
+
+type YBoreScenario = fn() -> ScenarioOutcome;
+
+// INVARIANT (WHY): Each `y-bore` probe must be classified separately as
+// accepted `Ok`, clean fail-closed `Err`, or silent-wrong `Bug`, and a clean
+// refusal must never be counted as `Ok`.
+// Guarded by `gen/y_bore_classification_audit` and `SILENT_WRONG_BOUNDARY`.
+/// WHAT: Runs representative `y-bore` block/cylinder intersections on the X,
+/// Y, Z canonical axes plus one SplitMix64 SE(3) rotation without
+/// short-circuiting and records per-scenario `Ok / Fail-Closed / Bug` counts.
+/// WHY: The `acid-4/6/10` stage-3 `y-bore` class must be test-driven before
+/// the builder changes so a kernel `Ok` cannot silently violate the contract
+/// and a clean refusal stays visible as fail-closed.
+/// ROOT CAUSE: Curved block/cylinder bore classification can drift near seams,
+/// axes, or rotated placements and return an invalid accepted shell.
+/// INVARIANT: Accepted results pass strict `audit_and_seal`, `SI_EXACT == 0`,
+/// exact Antipodal GWN, and analytic volume error `<= 1e-4`; clean kernel
+/// `Err` is `FailClosed`; accepted output violating an invariant records a
+/// minimized reproducer and counts as `Bug`.
+/// GENERALIZATION: Covers canonical X/Y/Z bores and deterministic SplitMix64
+/// SE(3) rotated placements of the same class.
+fn y_bore_classification_audit_inner() -> Result<(), String> {
+    let scenarios: [(&str, u64, YBoreScenario); 4] = [
+        ("x_axis", GEN_SEED ^ 0xd2a1, y_bore_scenario_x_axis),
+        ("y_axis", GEN_SEED ^ 0xd2a2, y_bore_scenario_y_axis),
+        ("z_axis", GEN_SEED ^ 0xd2a3, y_bore_scenario_z_axis),
+        ("se3_splitmix64", GEN_SEED ^ 0xd2a4, y_bore_scenario_se3),
+    ];
+    let mut details = Vec::new();
+    let mut bugs = Vec::new();
+    let mut fail_closed = Vec::new();
+    let (mut ok_count, mut fc_count, mut bug_count) = (0u32, 0u32, 0u32);
+    for (name, seed, run) in scenarios {
+        let (ok, fc, bug, detail, bug_message) = scenario_detail(run());
+        ok_count += ok;
+        fc_count += fc;
+        bug_count += bug;
+        if let Some(message) = bug_message {
+            record_minimized_repro(MinimizedRepro {
+                parameter: format!("y_bore_classification_audit scenario={name}"),
+                seed,
+                signature: "SILENT_WRONG_BOUNDARY".to_owned(),
+                steps: 1,
+            });
+            bugs.push(message);
+        }
+        if fc > 0 {
+            fail_closed.push(format!("{name}: {detail}"));
+        }
+        details.push(GeneralizationCounter {
+            name: format!("y_bore/{name}"),
+            ok,
+            fail_closed: fc,
+            bug,
+            peak_rss_mb: crate::peak_rss_mb(),
+            detail,
+        });
+    }
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok_count,
+        public_total: ok_count + fc_count + bug_count,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok: ok_count,
+        fail_closed: fc_count,
+        bug: bug_count,
+        details,
+    });
+    if !bugs.is_empty() {
+        Err(bugs.join("; "))
+    } else if !fail_closed.is_empty() {
+        Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED gen y_bore_classification_audit: OK={ok_count} FAIL_CLOSED={fc_count} BUG=0; {}",
+            fail_closed.join("; ")
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn y_bore_classification_audit() -> Result<(), String> {
+    run_with_repro(
+        "gen y_bore_classification_audit",
+        GEN_SEED ^ 0xd200,
+        "x_axis/y_axis/z_axis/se3_splitmix64 y-bore SI=0 GWN audit_and_seal volume<=1e-4",
+        y_bore_classification_audit_inner,
+    )
+}
+
+// INVARIANT (WHY): Any draft, offset, or shell topological event accepted as
+// `Ok` must remain a closed geometrically consistent solid with exact zero
+// self-intersections, clean pure Antipodal GWN, positive measures, and a
+// closed-manifold `topo_audit` genus parity.
+// Guarded by `gen/topological_events_contract` and `SILENT_WRONG_BOUNDARY`.
+fn validate_topological_event_solid(label: &str, solid: &Solid) -> Result<String, String> {
+    if solid.boundaries().is_empty()
+        || solid
+            .boundaries()
+            .iter()
+            .any(|shell| shell.shell_condition() != ShellCondition::Closed)
+    {
+        return Err(silent(
+            label,
+            "topological event accepted result without closed shells",
+        ));
+    }
+    if !solid.is_geometric_consistent() {
+        return Err(silent(
+            label,
+            "topological event solid is not geometrically consistent",
+        ));
+    }
+    require_watertight_and_si(label, solid, 0.05).map_err(|error| silent(label, error))?;
+    let mesh = triangle_mesh(solid, 0.05);
+    let welded = weld_triangle_mesh(&mesh, 0.05 * 0.05);
+    let intersections = self_intersection_count(&welded, 0.05);
+    if intersections != 0 {
+        return Err(silent(
+            label,
+            format!("SI_EXACT={intersections} != 0 after topological event"),
+        ));
+    }
+    let (gwn_clean, signature) = winding_field_status_with_tolerance(solid, 0.05);
+    if !gwn_clean {
+        return Err(silent(
+            label,
+            format!("exact Antipodal GWN not clean/pure: {signature:?}"),
+        ));
+    }
+    let topo = topo_audit(solid.boundaries(), None);
+    if topo.euler_characteristic.rem_euclid(2) != 0
+        || !topo.is_closed_manifold()
+        || topo.genus.is_none()
+        || topo.genus_mismatch
+    {
+        return Err(silent(
+            label,
+            format!(
+                "topo_audit genus parity failed: closed={} genus={:?} chi={} open={} non_manifold={} orientation={} broken={} singular={}",
+                topo.is_closed_manifold(),
+                topo.genus,
+                topo.euler_characteristic,
+                topo.open_edges,
+                topo.non_manifold_edges,
+                topo.orientation_conflicts,
+                topo.broken_wires,
+                topo.singular_vertices
+            ),
+        ));
+    }
+    let (volume, area) = mesh_volume_area(solid, 0.05).map_err(|error| silent(label, error))?;
+    if !(volume.is_finite() && volume > 0.0 && area.is_finite() && area > 0.0) {
+        return Err(silent(
+            label,
+            format!("non-positive measures volume={volume:.9} area={area:.9}"),
+        ));
+    }
+    Ok(format!(
+        "Ok shells={} genus={:?} volume={volume:.6}",
+        solid.boundaries().len(),
+        topo.genus
+    ))
+}
+
+fn topology_event_contract(label: &str, result: Result<Solid, String>) -> ScenarioOutcome {
+    match result {
+        Err(error) => ScenarioOutcome::FailClosed(format!("{label}: {error}")),
+        Ok(solid) => match validate_topological_event_solid(label, &solid) {
+            Ok(detail) => ScenarioOutcome::Ok(detail),
+            Err(message) => ScenarioOutcome::Bug(message),
+        },
+    }
+}
+
+fn topological_scenario_box_top_drafted_away() -> ScenarioOutcome {
+    let label = "gen topological_events box_top_drafted_away";
+    let block = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 6.0]);
+    let side_faces: Vec<FaceId> = block
+        .face_iter()
+        .filter(|face| face_outward_normal(face).is_some_and(|normal| normal.z.abs() < 0.1))
+        .map(|face| face.id())
+        .collect();
+    if side_faces.len() != 4 {
+        return ScenarioOutcome::FailClosed(format!(
+            "{label}: expected 4 side faces, found {}",
+            side_faces.len()
+        ));
+    }
+    let neutral = Plane::new(
+        Point3::origin(),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+    );
+    let angle = (5.0_f64 / 6.0).atan() + 0.02;
+    let result = draft_faces(&block, &side_faces, Vector3::unit_z(), neutral, angle)
+        .map_err(|error| format!("draft_faces: {error}"));
+    topology_event_contract(label, result)
+}
+
+fn u_shape_solid() -> Result<Solid, String> {
+    let outline = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 10.0),
+        (12.0, 10.0),
+        (12.0, 4.0),
+        (8.0, 4.0),
+        (8.0, 10.0),
+        (0.0, 10.0),
+    ];
+    let vertices: Vec<Vertex> = outline
+        .iter()
+        .map(|&(x, y)| builder::vertex(Point3::new(x, y, 0.0)))
+        .collect();
+    let edges: Vec<Edge> = (0..vertices.len())
+        .map(|index| builder::line(&vertices[index], &vertices[(index + 1) % vertices.len()]))
+        .collect();
+    let wire: Wire = Wire::from(edges);
+    let solid: Solid = profile::solid_from_planar_profile(vec![wire], Vector3::new(0.0, 0.0, 10.0))
+        .map_err(|error| format!("u-shape extrusion failed: {error}"))?;
+    Ok(solid)
+}
+
+fn topological_scenario_arms_close() -> ScenarioOutcome {
+    let label = "gen topological_events arms_close";
+    let body = match u_shape_solid() {
+        Ok(solid) => solid,
+        Err(error) => return ScenarioOutcome::FailClosed(format!("{label}: {error}")),
+    };
+    let slot_faces: Vec<FaceId> = body
+        .face_iter()
+        .filter(|face| {
+            face_outward_normal(face).is_some_and(|normal| normal.x.abs() > 0.9) && {
+                let center = face_center(face);
+                (center.y - 7.0).abs() < 1.0
+                    && ((center.x - 8.0).abs() < 1.0 || (center.x - 12.0).abs() < 1.0)
+            }
+        })
+        .map(|face| face.id())
+        .collect();
+    if slot_faces.len() != 2 {
+        return ScenarioOutcome::FailClosed(format!(
+            "{label}: expected 2 slot arm faces, found {}",
+            slot_faces.len()
+        ));
+    }
+    let neutral = Plane::new(
+        Point3::new(0.0, 0.0, 2.0),
+        Point3::new(1.0, 0.0, 2.0),
+        Point3::new(0.0, 1.0, 2.0),
+    );
+    let angle = -(2.0_f64 / 8.0).atan();
+    let result = draft_faces(&body, &slot_faces, Vector3::unit_z(), neutral, angle)
+        .map_err(|error| format!("draft_faces: {error}"));
+    topology_event_contract(label, result)
+}
+
+fn topological_scenario_box_walls_meeting() -> ScenarioOutcome {
+    let label = "gen topological_events box_walls_meeting";
+    let plate = cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 2.0]);
+    let result = offset_solid(&plate, -1.0).map_err(|error| format!("offset_solid: {error}"));
+    topology_event_contract(label, result)
+}
+
+fn topological_scenario_cone_6holes_then_draft() -> ScenarioOutcome {
+    let label = "gen topological_events cone_6holes_then_draft";
+    let cone = primitive::cone(Point3::origin(), Vector3::unit_z(), 60.0, 30.0, 80.0);
+    let mut holed = cone;
+    for index in 0..6 {
+        let angle = TAU * f64::from(index) / 6.0;
+        let direction = Vector3::new(angle.cos(), angle.sin(), 0.0);
+        let hole = cylinder_along(
+            Point3::new(0.0, 0.0, 40.0) + direction * 15.0,
+            direction,
+            5.0,
+            50.0,
+        );
+        holed = match difference(&holed, &hole, 0.05) {
+            Ok(solid) => solid,
+            Err(error) => {
+                return ScenarioOutcome::FailClosed(format!(
+                    "{label}: radial hole {index} refused: {}",
+                    describe_error(&error)
+                ));
+            }
+        };
+    }
+    let conical_faces: Vec<FaceId> = holed
+        .face_iter()
+        .filter(|face| {
+            matches!(
+                face_analytic_carrier(face),
+                Some(AnalyticSurfaceKind::Conical(_))
+            )
+        })
+        .map(|face| face.id())
+        .collect();
+    if conical_faces.is_empty() {
+        return ScenarioOutcome::FailClosed(format!("{label}: no conical face after 6 holes"));
+    }
+    let neutral = Plane::new(
+        Point3::new(0.0, 0.0, 40.0),
+        Point3::new(1.0, 0.0, 40.0),
+        Point3::new(0.0, 1.0, 40.0),
+    );
+    let result = draft_faces(
+        &holed,
+        &conical_faces,
+        Vector3::unit_z(),
+        neutral,
+        3.0_f64.to_radians(),
+    )
+    .map_err(|error| format!("draft_faces: {error}"));
+    topology_event_contract(label, result)
+}
+
+type TopologyEventScenario = fn() -> ScenarioOutcome;
+
+// INVARIANT (WHY): All four draft/offset/shell topological events must be
+// attempted without short-circuiting and classified separately as accepted
+// `Ok`, clean fail-closed refusal, or silent-wrong bug with a minimized
+// reproducer; a clean refusal must never count as `Ok`.
+// Guarded by `gen/topological_events_contract` and `SILENT_WRONG_BOUNDARY`.
+/// WHAT: Runs four topological events (`box_top_drafted_away`, `arms_close`,
+/// `box_walls_meeting`, `cone_6holes_then_draft`) without short-circuiting
+/// and records per-event `Ok / Fail-Closed / Bug` counters.
+/// WHY: Draft, offset, and shell topology collapses must stay test-driven so
+/// the builder cannot silently accept an invalid shell or mask a refusal as
+/// success.
+/// ROOT CAUSE: Drafting side faces until a cap vanishes, closing two L/T arms,
+/// offsetting opposite walls together, or drafting a hole-studded cone can
+/// leave degenerate, open, or self-intersecting topology.
+/// INVARIANT: Every `Ok` event passes `SI_EXACT == 0`, exact Antipodal GWN,
+/// and `topo_audit` closed-manifold genus parity, else records a
+/// `[SILENT_WRONG_BOUNDARY]` minimized reproducer; clean `Err` is `FailClosed`.
+/// GENERALIZATION: Covers cap collapse, arm contact, opposite-wall meeting,
+/// and multi-hole conical drafting topology events.
+fn topological_events_contract_inner() -> Result<(), String> {
+    let scenarios: [(&str, u64, TopologyEventScenario); 4] = [
+        (
+            "box_top_drafted_away",
+            GEN_SEED ^ 0xd301,
+            topological_scenario_box_top_drafted_away,
+        ),
+        (
+            "arms_close",
+            GEN_SEED ^ 0xd302,
+            topological_scenario_arms_close,
+        ),
+        (
+            "box_walls_meeting",
+            GEN_SEED ^ 0xd303,
+            topological_scenario_box_walls_meeting,
+        ),
+        (
+            "cone_6holes_then_draft",
+            GEN_SEED ^ 0xd304,
+            topological_scenario_cone_6holes_then_draft,
+        ),
+    ];
+    let mut details = Vec::new();
+    let mut bugs = Vec::new();
+    let mut fail_closed = Vec::new();
+    let (mut ok_count, mut fc_count, mut bug_count) = (0u32, 0u32, 0u32);
+    for (name, seed, run) in scenarios {
+        let (ok, fc, bug, detail, bug_message) = scenario_detail(run());
+        ok_count += ok;
+        fc_count += fc;
+        bug_count += bug;
+        if let Some(message) = bug_message {
+            record_minimized_repro(MinimizedRepro {
+                parameter: format!("topological_events_contract scenario={name}"),
+                seed,
+                signature: "SILENT_WRONG_BOUNDARY".to_owned(),
+                steps: 1,
+            });
+            bugs.push(message);
+        }
+        if fc > 0 {
+            fail_closed.push(format!("{name}: {detail}"));
+        }
+        details.push(GeneralizationCounter {
+            name: name.to_owned(),
+            ok,
+            fail_closed: fc,
+            bug,
+            peak_rss_mb: crate::peak_rss_mb(),
+            detail,
+        });
+    }
+    crate::check::record_generalization_split(GeneralizationSplit {
+        public_pass: ok_count,
+        public_total: ok_count + fc_count + bug_count,
+        holdout_pass: 0,
+        holdout_total: 0,
+        ok: ok_count,
+        fail_closed: fc_count,
+        bug: bug_count,
+        details,
+    });
+    if !bugs.is_empty() {
+        Err(bugs.join("; "))
+    } else if !fail_closed.is_empty() {
+        Err(format!(
+            "UNSUPPORTED/FAIL_CLOSED gen topological_events_contract: OK={ok_count} FAIL_CLOSED={fc_count} BUG=0; {}",
+            fail_closed.join("; ")
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn topological_events_contract() -> Result<(), String> {
+    run_with_repro(
+        "gen topological_events_contract",
+        GEN_SEED ^ 0xd300,
+        "box_top_drafted_away/arms_close/box_walls_meeting/cone_6holes_then_draft SI=0 GWN topo_audit",
+        topological_events_contract_inner,
     )
 }
 

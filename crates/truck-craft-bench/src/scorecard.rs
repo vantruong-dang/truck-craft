@@ -969,6 +969,8 @@ pub enum GeneralizationAxis {
     SubToleranceAndEdgeProbes,
     /// Chained multi-operator acid pipelines.
     OperatorChainingAcid,
+    /// Curved block/cylinder `y-bore` classification and analytic volume.
+    YBoreClassificationAudit,
     /// 3D rigid rotation and multiscale invariance.
     Metamorphic3dAndMultiscale,
     /// SplitMix64 public vs holdout parameter sweeps.
@@ -981,22 +983,26 @@ pub enum GeneralizationAxis {
     OverlapMonotonicityOracle,
     /// Offset and shell topological events (vanished face, merge, pinch, collapse).
     OffsetTopologicalEvents,
+    /// Draft, offset, and shell topological event contracts.
+    TopologicalEventsContract,
     /// Twelve-step chained operator drift with set-algebra identities.
     LongChainDrift,
 }
 
 impl GeneralizationAxis {
-    /// All ten matrices in display order.
-    pub const ALL: [Self; 10] = [
+    /// All generalization matrices in display order.
+    pub const ALL: [Self; 12] = [
         Self::PeriodicSeamTorture,
         Self::SubToleranceAndEdgeProbes,
         Self::OperatorChainingAcid,
+        Self::YBoreClassificationAudit,
         Self::Metamorphic3dAndMultiscale,
         Self::HoldoutParameterSweeps,
         Self::StepFidelityAndFacetGuard,
         Self::ComputeBudgetDeterminism,
         Self::OverlapMonotonicityOracle,
         Self::OffsetTopologicalEvents,
+        Self::TopologicalEventsContract,
         Self::LongChainDrift,
     ];
 
@@ -1006,12 +1012,14 @@ impl GeneralizationAxis {
             Self::PeriodicSeamTorture => "Periodic Seam Torture",
             Self::SubToleranceAndEdgeProbes => "Sub-Tolerance & Edge Probes",
             Self::OperatorChainingAcid => "Operator Chaining Acid",
+            Self::YBoreClassificationAudit => "Y-Bore Classification Audit",
             Self::Metamorphic3dAndMultiscale => "Metamorphic 3D & Multiscale",
             Self::HoldoutParameterSweeps => "Holdout Parameter Sweeps",
             Self::StepFidelityAndFacetGuard => "STEP Fidelity & Facet Guard",
             Self::ComputeBudgetDeterminism => "ComputeBudget Determinism",
             Self::OverlapMonotonicityOracle => "Overlap Monotonicity Oracle",
             Self::OffsetTopologicalEvents => "Offset Topological Events",
+            Self::TopologicalEventsContract => "Topological Events Contract",
             Self::LongChainDrift => "Long Chain Drift",
         }
     }
@@ -1029,6 +1037,8 @@ pub fn generalization_tags(case_id: &str) -> Vec<GeneralizationAxis> {
         Some(GeneralizationAxis::SubToleranceAndEdgeProbes)
     } else if name.contains("operator_chaining") {
         Some(GeneralizationAxis::OperatorChainingAcid)
+    } else if name.contains("y_bore_classification_audit") {
+        Some(GeneralizationAxis::YBoreClassificationAudit)
     } else if name.contains("metamorphic") {
         Some(GeneralizationAxis::Metamorphic3dAndMultiscale)
     } else if name.contains("holdout") {
@@ -1041,6 +1051,8 @@ pub fn generalization_tags(case_id: &str) -> Vec<GeneralizationAxis> {
         Some(GeneralizationAxis::OverlapMonotonicityOracle)
     } else if name.contains("offset_topological_events") {
         Some(GeneralizationAxis::OffsetTopologicalEvents)
+    } else if name.contains("topological_events_contract") {
+        Some(GeneralizationAxis::TopologicalEventsContract)
     } else if name.contains("long_chain_drift") {
         Some(GeneralizationAxis::LongChainDrift)
     } else if name.contains("stress") && name.contains("subtol") {
@@ -1159,7 +1171,7 @@ fn case_is_ram_bloat(case: &ScorecardCase) -> bool {
         })
 }
 
-/// Computes the ten Generalization scorecard rows from head cases.
+/// Computes the Generalization scorecard rows from head cases.
 pub fn generalization_scorecard_rows(
     head: &[ScorecardCase],
     base: Option<&[ScorecardCase]>,
@@ -1278,7 +1290,7 @@ pub fn generalization_scorecard_rows(
         .collect()
 }
 
-/// Renders the ten-row `## Generalization Scorecard` Markdown table.
+/// Renders the `## Generalization Scorecard` Markdown table.
 pub fn render_generalization_scorecard(rows: &[GeneralizationScorecardRow]) -> String {
     let mut output = String::from(
         "## Generalization Scorecard\n\n| Matrix | Cases (Pass/Total) | Ok | Fail-Closed | Bug | Public Pass | Holdout Pass | Gap >20% | Silent-Wrong | Non-General | Step-Loss | Ram-Bloat | Over-Faceted | SI>0 | Median ms | Peak RSS | Repro |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
