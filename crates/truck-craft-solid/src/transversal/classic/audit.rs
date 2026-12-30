@@ -196,6 +196,21 @@ impl WindingOperand {
         }
         Some(value >= 0.5)
     }
+
+    /// Classifies `point` as inside the geometric support of the operand
+    /// regardless of shell orientation; `difference` subtracts this support
+    /// even when the cutter shell is inverted.
+    fn support_inside_at(&self, point: Point3) -> Option<bool> {
+        let winding = self.winding.winding_number(point);
+        if !winding.is_finite() {
+            return None;
+        }
+        let value = winding.abs();
+        if (value.round() - value).abs() > 0.2 {
+            return None;
+        }
+        Some(value >= 0.5)
+    }
 }
 
 fn build_winding_mesh<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -434,11 +449,17 @@ fn set_membership_audit(
             let delta = base_delta * scale;
             let p_in = probe.point - probe.normal * delta;
             let p_out = probe.point + probe.normal * delta;
-            let (Some(i0_in), Some(i1_in), Some(i0_out), Some(i1_out)) = (
+            let (Some(i0_in), Some(i0_out), Some(i1_in), Some(i1_out)) = (
                 op0.inside_at(p_in),
-                op1.inside_at(p_in),
                 op0.inside_at(p_out),
-                op1.inside_at(p_out),
+                match op {
+                    BooleanOp::Difference => op1.support_inside_at(p_in),
+                    _ => op1.inside_at(p_in),
+                },
+                match op {
+                    BooleanOp::Difference => op1.support_inside_at(p_out),
+                    _ => op1.inside_at(p_out),
+                },
             ) else {
                 continue;
             };
