@@ -58,6 +58,17 @@ fn solid_geometric_bounds<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     )
 }
 
+fn solid_conservative_outer_bounds<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    solid: &Solid<Point3, C, S>,
+) -> BoundingBox<Point3> {
+    super::faces_conservative_outer_bounds(
+        solid
+            .boundaries()
+            .iter()
+            .flat_map(|shell| shell.face_iter()),
+    )
+}
+
 fn bounds_disjoint(a: &BoundingBox<Point3>, b: &BoundingBox<Point3>) -> bool {
     if a.is_empty() || b.is_empty() {
         return true;
@@ -795,12 +806,14 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                         reason: "intersection volume exceeds operand bounds",
                     });
                 }
-                if !out_bounds.is_empty() && !bounds0.is_empty() && !bounds1.is_empty() {
+                let outer0 = solid_conservative_outer_bounds(solid0);
+                let outer1 = solid_conservative_outer_bounds(solid1);
+                if !out_bounds.is_empty() && !outer0.is_empty() && !outer1.is_empty() {
                     let aabb_margin = combined_extent * 1.0e-2 + tol * 10.0;
                     let omin = out_bounds.min();
                     let omax = out_bounds.max();
-                    let (b0min, b0max) = (bounds0.min(), bounds0.max());
-                    let (b1min, b1max) = (bounds1.min(), bounds1.max());
+                    let (b0min, b0max) = (outer0.min(), outer0.max());
+                    let (b1min, b1max) = (outer1.min(), outer1.max());
                     let exceeds = omin.x < b0min.x.max(b1min.x) - aabb_margin
                         || omin.y < b0min.y.max(b1min.y) - aabb_margin
                         || omin.z < b0min.z.max(b1min.z) - aabb_margin

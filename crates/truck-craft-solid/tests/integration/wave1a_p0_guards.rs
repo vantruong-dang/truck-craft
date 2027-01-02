@@ -253,3 +253,46 @@ fn profile_extrude_and_twisted_sweep_positive_volume_se3() {
         }
     }
 }
+
+// Why: Audit AABB must be a conservative outer bound so 2-vertex cylinders are never falsely rejected.
+// Entry: `truck_craft_solid::and` (via `audit_boolean_output` and `faces_conservative_outer_bounds`).
+// Fails if: Steinmetz intersection of two 2-vertex cylinders fails with "intersection bounds exceed operand bounds".
+#[test]
+fn steinmetz_two_vertex_cylinders_se3_multiscale() {
+    // WHY: Two crossed cylinders built from 2-vertex `primitive::circle(..., 2)` loops have a
+    // flattened vertex AABB, yet their true Steinmetz intersection (`16/3 * R^3`) must pass audit
+    // across arbitrary SE(3) rotations and scales `1e-3..1e3`.
+    // HOW: Build orthogonal cylinders at `1e-3`, `1.0`, and `1e3` scales (plus an off-axis SE(3)
+    // pose), call `solid::and`, and verify positive volume matching `16/3 * R^3`.
+    let se3 = se3_transform(
+        0.73,
+        Vector3::new(1.0, 2.0, 3.0),
+        Vector3::new(12.0, -7.0, 5.0),
+    );
+    for scale in [1.0e-3_f64, 1.0, 1.0e3] {
+        let r = 5.0 * scale;
+        let len = 30.0 * scale;
+        let c0 = make_cylinder(Point3::new(-0.5 * len, 0.0, 0.0), Vector3::unit_x(), r, len);
+        let c1 = make_cylinder(Point3::new(0.0, -0.5 * len, 0.0), Vector3::unit_y(), r, len);
+        let tol = (1.0e-5 * len).clamp(1.0e-6, 0.05);
+        let expected = (16.0 / 3.0) * r * r * r;
+        let mesh_tol = (0.01 * scale).max(1.0e-6);
+
+        let pose_tr = if (scale - 1.0).abs() < 1.0e-9 {
+            vec![Matrix4::identity(), se3]
+        } else {
+            vec![Matrix4::identity()]
+        };
+        for tr in pose_tr {
+            let a = transform_solid(&c0, tr);
+            let b = transform_solid(&c1, tr);
+            let out = solid::and(&a, &b, tol)
+                .unwrap_or_else(|e| panic!("steinmetz scale={scale} failed: {e}"));
+            let vol = signed_volume(&out, mesh_tol);
+            assert!(
+                vol > 0.0 && (vol - expected).abs() < 0.02 * expected,
+                "steinmetz scale={scale}: expected {expected}, got {vol}"
+            );
+        }
+    }
+}
