@@ -780,15 +780,26 @@ where
         } else {
             1.0
         };
+        const MAX_ANALYTIC_AXIS_DIVISIONS: usize = 2_048;
         let delta_angle = 2.0 * f64::acos(1.0 - chord_ratio);
-        let div = if delta_angle > 0.0 {
-            1 + ((vrange.1 - vrange.0) / delta_angle).floor() as usize
+        let raw_steps = if delta_angle.is_finite() && delta_angle > 0.0 && vrange.1 > vrange.0 {
+            (vrange.1 - vrange.0) / delta_angle
+        } else {
+            0.0
+        };
+        let div = if raw_steps.is_finite() && raw_steps >= 0.0 {
+            1usize
+                .saturating_add(raw_steps.floor().min(MAX_ANALYTIC_AXIS_DIVISIONS as f64) as usize)
+                .min(MAX_ANALYTIC_AXIS_DIVISIONS)
         } else {
             1
         };
-        let circle_division = (0..=div)
-            .map(|j| vrange.0 + (vrange.1 - vrange.0) * j as f64 / div as f64)
-            .collect();
+        let mut circle_division = Vec::new();
+        if circle_division.try_reserve_exact(div + 1).is_err() {
+            return (Vec::new(), Vec::new());
+        }
+        circle_division
+            .extend((0..=div).map(|j| vrange.0 + (vrange.1 - vrange.0) * j as f64 / div as f64));
         (curve_division.0, circle_division)
     }
 }

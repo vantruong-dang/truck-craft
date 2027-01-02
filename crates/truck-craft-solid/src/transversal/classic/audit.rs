@@ -795,6 +795,25 @@ pub(super) fn audit_boolean_output<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                         reason: "intersection volume exceeds operand bounds",
                     });
                 }
+                if !out_bounds.is_empty() && !bounds0.is_empty() && !bounds1.is_empty() {
+                    let aabb_margin = combined_extent * 1.0e-2 + tol * 10.0;
+                    let omin = out_bounds.min();
+                    let omax = out_bounds.max();
+                    let (b0min, b0max) = (bounds0.min(), bounds0.max());
+                    let (b1min, b1max) = (bounds1.min(), bounds1.max());
+                    let exceeds = omin.x < b0min.x.max(b1min.x) - aabb_margin
+                        || omin.y < b0min.y.max(b1min.y) - aabb_margin
+                        || omin.z < b0min.z.max(b1min.z) - aabb_margin
+                        || omax.x > b0max.x.min(b1max.x) + aabb_margin
+                        || omax.y > b0max.y.min(b1max.y) + aabb_margin
+                        || omax.z > b0max.z.min(b1max.z) + aabb_margin;
+                    if exceeds {
+                        return Err(ShapeOpsError::InvalidOutputGeometry {
+                            operation,
+                            reason: "intersection bounds exceed operand bounds",
+                        });
+                    }
+                }
             } else if (va_signed > 0.0) != (vb_signed > 0.0) {
                 let (v_pos, v_neg) = if va_signed > 0.0 { (va, vb) } else { (vb, va) };
                 if v_out > v_pos + slack {

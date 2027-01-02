@@ -344,3 +344,141 @@ fn per_edge_radius_degenerate() {
         "expected DegenerateEdge, got: {result:?}"
     );
 }
+
+// Why: Prevent NaN panic in `RelaySphere::generate_with_hints` / `expand_fillet` when variable radius reaches zero.
+// Entry: `truck_craft_fillet::ops::fillet_with_side` / `crate::edge_select::fillet_edges`.
+// Fails if: Variable radius shrinking to 0 at an edge endpoint panics instead of succeeding or returning `Err`.
+#[test]
+fn variable_radius_to_zero_no_panic_se3_multiscale() {
+    // WHY: Variable-radius fillets whose radius reaches 0 at either endpoint must fail-closed
+    // cleanly or succeed without panicking across scales `0.01x..100x` and SE(3) poses.
+    // HOW: Run `fillet_edges` with `r(t) = r0 * (1 - t)` and `r(t) = r0 * t` on a box edge
+    // across `0.01x`, `1x`, `100x` and an SE(3)-transformed shell, asserting 0 panics.
+    let se3 = Matrix4::from_translation(Vector3::new(120.0, -85.0, 40.0))
+        * Matrix4::from_axis_angle(Vector3::new(1.0, 2.0, 3.0).normalize(), Rad(0.8));
+
+    for scale in [0.01_f64, 1.0, 100.0] {
+        let scale_mat = Matrix4::from_scale(scale);
+        for tr in [scale_mat, se3 * scale_mat] {
+            let p = [
+                Point3::new(0.0, 0.0, 1.0),
+                Point3::new(1.0, 0.0, 1.0),
+                Point3::new(1.0, 1.0, 1.0),
+                Point3::new(0.0, 1.0, 1.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+            ]
+            .map(|pt| tr.transform_point(pt));
+            let v = Vertex::from_points(p);
+            let line = |i: usize, j: usize| {
+                let bsp = BsplineCurve::new(KnotVector::bezier_knot(1), vec![p[i], p[j]]);
+                Edge::new(&v[i], &v[j], NurbsCurve::from(bsp).into())
+            };
+            let e = [
+                line(0, 1),
+                line(1, 2),
+                line(2, 3),
+                line(3, 0),
+                line(0, 4),
+                line(1, 5),
+                line(2, 6),
+                line(3, 7),
+                line(4, 5),
+                line(5, 6),
+                line(6, 7),
+                line(7, 4),
+            ];
+            let face_quad = |wire: Wire, a: usize, b: usize, c: usize, d: usize| {
+                let surf = BsplineSurface::new(
+                    (KnotVector::bezier_knot(1), KnotVector::bezier_knot(1)),
+                    vec![
+                        vec![p[a].to_homogeneous(), p[b].to_homogeneous()],
+                        vec![p[d].to_homogeneous(), p[c].to_homogeneous()],
+                    ],
+                );
+                Face::new(vec![wire], NurbsSurface::new(surf))
+            };
+            let shell = Shell::from(vec![
+                face_quad(
+                    Wire::from(vec![e[0].clone(), e[1].clone(), e[2].clone(), e[3].clone()]),
+                    0,
+                    1,
+                    2,
+                    3,
+                ),
+                face_quad(
+                    Wire::from(vec![
+                        e[8].clone(),
+                        e[5].inverse(),
+                        e[0].inverse(),
+                        e[4].clone(),
+                    ]),
+                    4,
+                    5,
+                    1,
+                    0,
+                ),
+                face_quad(
+                    Wire::from(vec![
+                        e[9].clone(),
+                        e[6].inverse(),
+                        e[1].inverse(),
+                        e[5].clone(),
+                    ]),
+                    5,
+                    6,
+                    2,
+                    1,
+                ),
+                face_quad(
+                    Wire::from(vec![
+                        e[10].clone(),
+                        e[7].inverse(),
+                        e[2].inverse(),
+                        e[6].clone(),
+                    ]),
+                    6,
+                    7,
+                    3,
+                    2,
+                ),
+                face_quad(
+                    Wire::from(vec![
+                        e[11].clone(),
+                        e[4].inverse(),
+                        e[3].inverse(),
+                        e[7].clone(),
+                    ]),
+                    7,
+                    4,
+                    0,
+                    3,
+                ),
+                face_quad(
+                    Wire::from(vec![
+                        e[11].inverse(),
+                        e[10].inverse(),
+                        e[9].inverse(),
+                        e[8].inverse(),
+                    ]),
+                    4,
+                    7,
+                    6,
+                    5,
+                ),
+            ]);
+            let edge_id = e[0].id();
+            let r0 = 0.2 * scale;
+
+            let dec = FilletOptions::variable(move |t| r0 * (1.0 - t));
+            let mut shell_dec = shell.clone();
+            let _ = fillet_edges(&mut shell_dec, &[edge_id], Some(&dec));
+
+            let inc = FilletOptions::variable(move |t| r0 * t);
+            let mut shell_inc = shell;
+            let _ = fillet_edges(&mut shell_inc, &[edge_id], Some(&inc));
+        }
+    }
+}

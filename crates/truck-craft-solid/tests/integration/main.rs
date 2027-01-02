@@ -57,3 +57,4 @@ mod tolerance_validation;
 mod unified_offset_engine;
 mod v011_final_stabilization;
 mod v011_hotfix_regressions;
+mod wave1a_p0_guards;

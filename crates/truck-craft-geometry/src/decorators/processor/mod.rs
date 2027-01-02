@@ -607,6 +607,28 @@ where
     }
 }
 
+fn affine_linear_scale(a: Matrix4) -> Option<f64> {
+    let w = a[3][3];
+    if !w.is_finite() || w.abs() <= 1.0e-15 {
+        return None;
+    }
+    let bottom_row_max = a[0][3].abs().max(a[1][3].abs()).max(a[2][3].abs());
+    let scale = if bottom_row_max <= 1.0e-12 * w.abs().max(1.0) {
+        let linear = Matrix3::from_cols(a.x.truncate(), a.y.truncate(), a.z.truncate()) / w;
+        let (_, k, _) = linear.iwasawa_decomposition()?;
+        f64::abs(k[0][0])
+            .max(f64::abs(k[1][1]))
+            .max(f64::abs(k[2][2]))
+    } else {
+        let (_, k, _) = a.iwasawa_decomposition()?;
+        f64::abs(k[0][0])
+            .max(f64::abs(k[1][1]))
+            .max(f64::abs(k[2][2]))
+            / f64::abs(k[3][3])
+    };
+    (scale.is_finite() && scale > 1.0e-15).then_some(scale)
+}
+
 impl<C> ParameterDivision1D for Processor<C, Matrix4>
 where
     C: ParameterDivision1D<Point = Point3> + BoundedCurve<Point = Point3>,
@@ -623,11 +645,7 @@ where
             true => range,
             false => (self.curve_parameter(range.1), self.curve_parameter(range.0)),
         };
-        let (_, k, _) = a.iwasawa_decomposition()?;
-        let n = f64::abs(k[0][0])
-            .max(f64::abs(k[1][1]))
-            .max(f64::abs(k[2][2]))
-            / f64::abs(k[3][3]);
+        let n = affine_linear_scale(a)?;
         let (mut params, mut points) = self.entity.try_parameter_division(range, tol / n)?;
         points
             .iter_mut()
@@ -648,13 +666,9 @@ where
             true => range,
             false => (self.curve_parameter(range.1), self.curve_parameter(range.0)),
         };
-        let (_, k, _) = a
-            .iwasawa_decomposition()
-            .expect("transform matrix must be invertible!");
-        let n = f64::abs(k[0][0])
-            .max(f64::abs(k[1][1]))
-            .max(f64::abs(k[2][2]))
-            / f64::abs(k[3][3]);
+        let Some(n) = affine_linear_scale(a) else {
+            return (Vec::new(), Vec::new());
+        };
         let (mut params, mut points) = self.entity.parameter_division(range, tol / n);
         points
             .iter_mut()
@@ -681,12 +695,15 @@ impl<S: ParameterDivision2D> ParameterDivision2D for Processor<S, Matrix3> {
             true => range,
             false => (range.1, range.0),
         };
-        let (_, k, _) = a
-            .iwasawa_decomposition()
-            .expect("transform matrix must be invertible!");
+        let Some((_, k, _)) = a.iwasawa_decomposition() else {
+            return (Vec::new(), Vec::new());
+        };
         let n = f64::abs(k[0][0])
             .max(f64::abs(k[1][1]))
             .max(f64::abs(k[2][2]));
+        if !(n.is_finite() && n > 1.0e-15) {
+            return (Vec::new(), Vec::new());
+        }
         let (udiv, vdiv) = self.entity.parameter_division(range, tol / n);
         match self.orientation {
             true => (udiv, vdiv),
@@ -706,13 +723,9 @@ impl<S: ParameterDivision2D> ParameterDivision2D for Processor<S, Matrix4> {
             true => range,
             false => (range.1, range.0),
         };
-        let (_, k, _) = a
-            .iwasawa_decomposition()
-            .expect("transform matrix must be invertible!");
-        let n = f64::abs(k[0][0])
-            .max(f64::abs(k[1][1]))
-            .max(f64::abs(k[2][2]))
-            / f64::abs(k[3][3]);
+        let Some(n) = affine_linear_scale(a) else {
+            return (Vec::new(), Vec::new());
+        };
         let (udiv, vdiv) = self.entity.parameter_division(range, tol / n);
         match self.orientation {
             true => (udiv, vdiv),

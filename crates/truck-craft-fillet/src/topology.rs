@@ -454,7 +454,7 @@ pub(super) fn fillet_surfaces_with_extensions<R: Fn(f64) -> f64>(
                     )?;
                     let rail_err = max_relay_hermite_error(&rs);
                     let surface = match chain.profile {
-                        FilletProfile::Round => expand_fillet(&rs, surface0, surface1),
+                        FilletProfile::Round => expand_fillet(&rs, surface0, surface1)?,
                         FilletProfile::Chamfer => expand_chamfer(&rs, surface0, surface1),
                         FilletProfile::Ridge => expand_ridge(&rs, surface0, surface1),
                         FilletProfile::Custom(profile_curve) => {

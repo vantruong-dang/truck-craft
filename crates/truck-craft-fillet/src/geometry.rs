@@ -30,6 +30,44 @@ pub(super) fn circle_arc(
     unit_curve
 }
 
+pub(super) fn try_circle_arc_by_three_points(
+    point0: Vector4,
+    point1: Vector4,
+    transit: Point3,
+) -> Option<NurbsCurve<Vector4>> {
+    let (w0, w1) = (point0.w, point1.w);
+    if !(w0.is_finite()
+        && w1.is_finite()
+        && w0 > TOLERANCE
+        && w1 > TOLERANCE
+        && transit.x.is_finite()
+        && transit.y.is_finite()
+        && transit.z.is_finite())
+    {
+        return None;
+    }
+    let point0 = Point3::from_homogeneous(point0);
+    let point1 = Point3::from_homogeneous(point1);
+    let origin = try_circum_center(point0, point1, transit)?;
+    let (vec0, vec1) = (point0 - transit, point1 - transit);
+    let cross = vec1.cross(vec0);
+    let cross_len = cross.magnitude();
+    if !(cross_len.is_finite() && cross_len > TOLERANCE * TOLERANCE) {
+        return None;
+    }
+    let axis = cross / cross_len;
+    let angle = Rad(PI) - vec0.angle(vec1);
+    if !angle.0.is_finite() {
+        return None;
+    }
+    let curve = circle_arc(point0, origin, axis, angle * 2.0, (w0, w1));
+    let all_finite = curve
+        .control_points()
+        .iter()
+        .all(|cp| cp.x.is_finite() && cp.y.is_finite() && cp.z.is_finite() && cp.w.is_finite());
+    all_finite.then_some(curve)
+}
+
 pub(super) fn circle_arc_by_three_points(
     point0: Vector4,
     point1: Vector4,
@@ -43,6 +81,18 @@ pub(super) fn circle_arc_by_three_points(
     let axis = vec1.cross(vec0).normalize();
     let angle = Rad(PI) - vec0.angle(vec1);
     circle_arc(point0, origin, axis, angle * 2.0, (w0, w1))
+}
+
+fn try_circum_center(pt0: Point3, pt1: Point3, pt2: Point3) -> Option<Point3> {
+    let (vec0, vec1) = (pt1 - pt0, pt2 - pt0);
+    let (a2, ab, b2) = (vec0.dot(vec0), vec0.dot(vec1), vec1.dot(vec1));
+    let det = a2 * b2 - ab * ab;
+    if !(det.is_finite() && det.abs() > 1.0e-18 * (a2 * b2).max(1.0)) {
+        return None;
+    }
+    let (u, v) = (a2 * b2 - ab * b2, a2 * b2 - ab * a2);
+    let center = pt0 + u / (2.0 * det) * vec0 + v / (2.0 * det) * vec1;
+    (center.x.is_finite() && center.y.is_finite() && center.z.is_finite()).then_some(center)
 }
 
 fn circum_center(pt0: Point3, pt1: Point3, pt2: Point3) -> Point3 {
@@ -287,6 +337,9 @@ impl RelaySphere {
         radius: f64,
         flip_side: bool,
     ) -> Option<(Point3, Point3, Point3)> {
+        if !(radius.is_finite() && radius > TOLERANCE) {
+            return None;
+        }
         let ((p, der), (p0, n0), (p1, n1)) = (point_on_curve, plane0, plane1);
         let n = n0.cross(n1);
         // Which side of the edge the sphere sits on is keyed off the seam
@@ -349,6 +402,9 @@ impl RelaySphere {
         hint0: Option<(f64, f64)>,
         hint1: Option<(f64, f64)>,
     ) -> Option<Self> {
+        if !(radius.is_finite() && radius > TOLERANCE) {
+            return None;
+        }
         let (p, der) = point_on_curve;
         let (mut p0, mut p1) = (p, p);
         let (mut u0, mut v0) = search_surface_uv_with_hint(surface0, p, radius, hint0)?;
@@ -371,11 +427,26 @@ impl RelaySphere {
         if !converged {
             return None;
         }
+        let radial = p - center;
+        let rlen = radial.magnitude();
+        if !(rlen.is_finite() && rlen > TOLERANCE) {
+            return None;
+        }
+        let transit = center + radius * (radial / rlen);
+        if ![
+            center.x, center.y, center.z, p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, transit.x, transit.y,
+            transit.z,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+        {
+            return None;
+        }
         Some(Self {
             center,
             contact0: (p0, (u0, v0).into()),
             contact1: (p1, (u1, v1).into()),
-            transit: center + radius * (p - center).normalize(),
+            transit,
         })
     }
 
@@ -817,7 +888,10 @@ pub(super) fn expand_fillet(
     relay_spheres: &[RelaySphere],
     surface0: &NurbsSurface<Vector4>,
     surface1: &NurbsSurface<Vector4>,
-) -> NurbsSurface<Vector4> {
+) -> Option<NurbsSurface<Vector4>> {
+    if relay_spheres.len() < 2 {
+        return None;
+    }
     const LEN: usize = number_of_cpts_of_unit_circle();
     let uvs0: Vec<Point2> = relay_spheres.iter().map(|rs| rs.contact0.1).collect();
     let uvs1: Vec<Point2> = relay_spheres.iter().map(|rs| rs.contact1.1).collect();
@@ -825,8 +899,8 @@ pub(super) fn expand_fillet(
     let tans0 = hermite_tangents_2d(&uvs0);
     let tans1 = hermite_tangents_2d(&uvs1);
     let tans_t = hermite_tangents_3d(&transits);
-    let mut collectors = vec![CurveCollector::<BsplineCurve<_>>::Singleton; LEN];
-    relay_spheres.windows(2).enumerate().for_each(|(n, u)| {
+    let mut collectors = vec![CurveCollector::<BsplineCurve<Vector4>>::Singleton; LEN];
+    for (n, u) in relay_spheres.windows(2).enumerate() {
         let mut bezier0 = composite_hermite_uv_bezier(
             u[0].contact0.1,
             u[1].contact0.1,
@@ -859,14 +933,15 @@ pub(super) fn expand_fillet(
             })
             .collect();
         let transit_bezier = interpolate_bezier(&transit_samples);
-        let fillet_wires = cpts0
+        let fillet_wires: Option<Vec<NurbsCurve<Vector4>>> = cpts0
             .iter()
             .zip(cpts1)
             .zip(transit_bezier.control_points())
             .map(|((p0, p1), tr)| {
-                circle_arc_by_three_points(*p0, *p1, Point3::from_homogeneous(*tr))
+                try_circle_arc_by_three_points(*p0, *p1, Point3::from_homogeneous(*tr))
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let fillet_wires = fillet_wires?;
         let homo_surface = BsplineSurface::new(
             (bezier0.knot_vector().clone(), unit_circle_knot_vec()),
             fillet_wires
@@ -875,13 +950,17 @@ pub(super) fn expand_fillet(
                 .collect(),
         );
 
-        let connect = move |(i, collector): (usize, &mut CurveCollector<_>)| {
+        for (i, collector) in collectors.iter_mut().enumerate() {
             let mut curve = homo_surface.curve_u(i);
             curve.knot_translate(n as f64);
+            if let CurveCollector::Curve(existing) = collector
+                && !existing.back().near(&curve.front())
+            {
+                return None;
+            }
             collector.concat(&curve);
-        };
-        collectors.iter_mut().enumerate().for_each(connect)
-    });
+        }
+    }
     let curves = collectors
         .into_iter()
         .map(CurveCollector::unwrap)
@@ -895,7 +974,7 @@ pub(super) fn expand_fillet(
     let knot_vecs = (unit_circle_knot_vec(), knot_vector_v);
     let mut bsp_surface = BsplineSurface::new(knot_vecs, control_points);
     bsp_surface.knot_normalize();
-    NurbsSurface::new(merge_segment_joints(bsp_surface))
+    Some(NurbsSurface::new(merge_segment_joints(bsp_surface)))
 }
 
 pub(super) fn expand_chamfer(
@@ -1209,7 +1288,7 @@ pub(super) fn rolling_ball_fillet_surface(
     let mut budget = ComputeBudget::new(1, 4, 1, 0);
     loop {
         let spheres = relay_spheres(surface0, surface1, curve, div, &radius, extend, flip_side)?;
-        let surf = expand_fillet(&spheres, surface0, surface1);
+        let surf = expand_fillet(&spheres, surface0, surface1)?;
         let last_row = surf.control_points().len() - 1;
         if !curved
             || div >= MAX_CURVED_FILLET_DIVISIONS
