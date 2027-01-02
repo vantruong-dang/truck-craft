@@ -10,9 +10,6 @@
 //! This is a type-identity check: it passes only if both paths name the SAME
 //! type, so an alias pointing at something else would not compile.
 
-#![cfg(feature = "load")]
-#![allow(deprecated)]
-
 use truck_craft_io::step::load::{ruststep, step_p21};
 
 /// Compiles only if `ruststep::ast::Name` and `step_p21::ast::Name` are one type.

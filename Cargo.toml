@@ -80,7 +80,7 @@ clap = { version = "4", features = ["derive"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 console_error_panic_hook = "0.1"
 console_log = "1"
-derive_more = { version = "2", features = ["full"] }
+derive_more = { version = "2", features = ["as_ref", "deref", "deref_mut", "from", "into"] }
 env_logger = "0.11"
 futures-intrusive = "0.5"
 getrandom = { version = "0.4", features = ["wasm_js"] }
@@ -152,6 +152,12 @@ truck-craft-traits = { version = "0.1.2", path = "crates/truck-craft-traits" }
 # place, so the directory grows without bound across ordinary builds and CI runs.
 #
 # Nobody debugs a build script, so this costs nothing.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+opt-level = 1
+
 [profile.dev.build-override]
 debug = false
 

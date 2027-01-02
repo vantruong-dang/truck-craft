@@ -24,8 +24,6 @@
 //! breaks input handling, seeing every affected file at once is worth far more
 //! than seeing whichever one sorted first.
 
-#![cfg(feature = "load")]
-
 use std::path::{Path, PathBuf};
 use truck_craft_io::step::load::Table;
 

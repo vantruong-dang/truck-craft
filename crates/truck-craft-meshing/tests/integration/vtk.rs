@@ -1,5 +1,4 @@
-#![cfg(all(not(target_arch = "wasm32"), feature = "vtk"))]
-use truck_craft_meshing::prelude::*;
+﻿use truck_craft_meshing::prelude::*;
 use truck_craft_topology::*;
 use vtkio::model::*;
 

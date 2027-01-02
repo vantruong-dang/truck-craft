@@ -39,8 +39,6 @@
 //! file does not touch, lives in
 //! `cadmpeg_versus_ours_on_the_real_corpus.rs`.
 
-#![cfg(feature = "cadmpeg")]
-
 use std::path::{Path, PathBuf};
 use truck_craft_io::cadmpeg::step::{decode_file_to_ir, import_from_path};
 

@@ -17,8 +17,6 @@
 //! distinguishable from each other and from success, and now there is a third
 //! thing to hold: that a real document converts.
 
-#![cfg(feature = "iges")]
-
 use cadmpeg_ir::geometry::analytic::PlaneSurface;
 use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
 use cadmpeg_ir::math::Vector3 as IrVector3;

@@ -16,8 +16,6 @@
 //! surfaces -- so the correct answer for it is a named wire refusal and no faces.
 //! It is a version specimen, not geometry.
 
-#![cfg(feature = "iges")]
-
 use truck_craft_io::Error;
 use truck_craft_io::cadmpeg::ImportedBody;
 

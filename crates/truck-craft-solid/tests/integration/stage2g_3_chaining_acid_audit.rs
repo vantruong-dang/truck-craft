@@ -780,13 +780,12 @@ fn chaining_memory_stays_bounded() {
         return;
     }
     let exe = std::env::current_exe().expect("current test executable");
+    let test_name = std::thread::current()
+        .name()
+        .unwrap_or("stage2g_3_chaining_acid_audit::chaining_memory_stays_bounded")
+        .to_owned();
     let output = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "chaining_memory_stays_bounded",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+        .args(["--exact", &test_name, "--nocapture", "--test-threads=1"])
         .env("TRUCK_CRAFT_MEMORY_CHILD", "1")
         .output()
         .expect("spawn isolated memory child");

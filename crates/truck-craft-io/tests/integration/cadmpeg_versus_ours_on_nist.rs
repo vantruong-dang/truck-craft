@@ -37,8 +37,6 @@
 //! answer. The measured table lives in the evidence note
 //! `specs/028-iges-read/evidence/cadmpeg-0.6-port.md`.
 
-#![cfg(feature = "cadmpeg")]
-
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use truck_craft_io::cadmpeg::{ImportedBody, ImportedSheet};
