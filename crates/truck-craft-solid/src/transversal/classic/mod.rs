@@ -29,7 +29,9 @@ mod intersection_curve;
 mod loops_store;
 mod planar_faces;
 
-pub(super) use divide_face::{extend_trimmed_analytic_bounds, faces_geometric_bounds};
+pub(super) use divide_face::{
+    extend_trimmed_analytic_bounds, faces_conservative_outer_bounds, faces_geometric_bounds,
+};
 
 use super::integrate::{ShapeOpsCurve, ShapeOpsError, ShapeOpsSurface};
 use rustc_hash::FxHashMap as HashMap;

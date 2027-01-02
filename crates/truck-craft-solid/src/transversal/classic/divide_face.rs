@@ -392,7 +392,196 @@ where
     bounds
 }
 
-/// An interior point of `face` in world coordinates, computed in its
+/// Computes a conservative SE(3)-invariant outer AABB covering the true surface
+/// geometry of `faces` (never a vertex-only lower bound).
+// INVARIANT (WHY): Audit AABB must be a conservative outer bound of the true
+// surface geometry, never a vertex-only lower bound. Guarded by
+// `wave1a_p0_guards::steinmetz_two_vertex_cylinders_se3_multiscale`.
+pub(crate) fn faces_conservative_outer_bounds<'a, C, S>(
+    faces: impl IntoIterator<Item = &'a Face<Point3, C, S>>,
+) -> BoundingBox<Point3>
+where
+    C: 'a
+        + BoundedCurve<Point = Point3>
+        + ParameterDivision1D<Point = Point3>
+        + ParameterBoundary2D<S>
+        + TryIntoHomogeneousBsplineCurve,
+    S: 'a
+        + Clone
+        + ParametricSurface3D
+        + TryIntoAnalyticSurfaceKind
+        + TryIntoBsplineSurface
+        + TryIntoHomogeneousBsplineSurface
+        + SearchParameter<SurfaceParameter, Point = Point3>
+        + SearchNearestParameter<SurfaceParameter, Point = Point3>,
+{
+    let push_finite = |bounds: &mut BoundingBox<Point3>, pt: Point3| {
+        if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+            bounds.push(pt);
+        }
+    };
+    let push_homog = |bounds: &mut BoundingBox<Point3>, cp: Vector4| {
+        if cp.w.is_finite() && cp.w.abs() > TOLERANCE {
+            let pt = Point3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w);
+            push_finite(bounds, pt);
+        }
+    };
+    let radial_extents = |axis: Vector3, r: f64| -> Vector3 {
+        Vector3::new(
+            r * (1.0 - axis.x * axis.x).max(0.0).sqrt(),
+            r * (1.0 - axis.y * axis.y).max(0.0).sqrt(),
+            r * (1.0 - axis.z * axis.z).max(0.0).sqrt(),
+        )
+    };
+    let push_axis_tube = |bounds: &mut BoundingBox<Point3>,
+                          origin: Point3,
+                          axis: Vector3,
+                          h_range: (f64, f64),
+                          r: f64| {
+        let a_len = axis.magnitude();
+        if !(a_len.is_finite() && a_len > TOLERANCE && r.is_finite() && r >= 0.0) {
+            return;
+        }
+        let a = axis / a_len;
+        let ext = radial_extents(a, r);
+        for h in [h_range.0, h_range.1] {
+            if h.is_finite() {
+                let center = origin + a * h;
+                push_finite(bounds, center + ext);
+                push_finite(bounds, center - ext);
+            }
+        }
+    };
+    let face_axis_span =
+        |face: &Face<Point3, C, S>, origin: Point3, axis: Vector3| -> Option<(f64, f64)> {
+            let a_len = axis.magnitude();
+            if !(a_len.is_finite() && a_len > TOLERANCE) {
+                return None;
+            }
+            let a = axis / a_len;
+            let mut h_min = f64::INFINITY;
+            let mut h_max = f64::NEG_INFINITY;
+            let mut consider = |pt: Point3| {
+                if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+                    let h = (pt - origin).dot(a);
+                    if h.is_finite() {
+                        h_min = h_min.min(h);
+                        h_max = h_max.max(h);
+                    }
+                }
+            };
+            for vertex in face.vertex_iter() {
+                consider(vertex.point());
+            }
+            for edge in face.edge_iter() {
+                let (t0, t1) = edge.with_curve(|c| c.range_tuple());
+                if t0.is_finite() && t1.is_finite() {
+                    consider(edge.with_curve(|c| c.evaluate(0.5 * (t0 + t1))));
+                }
+            }
+            (h_min.is_finite() && h_max.is_finite()).then_some((h_min, h_max))
+        };
+
+    let mut bounds = BoundingBox::<Point3>::new();
+    for face in faces {
+        for vertex in face.vertex_iter() {
+            push_finite(&mut bounds, vertex.point());
+        }
+        for edge in face.edge_iter() {
+            if let Some(curve) = edge.with_curve(|c| c.try_into_homogeneous_bspline_curve()) {
+                for &cp in curve.control_points() {
+                    push_homog(&mut bounds, cp);
+                }
+            }
+        }
+        let surface = face.surface();
+        match surface.try_into_analytic_surface_kind() {
+            Some(AnalyticSurfaceKind::Plane(_)) => {}
+            Some(AnalyticSurfaceKind::Cylindrical(cyl)) => {
+                if let Some(span) = face_axis_span(face, cyl.origin(), cyl.axis()) {
+                    push_axis_tube(&mut bounds, cyl.origin(), cyl.axis(), span, cyl.radius());
+                }
+            }
+            Some(AnalyticSurfaceKind::Conical(cone)) => {
+                let span =
+                    face_axis_span(face, cone.apex(), cone.axis()).or_else(|| cone.height_range());
+                if let Some((h_min, h_max)) = span {
+                    let r_max = h_min.abs().max(h_max.abs()) * cone.half_angle().tan().abs();
+                    push_axis_tube(&mut bounds, cone.apex(), cone.axis(), (h_min, h_max), r_max);
+                }
+            }
+            Some(AnalyticSurfaceKind::ConicalRevolution(cone)) => {
+                let span = face_axis_span(face, cone.apex, cone.axis).or(Some(cone.height_range));
+                if let Some((h_min, h_max)) = span {
+                    let r_max = h_min.abs().max(h_max.abs()) * cone.half_angle.tan().abs();
+                    push_axis_tube(&mut bounds, cone.apex, cone.axis, (h_min, h_max), r_max);
+                }
+            }
+            Some(AnalyticSurfaceKind::HomogeneousExtrusion(ext)) => {
+                for &cp in ext.curve.control_points() {
+                    if cp.w.is_finite() && cp.w.abs() > TOLERANCE {
+                        let base = Point3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w);
+                        push_finite(&mut bounds, base + ext.vector * ext.extrusion_range.0);
+                        push_finite(&mut bounds, base + ext.vector * ext.extrusion_range.1);
+                    }
+                }
+            }
+            Some(AnalyticSurfaceKind::Spherical(sphere)) => {
+                let r = sphere.radius();
+                if r.is_finite() && r >= 0.0 {
+                    let ext = Vector3::new(r, r, r);
+                    push_finite(&mut bounds, sphere.center() + ext);
+                    push_finite(&mut bounds, sphere.center() - ext);
+                }
+            }
+            Some(AnalyticSurfaceKind::SphericalRevolution(sphere)) => {
+                let r = sphere.radius;
+                if r.is_finite() && r >= 0.0 {
+                    let ext = Vector3::new(r, r, r);
+                    push_finite(&mut bounds, sphere.center + ext);
+                    push_finite(&mut bounds, sphere.center - ext);
+                }
+            }
+            Some(AnalyticSurfaceKind::Toroidal(torus)) => {
+                let a_len = torus.axis.magnitude();
+                if a_len.is_finite()
+                    && a_len > TOLERANCE
+                    && torus.major_radius.is_finite()
+                    && torus.minor_radius.is_finite()
+                {
+                    let a = torus.axis / a_len;
+                    let rr = torus.major_radius + torus.minor_radius;
+                    let r = torus.minor_radius;
+                    let ext = Vector3::new(
+                        rr * (1.0 - a.x * a.x).max(0.0).sqrt() + r * a.x.abs(),
+                        rr * (1.0 - a.y * a.y).max(0.0).sqrt() + r * a.y.abs(),
+                        rr * (1.0 - a.z * a.z).max(0.0).sqrt() + r * a.z.abs(),
+                    );
+                    push_finite(&mut bounds, torus.center + ext);
+                    push_finite(&mut bounds, torus.center - ext);
+                }
+            }
+            None => {
+                if let Some(nurbs) = surface.try_into_homogeneous_bspline_surface() {
+                    for row in nurbs.control_points() {
+                        for &cp in row {
+                            push_homog(&mut bounds, cp);
+                        }
+                    }
+                } else if let Some(bspline) = surface.try_into_bspline_surface() {
+                    for row in bspline.control_points() {
+                        for &cp in row {
+                            push_finite(&mut bounds, cp);
+                        }
+                    }
+                } else {
+                    extend_trimmed_analytic_bounds(face, &mut bounds);
+                }
+            }
+        }
+    }
+    bounds
+}
 /// parameter domain: a point inside the largest wire's polygon and outside
 /// every other wire's polygon.
 ///
