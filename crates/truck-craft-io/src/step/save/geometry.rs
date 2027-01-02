@@ -1275,7 +1275,12 @@ impl<P> StepLength for BsplineSurface<P> {
         1 + self.control_points().iter().map(Vec::len).sum::<usize>()
     }
 }
-impl<P> StepSurface for BsplineSurface<P> {}
+impl<P> StepSurface for BsplineSurface<P> {
+    #[inline(always)]
+    fn is_freeform(&self) -> bool {
+        true
+    }
+}
 
 impl<V> StepFormat for NurbsSurface<V>
 where
@@ -1339,7 +1344,12 @@ impl<V> StepLength for NurbsSurface<V> {
         1 + self.control_points().iter().map(Vec::len).sum::<usize>()
     }
 }
-impl<V> StepSurface for NurbsSurface<V> {}
+impl<V> StepSurface for NurbsSurface<V> {
+    #[inline(always)]
+    fn is_freeform(&self) -> bool {
+        true
+    }
+}
 
 impl<C> StepFormat for ExtrusionSurface<C, Vector3>
 where
@@ -1888,6 +1898,15 @@ impl StepSurface for ModelingSurface {
 
     fn is_planar(&self) -> bool {
         matches!(self, ModelingSurface::Plane(_))
+    }
+
+    fn is_freeform(&self) -> bool {
+        matches!(
+            self,
+            ModelingSurface::BsplineSurface(_)
+                | ModelingSurface::NurbsSurface(_)
+                | ModelingSurface::TsplineSurface(_)
+        )
     }
 
     fn is_closed_periodic(&self) -> bool {

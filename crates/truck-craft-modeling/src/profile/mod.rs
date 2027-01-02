@@ -251,7 +251,16 @@ where
     Line<Point3>: ToSameGeometry<C>,
     ExtrusionSurface<C, Vector3>: ToSameGeometry<S>,
 {
-    let face = attach_plane_normalized(wires)?;
+    let mut face = attach_plane_normalized(wires)?;
+    let normal = compute_plane_normal(&face.boundaries()).ok_or(Error::WireNotInOnePlane)?;
+    let dir_len = dir.magnitude();
+    if !dir_len.is_finite() || dir_len <= TOLERANCE || normal.dot(dir).abs() <= TOLERANCE * dir_len
+    {
+        return Err(Error::WireNotInOnePlane);
+    }
+    if normal.dot(dir) < 0.0 {
+        face.invert();
+    }
     let solid: truck_craft_topology::Solid<Point3, C, S> = crate::builder::extrude(&face, dir);
     Ok(solid)
 }

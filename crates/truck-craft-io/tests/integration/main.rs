@@ -24,3 +24,4 @@ mod stage2g_c1c_step_periodic_seam;
 mod stage3a_step_revolution_seam;
 mod swept_surface_extent_oracle;
 mod tokenize_bisect;
+mod wave1a_step_orientation;

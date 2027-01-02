@@ -297,10 +297,19 @@ where
         division_start,
     );
 
-    let total_grid = nu * nv;
+    let total_grid = nu.checked_mul(nv)?;
+    if (total_grid as u64) > algo::surface::MAX_PARAMETER_DIVISION_CELLS {
+        return None;
+    }
     let total_boundary = polyboundary.loops.iter().map(Vec::len).sum::<usize>();
-    let mut uvs = Vec::<Point2>::with_capacity(total_grid + total_boundary);
-    let mut boundary_positions = Vec::<Option<Point3>>::with_capacity(total_grid + total_boundary);
+    let total_reserve = total_grid.checked_add(total_boundary)?;
+    let mut uvs = Vec::<Point2>::new();
+    let mut boundary_positions = Vec::<Option<Point3>>::new();
+    if uvs.try_reserve(total_reserve).is_err()
+        || boundary_positions.try_reserve(total_reserve).is_err()
+    {
+        return None;
+    }
     let mut seen = HashMap::<(u64, u64), usize>::default();
     let mut boundary_ids = Vec::<usize>::new();
     let mut boundary_loops = Vec::<Vec<Option<usize>>>::with_capacity(polyboundary.loops.len());
@@ -357,9 +366,18 @@ where
     };
     let grid_index = |i: usize, j: usize| i * nv + j;
     let cell_index = |i: usize, j: usize| i * nv_cells + j;
-    let mut inside = vec![false; nu * nv];
-    let mut grid_ids = vec![usize::MAX; nu * nv];
-    let mut on_seam_grid = vec![false; nu * nv];
+    let mut inside = Vec::new();
+    let mut grid_ids = Vec::new();
+    let mut on_seam_grid = Vec::new();
+    if inside.try_reserve_exact(total_grid).is_err()
+        || grid_ids.try_reserve_exact(total_grid).is_err()
+        || on_seam_grid.try_reserve_exact(total_grid).is_err()
+    {
+        return None;
+    }
+    inside.resize(total_grid, false);
+    grid_ids.resize(total_grid, usize::MAX);
+    on_seam_grid.resize(total_grid, false);
     for (i, &u) in udiv.iter().enumerate() {
         for (j, &v) in vdiv.iter().enumerate() {
             let uv = Point2::new(u, v);
@@ -387,7 +405,12 @@ where
         }
     }
 
-    let mut boundary_cells = vec![false; nu_cells * nv_cells];
+    let total_cells = nu_cells.checked_mul(nv_cells)?;
+    let mut boundary_cells = Vec::new();
+    if boundary_cells.try_reserve_exact(total_cells).is_err() {
+        return None;
+    }
+    boundary_cells.resize(total_cells, false);
     for curve in &polyboundary.loops {
         let Some(mut p0) = curve.last().map(|point| point.uv) else {
             continue;

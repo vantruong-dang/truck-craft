@@ -583,8 +583,8 @@ fn assemble_from_loops<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }
     if !geometric_only {
         cls0.integrate_by_component();
+        cls1.integrate_by_component();
     }
-    cls1.integrate_by_component();
     let [mut and0, mut or0, unknown0] = cls0.and_or_unknown();
     let [mut and1, mut or1, unknown1] = cls1.and_or_unknown();
     if !unknown0.is_empty() || !unknown1.is_empty() {

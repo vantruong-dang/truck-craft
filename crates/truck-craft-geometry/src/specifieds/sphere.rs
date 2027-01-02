@@ -268,16 +268,27 @@ impl ParameterDivision2D for Sphere {
         if !(u_steps.is_finite() && u_steps >= 0.0 && v_steps.is_finite() && v_steps >= 0.0) {
             return (Vec::new(), Vec::new());
         }
-        let u_div = 1usize.saturating_add(u_steps.floor() as usize);
-        let v_div = 1usize.saturating_add(v_steps.floor() as usize);
-        (
-            (0..=u_div)
-                .map(|i| urange.0 + (urange.1 - urange.0) * i as f64 / u_div as f64)
-                .collect(),
-            (0..=v_div)
-                .map(|j| vrange.0 + (vrange.1 - vrange.0) * j as f64 / v_div as f64)
-                .collect(),
-        )
+        const MAX_ANALYTIC_AXIS_DIVISIONS: usize = 2_048;
+        let u_div = 1usize
+            .saturating_add(u_steps.floor().min(MAX_ANALYTIC_AXIS_DIVISIONS as f64) as usize)
+            .min(MAX_ANALYTIC_AXIS_DIVISIONS);
+        let v_div = 1usize
+            .saturating_add(v_steps.floor().min(MAX_ANALYTIC_AXIS_DIVISIONS as f64) as usize)
+            .min(MAX_ANALYTIC_AXIS_DIVISIONS);
+        let mut u_params = Vec::new();
+        let mut v_params = Vec::new();
+        if u_params.try_reserve_exact(u_div + 1).is_err()
+            || v_params.try_reserve_exact(v_div + 1).is_err()
+        {
+            return (Vec::new(), Vec::new());
+        }
+        u_params.extend(
+            (0..=u_div).map(|i| urange.0 + (urange.1 - urange.0) * i as f64 / u_div as f64),
+        );
+        v_params.extend(
+            (0..=v_div).map(|j| vrange.0 + (vrange.1 - vrange.0) * j as f64 / v_div as f64),
+        );
+        (u_params, v_params)
     }
 }
 

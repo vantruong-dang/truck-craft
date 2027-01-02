@@ -1132,6 +1132,7 @@ where
         for shell in boundaries {
             let has_unsafe_curved_face = shell.faces.iter().any(|face| {
                 face.surface.is_closed_periodic()
+                    || face.surface.is_freeform()
                     || (!face.surface.is_planar()
                         && (face.boundaries.is_empty() || face.boundaries.len() >= 2))
             });

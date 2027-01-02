@@ -366,6 +366,14 @@ pub trait StepSurface {
         false
     }
 
+    /// Returns `true` when the surface is a freeform B-spline/NURBS/T-spline
+    /// surface whose flat boundary-loop fan triangulation can have an
+    /// unreliable sign (for example twisted loft/sweep strips).
+    #[inline(always)]
+    fn is_freeform(&self) -> bool {
+        false
+    }
+
     /// Returns `true` when the surface is a closed periodic analytic surface
     /// (sphere or torus).
     ///

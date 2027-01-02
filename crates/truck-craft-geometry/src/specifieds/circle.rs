@@ -206,14 +206,20 @@ where
         if !(delta.is_finite() && delta > 0.0 && steps.is_finite() && steps >= 0.0) {
             return (Vec::new(), Vec::new());
         }
-        let n = 1usize.saturating_add(steps as usize);
-        let params = (0..=n)
-            .map(|i| {
-                let t = i as f64 / n as f64;
-                range.0 * (1.0 - t) + range.1 * t
-            })
-            .collect::<Vec<_>>();
-        let pts = params.iter().map(|t| self.subs(*t)).collect();
+        const MAX_ANALYTIC_AXIS_DIVISIONS: usize = 16_384;
+        let n = 1usize
+            .saturating_add(steps.floor().min(MAX_ANALYTIC_AXIS_DIVISIONS as f64) as usize)
+            .min(MAX_ANALYTIC_AXIS_DIVISIONS);
+        let mut params = Vec::new();
+        let mut pts = Vec::new();
+        if params.try_reserve_exact(n + 1).is_err() || pts.try_reserve_exact(n + 1).is_err() {
+            return (Vec::new(), Vec::new());
+        }
+        params.extend((0..=n).map(|i| {
+            let t = i as f64 / n as f64;
+            range.0 * (1.0 - t) + range.1 * t
+        }));
+        pts.extend(params.iter().map(|t| self.subs(*t)));
         (params, pts)
     }
 }
